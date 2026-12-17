@@ -1,0 +1,43 @@
+//! The contract between the shell (which owns tabs and saved state) and the Claude panel.
+//!
+//! The shell creates one `ClaudePanel` entity per open ticket:
+//! `cx.new(|cx| ClaudePanel::new(PanelContext { .. }, window, cx))`, renders it in the right column,
+//! and subscribes to its `ClaudePanelEvent`s (`impl EventEmitter<ClaudePanelEvent> for ClaudePanel`).
+//! The panel never reads or writes the app state file itself.
+//!
+//! `ClaudePanel` must also offer:
+//! - `pub fn set_settings(&mut self, settings: ClaudeSettings, cx: &mut Context<Self>)`
+//!   (the shell calls it on every other open panel when one panel changes the settings)
+//! - `pub fn is_running(&self) -> bool` (a turn is in progress; the shell may show it on the tab)
+
+use std::path::PathBuf;
+
+use ws_core::api::{ClaudeSettings, SessionInfo};
+
+/// What a panel needs to know about its ticket.
+#[derive(Debug, Clone)]
+pub struct PanelContext {
+    /// The ticket folder: the CLI's working directory.
+    pub ticket_dir: PathBuf,
+    /// Every repo checkout of the ticket (passed as `--add-dir`), including attached main clones.
+    pub add_dirs: Vec<PathBuf>,
+    /// Repo names in the same order as `add_dirs`, for labels ("backend", "frontend").
+    pub repo_names: Vec<String>,
+    /// The workspace accent colour as 0xRRGGBB.
+    pub accent: u32,
+    /// Saved sessions of this ticket and which one is shown.
+    pub sessions: Vec<SessionInfo>,
+    pub active_session: Option<usize>,
+    pub settings: ClaudeSettings,
+}
+
+/// What the panel tells the shell.
+#[derive(Debug, Clone)]
+pub enum ClaudePanelEvent {
+    /// The session list, a title, a session id or the active session changed: save it.
+    SessionsChanged { sessions: Vec<SessionInfo>, active: Option<usize> },
+    /// The user changed the Claude settings: save them and pass them to the other panels.
+    SettingsChanged(ClaudeSettings),
+    /// Claude finished a turn that used tools: files and git state may have changed, refresh them.
+    FilesTouched,
+}

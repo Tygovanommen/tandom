@@ -13,3 +13,5 @@ pub mod launch;
 pub mod links;
 pub mod ops;
 pub mod state;
+pub mod sound;
+pub mod search;

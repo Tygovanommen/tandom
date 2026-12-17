@@ -1,0 +1,312 @@
+//! The New ticket dialog: a key, the branch it gets, and per repo whether it gets a worktree
+//! and from which branch.
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ws_core::api::{self, RepoChoice, Ticket, Workspace};
+use ws_core::{config, git, model};
+
+use crate::{theme, ui};
+
+pub enum NewTicketEvent {
+    /// The ticket exists on disk now (possibly with warnings, which the dialog keeps showing).
+    Created(Ticket),
+}
+
+struct RepoRow {
+    name: String,
+    worktree: bool,
+    base: Entity<InputState>,
+}
+
+enum Phase {
+    Editing,
+    Creating,
+    Failed(SharedString),
+    /// Created, with things the user should know about.
+    Warnings(Vec<SharedString>),
+}
+
+pub struct NewTicketDialog {
+    workspace: Workspace,
+    /// From `.workspace.json`; the default pattern until it is read.
+    branch_pattern: String,
+    key: Entity<InputState>,
+    repos: Vec<RepoRow>,
+    phase: Phase,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<NewTicketEvent> for NewTicketDialog {}
+
+impl NewTicketDialog {
+    pub fn new(workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let key = cx.new(|cx| InputState::new(window, cx).placeholder("LOGIN-42"));
+        let repo_names: Vec<String> =
+            workspace.tickets.first().map(|main| main.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
+        let repos = repo_names
+            .iter()
+            .map(|name| RepoRow {
+                name: name.clone(),
+                worktree: true,
+                base: cx.new(|cx| InputState::new(window, cx).placeholder("default branch")),
+            })
+            .collect();
+        let subscriptions = vec![cx.subscribe_in(&key, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
+                if matches!(this.phase, Phase::Failed(_)) {
+                    this.phase = Phase::Editing;
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.create(window, cx),
+            _ => {}
+        })];
+        let this = NewTicketDialog {
+            workspace,
+            branch_pattern: config::DEFAULT_BRANCH_PATTERN.to_string(),
+            key,
+            repos,
+            phase: Phase::Editing,
+            _subscriptions: subscriptions,
+        };
+        this.load_defaults(window, cx);
+        this
+    }
+
+    pub fn focus_key(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.key.update(cx, |key, cx| key.focus(window, cx));
+    }
+
+    /// Reads the branch pattern and each repo's base branch, to show what will happen.
+    fn load_defaults(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let config_file = self.workspace.root.join(config::FILE_NAME);
+        let main_repos: Vec<(String, std::path::PathBuf)> = self
+            .workspace
+            .tickets
+            .first()
+            .map(|main| main.repos.iter().map(|r| (r.name.clone(), r.dir.clone())).collect())
+            .unwrap_or_default();
+        cx.spawn_in(window, async move |this, cx| {
+            let (pattern, bases) = cx
+                .background_spawn(async move {
+                    let config = config::WorkspaceConfig::load(&config_file).ok();
+                    let bases: Vec<(String, String)> = main_repos
+                        .into_iter()
+                        .map(|(name, dir)| {
+                            let configured = config.as_ref().and_then(|c| c.repos.get(&name)).and_then(|r| r.base_branch.clone());
+                            let base = configured.unwrap_or_else(|| git::default_branch(&dir));
+                            (name, base)
+                        })
+                        .collect();
+                    (config.map(|c| c.branch_pattern), bases)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some(pattern) = pattern {
+                    this.branch_pattern = pattern;
+                }
+                for (name, base) in bases {
+                    if let Some(row) = this.repos.iter().find(|r| r.name == name) {
+                        row.base.update(cx, |input, cx| input.set_placeholder(base, window, cx));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn key_text(&self, cx: &App) -> String {
+        self.key.read(cx).value().trim().to_string()
+    }
+
+    /// Why the form can not be sent as it is; `None` when it can.
+    fn problem(&self, cx: &App) -> Option<SharedString> {
+        let key = self.key_text(cx);
+        if key.is_empty() {
+            return Some("".into());
+        }
+        if !model::is_valid_ticket_key(&key) {
+            return Some("Use letters, digits, '-', '_' and '.', for example LOGIN-42.".into());
+        }
+        let folder = model::ticket_folder_name(&key);
+        if self.workspace.tickets.iter().any(|t| t.name.eq_ignore_ascii_case(&folder)) {
+            return Some(format!("{folder} already exists in {}.", self.workspace.name).into());
+        }
+        if !self.repos.iter().any(|r| r.worktree) {
+            return Some("Choose at least one repo.".into());
+        }
+        None
+    }
+
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::Creating | Phase::Warnings(_)) || self.problem(cx).is_some() {
+            return;
+        }
+        let key = self.key_text(cx);
+        let branch = self.branch_pattern.replace("{ticket}", &key);
+        let choices: Vec<RepoChoice> = self
+            .repos
+            .iter()
+            .map(|row| {
+                let base = row.base.read(cx).value().trim().to_string();
+                RepoChoice { repo: row.name.clone(), worktree: row.worktree, base_branch: (!base.is_empty()).then_some(base) }
+            })
+            .collect();
+        let workspace = self.workspace.clone();
+        self.phase = Phase::Creating;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { api::create_ticket(&workspace, &key, &branch, &choices) }).await;
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(created) => {
+                        cx.emit(NewTicketEvent::Created(created.ticket));
+                        if created.warnings.is_empty() {
+                            window.close_dialog(cx);
+                        } else {
+                            this.phase = Phase::Warnings(created.warnings.into_iter().map(Into::into).collect());
+                        }
+                    }
+                    Err(message) => this.phase = Phase::Failed(message.into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn label(text: &'static str) -> Div {
+        div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(text)
+    }
+}
+
+impl Render for NewTicketDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = theme::active_accent(cx).color();
+        let mono = cx.theme().mono_font_family.clone();
+        let key = self.key_text(cx);
+        let branch = if key.is_empty() { self.branch_pattern.clone() } else { self.branch_pattern.replace("{ticket}", &key) };
+        let problem = self.problem(cx);
+        let busy = matches!(self.phase, Phase::Creating);
+
+        if let Phase::Warnings(warnings) = &self.phase {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(format!("{} was created, with warnings:", model::ticket_folder_name(&key)))
+                .child(
+                    div()
+                        .id("new-ticket-warnings")
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .text_color(theme::amber_text())
+                        .children(warnings.iter().map(|w| div().child(w.clone()))),
+                )
+                .child(div().flex().justify_end().child(
+                    ui::button("new-ticket-close", "Close", ui::ButtonKind::Primary(accent), false)
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ))
+                .into_any_element();
+        }
+
+        let single = self.repos.len() == 1;
+        let repo_rows = self.repos.iter().enumerate().map(|(ix, row)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    ui::checkbox(ui::eid("new-ticket-repo", ix), row.worktree, accent, div().child(row.name.clone()))
+                        .w(px(150.))
+                        .flex_none()
+                        .when(!busy && !single, |check| {
+                            check.on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(row) = this.repos.get_mut(ix) {
+                                    row.worktree = !row.worktree;
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                )
+                .child(div().flex_none().text_size(theme::FONT_SMALL).text_color(theme::muted()).child("from"))
+                .child(div().flex_1().min_w_0().child(Input::new(&row.base).id(ui::eid("new-ticket-base", ix)).disabled(!row.worktree || busy)))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(Self::label("Ticket key"))
+                    .child(Input::new(&self.key).id("new-ticket-key").disabled(busy)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(Self::label("Branch"))
+                    .child(div().font_family(mono).text_size(theme::FONT_SMALL).text_color(theme::text_soft()).child(branch)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(Self::label(if single { "Repo and base branch" } else { "Repos to branch, and from which branch" }))
+                    .children(repo_rows)
+                    .when(!single, |col| {
+                        col.child(
+                            div()
+                                .text_size(theme::FONT_SMALL)
+                                .text_color(theme::muted())
+                                .child("A repo that is not ticked is shown from main and is not branched."),
+                        )
+                    }),
+            )
+            .child(match (&self.phase, &problem) {
+                (Phase::Creating, _) => div()
+                    .text_size(theme::FONT_SMALL)
+                    .text_color(theme::text_soft())
+                    .child("Creating worktrees… fetching from the remote can take a moment."),
+                (Phase::Failed(message), _) => div().text_size(theme::FONT_SMALL).text_color(theme::red_text()).child(message.clone()),
+                (_, Some(problem)) => div().text_size(theme::FONT_SMALL).text_color(theme::amber_text()).child(problem.clone()),
+                _ => div(),
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        ui::button("new-ticket-cancel", "Cancel", ui::ButtonKind::Secondary, busy)
+                            .when(!busy, |b| b.on_click(|_, window, cx| window.close_dialog(cx))),
+                    )
+                    .child({
+                        let disabled = busy || problem.is_some();
+                        ui::button(
+                            "new-ticket-create",
+                            if busy { "Creating…" } else { "Create ticket" },
+                            ui::ButtonKind::Primary(accent),
+                            disabled,
+                        )
+                        .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.create(window, cx))))
+                    }),
+            )
+            .into_any_element()
+    }
+}

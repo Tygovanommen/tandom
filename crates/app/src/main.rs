@@ -3,44 +3,94 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")] // no console window in release
 
 mod assets;
-mod spike;
+// Parts of the contract are only used by the real Claude panel.
+#[allow(dead_code)]
+mod claude_contract;
+mod claude_panel;
+mod editor_pane;
+mod file_icons;
+mod file_tree;
+mod files_panel;
+mod finish_dialog;
+mod new_ticket_dialog;
+mod search_view;
+mod shell;
 mod theme;
-
-use std::path::PathBuf;
+mod ui;
+mod ui_state;
 
 use gpui_kit::*;
 
+use shell::Shell;
+
 // Actions are unit structs. `gpui_kit::actions!` (not gpui's own macro) so that the app only
 // depends on gpui-kit.
-actions!(workspaces, [Save, Quit]);
+actions!(workspaces, [Save, CloseTab, NextTab, FocusSearch, Quit]);
+
+/// The main window's view, for the app-wide key bindings.
+struct MainShell(WeakEntity<Shell>, AnyWindowHandle);
+
+impl Global for MainShell {}
+
+/// Runs `f` on the shell in its window; a no-op when the window is gone. Deferred, because an
+/// app-wide action handler runs while the window is busy dispatching the key press, and a
+/// window can not be updated from inside its own update.
+fn with_shell(cx: &mut App, f: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + 'static) {
+    cx.defer(move |cx| {
+        let Some((shell, window)) = cx.try_global::<MainShell>().map(|main| (main.0.clone(), main.1)) else {
+            return;
+        };
+        let _ = window.update(cx, |_, window, cx| {
+            let _ = shell.update(cx, |shell, cx| f(shell, window, cx));
+        });
+    });
+}
 
 fn main() {
-    // Spike inputs: the folder to show and the file to open first.
-    let root = std::env::var_os("WS_SPIKE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_default();
-    let initial_file = std::env::var_os("WS_SPIKE_FILE").filter(|f| !f.is_empty()).map(PathBuf::from);
-
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
         // Must come first: registers the component library (theme, inputs, dialogs, ...).
         gpui_kit::init(cx);
         theme::apply(cx);
 
         // Cmd on macOS, Ctrl elsewhere. ("secondary-s" is NOT accepted by KeyBinding::new: it panics.)
-        // The third argument is the key context: None = everywhere, Some("Workspaces") = only
-        // while focus is inside an element with `.key_context("Workspaces")`.
+        // The bindings have no key context, so they work whatever has focus; the handlers
+        // below are app-wide for the same reason.
         #[cfg(target_os = "macos")]
         const MOD: &str = "cmd";
         #[cfg(not(target_os = "macos"))]
         const MOD: &str = "ctrl";
         let key = |k: &str| -> &'static str { Box::leak(format!("{MOD}-{k}").into_boxed_str()) };
         cx.bind_keys([
-            KeyBinding::new(key("s"), Save, Some("Workspaces")),
+            KeyBinding::new(key("s"), Save, None),
+            KeyBinding::new(key("w"), CloseTab, None),
+            KeyBinding::new(key("p"), FocusSearch, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
             KeyBinding::new(key("q"), Quit, None),
         ]);
-        // App-wide action handler (works whatever has focus).
+        cx.on_action(|_: &Save, cx| with_shell(cx, |shell, window, cx| shell.save_file(window, cx)));
+        cx.on_action(|_: &CloseTab, cx| with_shell(cx, |shell, window, cx| shell.close_tab(window, cx)));
+        cx.on_action(|_: &NextTab, cx| with_shell(cx, |shell, window, cx| shell.next_tab(window, cx)));
+        cx.on_action(|_: &FocusSearch, cx| with_shell(cx, |shell, window, cx| shell.focus_search(window, cx)));
         cx.on_action(|_: &Quit, cx| cx.quit());
+        // The macOS menu bar (ignored on other systems).
+        cx.set_menus(vec![
+            gpui_kit::Menu {
+                name: "Workspaces".into(),
+                disabled: false,
+                items: vec![MenuItem::action("Quit Workspaces", Quit)],
+            },
+            gpui_kit::Menu {
+                name: "File".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("Save", Save),
+                    MenuItem::action("Close Tab", CloseTab),
+                    MenuItem::separator(),
+                    MenuItem::action("Search Files and Text", FocusSearch),
+                    MenuItem::action("Next Tab", NextTab),
+                ],
+            },
+        ]);
         // Without this the process keeps running after the last window closes (macOS habit).
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
@@ -49,16 +99,25 @@ fn main() {
         })
         .detach();
 
+        // On macOS our title bar replaces the system one (the traffic lights stay); elsewhere
+        // the system title bar is kept above it.
+        let titlebar = TitlebarOptions {
+            title: Some("Workspaces".into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: Some(point(px(14.), px(13.))),
+        };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx))),
-            window_min_size: Some(size(px(800.), px(500.))),
-            titlebar: Some(TitlebarOptions { title: Some("Workspaces".into()), ..Default::default() }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
+            window_min_size: Some(size(px(900.), px(560.))),
+            titlebar: Some(titlebar),
             ..Default::default()
         };
         // gpui_kit::open_window wraps the view in the library's Root, which draws dialogs,
         // notifications and tooltips. Do not use cx.open_window directly.
         gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| spike::Spike::new(root, initial_file, window, cx))
+            let shell = cx.new(|cx| Shell::new(window, cx));
+            cx.set_global(MainShell(shell.downgrade(), window.window_handle()));
+            shell
         })
         .detach_and_log_err(cx);
         cx.activate(true);

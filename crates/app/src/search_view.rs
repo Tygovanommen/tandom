@@ -1,0 +1,258 @@
+//! Search results in the Files panel: the rows that replace the tree while a query is typed,
+//! and how they are drawn. The searching itself is `ws_core::search`.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ws_core::search::{FileHit, TextHit};
+
+use crate::{file_icons, theme, ui};
+
+pub const FILE_LIMIT: usize = 30;
+pub const TEXT_LIMIT: usize = 200;
+
+/// One row of the result list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchRow {
+    /// "Files", "Text".
+    Header(SharedString),
+    /// Index into `files`.
+    File(usize),
+    /// The file a group of text hits is in; index of its first hit in `text`.
+    TextFile(usize),
+    /// Index into `text`.
+    Text(usize),
+    /// "No results", "Searching…".
+    Info(SharedString),
+}
+
+/// Where a result leads: the file and, for text hits, the 1-based line and column.
+pub type Target = (PathBuf, Option<(usize, usize)>);
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchResults {
+    pub files: Vec<FileHit>,
+    pub text: Vec<TextHit>,
+    pub rows: Vec<SearchRow>,
+    /// Index into `rows` of the row that Enter opens.
+    pub selected: Option<usize>,
+}
+
+impl SearchResults {
+    pub fn searching() -> Self {
+        SearchResults { rows: vec![SearchRow::Info("Searching…".into())], ..Default::default() }
+    }
+
+    pub fn new(files: Vec<FileHit>, text: Vec<TextHit>) -> Self {
+        let mut rows = Vec::new();
+        if !files.is_empty() {
+            rows.push(SearchRow::Header("Files".into()));
+            rows.extend((0..files.len()).map(SearchRow::File));
+        }
+        if !text.is_empty() {
+            let more = if text.len() >= TEXT_LIMIT { "+" } else { "" };
+            rows.push(SearchRow::Header(format!("Text  ·  {}{more} matches", text.len()).into()));
+            for (ix, hit) in text.iter().enumerate() {
+                if ix == 0 || text[ix - 1].path != hit.path {
+                    rows.push(SearchRow::TextFile(ix));
+                }
+                rows.push(SearchRow::Text(ix));
+            }
+        }
+        if rows.is_empty() {
+            rows.push(SearchRow::Info("No results".into()));
+        }
+        let selected = rows.iter().position(Self::selectable);
+        SearchResults { files, text, rows, selected }
+    }
+
+    fn selectable(row: &SearchRow) -> bool {
+        matches!(row, SearchRow::File(_) | SearchRow::Text(_))
+    }
+
+    /// Moves the selection to the next (`down`) or previous row that can be opened.
+    pub fn move_selection(&mut self, down: bool) {
+        let Some(current) = self.selected else {
+            return;
+        };
+        let next = if down {
+            (current + 1..self.rows.len()).find(|ix| Self::selectable(&self.rows[*ix]))
+        } else {
+            (0..current).rev().find(|ix| Self::selectable(&self.rows[*ix]))
+        };
+        if let Some(next) = next {
+            self.selected = Some(next);
+        }
+    }
+
+    pub fn target(&self, row: usize) -> Option<Target> {
+        match self.rows.get(row)? {
+            SearchRow::File(ix) => self.files.get(*ix).map(|hit| (hit.path.clone(), None)),
+            SearchRow::Text(ix) => self.text.get(*ix).map(|hit| (hit.path.clone(), Some((hit.line, hit.column)))),
+            SearchRow::TextFile(ix) => self.text.get(*ix).map(|hit| (hit.path.clone(), None)),
+            SearchRow::Header(_) | SearchRow::Info(_) => None,
+        }
+    }
+}
+
+fn split_rel(rel: &str) -> (&str, &str) {
+    match rel.rsplit_once('/') {
+        Some((dir, name)) => (dir, name),
+        None => ("", rel),
+    }
+}
+
+/// "backend / app / Http": where a file is, for the muted text after its name.
+fn location(repo: &str, dir: &str) -> String {
+    if dir.is_empty() {
+        repo.to_string()
+    } else {
+        format!("{repo} / {}", dir.replace('/', " / "))
+    }
+}
+
+fn file_row(path: &Path, rel: &str, repo: &str) -> Div {
+    let (dir, name) = split_rel(rel);
+    let name = if name.is_empty() { path.to_string_lossy().into_owned() } else { name.to_string() };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_w_0()
+        .child(ui::file_icon(file_icons::for_file(&name)))
+        .child(div().flex_none().child(name))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::FONT_TINY)
+                .text_color(theme::muted())
+                .child(location(repo, dir)),
+        )
+}
+
+/// Draws one result row (without the click handling, which the panel adds).
+pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String], mono: &SharedString) -> Div {
+    let repo = |root: usize| repo_names.get(root).map(String::as_str).unwrap_or("");
+    match row {
+        SearchRow::Header(label) => div()
+            .flex()
+            .items_center()
+            .px(px(8.))
+            .text_size(theme::FONT_TINY)
+            .text_color(theme::muted())
+            .child(label.clone()),
+        SearchRow::Info(label) => div().flex().items_center().px(px(8.)).text_color(theme::muted()).child(label.clone()),
+        SearchRow::File(ix) => match results.files.get(*ix) {
+            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root)).px(px(8.)),
+            None => div(),
+        },
+        SearchRow::TextFile(ix) => match results.text.get(*ix) {
+            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root)).px(px(8.)),
+            None => div(),
+        },
+        SearchRow::Text(ix) => match results.text.get(*ix) {
+            Some(hit) => {
+                let highlight = HighlightStyle {
+                    color: Some(theme::white()),
+                    background_color: Some(theme::accent().opacity(0.35)),
+                    ..Default::default()
+                };
+                let range = hit.preview_match.clone();
+                let valid = range.start < range.end
+                    && range.end <= hit.preview.len()
+                    && hit.preview.is_char_boundary(range.start)
+                    && hit.preview.is_char_boundary(range.end);
+                let preview = StyledText::new(SharedString::from(hit.preview.clone()))
+                    .when(valid, |text| text.with_highlights([(range, highlight)]));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(14.))
+                    .pr(px(8.))
+                    .min_w_0()
+                    .font_family(mono.clone())
+                    .font_features(FontFeatures::disable_ligatures())
+                    .text_size(theme::FONT_SMALL)
+                    .child(
+                        div()
+                            .w(px(30.))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .text_size(theme::FONT_TINY)
+                            .text_color(theme::muted())
+                            .child(hit.line.to_string()),
+                    )
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_color(theme::text_soft()).child(preview))
+            }
+            None => div(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SearchResults, SearchRow};
+    use std::path::PathBuf;
+    use ws_core::search::{FileHit, TextHit};
+
+    fn file(rel: &str) -> FileHit {
+        FileHit { path: PathBuf::from("/r").join(rel), root: 0, rel: rel.into(), score: 1, positions: vec![] }
+    }
+
+    fn text(rel: &str, line: usize) -> TextHit {
+        TextHit {
+            path: PathBuf::from("/r").join(rel),
+            root: 0,
+            rel: rel.into(),
+            line,
+            column: 3,
+            preview: "x".into(),
+            preview_match: 0..1,
+        }
+    }
+
+    #[test]
+    fn rows_group_text_hits_by_file_and_selection_skips_headers() {
+        let mut results = SearchResults::new(vec![file("a.php")], vec![text("b.php", 2), text("b.php", 9), text("c.php", 1)]);
+        assert_eq!(
+            results.rows,
+            vec![
+                SearchRow::Header("Files".into()),
+                SearchRow::File(0),
+                SearchRow::Header("Text  ·  3 matches".into()),
+                SearchRow::TextFile(0),
+                SearchRow::Text(0),
+                SearchRow::Text(1),
+                SearchRow::TextFile(2),
+                SearchRow::Text(2),
+            ]
+        );
+        assert_eq!(results.selected, Some(1));
+        results.move_selection(false);
+        assert_eq!(results.selected, Some(1));
+        results.move_selection(true);
+        assert_eq!(results.selected, Some(4));
+        assert_eq!(results.target(4), Some((PathBuf::from("/r/b.php"), Some((2, 3)))));
+        results.move_selection(true);
+        results.move_selection(true);
+        assert_eq!(results.selected, Some(7));
+        results.move_selection(true);
+        assert_eq!(results.selected, Some(7));
+        results.move_selection(false);
+        assert_eq!(results.selected, Some(5));
+        assert_eq!(results.target(1), Some((PathBuf::from("/r/a.php"), None)));
+        assert_eq!(results.target(0), None);
+    }
+
+    #[test]
+    fn no_hits_gives_one_info_row() {
+        let results = SearchResults::new(vec![], vec![]);
+        assert_eq!(results.rows, vec![SearchRow::Info("No results".into())]);
+        assert_eq!(results.selected, None);
+    }
+}

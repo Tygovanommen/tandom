@@ -1,1 +1,626 @@
-//! Placeholder; filled in by its owner agent (see docs/UI_BRIEF.md).
+//! Search across the repos of a ticket: files by name (fuzzy) and text in files (literal).
+//!
+//! Both searches are bounded so a huge repo can not hang the app: the walk skips the folders
+//! that hold generated or third-party files, stops after [`MAX_WALKED`] entries, and every
+//! function has a `_cancellable` form that gives up as soon as a flag is set (the UI sets it
+//! when the query changes). Nothing here panics; unreadable folders and files are skipped.
+
+use std::fs;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::api::HIDDEN_NAMES;
+
+/// The walk gives up after this many files and folders (per search, over all roots).
+pub const MAX_WALKED: usize = 60_000;
+/// Folders nested deeper than this are not entered.
+pub const MAX_DEPTH: usize = 32;
+/// Files larger than this are not searched for text.
+pub const MAX_TEXT_SEARCH_BYTES: u64 = 1024 * 1024;
+/// Folder names that are never searched, on top of [`HIDDEN_NAMES`] and every dot-folder.
+pub const SKIPPED_DIRS: &[&str] = &["dist", "build"];
+/// Folders that are never searched, by path relative to the root.
+pub const SKIPPED_PATHS: &[&str] = &["storage/framework"];
+/// Longest preview line, in characters.
+const PREVIEW_CHARS: usize = 160;
+
+/// A file whose path matches the query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileHit {
+    pub path: PathBuf,
+    /// Index into the `roots` given to the search.
+    pub root: usize,
+    /// The path relative to its root, with `/` separators.
+    pub rel: String,
+    /// Higher is better.
+    pub score: i32,
+    /// Character indexes into `rel` of the matched characters, ascending (for highlighting).
+    pub positions: Vec<usize>,
+}
+
+/// A line that contains the query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextHit {
+    pub path: PathBuf,
+    /// Index into the `roots` given to the search.
+    pub root: usize,
+    /// The path relative to its root, with `/` separators.
+    pub rel: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column of the match, in characters.
+    pub column: usize,
+    /// The line without its indentation, cut to a reasonable length around the match.
+    pub preview: String,
+    /// Where the match is in `preview`, as a byte range.
+    pub preview_match: Range<usize>,
+}
+
+/// Files under `roots` whose relative path contains the characters of `query` in order
+/// (ignoring case and spaces), best first, at most `limit`. Matches in the file name, at the
+/// start of a word and next to each other rank higher. An empty query gives nothing.
+pub fn find_files(roots: &[PathBuf], query: &str, limit: usize) -> Vec<FileHit> {
+    find_files_cancellable(roots, query, limit, &AtomicBool::new(false))
+}
+
+/// [`find_files`] that stops early (returning what it has, unsorted work is dropped) once
+/// `cancel` is set.
+pub fn find_files_cancellable(roots: &[PathBuf], query: &str, limit: usize, cancel: &AtomicBool) -> Vec<FileHit> {
+    let needle: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    if needle.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    walk(roots, cancel, |root, path, rel| {
+        if let Some((score, positions)) = fuzzy_score(&needle, rel) {
+            hits.push(FileHit { path: path.to_path_buf(), root, rel: rel.to_string(), score, positions });
+        }
+        true
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    hits.sort_by(|a, b| {
+        b.score.cmp(&a.score).then(a.rel.len().cmp(&b.rel.len())).then(a.root.cmp(&b.root)).then(a.rel.cmp(&b.rel))
+    });
+    hits.truncate(limit);
+    hits
+}
+
+/// Lines under `roots` that contain `query` (as typed, ignoring case), in walk order so hits of
+/// one file are together; at most one hit per line and `limit` in total. Binary files and files
+/// over [`MAX_TEXT_SEARCH_BYTES`] are skipped. A query of only white space gives nothing.
+pub fn find_text(roots: &[PathBuf], query: &str, limit: usize) -> Vec<TextHit> {
+    find_text_cancellable(roots, query, limit, &AtomicBool::new(false))
+}
+
+/// [`find_text`] that stops early once `cancel` is set.
+pub fn find_text_cancellable(roots: &[PathBuf], query: &str, limit: usize, cancel: &AtomicBool) -> Vec<TextHit> {
+    let needle = query.to_lowercase();
+    if needle.trim().is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let needle_chars = needle.chars().count();
+    let mut hits = Vec::new();
+    walk(roots, cancel, |root, path, rel| {
+        let Some(text) = read_searchable(path) else {
+            return true;
+        };
+        // Cheap check first: most files do not contain the query at all.
+        if !contains_ignore_case(&text, &needle) {
+            return true;
+        }
+        for (ix, line) in text.lines().enumerate() {
+            let lower = line.to_lowercase();
+            let Some(at) = lower.find(&needle) else {
+                continue;
+            };
+            let start_char = lower[..at].chars().count();
+            let (preview, preview_match) = preview_of(line, start_char, needle_chars);
+            hits.push(TextHit {
+                path: path.to_path_buf(),
+                root,
+                rel: rel.to_string(),
+                line: ix + 1,
+                column: start_char + 1,
+                preview,
+                preview_match,
+            });
+            if hits.len() >= limit {
+                return false;
+            }
+        }
+        true
+    });
+    hits
+}
+
+// ---------------------------------------------------------------------------------------------
+// Walking
+// ---------------------------------------------------------------------------------------------
+
+fn skip_dir(name: &str, rel: &str) -> bool {
+    name.starts_with('.') || HIDDEN_NAMES.contains(&name) || SKIPPED_DIRS.contains(&name) || SKIPPED_PATHS.contains(&rel)
+}
+
+fn skip_file(name: &str) -> bool {
+    HIDDEN_NAMES.contains(&name)
+}
+
+/// Calls `visit(root index, path, relative path)` for every file under the roots, folders in
+/// name order. Stops when `visit` returns false, `cancel` is set or [`MAX_WALKED`] is reached.
+/// Links to folders are not followed (no cycles, and nothing outside the roots).
+fn walk(roots: &[PathBuf], cancel: &AtomicBool, mut visit: impl FnMut(usize, &Path, &str) -> bool) {
+    let mut walked = 0usize;
+    for (root_ix, root) in roots.iter().enumerate() {
+        // (folder, its path relative to the root, depth)
+        let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.clone(), String::new(), 0)];
+        while let Some((dir, rel_dir, depth)) = stack.pop() {
+            let Ok(read) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut files: Vec<(String, PathBuf)> = Vec::new();
+            let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+            for entry in read.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    dirs.push((name, entry.path()));
+                } else if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
+                    files.push((name, entry.path()));
+                }
+            }
+            files.sort();
+            dirs.sort();
+            for (name, path) in files {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                walked += 1;
+                if walked > MAX_WALKED {
+                    return;
+                }
+                if skip_file(&name) {
+                    continue;
+                }
+                let rel = join_rel(&rel_dir, &name);
+                if !visit(root_ix, &path, &rel) {
+                    return;
+                }
+            }
+            // Pushed in reverse so the stack pops them in name order.
+            for (name, path) in dirs.into_iter().rev() {
+                walked += 1;
+                let rel = join_rel(&rel_dir, &name);
+                if depth + 1 > MAX_DEPTH || skip_dir(&name, &rel) {
+                    continue;
+                }
+                stack.push((path, rel, depth + 1));
+            }
+            if walked > MAX_WALKED {
+                return;
+            }
+        }
+    }
+}
+
+fn join_rel(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fuzzy matching
+// ---------------------------------------------------------------------------------------------
+
+const SCORE_MATCH: i32 = 16;
+const SCORE_CONSECUTIVE: i32 = 28;
+const SCORE_WORD_START: i32 = 20;
+const SCORE_IN_NAME: i32 = 12;
+const SCORE_GAP: i32 = -1;
+const SCORE_NAME_CONTAINS: i32 = 60;
+const SCORE_NAME_PREFIX: i32 = 40;
+const SCORE_NAME_EXACT: i32 = 80;
+const NEG: i32 = i32::MIN / 2;
+
+/// Scores `rel` against the lowercased query characters. `None` when the characters do not
+/// occur in order. Returns the score and the matched character positions.
+fn fuzzy_score(needle: &[char], rel: &str) -> Option<(i32, Vec<usize>)> {
+    let original: Vec<char> = rel.chars().collect();
+    let hay: Vec<char> = original.iter().map(|c| lower(*c)).collect();
+    let (n, m) = (needle.len(), hay.len());
+    if n > m || !is_subsequence(needle, &hay) {
+        return None;
+    }
+    let name_start = hay.iter().rposition(|c| *c == '/').map_or(0, |ix| ix + 1);
+
+    // What a match at position j is worth on its own.
+    let bonus = |j: usize| -> i32 {
+        let mut score = SCORE_MATCH;
+        if j >= name_start {
+            score += SCORE_IN_NAME;
+        }
+        let word_start = j == 0
+            || matches!(hay[j - 1], '/' | '_' | '-' | '.' | ' ')
+            || (original[j].is_uppercase() && original[j - 1].is_lowercase());
+        if word_start {
+            score += SCORE_WORD_START;
+        }
+        score
+    };
+
+    // ends[i][j]: best score with needle[..=i] matched and needle[i] at hay[j].
+    // best[i][j]: best score with needle[..=i] matched somewhere in hay[..=j].
+    let mut ends = vec![NEG; n * m];
+    let mut best = vec![NEG; n * m];
+    for i in 0..n {
+        let mut running = NEG;
+        for j in 0..m {
+            let mut here = NEG;
+            if needle[i] == hay[j] {
+                if i == 0 {
+                    // Characters before the first match cost a little, so earlier is better.
+                    here = bonus(j) + SCORE_GAP * (j.min(20) as i32);
+                } else if j > 0 {
+                    let after_gap = best[(i - 1) * m + j - 1];
+                    let consecutive = ends[(i - 1) * m + j - 1];
+                    if after_gap > NEG {
+                        here = after_gap + bonus(j);
+                    }
+                    if consecutive > NEG {
+                        here = here.max(consecutive + SCORE_MATCH + SCORE_CONSECUTIVE + if j >= name_start { SCORE_IN_NAME } else { 0 });
+                    }
+                }
+            }
+            ends[i * m + j] = here;
+            running = if running > NEG { (running + SCORE_GAP).max(here) } else { here };
+            best[i * m + j] = running;
+        }
+    }
+    let mut score = best[n * m - 1];
+    if score <= NEG {
+        return None;
+    }
+
+    // Walk back to find which characters were matched.
+    let mut positions = vec![0usize; n];
+    let mut j = m;
+    for i in (0..n).rev() {
+        // The best end position for needle[i] at or before j - 1.
+        let mut pick = None;
+        let mut pick_score = NEG;
+        for k in (0..j).rev() {
+            let candidate = ends[i * m + k];
+            if candidate <= NEG {
+                continue;
+            }
+            // Later positions lose one point per skipped character, as in `best`.
+            let adjusted = candidate + SCORE_GAP * ((j - 1 - k) as i32);
+            if adjusted > pick_score {
+                pick_score = adjusted;
+                pick = Some(k);
+            }
+        }
+        let k = pick?;
+        positions[i] = k;
+        j = k;
+    }
+
+    // Bonuses for the file name as a whole.
+    let name = &hay[name_start..];
+    if !needle.contains(&'/') {
+        if let Some(at) = find_slice(name, needle) {
+            score += SCORE_NAME_CONTAINS;
+            if at == 0 {
+                score += SCORE_NAME_PREFIX;
+                let stem_len = name.iter().position(|c| *c == '.').unwrap_or(name.len());
+                if needle.len() == name.len() || needle.len() == stem_len {
+                    score += SCORE_NAME_EXACT;
+                }
+            }
+            // Highlight the contiguous run in the name: it is what earned the bonus.
+            positions = (name_start + at..name_start + at + n).collect();
+        }
+    }
+    // Shorter paths first among equals.
+    score -= (m as i32) / 8;
+    Some((score, positions))
+}
+
+fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+fn is_subsequence(needle: &[char], hay: &[char]) -> bool {
+    let mut rest = needle.iter();
+    let mut next = rest.next();
+    for c in hay {
+        match next {
+            Some(want) if want == c => next = rest.next(),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    next.is_none()
+}
+
+fn find_slice(hay: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
+
+/// The text of a file worth searching, or `None` for folders, big files and binary files.
+fn read_searchable(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_TEXT_SEARCH_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// `needle` must be lowercase already.
+fn contains_ignore_case(text: &str, needle: &str) -> bool {
+    if text.is_ascii() && needle.is_ascii() {
+        let (hay, needle) = (text.as_bytes(), needle.as_bytes());
+        if needle.len() > hay.len() {
+            return false;
+        }
+        let first = needle[0];
+        return hay
+            .windows(needle.len())
+            .any(|w| w[0].to_ascii_lowercase() == first && w.iter().zip(needle).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    text.to_lowercase().contains(needle)
+}
+
+/// Cuts `line` down to something that fits a result row and says where the match is in it.
+/// `start` and `len` are in characters.
+fn preview_of(line: &str, start: usize, len: usize) -> (String, Range<usize>) {
+    let chars: Vec<char> = line.chars().collect();
+    let total = chars.len();
+    let start = start.min(total);
+    let end = (start + len).min(total);
+    // Drop the indentation, but never part of the match.
+    let indent = chars.iter().take_while(|c| c.is_whitespace()).count().min(start);
+    // When the match is far to the right, start a little before it.
+    let mut from = indent;
+    if end.saturating_sub(from) > PREVIEW_CHARS {
+        from = start.saturating_sub(20).max(indent);
+    } else if end - from > PREVIEW_CHARS * 3 / 4 {
+        from = start.saturating_sub(PREVIEW_CHARS / 2).max(indent);
+    }
+    let to = (from + PREVIEW_CHARS).min(total).max(end.min(from + PREVIEW_CHARS));
+    let mut preview = String::new();
+    let mut range = 0..0;
+    if from > indent {
+        preview.push('…');
+    }
+    for (ix, c) in chars.iter().enumerate().take(to).skip(from) {
+        if ix == start {
+            range.start = preview.len();
+        }
+        if ix == end {
+            range.end = preview.len();
+        }
+        preview.push(if *c == '\t' { ' ' } else { *c });
+    }
+    if start >= to {
+        range.start = preview.len();
+    }
+    if end >= to {
+        range.end = preview.len();
+    }
+    let trimmed = preview.trim_end().len();
+    preview.truncate(trimmed.max(range.end));
+    if to < total {
+        preview.push('…');
+    }
+    (preview, range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let file = root.join(rel);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    /// Two roots shaped like a Laravel backend and a Nuxt frontend.
+    fn fixture() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = tmp.path().join("backend");
+        let frontend = tmp.path().join("frontend");
+        write(&backend, "app/Http/Controllers/LoginController.php", "<?php\nclass LoginController\n{\n    public function store() {}\n}\n");
+        write(&backend, "app/Http/Controllers/LogoutController.php", "<?php\nclass LogoutController {}\n");
+        write(&backend, "app/Models/User.php", "<?php\nclass User { /* login name */ }\n");
+        write(&backend, "routes/api.php", "<?php\nRoute::post('/login', [LoginController::class, 'store']);\n");
+        write(&backend, "composer.json", "{\"name\": \"acme/backend\"}\n");
+        write(&backend, ".env", "APP_NAME=acme\n");
+        write(&backend, "vendor/laravel/Login.php", "<?php // login\n");
+        write(&backend, ".git/config", "login\n");
+        write(&backend, "storage/framework/views/login.php", "login\n");
+        write(&backend, "storage/logs/laravel.log", "nothing here\n");
+        write(&backend, "public/build/login.js", "login\n");
+        write(&frontend, "pages/login.vue", "<template>\n  <form @submit.prevent=\"login\">Login</form>\n</template>\n");
+        write(&frontend, "composables/useAuth.ts", "export function useAuth() {\n  const login = async () => {}\n}\n");
+        write(&frontend, "nuxt.config.ts", "export default defineNuxtConfig({})\n");
+        write(&frontend, "node_modules/vue/login.js", "login\n");
+        write(&frontend, ".nuxt/login.js", "login\n");
+        write(&frontend, ".output/login.js", "login\n");
+        write(&frontend, "dist/login.js", "login\n");
+        (tmp, vec![backend, frontend])
+    }
+
+    fn rels(hits: &[FileHit]) -> Vec<&str> {
+        hits.iter().map(|h| h.rel.as_str()).collect()
+    }
+
+    #[test]
+    fn finds_files_in_all_roots_and_skips_excluded_folders() {
+        let (_tmp, roots) = fixture();
+        let hits = find_files(&roots, "login", 50);
+        let found = rels(&hits);
+        assert!(found.contains(&"app/Http/Controllers/LoginController.php"), "{found:?}");
+        assert!(found.contains(&"pages/login.vue"), "{found:?}");
+        for hit in &hits {
+            for skipped in ["vendor", "node_modules", ".git", ".nuxt", ".output", "dist", "build", "storage/framework"] {
+                assert!(!hit.rel.split('/').any(|part| part == skipped) && !hit.rel.contains(skipped), "{}", hit.rel);
+            }
+        }
+        assert_eq!(hits.iter().find(|h| h.rel == "pages/login.vue").map(|h| h.root), Some(1));
+        assert!(hits.iter().all(|h| h.path == roots[h.root].join(&h.rel)));
+    }
+
+    #[test]
+    fn file_name_matches_rank_above_path_matches() {
+        let (_tmp, roots) = fixture();
+        // "user" is the whole name of User.php and scattered in useAuth.ts / Controllers.
+        let hits = find_files(&roots, "user", 10);
+        assert_eq!(hits[0].rel, "app/Models/User.php", "{:?}", rels(&hits));
+        // An exact stem beats a longer name that starts the same.
+        let hits = find_files(&roots, "login", 10);
+        assert_eq!(hits[0].rel, "pages/login.vue", "{:?}", rels(&hits));
+        assert_eq!(hits[1].rel, "app/Http/Controllers/LoginController.php", "{:?}", rels(&hits));
+    }
+
+    #[test]
+    fn contiguous_matches_rank_above_scattered_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "src/api_routes.ts", "");
+        write(tmp.path(), "src/a_pretty_item.ts", "");
+        let hits = find_files(&[tmp.path().to_path_buf()], "api", 10);
+        assert_eq!(rels(&hits), vec!["src/api_routes.ts", "src/a_pretty_item.ts"]);
+        assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn fuzzy_subsequence_and_path_queries() {
+        let (_tmp, roots) = fixture();
+        assert_eq!(find_files(&roots, "lgctl", 10)[0].rel, "app/Http/Controllers/LoginController.php");
+        assert_eq!(find_files(&roots, "LC", 10)[0].rel, "app/Http/Controllers/LoginController.php");
+        assert_eq!(find_files(&roots, "routes/api", 10)[0].rel, "routes/api.php");
+        assert_eq!(find_files(&roots, "nuxt config", 10)[0].rel, "nuxt.config.ts");
+        assert_eq!(find_files(&roots, ".env", 10)[0].rel, ".env");
+        assert!(find_files(&roots, "zzzz", 10).is_empty());
+        assert!(find_files(&roots, "  ", 10).is_empty());
+        assert!(find_files(&roots, "login", 0).is_empty());
+        assert_eq!(find_files(&roots, "o", 3).len(), 3);
+    }
+
+    #[test]
+    fn positions_point_at_the_matched_characters() {
+        let (_tmp, roots) = fixture();
+        let hit = &find_files(&roots, "logout", 10)[0];
+        let chars: Vec<char> = hit.rel.chars().collect();
+        let matched: String = hit.positions.iter().map(|ix| chars[*ix]).collect();
+        assert_eq!(matched.to_lowercase(), "logout");
+        assert!(hit.positions.windows(2).all(|w| w[0] < w[1]));
+
+        let hit = &find_files(&roots, "lgctl", 10)[0];
+        let chars: Vec<char> = hit.rel.chars().collect();
+        let matched: String = hit.positions.iter().map(|ix| chars[*ix]).collect();
+        assert_eq!(matched.to_lowercase(), "lgctl");
+    }
+
+    #[test]
+    fn finds_text_ignoring_case_with_line_and_column() {
+        let (_tmp, roots) = fixture();
+        let hits = find_text(&roots, "logincontroller", 50);
+        let places: Vec<(&str, usize, usize)> = hits.iter().map(|h| (h.rel.as_str(), h.line, h.column)).collect();
+        assert_eq!(
+            places,
+            vec![("app/Http/Controllers/LoginController.php", 2, 7), ("routes/api.php", 2, 24)],
+            "{hits:?}"
+        );
+        assert_eq!(hits[0].preview, "class LoginController");
+        assert_eq!(&hits[0].preview[hits[0].preview_match.clone()], "LoginController");
+        assert_eq!(&hits[1].preview[hits[1].preview_match.clone()], "LoginController");
+    }
+
+    #[test]
+    fn text_search_skips_excluded_folders_binary_and_big_files_and_stops_at_the_limit() {
+        let (tmp, roots) = fixture();
+        fs::write(roots[0].join("binary.bin"), b"login\0login").unwrap();
+        fs::write(roots[0].join("big.txt"), "login\n".repeat(200_000)).unwrap();
+        let hits = find_text(&roots, "login", 500);
+        assert!(!hits.is_empty());
+        for hit in &hits {
+            assert!(hit.rel != "binary.bin" && hit.rel != "big.txt", "{}", hit.rel);
+            for skipped in ["vendor/", "node_modules/", ".git/", ".nuxt/", ".output/", "dist/", "build/", "storage/framework/"] {
+                assert!(!hit.rel.contains(skipped), "{}", hit.rel);
+            }
+        }
+        // Hits of one file are next to each other, roots in order.
+        let files: Vec<&str> = hits.iter().map(|h| h.rel.as_str()).collect();
+        let mut seen: Vec<&str> = Vec::new();
+        for file in files {
+            if seen.last() != Some(&file) {
+                assert!(!seen.contains(&file), "{file} is not grouped");
+                seen.push(file);
+            }
+        }
+        assert!(hits.windows(2).all(|w| w[0].root <= w[1].root));
+        assert_eq!(find_text(&roots, "login", 3).len(), 3);
+        assert!(find_text(&roots, "   ", 10).is_empty());
+        assert!(find_text(&roots, "login", 0).is_empty());
+        drop(tmp);
+    }
+
+    #[test]
+    fn text_search_handles_spaces_unicode_and_long_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "a.txt", "\t\tconst naam = 'Één twee';\n");
+        let long = format!("{}needle{}", "x".repeat(500), "y".repeat(500));
+        write(tmp.path(), "b.txt", &long);
+        let roots = [tmp.path().to_path_buf()];
+
+        let hits = find_text(&roots, "één twee", 10);
+        assert_eq!((hits[0].line, hits[0].column), (1, 17));
+        assert_eq!(hits[0].preview, "const naam = 'Één twee';");
+        assert_eq!(&hits[0].preview[hits[0].preview_match.clone()], "Één twee");
+
+        let hits = find_text(&roots, "NEEDLE", 10);
+        assert_eq!(hits[0].column, 501);
+        assert!(hits[0].preview.chars().count() <= PREVIEW_CHARS + 2, "{}", hits[0].preview.len());
+        assert!(hits[0].preview.starts_with('…') && hits[0].preview.ends_with('…'));
+        assert_eq!(&hits[0].preview[hits[0].preview_match.clone()], "needle");
+    }
+
+    #[test]
+    fn a_set_cancel_flag_stops_both_searches() {
+        let (_tmp, roots) = fixture();
+        let cancel = AtomicBool::new(true);
+        assert!(find_files_cancellable(&roots, "login", 50, &cancel).is_empty());
+        assert!(find_text_cancellable(&roots, "login", 50, &cancel).is_empty());
+    }
+
+    #[test]
+    fn missing_roots_and_links_to_folders_are_harmless() {
+        let (tmp, mut roots) = fixture();
+        roots.push(tmp.path().join("nope"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&roots[0], roots[0].join("loop")).unwrap();
+        let hits = find_files(&roots, "logincontroller", 50);
+        assert_eq!(rels(&hits), vec!["app/Http/Controllers/LoginController.php"]);
+        assert_eq!(find_text(&roots, "defineNuxtConfig", 50).len(), 1);
+    }
+}

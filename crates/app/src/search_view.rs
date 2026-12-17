@@ -112,16 +112,27 @@ fn location(repo: &str, dir: &str) -> String {
     }
 }
 
-fn file_row(path: &Path, rel: &str, repo: &str) -> Div {
+/// A file with its place. `matched` are character indexes into `rel` to mark (fuzzy hits).
+fn file_row(path: &Path, rel: &str, repo: &str, matched: &[usize]) -> Div {
     let (dir, name) = split_rel(rel);
     let name = if name.is_empty() { path.to_string_lossy().into_owned() } else { name.to_string() };
+    // The marks that fall in the file name, as byte ranges of the name.
+    let name_start = rel.chars().count().saturating_sub(name.chars().count());
+    let mark = HighlightStyle { color: Some(theme::white()), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    let marks: Vec<_> = name
+        .char_indices()
+        .enumerate()
+        .filter(|(ix, _)| matched.contains(&(name_start + ix)))
+        .map(|(_, (at, c))| (at..at + c.len_utf8(), mark))
+        .collect();
+    let icon = file_icons::for_file(&name);
     div()
         .flex()
         .items_center()
         .gap(px(6.))
         .min_w_0()
-        .child(ui::file_icon(file_icons::for_file(&name)))
-        .child(div().flex_none().child(name))
+        .child(ui::file_icon(icon))
+        .child(div().flex_none().child(StyledText::new(SharedString::from(name)).with_highlights(marks)))
         .child(
             div()
                 .flex_1()
@@ -146,11 +157,11 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
             .child(label.clone()),
         SearchRow::Info(label) => div().flex().items_center().px(px(8.)).text_color(theme::muted()).child(label.clone()),
         SearchRow::File(ix) => match results.files.get(*ix) {
-            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root)).px(px(8.)),
+            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root), &hit.positions).px(px(8.)),
             None => div(),
         },
         SearchRow::TextFile(ix) => match results.text.get(*ix) {
-            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root)).px(px(8.)),
+            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root), &[]).px(px(8.)),
             None => div(),
         },
         SearchRow::Text(ix) => match results.text.get(*ix) {

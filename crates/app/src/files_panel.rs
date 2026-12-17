@@ -1,0 +1,570 @@
+//! The Files panel of one ticket: a search box, and below it either the file tree (one root per
+//! repo) or the search results.
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ws_core::api::{self, ExternalApp, RepoStatus};
+use ws_core::search;
+
+use crate::file_tree::{self, Change, Changes, RepoRoot, Row, RowKind, TreeModel};
+use crate::search_view::{self, SearchResults, SearchRow, FILE_LIMIT, TEXT_LIMIT};
+use crate::{assets, file_icons, theme, ui};
+
+/// How long typing must pause before a search starts.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(140);
+
+pub enum FilesEvent {
+    /// Open this file in the editor; with a 1-based line and column to jump to.
+    Open { path: PathBuf, at: Option<(usize, usize)> },
+    /// A folder was opened or closed (for remembering the tree between runs).
+    TreeChanged,
+}
+
+pub struct FilesPanel {
+    tree: TreeModel,
+    rows: Rc<Vec<Row>>,
+    loading: Vec<PathBuf>,
+    statuses: Vec<Option<RepoStatus>>,
+    changes: Rc<Changes>,
+    active_file: Option<PathBuf>,
+    tree_scroll: UniformListScrollHandle,
+    search_input: Entity<InputState>,
+    /// `Some` while the search box holds a query.
+    results: Option<Rc<SearchResults>>,
+    results_scroll: UniformListScrollHandle,
+    search_generation: usize,
+    search_cancel: Arc<AtomicBool>,
+    /// The repo whose "Open in" menu is open, and where.
+    repo_menu: Option<(usize, Point<Pixels>)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<FilesEvent> for FilesPanel {}
+
+impl FilesPanel {
+    pub fn new(repos: Vec<RepoRoot>, expanded: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files and text"));
+        let subscriptions = vec![cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => this.query_changed(cx),
+            InputEvent::PressEnter { .. } => this.open_selected(window, cx),
+            _ => {}
+        })];
+        let statuses = vec![None; repos.len()];
+        let mut this = FilesPanel {
+            tree: TreeModel::new(repos, expanded),
+            rows: Rc::new(Vec::new()),
+            loading: Vec::new(),
+            statuses,
+            changes: Rc::new(Changes::default()),
+            active_file: None,
+            tree_scroll: UniformListScrollHandle::new(),
+            search_input,
+            results: None,
+            results_scroll: UniformListScrollHandle::new(),
+            search_generation: 0,
+            search_cancel: Arc::new(AtomicBool::new(false)),
+            repo_menu: None,
+            _subscriptions: subscriptions,
+        };
+        this.rebuild_rows();
+        this.load_missing(cx);
+        this
+    }
+
+    // ----- tree ----------------------------------------------------------------------------
+
+    fn rebuild_rows(&mut self) {
+        self.rows = Rc::new(self.tree.rows());
+    }
+
+    /// Reads the open folders that were not read yet, in the background.
+    fn load_missing(&mut self, cx: &mut Context<Self>) {
+        let dirs: Vec<PathBuf> = self.tree.missing().into_iter().filter(|d| !self.loading.contains(d)).collect();
+        self.load(dirs, cx);
+    }
+
+    /// Reads every open folder again (after Claude or another program changed files).
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let dirs: Vec<PathBuf> = self.tree.loaded().into_iter().filter(|d| !self.loading.contains(d)).collect();
+        self.load(dirs, cx);
+    }
+
+    fn load(&mut self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if dirs.is_empty() {
+            return;
+        }
+        self.loading.extend(dirs.iter().cloned());
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move {
+                    dirs.into_iter().map(|dir| (file_tree::load_dir(&dir), dir)).collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                for (nodes, dir) in loaded {
+                    this.loading.retain(|d| *d != dir);
+                    this.tree.set_children(dir, nodes);
+                }
+                this.rebuild_rows();
+                this.scroll_to_active();
+                // Folders that became visible and are open (restored state, reveal) come next.
+                this.load_missing(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toggle_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.tree.toggle(dir);
+        self.rebuild_rows();
+        self.load_missing(cx);
+        cx.emit(FilesEvent::TreeChanged);
+        cx.notify();
+    }
+
+    pub fn expanded_dirs(&self) -> Vec<PathBuf> {
+        self.tree.expanded_dirs()
+    }
+
+    /// Git state per repo, in the order of the roots.
+    pub fn set_statuses(&mut self, statuses: Vec<Option<RepoStatus>>, cx: &mut Context<Self>) {
+        if statuses == self.statuses {
+            return;
+        }
+        self.changes = Rc::new(Changes::from_statuses(
+            self.tree.roots().iter().zip(&statuses).filter_map(|(root, status)| Some((root.dir.as_path(), status.as_ref()?))),
+        ));
+        self.statuses = statuses;
+        cx.notify();
+    }
+
+    /// Marks the file shown in the editor and makes sure its row can be seen.
+    pub fn set_active_file(&mut self, file: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.active_file == file {
+            return;
+        }
+        self.active_file = file;
+        if let Some(file) = self.active_file.clone() {
+            self.tree.reveal(&file);
+            self.rebuild_rows();
+            self.load_missing(cx);
+            self.scroll_to_active();
+        }
+        cx.notify();
+    }
+
+    fn scroll_to_active(&self) {
+        let Some(file) = &self.active_file else {
+            return;
+        };
+        if let Some(ix) = self.rows.iter().position(|row| row.path == *file) {
+            self.tree_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        }
+    }
+
+    fn open_in(&mut self, app: ExternalApp, repo: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.repo_menu = None;
+        cx.notify();
+        let Some(dir) = self.tree.roots().get(repo).map(|r| r.dir.clone()) else {
+            return;
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx.background_spawn(async move { api::open_in(app, &dir) }).await;
+            if let Err(message) = result {
+                cx.update(|window, cx| window.push_notification(Notification::error(message), cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    // ----- search --------------------------------------------------------------------------
+
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().to_string();
+        // Whatever is still running is for an older query.
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_cancel = Arc::new(AtomicBool::new(false));
+        self.search_generation += 1;
+        if query.trim().is_empty() {
+            self.results = None;
+            cx.notify();
+            return;
+        }
+        if self.results.is_none() {
+            self.results = Some(Rc::new(SearchResults::searching()));
+        }
+        cx.notify();
+
+        let generation = self.search_generation;
+        let cancel = self.search_cancel.clone();
+        let roots: Vec<PathBuf> = self.tree.roots().iter().map(|r| r.dir.clone()).collect();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let flag = cancel.clone();
+            let (files, text) = cx
+                .background_spawn(async move {
+                    let files = search::find_files_cancellable(&roots, &query, FILE_LIMIT, &flag);
+                    // One letter matches nearly every line; wait for a second one.
+                    let text = if query.trim().chars().count() >= 2 {
+                        search::find_text_cancellable(&roots, &query, TEXT_LIMIT, &flag)
+                    } else {
+                        Vec::new()
+                    };
+                    (files, text)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                // A newer query was typed while this one ran: drop the stale results.
+                if this.search_generation != generation {
+                    return;
+                }
+                this.results = Some(Rc::new(SearchResults::new(files, text)));
+                this.results_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn move_selection(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(results) = &mut self.results else {
+            return;
+        };
+        let results = Rc::make_mut(results);
+        results.move_selection(down);
+        if let Some(ix) = results.selected {
+            self.results_scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.results.as_ref().and_then(|r| r.selected) else {
+            return;
+        };
+        self.open_result(row, window, cx);
+    }
+
+    fn open_result(&mut self, row: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, at)) = self.results.as_ref().and_then(|r| r.target(row)) else {
+            return;
+        };
+        if let Some(results) = &mut self.results {
+            Rc::make_mut(results).selected = Some(row);
+        }
+        cx.emit(FilesEvent::Open { path, at });
+        cx.notify();
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |input, cx| input.set_value("", window, cx));
+        // set_value does not emit Change.
+        self.query_changed(cx);
+    }
+
+    // ----- rendering -----------------------------------------------------------------------
+
+    fn render_search_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().px(px(8.)).pt(px(8.)).pb(px(6.)).flex_none().child(
+            div()
+                .id("search-box")
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .h(px(28.))
+                .pl(px(8.))
+                .pr(px(8.))
+                .rounded(theme::RADIUS)
+                .bg(theme::input_bg())
+                .border_1()
+                .border_color(theme::border_input())
+                // Up, Down and Escape belong to the result list while the box has focus.
+                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                    if this.results.is_some() {
+                        this.move_selection(false, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                    if this.results.is_some() {
+                        this.move_selection(true, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                    if this.results.is_some() {
+                        this.clear_search(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&self.search_input).id("search").appearance(false).bordered(false).focus_bordered(false),
+                    ),
+                )
+                .child(div().flex_none().text_size(theme::FONT_TINY).text_color(theme::muted()).child(ui::shortcut("P"))),
+        )
+    }
+
+    fn render_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.rows.clone();
+        let changes = self.changes.clone();
+        let active = self.active_file.clone();
+        let branches: Vec<SharedString> = self
+            .statuses
+            .iter()
+            .map(|status| match status {
+                None => SharedString::default(),
+                Some(s) if s.error.is_some() => "no git".into(),
+                Some(s) => s.branch.clone().unwrap_or_else(|| "detached".into()).into(),
+            })
+            .collect();
+        let mono = cx.theme().mono_font_family.clone();
+        let view = cx.entity();
+        let accent = theme::active_accent(cx).color();
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                uniform_list("file-tree", rows.len(), move |range, _window, _cx| {
+                    range
+                        .map(|ix| {
+                            let row = &rows[ix];
+                            let is_active = active.as_deref() == Some(row.path.as_path());
+                            let name_colour = match row.kind {
+                                RowKind::File => match changes.of(&row.path) {
+                                    Some(Change::Modified) => Some(theme::amber_text()),
+                                    Some(Change::Added) => Some(theme::green_text()),
+                                    None => None,
+                                },
+                                _ => None,
+                            };
+                            let chevron = match row.kind {
+                                RowKind::File => div().w(theme::CHEVRON_SIZE).flex_none().into_any_element(),
+                                _ => ui::glyph(
+                                    if row.expanded { assets::ICON_CHEVRON_DOWN } else { assets::ICON_CHEVRON_RIGHT },
+                                    theme::CHEVRON_SIZE,
+                                    theme::muted(),
+                                )
+                                .into_any_element(),
+                            };
+                            let icon = match row.kind {
+                                RowKind::Root(_) => ui::glyph(assets::ICON_FOLDER, theme::ICON_SIZE, accent).into_any_element(),
+                                RowKind::Dir => ui::file_icon(file_icons::for_folder(row.expanded)).into_any_element(),
+                                RowKind::File => ui::file_icon(file_icons::for_file(&row.label)).into_any_element(),
+                            };
+                            let path = row.path.clone();
+                            let kind = row.kind;
+                            let click_view = view.clone();
+                            let line = ui::clickable(ui::eid("tree-row", ix))
+                                .group("tree-row")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(theme::ROW_HEIGHT)
+                                .w_full()
+                                .pl(px(6.) + theme::TREE_INDENT * row.depth as f32)
+                                .pr(px(8.))
+                                .rounded(theme::RADIUS_ROW)
+                                .whitespace_nowrap()
+                                .map(|line| {
+                                    if is_active {
+                                        line.bg(theme::selected()).text_color(theme::white())
+                                    } else {
+                                        line.hover(|s| s.bg(theme::hover()))
+                                    }
+                                })
+                                .child(chevron)
+                                .child(icon)
+                                .on_click(move |_, _window, cx| {
+                                    click_view.update(cx, |this, cx| match kind {
+                                        RowKind::File => cx.emit(FilesEvent::Open { path: path.clone(), at: None }),
+                                        _ => this.toggle_dir(&path, cx),
+                                    });
+                                });
+                            let line = match row.kind {
+                                RowKind::Root(repo) => {
+                                    let menu_view = view.clone();
+                                    let button_view = view.clone();
+                                    line.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(SharedString::from(row.label.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink(1.)
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_size(theme::FONT_TINY)
+                                            .text_color(theme::muted())
+                                            .child(branches.get(repo).cloned().unwrap_or_default()),
+                                    )
+                                    .child(
+                                        ui::clickable(ui::eid("repo-menu", repo))
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(18.))
+                                            .rounded(px(4.))
+                                            .invisible()
+                                            .group_hover("tree-row", |s| s.visible())
+                                            .hover(|s| s.bg(theme::border_input()))
+                                            .child(ui::glyph(assets::ICON_MORE, px(14.), theme::text_soft()))
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                let at = window.mouse_position();
+                                                button_view.update(cx, |this, cx| {
+                                                    this.repo_menu = Some((repo, at));
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .on_mouse_down(MouseButton::Right, move |event, _window, cx| {
+                                        let at = event.position;
+                                        menu_view.update(cx, |this, cx| {
+                                            this.repo_menu = Some((repo, at));
+                                            cx.notify();
+                                        });
+                                    })
+                                }
+                                _ => line
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .when_some(name_colour.filter(|_| !is_active), |name, colour| name.text_color(colour))
+                                            .child(SharedString::from(row.label.clone())),
+                                    ),
+                            };
+                            // The list gives each row its full width; the 6 px at the sides
+                            // are padding of this wrapper, not margin of the row.
+                            div().w_full().h(theme::ROW_HEIGHT).px(px(6.)).child(line)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .track_scroll(&self.tree_scroll)
+                .size_full(),
+            )
+            .child(ui::scrollbar(&self.tree_scroll, true))
+    }
+
+    fn render_results(&self, results: &Rc<SearchResults>, cx: &mut Context<Self>) -> impl IntoElement {
+        let results = results.clone();
+        let repo_names: Rc<Vec<String>> = Rc::new(self.tree.roots().iter().map(|r| r.name.clone()).collect());
+        let mono = cx.theme().mono_font_family.clone();
+        let view = cx.entity();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                uniform_list("search-results", results.rows.len(), move |range, _window, _cx| {
+                    range
+                        .map(|ix| {
+                            let row = &results.rows[ix];
+                            let selected = results.selected == Some(ix);
+                            let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_));
+                            let view = view.clone();
+                            let line = ui::clickable(ui::eid("result", ix))
+                                .h(theme::ROW_HEIGHT)
+                                .w_full()
+                                .rounded(theme::RADIUS_ROW)
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .map(|line| {
+                                    if selected {
+                                        line.bg(theme::selected())
+                                    } else if openable {
+                                        line.hover(|s| s.bg(theme::hover()))
+                                    } else {
+                                        line
+                                    }
+                                })
+                                .child(search_view::render_row(row, &results, &repo_names, &mono))
+                                .when(openable, |line| {
+                                    line.cursor_pointer().on_click(move |_, window, cx| {
+                                        view.update(cx, |this, cx| this.open_result(ix, window, cx));
+                                    })
+                                });
+                            div().w_full().h(theme::ROW_HEIGHT).px(px(6.)).child(line)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .track_scroll(&self.results_scroll)
+                .size_full(),
+            )
+            .child(ui::scrollbar(&self.results_scroll, true))
+    }
+
+    fn render_repo_menu(&self, repo: usize, at: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self.tree.roots().get(repo).map(|r| r.name.clone()).unwrap_or_default();
+        let item = |id: &'static str, label: &'static str, app: ExternalApp, cx: &mut Context<Self>| {
+            ui::menu_row(id, false)
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.open_in(app, repo, window, cx)))
+        };
+        deferred(
+            anchored().position(at).snap_to_window_with_margin(px(8.)).child(
+                ui::popup()
+                    .w(px(200.))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.repo_menu = None;
+                        cx.notify();
+                    }))
+                    .child(ui::menu_title(name))
+                    .child(item("open-in-zed", "Open in Zed", ExternalApp::Zed, cx))
+                    .child(item("open-in-phpstorm", "Open in PhpStorm", ExternalApp::PhpStorm, cx))
+                    .child(item("open-in-terminal", "Open in Terminal", ExternalApp::Terminal, cx)),
+            ),
+        )
+        .with_priority(1)
+    }
+}
+
+impl Render for FilesPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.render_search_box(cx))
+            .map(|panel| match self.results.clone() {
+                Some(results) => panel.child(self.render_results(&results, cx)),
+                None => panel.child(self.render_tree(cx)),
+            })
+            .when_some(self.repo_menu, |panel, (repo, at)| panel.child(self.render_repo_menu(repo, at, cx)))
+    }
+}

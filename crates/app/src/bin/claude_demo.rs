@@ -67,7 +67,10 @@ impl Demo {
                     let list: Vec<String> = sessions
                         .iter()
                         .map(|s| {
-                            format!("[id={:?} title={:?} model={:?} resolved={:?}]", s.id, s.title, s.model, s.resolved_model)
+                            format!(
+                                "[id={:?} title={:?} model={:?} resolved={:?} effort={:?} permissions={:?}]",
+                                s.id, s.title, s.model, s.resolved_model, s.effort, s.permission_mode
+                            )
                         })
                         .collect();
                     format!("SessionsChanged active={active:?} {}", list.join(" "))

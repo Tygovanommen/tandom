@@ -1,58 +1,135 @@
-# Workspaces
+<p align="center">
+  <img src="docs/logo/icon.svg" width="96" alt="Tandom icon">
+</p>
 
-A small native desktop app (Rust + GPUI) for working on several repos at once: one window, a
-workspace per client, a ticket per branch with a git worktree in every repo, a simple editor, and a
-Claude panel that runs your Claude Code CLI.
+<h1 align="center">Tandom</h1>
 
-It reads and writes the same folders as the PhpStorm plugin
-[Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so both can be used on
-the same workspaces:
+<p align="center">
+  <b>One window for all your projects. Backend and frontend side by side. A ticket is a tab, and Claude sits next to your code.</b>
+</p>
+
+![Tandom with the file tree, editor and Claude panel](docs/shots/full-with-claude.png)
+
+Working on several tickets that each touch a backend and a frontend repo usually means stashing,
+switching branches, or juggling a pile of editor windows. Tandom gives every client a workspace,
+every ticket its own folder with a [git worktree](https://git-scm.com/docs/git-worktree) of each
+repo, and one Claude panel that can read and change all of them.
+
+It is a small native app written in Rust with [GPUI](https://gpui.rs). It is not a full IDE: it has
+a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy work.
+
+> **Status: early.** Built and tested on Linux. The macOS and Windows builds are new and need
+> feedback. Expect rough edges.
+
+## What it does
+
+- **Workspaces in one window.** A coloured badge per workspace in the left rail. Click to switch;
+  open files and Claude sessions stay as you left them.
+- **Several repos per workspace.** One file tree, one search and one Claude conversation across
+  backend and frontend.
+- **Tickets as worktrees.** *New ticket* creates a worktree in every repo you tick, on
+  `feature/<ticket>`, and copies `.env`, `vendor/` and `node_modules/` from your main checkout.
+  *Finish ticket* removes them again and refuses while there is uncommitted work.
+- **Git state at a glance.** Branch and changes per repo in the status bar and the ticket menu;
+  changed files are coloured in the tree.
+- **Search.** `Cmd/Ctrl+P` finds files by name and text across all repos of the ticket.
+- **Claude panel.** Runs the Claude Code CLI you already have. Several sessions per ticket,
+  history, model picker, attach or paste files and images, stop, and settings for login or API key,
+  permissions and sounds.
+- **Works with the PhpStorm plugin.** Same folders and the same `.workspace.json` as
+  [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so you can use both
+  on the same projects.
+
+## Install on macOS
+
+You need git, the Xcode command line tools, a current stable Rust, and for the Claude panel the
+[Claude Code CLI](https://code.claude.com), logged in once by running `claude` in a terminal.
+
+```bash
+xcode-select --install                                           # skip if already installed
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # or: rustup update
+
+git clone https://github.com/Tygovanommen/tandom.git
+cd tandom
+cargo build --release -p workspaces --bin workspaces             # first build takes a few minutes
+scripts/bundle-macos.sh target/release/workspaces dist
+cp -R dist/Tandom.app /Applications/
+open /Applications/Tandom.app
+```
+
+To update later: `git pull`, then the last four commands again.
+
+To try it without installing: `cargo run --release -p workspaces --bin workspaces`.
+
+## Install on Windows
+
+Needs git, Rust (from [rustup.rs](https://rustup.rs)) and the Visual Studio C++ build tools with a
+Windows SDK.
+
+```powershell
+git clone https://github.com/Tygovanommen/tandom.git
+cd tandom
+cargo build --release -p workspaces --bin workspaces
+.\target\release\workspaces.exe
+```
+
+Symlinks for Herd/Valet need Developer Mode on Windows; without it they are skipped with a warning.
+
+## First use
+
+Tandom looks for workspaces in `~/PhpstormProjects`. A workspace is a folder like this:
 
 ```
 ~/PhpstormProjects/acme/        a workspace
   .workspace.json              repos, base branches, branch pattern
-  main/backend  main/frontend  the real clones
+  main/backend  main/frontend  your real clones
   LOGIN-42/backend  frontend   a ticket: worktrees on feature/LOGIN-42
 ```
 
-## Status
+Workspaces made with the PhpStorm plugin show up right away. Creating a new workspace from inside
+Tandom is not built yet; make it with the plugin, or by hand with the layout above.
 
-Early. Built and tested on Linux only; the macOS and Windows builds have not been run yet.
-See `PLAN.md` for scope and `docs/` for notes and screenshots.
+To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 
-## Run from source
+| Key | Action |
+|---|---|
+| `Cmd/Ctrl+P` | Search files and text |
+| `Cmd/Ctrl+S` | Save |
+| `Cmd/Ctrl+W` | Close editor tab |
+| `Ctrl+Tab` | Next editor tab |
+| `Enter` / `Shift+Enter` | Send to Claude / new line |
 
-Needs a current stable Rust (`rustup update`), git, and for the Claude panel the
-[Claude Code CLI](https://code.claude.com) logged in once (`claude`).
+## Good to know
 
-```
-cargo run --release -p workspaces --bin workspaces
-```
+- **Claude edits files without asking by default.** The permission setting starts on
+  "Accept edits". Change it under the gear in the Claude panel. In a `main` tab Claude works in
+  your real clones.
+- **Finish ticket removes the ticket folder.** Uncommitted and untracked files block it, and
+  commits stay on the branch in `main/`. Files that git ignores (a locally edited `.env`, a sqlite
+  file) are removed with the folder without a warning.
+- **The app is unsigned.** A build you make yourself opens normally. A downloaded build will be
+  stopped by Gatekeeper or SmartScreen until signing is set up.
 
-macOS needs the Xcode command line tools (`xcode-select --install`). Windows needs the Visual
-Studio C++ build tools with a Windows SDK. To make a macOS app bundle:
+## Not there yet
 
-```
-cargo build --release -p workspaces --bin workspaces
-scripts/bundle-macos.sh target/release/workspaces dist     # dist/Workspaces.app (unsigned)
-```
-
-Workspaces are looked for in `~/PhpstormProjects`; set `WS_PROJECTS_DIR` to use another folder.
+Commit, diff and push from the app; New Workspace; a terminal; code intelligence (go to
+definition, completion); Vue syntax highlighting beyond HTML; keyboard navigation in the file tree.
 
 ## Develop
 
-```
-cargo test -p ws_core                               # logic, no GUI
+```bash
+cargo test -p ws_core                                  # logic, no GUI
 cargo clippy --workspace --all-targets -- -D warnings
-scripts/verify-ui.sh                                # Linux: drives the real UI on a virtual display
+scripts/verify-ui.sh                                   # Linux: drives the real UI on a virtual display
 ```
 
 `crates/core` holds all logic (git, tickets, Claude CLI, search) and has no GUI code.
-`crates/app` is the GPUI interface. `docs/GPUI_NOTES.md` has the GPUI patterns used here.
+`crates/app` is the interface. `PLAN.md` has the scope, `docs/GPUI_NOTES.md` the GPUI patterns used.
 
-File icons are from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)
-(MIT); fonts are Inter and JetBrains Mono (OFL). Licences are next to the files in `crates/app/assets/`.
+## Credits and license
 
-## License
+File icons from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)
+(MIT). Fonts: Inter and JetBrains Mono (OFL). Their licences are next to the files in
+`crates/app/assets/`.
 
-MIT
+Tandom is MIT licensed. Made by [Netonic](https://netonic.nl).

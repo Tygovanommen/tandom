@@ -3,7 +3,8 @@
 For agents building the real UI. Everything below was compiled and run in the Linux container
 (screenshots: `docs/spike.png`, `docs/spike-dialog.png`). The code patterns are copied from
 `crates/app/src/` (`main.rs`, `spike.rs`, `theme.rs`, `assets.rs`); read those files for the full
-context. Do not guess GPUI APIs from memory: they change often. Look them up:
+context. (`spike.rs` was replaced by the real views and is gone; `git show 333cb80:crates/app/src/spike.rs`
+still shows it. Newer findings are in "Shell round" near the end.) Do not guess GPUI APIs from memory: they change often. Look them up:
 
 - crate sources: `~/.cargo/registry/src/*/gpui-component-1.0.0/src/` (styled components),
   `gpui-base-1.0.0/src/` (behaviour: `input/`, `tree.rs`, `resizable/`), `gpui-0.3.0/src/` (GPUI)
@@ -96,21 +97,26 @@ Vulkan, Xvfb, `import` for screenshots, fonts). This is a superset; the minimal 
 ## Running and screenshots in the container
 
 ```sh
-scripts/make-fixture.sh                      # git repo with sample files at /tmp/ws-fixture/backend
-scripts/run-xvfb.sh /tmp/ws-fixture/backend /tmp/ws-fixture/backend/app/Services/TicketFinder.php
-scripts/drive.py /tmp/ws.sock 'wait 1500' 'click label:composer.json' 'shot /tmp/shot.png'
-scripts/drive.py /tmp/ws.sock 'click label:"New ticket"' 'type TEST-1' 'shot /tmp/dialog.png' 'key escape'
+scripts/make-fixture.sh                 # projects folder with workspaces acme (2 repos + ticket LOGIN-42) and chat, at /tmp/ws-projects
+scripts/run-xvfb.sh                     # builds with --features driver, starts the app on :99 with HOME=/tmp/ws-home
+scripts/drive.py /tmp/ws.sock 'wait 1500' 'click id:ticket-switcher' 'shot /tmp/menu.png' 'key escape'
+scripts/drive.py /tmp/ws.sock 'key ctrl-p' 'type login' 'wait 1200' 'key enter' 'shot /tmp/hit.png'
 scripts/drive.py /tmp/ws.sock quit
+scripts/verify-ui.sh                    # the whole end-to-end check; writes docs/shots/*.png
 ```
+
+The app reads `WS_PROJECTS_DIR` (overrides the saved projects folder, nothing is written back) and
+keeps its state under `$XDG_CONFIG_HOME/workspaces-app/` (`state.json`, `ui-state.txt`), so a temp
+`HOME` keeps the real state out of tests.
 
 By hand, without the scripts:
 
 ```sh
-Xvfb :99 -screen 0 1400x900x24 &
+Xvfb :99 -screen 0 1440x900x24 &
 export DISPLAY=:99
 cargo build -p workspaces
-WS_SPIKE_DIR=/tmp/ws-fixture/backend target/debug/workspaces &
-sleep 5 && import -window Workspaces /tmp/shot.png      # or: import -window root ...
+WS_PROJECTS_DIR=/tmp/ws-projects HOME=/tmp/ws-home target/debug/workspaces &
+sleep 5 && import -window root /tmp/shot.png
 ```
 
 - `run-xvfb.sh` builds with `--features driver` and starts the app with
@@ -126,7 +132,13 @@ sleep 5 && import -window Workspaces /tmp/shot.png      # or: import -window roo
   overrides. Do not use it.
 - Rendering is wgpu on Vulkan via lavapipe (`vulkaninfo --summary` shows `llvmpipe`). The
   `libEGL warning: DRI3 error` lines on stderr are harmless.
-- `WS_SPIKE_DIR` / `WS_SPIKE_FILE` are spike-only inputs; the real app replaces them.
+- Element ids the scripts use: `workspace-switcher`, `ticket-switcher`, `ticket-item-N`, `new-ticket`,
+  `finish-ticket`, `rail-workspace-N`, `tree-row-N`, `repo-menu-N`, `result-N`, `editor-tab-N`,
+  `close-tab-N`, `new-ticket-*`, `finish-*`, `close-*`, `open-in-*`. Selectors by `label:` only find
+  library components; our own elements are found by id (see "Shell round" below).
+- Xvfb has no window manager, so the window never gets focus and `window.is_window_active()` stays
+  false (the 5 s git poll then does not run). `xdotool windowfocus $(xdotool search --name Workspaces)`
+  gives it focus; `verify-ui.sh` does that.
 - Build times here (2 cores, `[profile.dev] debug = 0`): see the end of this file. `target/` is ~5 GB.
   Building with and without `--features driver` keeps both sets of artefacts, switching is fast.
 
@@ -739,6 +751,56 @@ Our own SVGs:
   module in `crates/app` glob-imports `gpui_kit::*`, `#[test]` may resolve to GPUI's macro. Import
   names explicitly in test modules.
 - The first frame takes a few seconds under lavapipe; wait ~1.5 s before the first screenshot.
+
+## Shell round: patterns and pitfalls (ui-shell)
+
+Found while building the real window (`crates/app/src/shell.rs` and friends). All of it ran here.
+
+- **App-wide actions.** Bindings with context `None` plus `cx.on_action(|_: &Save, cx| ..)` fire
+  whatever has focus, but the handler runs while the window is being updated: a
+  `window_handle.update(cx, ..)` inside it fails silently ("window not found"). Wrap the body in
+  `cx.defer(move |cx| ..)` (see `with_shell` in `main.rs`).
+- **Own elements and the driver.** `div().id("x").test_support()` (`gpui_kit::TestSupportExt`) makes
+  an element findable as `id:x`. Its return type differs with and without the `driver` feature, so
+  helpers return `impl Clickable` (a trait alias for the fluent traits, `ui.rs`) instead of naming
+  it. Use string ids (`ElementId::Name(format!("row-{ix}").into())`), not `("row", ix)` tuples.
+- **Multi-colour SVGs.** `img("file-icons/php.svg")` loads from the asset source and keeps the
+  file's colours (the Material file icons). `svg().path(..)` paints a one-colour mask.
+- **Fonts.** `cx.text_system().add_fonts(vec![Cow::Borrowed(bytes)])` in `theme::apply`, then
+  `t.font_family = "Inter".into()`. JetBrains Mono draws `->` as an arrow unless the element has
+  `.font_features(FontFeatures::disable_ligatures())`.
+- **Syntax colours.** `ThemeStyle` has private fields and `HighlightTheme` is non-exhaustive: write
+  the colours as a small JSON theme, `ThemeRegistry::global_mut(cx).load_themes_from_str(json)`,
+  take `registry.themes().get(name)?.highlight` and assign it to a clone of `t.highlight_theme`
+  (`theme.rs`).
+- **`uniform_list` rows.** A row does not fill the list's width by itself: wrap it in
+  `div().w_full().px(..)` and give the inner row `w_full()`; margins on the row itself make
+  `flex_1()` children collapse. `flex_shrink` takes a number (`.flex_shrink(1.)`).
+- **Menus.** A popup is an `absolute()` child of a `relative()` wrapper around its button, wrapped
+  in `deferred(..).with_priority(1)` so it paints above the panels; `.occlude()` plus
+  `.on_mouse_down_out(..)` closes it. The click that closes it is also the click on its button:
+  remember what was just closed for a moment or the menu reopens (`Shell::toggle_menu`). A context
+  menu uses `deferred(anchored().position(point).snap_to_window_with_margin(px(8.)))`.
+- **Arrow keys in an `Input`.** They are bound to the library's `MoveUp`/`MoveDown`/`Escape` actions;
+  `.capture_action(cx.listener(|this, _: &MoveUp, ..| { ..; cx.stop_propagation() }))` on a parent
+  takes them for a result list. `Input::new(&state).appearance(false).bordered(false)` removes the
+  library's box so our own search box can hold it. `set_value` does not emit `Change` (checked).
+- **Resizable columns with gaps.** `h_resizable(..).with_state(&entity)` keeps sizes across renders;
+  `.with_handle_appearance(Rc::new(|_, _, _| None))` hides the hairline; put half of the gap as
+  padding inside each `resizable_panel()` so the invisible handle sits in the middle of the gap.
+- **Thin scrollbars.** `Scrollbar::vertical(&handle).styles(..)` (track and thumb width, inset,
+  radius) as the last child of a `relative()` parent; `UniformListScrollHandle` and `ScrollHandle`
+  both work. The code editor draws its own: give it ours with
+  `editor_state.set_scrollbar_renderer(Some(ui::editor_scrollbars()))` (type in
+  `gpui_kit::base::input`). `t.scrollbar_mode = ScrollbarMode::Always` keeps them visible.
+- **Dialogs.** The content is an entity (`dialog.child(entity.clone())`) that draws its own buttons,
+  so they can follow its state; `.overlay_closable(false)` for anything that must not be dismissed
+  by a stray click. A plain `Dialog` has no default buttons.
+- **Window focus.** `cx.observe_window_activation(window, |this, window, cx| ..)` and
+  `window.is_window_active()`; `window.set_window_title(..)`.
+- **Title bar.** macOS: `TitlebarOptions { appears_transparent: true, traffic_light_position }` and
+  `.window_control_area(WindowControlArea::Drag)` on our bar (not run on a Mac yet). Elsewhere the
+  system title bar stays and ours is the row below it.
 
 ## macOS and Windows (for CI; nothing here was run on either)
 

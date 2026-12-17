@@ -30,6 +30,7 @@ use crate::file_tree::RepoRoot;
 use crate::files_panel::{FilesEvent, FilesPanel};
 use crate::finish_dialog::{FinishDialog, FinishEvent};
 use crate::new_ticket_dialog::{NewTicketDialog, NewTicketEvent};
+use crate::new_workspace_dialog::{NewWorkspaceDialog, NewWorkspaceEvent};
 use crate::settings_dialog::{SettingsDialog, SettingsEvent};
 use crate::theme::{self, WorkspaceAccent};
 use crate::ui_state::{self, TicketUi, UiState};
@@ -1167,6 +1168,37 @@ impl Shell {
         cx.notify();
     }
 
+    /// The New workspace dialog (All workspaces list, workspace menu, rail). When it is done the
+    /// new workspace's main folder opens.
+    pub(super) fn open_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.rail_hover = None;
+        let taken: Vec<String> = self.workspaces.iter().map(|ws| ws.name.clone()).collect();
+        let projects_dir = self.projects_dir.clone();
+        let dialog = cx.new(|cx| NewWorkspaceDialog::new(projects_dir, taken, window, cx));
+        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &NewWorkspaceEvent, window, cx| {
+            let NewWorkspaceEvent::Created(workspace) = event;
+            // as discovery will name it, so the ticket is found
+            let main = this.projects_dir.join(workspace.root.file_name().unwrap_or_default()).join(ws_core::model::MAIN);
+            this.reload_workspaces(Some(main), window, cx);
+        }));
+        let content = dialog.clone();
+        window.open_dialog(cx, move |d, _, cx| {
+            // Closing while it clones would leave the clone running unseen.
+            let busy = content.read(cx).is_busy();
+            d.title("New workspace")
+                .w(px(600.))
+                .overlay_closable(false)
+                .keyboard(!busy)
+                .close_button(!busy)
+                // Enter is handled by the fields; the library would close the dialog on it.
+                .on_ok(|_, _, _| false)
+                .child(content.clone())
+        });
+        dialog.update(cx, |dialog, cx| dialog.focus_name(window, cx));
+        cx.notify();
+    }
+
     fn open_finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         let Some(ticket) = self.active_ticket().filter(|ticket| !ticket.is_main).cloned() else {
@@ -1256,7 +1288,10 @@ impl Render for Shell {
                 .child(if !self.loaded {
                     "Loading workspaces…".to_string()
                 } else if self.workspaces.is_empty() {
-                    format!("No workspaces found in {}. The gear at the bottom left sets the projects folder.", self.projects_dir.display())
+                    format!(
+                        "No workspaces found in {}. The + at the bottom left makes one; the gear sets the projects folder.",
+                        self.projects_dir.display()
+                    )
                 } else {
                     "No workspace is open. Pick one with the All workspaces button at the bottom left.".to_string()
                 })

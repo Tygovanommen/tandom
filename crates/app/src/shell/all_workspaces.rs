@@ -1,5 +1,6 @@
 //! The "All workspaces" list: every workspace found in the projects folder with its full name,
-//! filtered by typing. Choosing one opens it and puts it on the rail.
+//! filtered by typing. Choosing one opens it and puts it on the rail. "New workspace…" at the
+//! bottom opens the New workspace dialog.
 
 use gpui_kit::component::input::{Escape, Input, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -164,7 +165,14 @@ impl Shell {
                 } else {
                     surface.child(div().relative().child(list).child(ui::scrollbar(&self.all_scroll, true)))
                 }
-            });
+            })
+            .child(ui::menu_separator())
+            .child(
+                ui::menu_row("all-ws-new", false)
+                    .child(ui::glyph("icons/plus.svg", px(14.), theme::text_soft()))
+                    .child(div().flex_1().child("New workspace…"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
+            );
         // Hangs to the right of the rail, bottom aligned with the button.
         deferred(
             div()

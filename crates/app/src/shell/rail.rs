@@ -1,6 +1,6 @@
 //! The workspace rail: one coloured badge per workspace that was opened (the newest on top, the
-//! active one ringed, a dot when Claude finished there), the "All workspaces" button and the
-//! settings gear. Hovering a badge shows a card with the workspace's name, tickets and repos;
+//! active one ringed, a dot when Claude finished there), the "New workspace" (+) and "All
+//! workspaces" buttons and the settings gear. Hovering a badge shows a card with the workspace's name, tickets and repos;
 //! right-clicking it offers to close the workspace.
 
 use std::path::{Path, PathBuf};
@@ -198,7 +198,12 @@ impl Shell {
                     .when(max > px(0.) && offset > -max + px(1.), |list| list.child(fade(false, px(36.)))),
             )
             .child(
-                div().relative().flex_none().mt(px(4.)).child(
+                tool("rail-new-workspace", "icons/plus.svg")
+                    .mt(px(4.))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
+            )
+            .child(
+                div().relative().flex_none().mt(px(2.)).child(
                     tool("all-workspaces", assets::ICON_GRID)
                         .when(all_open, |b| b.bg(theme::raised()))
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::AllWorkspaces, window, cx))),

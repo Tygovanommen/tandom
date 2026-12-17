@@ -86,8 +86,20 @@ Tandom looks for workspaces in `~/PhpstormProjects`. A workspace is a folder lik
   LOGIN-42/backend  frontend   a ticket: worktrees on feature/LOGIN-42
 ```
 
-Workspaces made with the PhpStorm plugin show up right away. Creating a new workspace from inside
-Tandom is not built yet; make it with the plugin, or by hand with the layout above.
+Workspaces made with the PhpStorm plugin show up right away. To add one in Tandom, click **+** at
+the bottom of the left rail (or *New workspace…* in the workspace menu or the All workspaces
+list). Give it a name and add its repos; for each repo paste a git URL to clone, or pick a folder
+with a clone you already have. Names are filled in from the URL or folder (`shop-api` gives
+workspace `shop`, repo `api`), so usually you only paste. Tandom then:
+
+- creates `~/PhpstormProjects/<name>/` with `main/` and a `.workspace.json`;
+- clones each URL into `main/<repo>`, or **moves** an existing clone there (its worktrees keep
+  working, and a link at its old place points to the new one);
+- puts a workspace with a single repo in `main/` itself (it can not take a second repo later);
+- opens the new workspace's `main`.
+
+It refuses a name that is taken and folders it must not move (a worktree, a link, a clone inside
+another workspace). If a clone fails, everything it did is undone.
 
 To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 
@@ -112,7 +124,7 @@ To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 
 ## Not there yet
 
-Commit, diff and push from the app; New Workspace; a terminal; code intelligence (go to
+Commit, diff and push from the app; adding a repo to an existing workspace; a terminal; code intelligence (go to
 definition, completion); Vue syntax highlighting beyond HTML; keyboard navigation in the file tree.
 
 ## Develop

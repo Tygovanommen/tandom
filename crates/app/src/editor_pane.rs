@@ -837,6 +837,22 @@ impl EditorPane {
             .px(px(6.))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
+            .on_scroll({
+                // GPUI turns a vertical wheel into sideways scrolling only when the event has no
+                // sideways part at all; a vertical trackpad swipe nearly always has a little, so
+                // the row crawled by that bit. Make a mostly vertical swipe move by its full
+                // vertical distance (as the Claude panel's tab strip does).
+                let handle = self.tab_scroll.clone();
+                let pane = cx.entity_id();
+                move |event: &ScrollEvent, window, cx| {
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    if !delta.x.is_zero() && delta.y.abs() > delta.x.abs() {
+                        let offset = handle.offset();
+                        handle.set_offset(point(offset.x + (delta.y - delta.x), offset.y));
+                        cx.notify(pane);
+                    }
+                }
+            })
             .children(tabs)
             .children(underline);
 

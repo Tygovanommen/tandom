@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn pasted_text_that_is_only_paths() {
-        let exists = |path: &Path| path.starts_with("/real");
+        let exists = |path: &Path| ["/real/a.php", "/real/b c.png"].iter().any(|real| path == Path::new(real));
         assert_eq!(
             pasted_paths("/real/a.php\n\n  file:///real/b c.png \n\"/real/a.php\"\n", exists),
             Some(vec![PathBuf::from("/real/a.php"), PathBuf::from("/real/b c.png")])

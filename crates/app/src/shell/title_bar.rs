@@ -131,7 +131,11 @@ impl Shell {
                     // click zooms the window, and on macOS it moves it.
                     .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::GAP).h_full())
                     .child({
-                        let right = div().flex().flex_none().items_center().gap(theme::GAP);
+                        let right = div().flex().flex_none().items_center().gap(theme::GAP).child(
+                            toggle("toggle-terminal-panel", assets::ICON_TERMINAL)
+                                .when(self.state.terminal_open, |b| b.bg(theme::switcher_bg()))
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal_panel(window, cx))),
+                        );
                         #[cfg(target_os = "macos")]
                         let browser_open = self.active_view().is_some_and(|view| view.editor.read(cx).browser_tab_open());
                         #[cfg(target_os = "macos")]

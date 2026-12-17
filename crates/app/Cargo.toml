@@ -16,6 +16,7 @@ gpui-kit = { version = "=1.0.0", features = [
     "tree-sitter-tsx",
     "tree-sitter-markdown",
     "tree-sitter-markdown-inline",
+    "tree-sitter-bash",           # shell blocks in the Markdown preview
     "tree-sitter-css",
     "tree-sitter-html",
 ] }

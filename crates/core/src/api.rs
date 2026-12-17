@@ -864,6 +864,13 @@ pub struct AppState {
     /// the UI then derives it from `open_tabs`.
     #[serde(deserialize_with = "crate::state::lenient")]
     pub rail: Vec<PathBuf>,
+    /// The terminal panel under the files and the editor is shown.
+    #[serde(deserialize_with = "crate::state::lenient")]
+    pub terminal_open: bool,
+    /// Height of the terminal panel in pixels; use [`AppState::terminal_height`], which
+    /// keeps it in range.
+    #[serde(deserialize_with = "crate::state::lenient")]
+    pub terminal_height: f32,
 }
 
 /// App settings, stored in [`AppState`]. Fields missing from the file get their default.
@@ -956,11 +963,27 @@ impl Default for AppState {
             rail: Vec::new(),
             files_collapsed: false,
             claude_collapsed: false,
+            terminal_open: false,
+            terminal_height: AppState::DEFAULT_TERMINAL_HEIGHT,
         }
     }
 }
 
 impl AppState {
+    pub const DEFAULT_TERMINAL_HEIGHT: f32 = 260.0;
+    pub const MIN_TERMINAL_HEIGHT: f32 = 100.0;
+    pub const MAX_TERMINAL_HEIGHT: f32 = 2000.0;
+
+    /// The terminal panel's height, within range whatever the file said (0 or missing gives
+    /// the default).
+    pub fn terminal_height(&self) -> f32 {
+        if self.terminal_height.is_finite() && self.terminal_height > 0.0 {
+            self.terminal_height.clamp(Self::MIN_TERMINAL_HEIGHT, Self::MAX_TERMINAL_HEIGHT)
+        } else {
+            Self::DEFAULT_TERMINAL_HEIGHT
+        }
+    }
+
     /// `<OS config dir>/workspaces-app/state.json`.
     pub fn file() -> PathBuf {
         crate::state::default_file()

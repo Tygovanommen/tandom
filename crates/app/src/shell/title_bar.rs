@@ -239,6 +239,11 @@ impl Shell {
                                 this.menu = None;
                                 this.toggle_menu(Menu::AllWorkspaces, window, cx);
                             })),
+                    )
+                    .child(
+                        ui::menu_row("workspace-new", false)
+                            .child(div().flex_1().child("New workspace…"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
                     ),
             ))
             .with_priority(1),

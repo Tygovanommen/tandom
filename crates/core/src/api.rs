@@ -8,6 +8,9 @@
 //!   [`FileEntry`].
 //! - **Tickets**: [`create_ticket`] ([`RepoChoice`], [`CreateResult`]), [`check_before_finish`]
 //!   ([`Problem`], [`ProblemKind`]), [`finish_ticket`] ([`FinishResult`]).
+//! - **New workspace**: [`create_workspace`], [`create_workspace_with_progress`], [`add_repos`]
+//!   ([`NewRepo`], [`CreateWorkspaceResult`]), [`parse_repo_source`] ([`RepoSource`]),
+//!   [`check_adoptable`], [`suggest_names`] ([`SuggestedNames`]).
 //! - **Other programs**: [`open_in`] ([`ExternalApp`]).
 //! - **Git menu**: [`git_fetch`], [`git_pull`], [`git_push`], [`git_commit`], [`git_branches`],
 //!   [`git_create_branch`], [`git_switch_branch`] ([`GitError`], [`GitErrorKind`], [`BranchList`]).
@@ -308,6 +311,97 @@ pub fn sync_links(ws: &Workspace) -> Vec<String> {
     }
     crate::links::tidy(&scope, &mut warn);
     warnings
+}
+
+// ---------------------------------------------------------------------------------------------
+// New workspace, add repo
+// ---------------------------------------------------------------------------------------------
+
+pub use crate::workspace_ops::{NewRepo, RepoSource, SuggestedNames};
+
+/// A workspace that was created (or got repos added), and what went wrong on the way.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateWorkspaceResult {
+    /// The workspace as it is on disk now; `tickets[0]` is its `main`.
+    pub workspace: Workspace,
+    /// One sentence each: a link that could not be made, a `git worktree repair` that failed.
+    /// Empty when all went well.
+    pub warnings: Vec<String>,
+}
+
+/// Creates workspace `name` in `projects_dir` (the folder `projects_dir/name` with `main/` and a
+/// `.workspace.json`) and clones or adopts `repos` into it. One repo goes in `main/` itself
+/// (single-repo workspace); with more, each gets `main/<name>`. No repos gives an empty `main/`.
+/// Clones (timeout 10 minutes per repo), so it can take a while.
+///
+/// - `Err`: refused or failed; **what this call made is undone** (clones deleted, adopted
+///   folders moved back, links and folders it made removed) and nothing that was there before
+///   is deleted. Refused: an invalid name, a workspace or a non-empty folder of that name, two
+///   repos with one name, an adopted folder that is a link, a worktree, not a git checkout, or
+///   part of another workspace. The message says why (and what could not be undone, if any).
+/// - `Ok`: the workspace exists with every repo; show `warnings`.
+///
+/// Adopting moves the folder (a checkout called like the workspace is first renamed aside),
+/// runs `git worktree repair` so its worktrees keep working, and saves its old path as
+/// `adoptedFrom`, like the PhpStorm plugin.
+pub fn create_workspace(projects_dir: &Path, name: &str, repos: &[NewRepo]) -> Result<CreateWorkspaceResult, String> {
+    create_workspace_with_progress(projects_dir, name, repos, &mut |_| {})
+}
+
+/// [`create_workspace`], telling `progress` what it is doing ("Cloning git@…", "Moving shop to
+/// main/backend"). `progress` is called on the calling thread.
+pub fn create_workspace_with_progress(
+    projects_dir: &Path,
+    name: &str,
+    repos: &[NewRepo],
+    progress: &mut dyn FnMut(&str),
+) -> Result<CreateWorkspaceResult, String> {
+    let mut log = ProgressLog { progress, warnings: Vec::new() };
+    let root = crate::workspace_ops::create_workspace_logged(projects_dir, name, repos, &mut log)?;
+    let workspace = load_workspace(&root).ok_or_else(|| format!("{} was created but can not be read", root.display()))?;
+    Ok(CreateWorkspaceResult { workspace, warnings: log.warnings })
+}
+
+/// Clones or adopts `repos` into `main/<name>` of an existing workspace, like
+/// [`create_workspace`] does (same checks, all or nothing). Refused for a single-repo workspace
+/// (its one repo is `main/` itself) and for a name the workspace already has.
+pub fn add_repos(ws: &Workspace, repos: &[NewRepo], progress: &mut dyn FnMut(&str)) -> Result<CreateWorkspaceResult, String> {
+    let mut log = ProgressLog { progress, warnings: Vec::new() };
+    crate::workspace_ops::add_repos_logged(&ws.root, repos, &mut log)?;
+    let workspace = load_workspace(&ws.root).ok_or_else(|| format!("{} can not be read", ws.root.display()))?;
+    Ok(CreateWorkspaceResult { workspace, warnings: log.warnings })
+}
+
+/// *instant* (one `stat`). What a repo field holds: a git URL, or an existing folder (absolute,
+/// `~/` expanded). `None` when it is empty or neither.
+pub fn parse_repo_source(text: &str) -> Option<RepoSource> {
+    crate::workspace_ops::parse_source(text)
+}
+
+/// *instant* (a few `stat`s). Why the folder can not be adopted, as [`create_workspace`] would
+/// refuse it: a link, not a git checkout, a worktree, or part of a workspace. `Ok`: it can.
+pub fn check_adoptable(path: &Path) -> Result<(), String> {
+    crate::workspace_ops::check_adoptable(path)
+}
+
+/// *instant*. Workspace and repo names for a URL or folder: `…/billebly-api.git` gives
+/// `billebly` and `api`; empty strings when nothing usable is in it.
+pub fn suggest_names(source: &str) -> SuggestedNames {
+    crate::workspace_ops::suggest_names(source)
+}
+
+struct ProgressLog<'a> {
+    progress: &'a mut dyn FnMut(&str),
+    warnings: Vec<String>,
+}
+
+impl crate::ops::Log for ProgressLog<'_> {
+    fn step(&mut self, text: &str) {
+        (self.progress)(text);
+    }
+    fn warn(&mut self, text: &str) {
+        self.warnings.push(text.to_string());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

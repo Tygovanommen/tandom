@@ -1,11 +1,22 @@
-//! Name rules shared by config, discovery and ticket operations.
+//! Name rules and workspace discovery.
 //!
-//! The data types (Workspace, Ticket, TicketRepo) live in [`crate::api`] for now; the core-model
-//! agent fills in discovery here.
+//! The data types (Workspace, Ticket, TicketRepo) live in [`crate::api`]. Discovery only looks at
+//! the file system (no git commands), so it is fast enough to run on every refresh.
+//!
+//! Layout, shared with the PhpStorm plugin:
+//! `<ws>/.workspace.json`, `<ws>/main/<repo>/` (real clones) and `<ws>/<ticket>/<repo>/` (worktrees).
+//! When `main/` is itself a git checkout the workspace has one repo, living in `main/`.
 
+use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
+
+use crate::api::{RepoKind, Ticket, TicketRepo, Workspace};
+use crate::config::{WorkspaceConfig, FILE_NAME};
+use crate::git::is_git_dir;
+
+pub const MAIN: &str = "main";
 
 /// True if `name` is safe to use as a folder name for a repo or ticket:
 /// `[A-Za-z0-9][A-Za-z0-9._-]*`, and never "." or "..".
@@ -15,9 +26,147 @@ pub fn is_valid_name(name: &str) -> bool {
     name != "." && name != ".." && re.is_match(name)
 }
 
+/// True if `key` is a ticket key: valid names separated by '/', e.g. `LOGIN-42/login-form`.
+pub fn is_valid_ticket_key(key: &str) -> bool {
+    key.split('/').all(is_valid_name)
+}
+
+/// The folder a ticket key gets: '/' becomes '-'.
+pub fn ticket_folder_name(key: &str) -> String {
+    key.replace('/', "-")
+}
+
+/// Every workspace directly under `projects_dir`, sorted by name ignoring case.
+/// An unreadable folder gives an empty list.
+pub fn discover_workspaces(projects_dir: &Path) -> Vec<Workspace> {
+    let mut out: Vec<Workspace> =
+        child_dirs(projects_dir).iter().filter_map(|name| load_workspace(&projects_dir.join(name))).collect();
+    out.sort_by_key(|w| w.name.to_lowercase());
+    out
+}
+
+/// The workspace in folder `root`, or `None` when it has no `.workspace.json`.
+/// A config that can not be read still gives a workspace, named after the folder.
+pub fn load_workspace(root: &Path) -> Option<Workspace> {
+    let file = root.join(FILE_NAME);
+    if !file.is_file() {
+        return None;
+    }
+    let folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (name, config_repos) = match WorkspaceConfig::load(&file) {
+        Ok(cfg) => (cfg.name.clone(), cfg.repos.keys().cloned().collect::<Vec<_>>()),
+        Err(_) => (folder.clone(), Vec::new()),
+    };
+    let main = root.join(MAIN);
+    let single_repo = is_git_dir(&main);
+
+    let mut names = vec![MAIN.to_string()];
+    names.extend(
+        child_dirs(root)
+            .into_iter()
+            .filter(|n| n != MAIN && !n.starts_with('.') && looks_like_ticket(&root.join(n))),
+    );
+    let tickets = names
+        .into_iter()
+        .map(|ticket| {
+            let dir = root.join(&ticket);
+            let is_main = ticket == MAIN;
+            let repos = if single_repo {
+                let repo = config_repos.first().cloned().unwrap_or_else(|| name.clone());
+                let kind = match (is_main, is_git_dir(&dir)) {
+                    (true, _) => RepoKind::Clone,
+                    (false, true) => RepoKind::Worktree,
+                    (false, false) => RepoKind::Missing,
+                };
+                vec![TicketRepo { name: repo, dir: dir.clone(), kind }]
+            } else {
+                multi_repos(&config_repos, &main, &dir, is_main)
+            };
+            Ticket { name: ticket, dir, is_main, repos }
+        })
+        .collect();
+    Some(Workspace { name, root: root.to_path_buf(), single_repo, tickets })
+}
+
+fn multi_repos(config_repos: &[String], main: &Path, dir: &Path, is_main: bool) -> Vec<TicketRepo> {
+    let mut names: Vec<String> = config_repos.to_vec();
+    let mut found = git_children(dir);
+    if !is_main {
+        found.extend(git_children(main));
+    }
+    for n in found {
+        if !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let here = dir.join(&name);
+            let (dir, kind) = if is_git_dir(&here) {
+                (here, if is_main { RepoKind::Clone } else { RepoKind::Worktree })
+            } else if !is_main && is_git_dir(&main.join(&name)) {
+                (main.join(&name), RepoKind::Attached)
+            } else {
+                (here, RepoKind::Missing)
+            };
+            TicketRepo { name, dir, kind }
+        })
+        .collect()
+}
+
+fn looks_like_ticket(dir: &Path) -> bool {
+    dir.join(".idea").is_dir() || is_git_dir(dir) || !git_children(dir).is_empty()
+}
+
+/// Names of the direct child folders that are git checkouts, sorted ignoring case.
+fn git_children(dir: &Path) -> Vec<String> {
+    child_dirs(dir).into_iter().filter(|n| is_git_dir(&dir.join(n))).collect()
+}
+
+/// Names of the direct child folders (symlinks to folders included), sorted ignoring case.
+fn child_dirs(dir: &Path) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = read
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort_by_key(|n| n.to_lowercase());
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_valid_name;
+    use super::*;
+    use std::fs;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let r = crate::git::run(dir, args);
+        assert!(r.ok(), "git {args:?}: {}", r.message());
+    }
+
+    /// A real repo with one commit.
+    fn repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q"]);
+        git(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+    }
+
+    fn worktree(clone: &Path, target: &Path, branch: &str) {
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        git(clone, &["worktree", "add", "-q", "-b", branch, target.to_str().unwrap()]);
+    }
+
+    fn shape(t: &Ticket) -> Vec<(String, RepoKind)> {
+        t.repos.iter().map(|r| (r.name.clone(), r.kind)).collect()
+    }
+
+    fn names(ws: &Workspace) -> Vec<&str> {
+        ws.tickets.iter().map(|t| t.name.as_str()).collect()
+    }
 
     #[test]
     fn valid_names() {
@@ -27,5 +176,114 @@ mod tests {
         for bad in ["", ".", "..", "../evil", "a/b", ".hidden", "-x", "a b", "a\\b"] {
             assert!(!is_valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn ticket_keys() {
+        for ok in ["LOGIN-42", "LOGIN-42/login-form", "a/b/c"] {
+            assert!(is_valid_ticket_key(ok), "{ok}");
+        }
+        for bad in ["", "/", "a/", "/a", "a//b", "a/../b", "a/.b", "a b"] {
+            assert!(!is_valid_ticket_key(bad), "{bad}");
+        }
+        assert_eq!(ticket_folder_name("LOGIN-42/login-form"), "LOGIN-42-login-form");
+        assert_eq!(ticket_folder_name("X-1"), "X-1");
+    }
+
+    #[test]
+    fn multi_repo_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("acme");
+        let main = ws.join("main");
+        repo(&main.join("backend"));
+        repo(&main.join("frontend"));
+        repo(&main.join("extra")); // on disk, not in the config
+        fs::write(ws.join(FILE_NAME), r#"{"name":"ACME","repos":{"frontend":{},"backend":{},"gone":{}}}"#).unwrap();
+        worktree(&main.join("backend"), &ws.join("LOGIN-42/backend"), "feature/LOGIN-42");
+        worktree(&main.join("frontend"), &ws.join("LOGIN-42/frontend"), "feature/LOGIN-42");
+        worktree(&main.join("backend"), &ws.join("b-7/backend"), "feature/b-7");
+        fs::create_dir_all(ws.join("idea-only/.idea")).unwrap();
+        fs::create_dir_all(ws.join("notes")).unwrap(); // not a ticket
+        fs::create_dir_all(ws.join(".hidden/.idea")).unwrap();
+        fs::write(ws.join("file.txt"), "x").unwrap();
+
+        let w = load_workspace(&ws).unwrap();
+        assert_eq!((w.name.as_str(), w.single_repo, w.root.as_path()), ("ACME", false, ws.as_path()));
+        assert_eq!(names(&w), ["main", "b-7", "idea-only", "LOGIN-42"]);
+        use RepoKind::*;
+        let s = |v: &[(&str, RepoKind)]| v.iter().map(|(n, k)| (n.to_string(), *k)).collect::<Vec<_>>();
+        assert!(w.tickets[0].is_main && !w.tickets[1].is_main);
+        assert_eq!(
+            shape(&w.tickets[0]),
+            s(&[("frontend", Clone), ("backend", Clone), ("gone", Missing), ("extra", Clone)])
+        );
+        assert_eq!(
+            shape(&w.tickets[1]),
+            s(&[("frontend", Attached), ("backend", Worktree), ("gone", Missing), ("extra", Attached)])
+        );
+        assert_eq!(
+            shape(&w.tickets[3]),
+            s(&[("frontend", Worktree), ("backend", Worktree), ("gone", Missing), ("extra", Attached)])
+        );
+        let b7 = &w.tickets[1];
+        assert_eq!(b7.dir, ws.join("b-7"));
+        assert_eq!(b7.repos[0].dir, main.join("frontend")); // attached: points into main
+        assert_eq!(b7.repos[1].dir, ws.join("b-7/backend"));
+        assert_eq!(b7.repos[2].dir, ws.join("b-7/gone"));
+    }
+
+    #[test]
+    fn single_repo_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("chat");
+        repo(&ws.join("main"));
+        fs::write(ws.join(FILE_NAME), r#"{"repos":{"site":{}}}"#).unwrap();
+        worktree(&ws.join("main"), &ws.join("FIX-3"), "feature/FIX-3");
+        fs::create_dir_all(ws.join("old/.idea")).unwrap();
+
+        let w = load_workspace(&ws).unwrap();
+        assert!(w.single_repo);
+        assert_eq!(w.name, "chat");
+        assert_eq!(names(&w), ["main", "FIX-3", "old"]);
+        let kinds: Vec<_> = w.tickets.iter().map(|t| t.repos[0].kind).collect();
+        assert_eq!(kinds, [RepoKind::Clone, RepoKind::Worktree, RepoKind::Missing]);
+        for t in &w.tickets {
+            assert_eq!(t.repos.len(), 1);
+            assert_eq!((t.repos[0].name.as_str(), &t.repos[0].dir), ("site", &t.dir));
+        }
+
+        // without repos in the config the repo is named after the workspace
+        fs::write(ws.join(FILE_NAME), "{}").unwrap();
+        assert_eq!(load_workspace(&ws).unwrap().tickets[0].repos[0].name, "chat");
+    }
+
+    #[test]
+    fn discovery_sorts_and_survives_bad_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        for ws in ["zeta", "Alpha", "broken"] {
+            fs::create_dir_all(p.join(ws).join("main/api/.git")).unwrap();
+        }
+        fs::write(p.join("zeta").join(FILE_NAME), r#"{"repos":{"api":{}}}"#).unwrap();
+        fs::write(p.join("Alpha").join(FILE_NAME), "{}").unwrap();
+        fs::write(p.join("broken").join(FILE_NAME), "{ not json").unwrap();
+        fs::create_dir_all(p.join("plain-folder/main")).unwrap();
+        fs::write(p.join(FILE_NAME), "{}").unwrap(); // the projects folder itself is not a workspace
+
+        let found = discover_workspaces(p);
+        assert_eq!(found.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["Alpha", "broken", "zeta"]);
+        let broken = &found[1];
+        assert_eq!(shape(&broken.tickets[0]), [("api".to_string(), RepoKind::Clone)]);
+        assert!(load_workspace(&p.join("plain-folder")).is_none());
+        assert!(discover_workspaces(&p.join("nope")).is_empty());
+    }
+
+    #[test]
+    fn workspace_without_main_still_lists_main() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(FILE_NAME), r#"{"name":"new","repos":{"api":{}}}"#).unwrap();
+        let w = load_workspace(tmp.path()).unwrap();
+        assert_eq!(names(&w), ["main"]);
+        assert_eq!(shape(&w.tickets[0]), [("api".to_string(), RepoKind::Missing)]);
     }
 }

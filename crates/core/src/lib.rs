@@ -13,6 +13,7 @@ pub mod files;
 pub mod history;
 pub mod launch;
 pub mod links;
+pub mod workspace_ops;
 pub mod ops;
 pub mod state;
 pub mod sound;

@@ -251,14 +251,14 @@ d 'click id:git-repo-1' 'wait 1500' 'click id:git-show-changes' 'wait 700' "shot
 check "Show changes lists the changed file and a click opens its diff" has id:diff-view
 
 # ---- settings ----------------------------------------------------------------------------------
-d 'click id:settings' 'wait 900' 'click id:settings-font-plus' 'wait 200' 'click id:settings-font-plus' 'wait 200' 'click id:settings-reduce-motion' 'wait 200' 'click id:settings-notify-in-app' 'wait 1200' "shot $shots/r2-settings.png"
+d 'click id:settings' 'wait 900' 'click id:settings-page-appearance' 'wait 200' 'click id:settings-font-plus' 'wait 200' 'click id:settings-font-plus' 'wait 200' 'click id:settings-reduce-motion' 'wait 200' 'click id:settings-page-notifications' 'wait 200' 'click id:settings-notify-in-app' 'wait 1200' "shot $shots/r2-settings.png"
 check "Settings are saved: font size 15, reduce motion on, in-app notifications off" state_is "s['ui']['editorFontSize'] == 15 and s['ui']['reduceMotion'] is True and s['ui']['notifyInApp'] is False and s['ui']['notifyNative'] is True"
-d 'click id:settings-reduce-motion' 'wait 200' 'click id:settings-notify-in-app' 'wait 200' 'click id:settings-font-minus' 'wait 1200'
+d 'click id:settings-notify-in-app' 'wait 200' 'click id:settings-page-appearance' 'wait 200' 'click id:settings-reduce-motion' 'wait 200' 'click id:settings-font-minus' 'wait 1200'
 check "and changed back: font size 14, reduce motion off, in-app notifications on" state_is "s['ui']['editorFontSize'] == 14 and s['ui']['reduceMotion'] is False and s['ui']['notifyInApp'] is True"
 mkdir -p "$work/projects2/solo/main"; echo "# solo" > "$work/projects2/solo/main/README.md"
 other -C "$work/projects2/solo/main" init -q -b main; other -C "$work/projects2/solo/main" add -A; other -C "$work/projects2/solo/main" commit -qm init
 printf '{\n  "name": "solo",\n  "repos": { "solo": {} }\n}\n' > "$work/projects2/solo/.workspace.json"
-d 'click id:settings-dir' 'wait 200' 'key ctrl-a' "type $work/nope" 'key enter' 'wait 900'
+d 'click id:settings-page-workspaces' 'wait 200' 'click id:settings-dir' 'wait 200' 'key ctrl-a' "type $work/nope" 'key enter' 'wait 900'
 check "a projects folder that does not exist is not saved" state_is "s['projectsDir'] != '$work/nope'"
 d 'key ctrl-a' "type $work/projects2" 'key enter' 'wait 2500' "shot $shots/r2-settings-projects.png" 'click id:settings-close' 'wait 600'
 check "another projects folder is saved" state_is "s['projectsDir'] == '$work/projects2'"
@@ -266,7 +266,7 @@ d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 700'
 check "and its workspaces are found again (one, not the fourteen of before)" bash -c "$(declare -f has); sock=$sock; has id:all-ws-item-0 && ! has id:all-ws-item-1"
 d 'key enter' 'wait 1500'
 check "the workspace of the new folder opens" state_is "s['openTabs'][s['activeTab']] == '$work/projects2/solo/main'"
-d 'click id:settings' 'wait 900' 'click id:settings-dir' 'wait 200' 'key ctrl-a' "type $projects" 'key enter' 'wait 3000' 'click id:settings-close' 'wait 600'
+d 'click id:settings' 'wait 900' 'click id:settings-page-workspaces' 'wait 200' 'click id:settings-dir' 'wait 200' 'key ctrl-a' "type $projects" 'key enter' 'wait 3000' 'click id:settings-close' 'wait 600'
 check "back in the first folder the rail and the open tickets are as before" bash -c "$(declare -f has state_is); sock=$sock; state='$state'; has id:rail-workspace-2 && state_is \"s['projectsDir'] == '$projects' and '$projects/kassa' in s['rail'] and '$t' in s['openTabs']\""
 d 'click id:workspace-switcher' 'wait 500' "shot $shots/r2-workspace-menu.png" 'key escape' 'wait 300'
 # the rail is now solo (not shown: other folder), kassa, chat, acme

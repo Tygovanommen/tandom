@@ -1,6 +1,6 @@
 //! Tandom's own desktop notification, as the Claude Code GUI plugin for PhpStorm does it: a small
-//! card in a window of its own at the bottom right of the screen, above every other app and on
-//! every Space, that does not take the focus. It says which Claude session finished or needs the
+//! card in a window of its own at the top right of the screen (where macOS shows its own), above
+//! every other app and on every Space, that does not take the focus. It says which Claude session finished or needs the
 //! user while Tandom is in the background; clicking it brings Tandom to the front with that
 //! ticket and session.
 //!
@@ -48,7 +48,7 @@ const SHOW_FOR: Duration = Duration::from_secs(10);
 /// The window's size: the card plus room for its shadow.
 const WIDTH: Pixels = px(380.);
 const HEIGHT: Pixels = px(84.);
-/// The distance to the edges of the screen's usable area (above the Dock).
+/// The distance to the edges of the screen's usable area (below the menu bar).
 const MARGIN: Pixels = px(10.);
 
 /// The notification on screen and where clicks go.
@@ -69,7 +69,7 @@ pub fn init(cx: &mut App) -> async_channel::Receiver<Target> {
     receiver
 }
 
-/// Shows `notice` at the bottom right of `display` (the one Tandom's window is on), in place of
+/// Shows `notice` at the top right of `display` (the one Tandom's window is on), in place of
 /// the notification on screen. Opens the window on a later turn of the loop.
 pub fn show(notice: Notice, display: Option<DisplayId>, cx: &mut App) {
     cx.defer(move |cx| {
@@ -149,7 +149,7 @@ pub fn close(cx: &mut App) {
     let _ = window.update(cx, |_, window, _| window.remove_window());
 }
 
-/// The bottom right corner of the usable area of `display` (or the primary display).
+/// The top right corner of the usable area of `display` (or the primary display).
 fn bounds(display: Option<DisplayId>, cx: &App) -> Bounds<Pixels> {
     let size = size(WIDTH, HEIGHT);
     let Some(display) = display.and_then(|id| cx.find_display(id)).or_else(|| cx.primary_display()) else {
@@ -158,11 +158,11 @@ fn bounds(display: Option<DisplayId>, cx: &App) -> Bounds<Pixels> {
     corner(display.visible_bounds(), size)
 }
 
-/// Where a window of `size` goes in the bottom right corner of `area`, [`MARGIN`] from its edges.
+/// Where a window of `size` goes in the top right corner of `area`, [`MARGIN`] from its edges.
 fn corner(area: Bounds<Pixels>, size: Size<Pixels>) -> Bounds<Pixels> {
     let origin = point(
         area.origin.x + area.size.width - size.width - MARGIN,
-        area.origin.y + area.size.height - size.height - MARGIN,
+        area.origin.y + MARGIN,
     );
     Bounds { origin, size }
 }
@@ -234,11 +234,11 @@ mod tests {
     use gpui_kit::{point, px, size, Bounds};
 
     #[test]
-    fn sits_in_the_bottom_right_corner_of_the_usable_area() {
+    fn sits_in_the_top_right_corner_of_the_usable_area() {
         // A 1440×900 screen with the menu bar (25) on top and the Dock (70) below.
         let area = Bounds { origin: point(px(0.), px(25.)), size: size(px(1440.), px(805.)) };
         let placed = corner(area, size(WIDTH, HEIGHT));
-        assert_eq!(placed.origin, point(px(1440. - 380. - 10.), px(25. + 805. - 84. - 10.)));
+        assert_eq!(placed.origin, point(px(1440. - 380. - 10.), px(25. + 10.)));
         assert_eq!(placed.size, size(WIDTH, HEIGHT));
     }
 }

@@ -34,10 +34,29 @@ const ICONS: &[(&str, &[u8])] = embed!(
 const GIT_ICONS: &[(&str, &[u8])] = embed!(
     "icons",
     [
-        "arrow-down-left", "arrow-up-right", "git-commit-horizontal", "file-diff", "columns-2", "rows-2", "fold-vertical",
-        "tag", "arrow-down-to-line", "github", "gitlab", "lock", "link", "git",
+        "arrow-down-left",
+        "arrow-up-right",
+        "git-commit-horizontal",
+        "file-diff",
+        "columns-2",
+        "rows-2",
+        "fold-vertical",
+        "tag",
+        "arrow-down-to-line",
+        "github",
+        "gitlab",
+        "lock",
+        "link",
+        "git",
+        "sparkles",
+        "pencil",
     ]
 );
+
+/// The marks of the coding agents the Claude panel runs (Claude Code, OpenAI's Codex), single
+/// colour, from `@lobehub/icons-static-svg` 1.107.0 (MIT; the marks belong to Anthropic and
+/// OpenAI). Only the path data was kept.
+const PROVIDER_ICONS: &[(&str, &[u8])] = embed!("icons", ["claude", "openai"]);
 
 /// The Symbols files that `file_icons.rs` maps to.
 const FILE_ICONS: &[(&str, &[u8])] = embed!(
@@ -55,7 +74,13 @@ pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().chain(GIT_ICONS).chain(FILE_ICONS).find(|(p, _)| *p == path) {
+        if let Some((_, bytes)) = ICONS
+            .iter()
+            .chain(GIT_ICONS)
+            .chain(PROVIDER_ICONS)
+            .chain(FILE_ICONS)
+            .find(|(p, _)| *p == path)
+        {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
         gpui_kit::assets::Assets.load(path)
@@ -64,7 +89,13 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut all = gpui_kit::assets::Assets.list(path)?;
         all.extend(
-            ICONS.iter().chain(GIT_ICONS).chain(FILE_ICONS).filter(|(p, _)| p.starts_with(path)).map(|(p, _)| SharedString::from(*p)),
+            ICONS
+                .iter()
+                .chain(GIT_ICONS)
+                .chain(PROVIDER_ICONS)
+                .chain(FILE_ICONS)
+                .filter(|(p, _)| p.starts_with(path))
+                .map(|(p, _)| SharedString::from(*p)),
         );
         Ok(all)
     }
@@ -134,6 +165,8 @@ pub const ICON_TAG: &str = "icons/tag.svg";
 pub const ICON_FETCH: &str = "icons/arrow-down-to-line.svg";
 /// The git logo, single colour: Clone repository.
 pub const ICON_GIT: &str = "icons/git.svg";
+/// Lucide "pencil" (embedded in `GIT_ICONS`): Edit workspace.
+pub const ICON_PENCIL: &str = "icons/pencil.svg";
 /// The Clone repository dialog: its sources, and private repos.
 pub const ICON_GITHUB: &str = "icons/github.svg";
 pub const ICON_GITLAB: &str = "icons/gitlab.svg";
@@ -149,3 +182,9 @@ pub const ICON_HISTORY: &str = "icons/clock.svg";
 pub const ICON_MINUS: &str = "icons/minus.svg";
 pub const ICON_FILE_TEXT: &str = "icons/file-text.svg";
 pub const ICON_COPY: &str = "icons/copy.svg";
+/// "Generate commit message" (Lucide sparkles, as PhpStorm's AI actions).
+pub const ICON_SPARKLES: &str = "icons/sparkles.svg";
+/// Claude's mark, for Claude sessions (the panel draws it in Claude's orange).
+pub const ICON_CLAUDE: &str = "icons/claude.svg";
+/// OpenAI's mark, for Codex sessions.
+pub const ICON_OPENAI: &str = "icons/openai.svg";

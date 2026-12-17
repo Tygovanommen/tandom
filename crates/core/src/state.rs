@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use crate::api::{AppState, SessionInfo};
+use crate::api::{AppState, Provider, SessionInfo};
 
 /// Reads `sessions` in any shape it ever had, and never fails on its contents: per ticket
 /// folder a list of sessions (now), or one session id as a string (before there were several
@@ -31,13 +31,15 @@ pub(crate) fn sessions_from_any<'de, D: Deserializer<'de>>(
     Ok(out)
 }
 
-/// One session: an object with `id`, `title`, `model`, `resolvedModel`, `effort` and
-/// `permissionMode` (each optional), or just the id.
+/// One session: an object with `provider`, `id`, `title`, `model`, `resolvedModel`, `effort`
+/// and `permissionMode` (each optional), or just the id.
 fn session_from(value: &Value) -> Option<SessionInfo> {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
     match value {
         Value::String(_) => text(Some(value)).map(|id| SessionInfo { id: Some(id), ..SessionInfo::default() }),
         Value::Object(fields) => Some(SessionInfo {
+            // a provider this version does not know: Claude, as before there was a choice
+            provider: fields.get("provider").and_then(|v| Provider::deserialize(v).ok()).unwrap_or_default(),
             id: text(fields.get("id")),
             title: text(fields.get("title")).unwrap_or_default(),
             model: text(fields.get("model")),
@@ -47,6 +49,23 @@ fn session_from(value: &Value) -> Option<SessionInfo> {
         }),
         _ => None,
     }
+}
+
+/// Reads the defaults per agent (`claude.agents`): entries of agents this version does not
+/// know, and entries that are not an object, are left out; anything that is not a map gives none.
+pub(crate) fn agents_from_any<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<Provider, crate::api::ProviderDefaults>, D::Error> {
+    let Value::Object(map) = Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(map
+        .into_iter()
+        .filter_map(|(agent, value)| {
+            let provider = Provider::deserialize(Value::String(agent)).ok()?;
+            Some((provider, serde_json::from_value(value).ok()?))
+        })
+        .collect())
 }
 
 /// Reads `activeSession`; entries that are not a whole number are left out.
@@ -110,6 +129,7 @@ mod tests {
             "/p/acme/main".into(),
             vec![
                 SessionInfo {
+                    provider: Provider::Claude,
                     id: Some("abc".into()),
                     title: "Fix the login".into(),
                     model: Some("opus".into()),
@@ -118,8 +138,17 @@ mod tests {
                     permission_mode: Some("bypassPermissions".into()),
                 },
                 SessionInfo::default(),
+                SessionInfo {
+                    provider: Provider::Codex,
+                    id: Some("01a28593-b11d".into()),
+                    model: Some("gpt-6-luna".into()),
+                    permission_mode: Some("read-only".into()),
+                    ..SessionInfo::default()
+                },
             ],
         );
+        state.claude.provider = Provider::Codex;
+        state.claude.set_default_effort(Provider::Codex, Some("high".into()));
         state.active_session.insert("/p/acme/main".into(), 1);
         save_to(&state, &file).unwrap();
         assert_eq!(load_from(&file), state);
@@ -127,6 +156,7 @@ mod tests {
         assert!(text.contains("\"openTabs\"") && text.contains("\"projectsDir\""), "{text}");
         assert!(text.contains("\"activeSession\"") && text.contains("\"title\": \"Fix the login\""), "{text}");
         assert!(text.contains("\"effort\": \"xhigh\"") && text.contains("\"permissionMode\": \"bypassPermissions\""), "{text}");
+        assert!(text.contains("\"provider\": \"codex\""), "{text}");
 
         state.open_tabs.clear();
         state.active_tab = None;

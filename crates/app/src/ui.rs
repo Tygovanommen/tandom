@@ -388,12 +388,12 @@ pub fn initials(name: &str) -> SharedString {
 }
 
 /// The modifier key name for hints: "⌘" on macOS, "Ctrl" elsewhere.
-/// The search shortcut, as shown in hints.
+/// The search shortcut, as shown in hints: double Shift, written as PhpStorm does.
 pub fn search_shortcut() -> SharedString {
     if cfg!(target_os = "macos") {
-        "⇧⌘O".into()
+        "Double ⇧".into()
     } else {
-        "Ctrl+Shift+O".into()
+        "Double Shift".into()
     }
 }
 

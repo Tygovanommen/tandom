@@ -7,7 +7,7 @@
 //!
 //! `ClaudePanel` must also offer:
 //! - `pub fn set_settings(&mut self, settings: ClaudeSettings, cx: &mut Context<Self>)`
-//!   (the shell calls it on every other open panel when one panel changes the settings)
+//!   (the shell calls it on every open panel when the settings change in the Settings dialog)
 //! - `pub fn is_running(&self) -> bool` (a turn is in progress; the shell may show it on the tab)
 //! - `pub fn running_agent_tasks(&self) -> Vec<AgentTask>` (subagents in progress, for the
 //!   shell's background tasks list)
@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ws_core::api::{ClaudeSettings, SessionInfo};
+use ws_core::api::{ClaudeSettings, Provider, SessionInfo};
 
 /// A subagent (`Task`/`Agent` tool call) still running in a panel.
 #[derive(Debug, Clone)]
@@ -49,9 +49,10 @@ pub struct PanelContext {
 #[derive(Debug, Clone)]
 pub enum ClaudePanelEvent {
     /// The session list, a title, a session id or the active session changed: save it.
-    SessionsChanged { sessions: Vec<SessionInfo>, active: Option<usize> },
-    /// The user changed the Claude settings: save them and pass them to the other panels.
-    SettingsChanged(ClaudeSettings),
+    SessionsChanged {
+        sessions: Vec<SessionInfo>,
+        active: Option<usize>,
+    },
     /// Claude finished a turn that used tools: files and git state may have changed, refresh them.
     FilesTouched,
     /// A turn ended (answer complete, error, or stopped by the user). The shell uses it for the
@@ -59,10 +60,24 @@ pub enum ClaudePanelEvent {
     /// `session` is the key of the session (see [`ClaudePanel::active_session_key`]); `seconds`
     /// is how long the turn took; `stopped` is true when the user pressed Stop. `attention` says
     /// why Claude cannot continue without the user (a tool was denied for lack of permission, or
-    /// the CLI needs a login), in one short line.
+    /// the CLI needs a login), in one short line. `provider` is the session's (Claude or Codex),
+    /// for the texts that name it.
     ///
     /// [`ClaudePanel::active_session_key`]: crate::claude_panel::ClaudePanel::active_session_key
-    TurnFinished { session: u64, session_title: String, ok: bool, stopped: bool, seconds: u64, attention: Option<String> },
+    TurnFinished {
+        session: u64,
+        session_title: String,
+        provider: Provider,
+        ok: bool,
+        stopped: bool,
+        seconds: u64,
+        attention: Option<String>,
+    },
+    /// Claude started a dev server (its output or Claude's answer named its local address):
+    /// show it in a browser tab of the ticket, unless one already shows that server.
+    OpenServer(String),
+    /// A web link in Claude's answer was clicked: open it in a new browser tab.
+    OpenLink(String),
     /// The hide button in the panel's header: collapse the panel (the title bar reopens it).
     Hide,
 }

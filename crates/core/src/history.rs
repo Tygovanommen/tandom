@@ -86,7 +86,7 @@ pub fn list_past_sessions_in(projects_dir: &Path, cwd: &Path) -> Vec<PastSession
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            out.push(PastSession { id, title, modified_unix });
+            out.push(PastSession { id, title, modified_unix, provider: crate::api::Provider::Claude });
         }
     }
     out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.id.cmp(&b.id)));

@@ -5,31 +5,35 @@
 //!   [`sync_links`];
 //!   types [`Workspace`], [`Ticket`], [`TicketRepo`], [`RepoKind`], [`RepoStatus`], [`FileChange`].
 //! - **Files**: [`list_dir`], [`read_text`], [`write_text`], [`changed_on_disk`], [`save_recovered`],
-//!   [`language_for`];
+//!   [`language_for`], [`create_file`], [`create_dir`], [`paste_into`], [`delete_path`];
 //!   [`FileEntry`].
 //! - **Tickets**: [`create_ticket`] ([`RepoChoice`], [`CreateResult`]), [`check_before_finish`]
 //!   ([`Problem`], [`ProblemKind`]), [`finish_ticket`] ([`FinishResult`]).
 //! - **New workspace**: [`create_workspace`], [`create_workspace_with_progress`], [`add_repos`]
-//!   ([`NewRepo`], [`CreateWorkspaceResult`]), [`parse_repo_source`] ([`RepoSource`]),
+//!   ([`NewRepo`], [`CreateWorkspaceResult`]), [`edit_workspace`] ([`EditWorkspaceResult`]),
+//!   [`repo_sources`], [`parse_repo_source`] ([`RepoSource`]),
 //!   [`check_adoptable`], [`suggest_names`] ([`SuggestedNames`]).
 //! - **Clone repository** (GitHub, GitLab, any URL): [`forge_account`] ([`Forge`], [`Account`],
 //!   [`Protocol`]), [`forge_repos`] ([`RemoteRepo`]), [`filter_remote_repos`], [`test_clone_url`]
 //!   ([`RemoteInfo`]).
-//! - **Other programs**: [`open_in`] ([`ExternalApp`]).
 //! - **Git menu**: [`git_fetch`], [`git_pull`], [`git_push`], [`git_commit`], [`git_branches`],
 //!   [`git_create_branch`], [`git_switch_branch`] ([`GitError`], [`GitErrorKind`], [`BranchList`]).
 //! - **Git workflow** (branches popup, Update Project, diff, Commit tool window):
 //!   [`git_branch_overview`], [`git_create_branch_from`], [`git_delete_branch`], [`git_merge`],
 //!   [`git_rebase_onto`], [`git_update`] ([`UpdateMethod`], [`GitPrefs`]), [`git_outgoing`],
-//!   [`git_compare_with`], [`git_amend`], [`git_last_commit_message`], [`git_file_text`]
+//!   [`git_compare_with`], [`git_amend`], [`git_last_commit_message`],
+//!   [`generate_commit_message`] ([`CommitChanges`]), [`git_file_text`]
 //!   ([`Version`]), [`git_file_diff`], [`git_rollback`], [`diff_versions`] ([`FileDiff`]).
 //! - **Notifications**: [`notify_native`].
-//! - **Claude**: [`ClaudeSession`] (`start`, `send`, `stop`, `set_model`, `model`, `set_effort`,
-//!   `effort`, `set_permission_mode`, `permission_mode`, `session_id`), [`ClaudeOptions`],
-//!   [`ClaudeEvent`], [`Attachment`], [`attachment_from_path`], [`claude_models`]
-//!   ([`ModelChoice`]), [`claude_efforts`] ([`EffortChoice`]), [`claude_permission_modes`]
-//!   ([`PermissionChoice`], [`is_full_access`]), [`api_key_in_env`],
-//!   [`list_past_sessions`] ([`PastSession`]), [`load_past_transcript`] ([`TranscriptItem`]).
+//! - **Claude and Codex**: [`ClaudeSession`] (`start`, `send`, `stop`, `set_model`, `model`,
+//!   `set_effort`, `effort`, `set_permission_mode`, `permission_mode`, `session_id`) runs the
+//!   CLI of the [`Provider`] in [`ClaudeOptions::provider`]; [`ClaudeOptions`],
+//!   [`ClaudeEvent`] ([`RateWindow`]), [`Attachment`], [`attachment_from_path`], [`models_for`]
+//!   ([`ModelChoice`], [`claude_models`]), [`efforts_for`] ([`EffortChoice`],
+//!   [`claude_efforts`]), [`permission_modes_for`] ([`PermissionChoice`],
+//!   [`claude_permission_modes`], [`codex_permission_modes`], [`is_full_access`]),
+//!   [`api_key_in_env`], [`list_past_sessions`] ([`PastSession`]), [`load_past_transcript`]
+//!   ([`TranscriptItem`]).
 //! - **Sound**: [`play_sound`] ([`Sound`]).
 //! - **Updates**: in [`crate::update`] (`check`, `download`, `install`, `relaunch_after_exit`).
 //! - **App state**: [`AppState`] (`file`, `load`, `save`), [`SessionInfo`], [`UiSettings`].
@@ -40,7 +44,8 @@
 //! [`ClaudeSession::model`], [`ClaudeSession::set_effort`], [`ClaudeSession::effort`],
 //! [`ClaudeSession::set_permission_mode`], [`ClaudeSession::permission_mode`],
 //! [`ClaudeSession::session_id`], [`claude_models`], [`claude_efforts`],
-//! [`claude_permission_modes`], [`language_for`].
+//! [`claude_permission_modes`], [`codex_permission_modes`], [`efforts_for`],
+//! [`permission_modes_for`], [`language_for`]. ([`models_for`] reads a small file for Codex.)
 //!
 //! Errors are `String`s written for the user; show them as they are. Nothing here panics.
 
@@ -186,6 +191,28 @@ pub fn changed_on_disk(path: &Path, expected: &str) -> bool {
 /// `label` is the ticket's name, `files` the original path and text of each tab. Returns the folder.
 pub fn save_recovered(label: &str, files: &[(PathBuf, String)]) -> Result<PathBuf, String> {
     crate::files::save_recovered_in(&AppState::file().with_file_name("recovered"), label, files)
+}
+
+/// Makes an empty file `name` in `dir` and returns its path. `name` may hold folders
+/// ("Http/Kernel.php"), which are made too; it can not leave `dir`. Errors when it exists.
+pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    crate::files::create_file(dir, name)
+}
+
+/// Makes the folder `name` (and the folders above it) in `dir`. Errors when it exists.
+pub fn create_dir(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    crate::files::create_dir(dir, name)
+}
+
+/// Copies files and folders into `dir` (APFS clones on macOS); a taken name gets a Finder-style
+/// "name copy.ext". Returns the new paths.
+pub fn paste_into(dir: &Path, sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    crate::files::paste_into(dir, sources)
+}
+
+/// Deletes a file or folder for good. A link is removed, never what it points to.
+pub fn delete_path(path: &Path) -> Result<(), String> {
+    crate::copy::delete_recursively(path)
 }
 
 /// The language id for syntax highlighting, by file name: "php", "javascript", "typescript",
@@ -408,6 +435,61 @@ pub fn add_repos(ws: &Workspace, repos: &[NewRepo], progress: &mut dyn FnMut(&st
     Ok(CreateWorkspaceResult { workspace, warnings: log.warnings })
 }
 
+/// What [`edit_workspace`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditWorkspaceResult {
+    /// The workspace as it is on disk now.
+    pub workspace: Workspace,
+    /// For the user, one sentence each: where a removed repo's clone was moved to.
+    pub notes: Vec<String>,
+    /// Things that went wrong after something had changed, one sentence each.
+    pub warnings: Vec<String>,
+}
+
+/// Removes the repos named in `remove` from `ws` and adds `add`; see
+/// [`crate::workspace_ops::edit_workspace_logged`]. A removed repo's worktrees in the tickets are
+/// removed and its clone is moved out of the workspace (never deleted); refused, with nothing
+/// changed, when a worktree has uncommitted or shelved changes or commits on no branch. Adding
+/// to a single-repo workspace moves `main/` to `main/<repo>` first (refused while it has tickets
+/// with a checkout).
+///
+/// `Err`: nothing was changed. Once something changed, later failures are `warnings` in `Ok`.
+pub fn edit_workspace(
+    ws: &Workspace,
+    remove: &[String],
+    add: &[NewRepo],
+    progress: &mut dyn FnMut(&str),
+) -> Result<EditWorkspaceResult, String> {
+    if ws.folder {
+        return Err(format!("{} is a folder, not a workspace: it has no repos to manage.", ws.name));
+    }
+    let mut log = ProgressLog { progress, warnings: Vec::new() };
+    let notes = crate::workspace_ops::edit_workspace_logged(&ws.root, remove, add, &mut log)?;
+    let workspace = load_workspace(&ws.root).ok_or_else(|| format!("{} can not be read", ws.root.display()))?;
+    Ok(EditWorkspaceResult { workspace, notes, warnings: log.warnings })
+}
+
+/// Where each repo of `ws` comes from, as (name, source) in the order of its main folder: the
+/// URL in `.workspace.json`, else its `origin` remote, else its folder. For the Edit workspace
+/// dialog.
+pub fn repo_sources(ws: &Workspace) -> Vec<(String, String)> {
+    let cfg = crate::config::WorkspaceConfig::load(&ws.root.join(crate::config::FILE_NAME)).ok();
+    let Some(main) = ws.tickets.iter().find(|t| t.is_main) else {
+        return Vec::new();
+    };
+    main.repos
+        .iter()
+        .map(|repo| {
+            let configured = cfg.as_ref().and_then(|c| c.repos.get(&repo.name)).and_then(|rc| rc.url.clone());
+            let source = configured.filter(|u| !u.trim().is_empty()).or_else(|| {
+                let origin = crate::git::run(&repo.dir, &["remote", "get-url", "origin"]);
+                origin.ok().then(|| origin.out()).filter(|u| !u.is_empty())
+            });
+            (repo.name.clone(), source.unwrap_or_else(|| repo.dir.display().to_string()))
+        })
+        .collect()
+}
+
 /// *instant* (one `stat`). What a repo field holds: a git URL, or an existing folder (absolute,
 /// `~/` expanded). `None` when it is empty or neither.
 pub fn parse_repo_source(text: &str) -> Option<RepoSource> {
@@ -469,19 +551,6 @@ impl crate::ops::Log for ProgressLog<'_> {
     fn warn(&mut self, text: &str) {
         self.warnings.push(text.to_string());
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExternalApp {
-    Zed,
-    PhpStorm,
-    Terminal,
-}
-
-/// Opens `dir` in another program. Returns once the program is started; it is not waited for.
-/// Errors when the folder is gone or the program is not installed.
-pub fn open_in(app: ExternalApp, dir: &Path) -> Result<(), String> {
-    crate::launch::open_in(app, dir)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -593,6 +662,14 @@ pub fn git_last_commit_message(repo_dir: &Path) -> Option<String> {
     crate::gitops::last_commit_message(repo_dir)
 }
 
+/// Asks Claude (the `claude` CLI, one-shot, no tools) for a commit message for the ticked
+/// files of `repos`; with `amend` for the last commit with them added. Takes a few seconds.
+pub fn generate_commit_message(repos: &[CommitChanges], amend: bool, connection: ClaudeConnection) -> Result<String, String> {
+    crate::commit_message::generate(repos, amend, connection)
+}
+
+pub use crate::commit_message::RepoChanges as CommitChanges;
+
 /// The text of a file in a version (`HEAD`, a branch, or the work tree); `Ok(None)` when it does
 /// not exist there. Binary and files over 5 MB are an error.
 pub fn git_file_text(repo_dir: &Path, path: &str, version: &Version) -> Result<Option<String>, GitError> {
@@ -603,6 +680,11 @@ pub fn git_file_text(repo_dir: &Path, path: &str, version: &Version) -> Result<O
 /// full-context patch for the diff viewer.
 pub fn git_file_diff(repo_dir: &Path, path: &str, left: &Version, right: &Version) -> Result<FileDiff, GitError> {
     crate::gitops::file_diff(repo_dir, path, left, right)
+}
+
+/// [`git_file_diff`] of a renamed file: `left_path` is its name in `left`.
+pub fn git_file_diff_renamed(repo_dir: &Path, left_path: &str, path: &str, left: &Version, right: &Version) -> Result<FileDiff, GitError> {
+    crate::gitops::file_diff_renamed(repo_dir, left_path, path, left, right)
 }
 
 /// What a push of local branch `branch` would send (the Push dialog of a branch's "Push…").
@@ -665,7 +747,109 @@ pub fn notify_native(title: &str, body: &str) {
 // Claude
 // ---------------------------------------------------------------------------------------------
 
-/// One step of a Claude turn, parsed from the CLI's stream-json output.
+/// Which coding agent a session talks to. Each runs its own CLI with its own login; a
+/// conversation stays with the provider it was started with.
+///
+/// To add an agent: a variant here and in [`Provider::ALL`], the match arms the compiler then
+/// asks for (its texts below, [`models_for`], [`efforts_for`], [`permission_modes_for`],
+/// [`ClaudeSession::start`]), a module that runs its CLI and gives [`ClaudeEvent`]s (as
+/// [`crate::codex`]), and its mark in the app's assets (`provider_mark_path`). The settings page
+/// and the panel's pickers list every agent in [`Provider::ALL`] by themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Provider {
+    /// Anthropic's Claude Code CLI (`claude`).
+    #[default]
+    Claude,
+    /// OpenAI's Codex CLI (`codex`), signed in with a ChatGPT account or an OpenAI API key.
+    Codex,
+}
+
+impl Provider {
+    /// Every provider, in the order the pickers list them.
+    pub const ALL: [Provider; 2] = [Provider::Claude, Provider::Codex];
+
+    /// The short name: "Claude", "Codex".
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Claude => "Claude",
+            Provider::Codex => "Codex",
+        }
+    }
+
+    /// The CLI's name in texts about it: "Claude Code", "Codex".
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Provider::Claude => "Claude Code",
+            Provider::Codex => "Codex",
+        }
+    }
+
+    /// Who makes it: "Anthropic", "OpenAI".
+    pub fn vendor(self) -> &'static str {
+        match self {
+            Provider::Claude => "Anthropic",
+            Provider::Codex => "OpenAI",
+        }
+    }
+
+    /// One line about the agent, for the settings.
+    pub fn about(self) -> &'static str {
+        match self {
+            Provider::Claude => "Anthropic's Claude Code CLI, with your Claude subscription or an API key.",
+            Provider::Codex => "OpenAI's Codex CLI, with your ChatGPT account. Install it, or use the copy in the ChatGPT app.",
+        }
+    }
+
+    /// How to sign the CLI in, once.
+    pub fn sign_in_hint(self) -> &'static str {
+        match self {
+            Provider::Claude => "Run claude once in a terminal and use /login.",
+            Provider::Codex => "Run codex login once in a terminal.",
+        }
+    }
+
+    /// What its permission modes are called in the settings: "Permissions", "Sandbox".
+    pub fn permission_title(self) -> &'static str {
+        match self {
+            Provider::Claude => "Permissions",
+            Provider::Codex => "Sandbox",
+        }
+    }
+
+    /// One line about its permission modes.
+    pub fn permission_about(self) -> &'static str {
+        match self {
+            Provider::Claude => "What Claude may do without asking first.",
+            Provider::Codex => "Where Codex may write and run commands.",
+        }
+    }
+
+    /// One line about its effort levels.
+    pub fn effort_about(self) -> &'static str {
+        match self {
+            Provider::Claude => "How hard Claude thinks before answering.",
+            Provider::Codex => "How long Codex reasons before answering.",
+        }
+    }
+
+    /// The permission mode a session runs with when nothing (valid) was chosen.
+    pub fn default_permission_mode(self) -> &'static str {
+        match self {
+            Provider::Claude => crate::claude::DEFAULT_PERMISSION_MODE,
+            Provider::Codex => crate::codex::DEFAULT_SANDBOX,
+        }
+    }
+
+    /// Whether `mode` is one of this provider's permission modes.
+    pub fn knows_permission_mode(self, mode: &str) -> bool {
+        permission_modes_for(self).iter().any(|choice| choice.id == mode)
+    }
+}
+
+/// One step of a Claude turn, parsed from the CLI's stream-json output. Codex sessions give the
+/// same events (see [`crate::codex`]); they never give `TextDelta`, and every turn of theirs
+/// ends with `Done`, also after a crash.
 ///
 /// How to show text: keep one "streaming" buffer per answer block. Append every [`TextDelta`]
 /// to it; on [`Text`], replace the buffer with that text and close it (the next `TextDelta`
@@ -696,19 +880,52 @@ pub enum ClaudeEvent {
     /// Claude calls a tool. `summary` is one line, e.g. the file path or the command; empty for
     /// tools without a rule.
     ToolUse { name: String, summary: String },
-    /// The latest tool call finished. `ok` false: it failed or was not allowed.
-    ToolResult { ok: bool },
+    /// The latest tool call finished. `ok` false: it failed or was not allowed. `server_url`:
+    /// a local address its output announces a server on ("Local: http://localhost:5173/", see
+    /// [`crate::dev_server::announced_url`]); only meaningful for tools that show a command's
+    /// output ([`crate::dev_server::shows_command_output`]).
+    ToolResult { ok: bool, server_url: Option<String> },
     /// The turn ended. A new prompt can be sent. `ok` false: it failed (an `Error` came just
     /// before) or was stopped. `denied_tools`: names of the tools Claude wanted to use in this
     /// turn but was not allowed to (the CLI's `permission_denials`), each once; usually empty.
     Done { ok: bool, cost_usd: Option<f64>, denied_tools: Vec<String> },
     /// The reason a turn failed (a `Done` follows), or the process crashed (no `Done` follows).
     Error(String),
+    /// How full the conversation's context is after Claude's latest message: its input
+    /// (cached or not) plus its output, in tokens. `model` is the full id the message came from
+    /// (match it with [`ContextWindow`](ClaudeEvent::ContextWindow)). Sent with every message of
+    /// the main conversation, not for subagents.
+    ContextUsed { model: Option<String>, tokens: u64 },
+    /// How many tokens fit in the context of `model` (full id), from the CLI's per-model usage
+    /// at the end of a turn (`modelUsage[..].contextWindow`). One per model the turn used, before
+    /// its `Done`.
+    ContextWindow { model: String, tokens: u64 },
+    /// The account's usage limits as the CLI last heard them from the API (its
+    /// `rate_limit_event`). Only sent when it names at least one window.
+    RateLimits(Vec<RateWindow>),
 }
 
-/// How to start a [`ClaudeSession`].
+/// One usage limit of the account, e.g. the five-hour or the weekly one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateWindow {
+    /// The CLI's name: `five_hour`, `seven_day`, or another one (e.g. `seven_day_opus`).
+    pub kind: String,
+    /// How much of it is used, 0.0 to 1.0; `None` when not reported.
+    pub utilization: Option<f64>,
+    /// When it starts over, in Unix seconds.
+    pub resets_at: Option<u64>,
+    /// `allowed`, `allowed_warning`, `rejected`, or `None` when not reported.
+    pub status: Option<String>,
+}
+
+/// How to start a [`ClaudeSession`]. The flags named below are Claude's; for
+/// [`Provider::Codex`] the same fields become `-m`, `model_reasoning_effort`, `resume`,
+/// `--add-dir` and `-s` (the sandbox, one of [`codex_permission_modes`]); `connection` is
+/// Claude's only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaudeOptions {
+    /// Which CLI runs the conversation.
+    pub provider: Provider,
     /// `--model`: an alias or full model name, see [`claude_models`]. `None` is the CLI's default.
     pub model: Option<String>,
     /// `--effort`: one of [`claude_efforts`]. `None`, or a level that is not offered there, is
@@ -727,8 +944,8 @@ pub struct ClaudeOptions {
     /// without `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` in its environment, so that its
     /// own login (the subscription) is used even when the app was started with a key set.
     pub connection: ClaudeConnection,
-    /// The CLI to run instead of the `claude` found on the PATH (tests and demos point this at
-    /// a fake). `None` is the normal lookup.
+    /// The CLI to run instead of the `claude` (or `codex`) found on the PATH (tests and demos
+    /// point this at a fake). `None` is the normal lookup.
     pub program: Option<PathBuf>,
 }
 
@@ -767,9 +984,38 @@ pub fn claude_permission_modes() -> Vec<PermissionChoice> {
     ]
 }
 
-/// *instant*. True for the mode that runs every tool without asking (`bypassPermissions`).
+/// The sandbox modes offered for Codex sessions, as `codex exec -s` names them (codex-cli
+/// 0.177.4). Whatever the mode, nobody can approve anything during a `codex exec` run: what the
+/// sandbox does not allow fails, and Codex is told so.
+pub fn codex_permission_modes() -> Vec<PermissionChoice> {
+    vec![
+        PermissionChoice {
+            id: "workspace-write",
+            label: "Workspace",
+            hint: "Edits files in the ticket's repos; commands run in a sandbox",
+        },
+        PermissionChoice { id: "read-only", label: "Read only", hint: "Reads and answers, changes nothing" },
+        PermissionChoice {
+            id: crate::codex::FULL_ACCESS_MODE,
+            label: "Full access",
+            hint: "No sandbox: runs any command, anywhere, including the network",
+        },
+    ]
+}
+
+/// The permission modes of `provider`'s sessions.
+pub fn permission_modes_for(provider: Provider) -> Vec<PermissionChoice> {
+    match provider {
+        Provider::Claude => claude_permission_modes(),
+        Provider::Codex => codex_permission_modes(),
+    }
+}
+
+/// *instant*. True for the modes that run every tool without asking or sandbox
+/// (`bypassPermissions`, Codex's `danger-full-access`).
 pub fn is_full_access(mode: &str) -> bool {
     crate::claude::permission_mode_arg(Some(mode)) == crate::claude::FULL_ACCESS_MODE
+        || mode.trim() == crate::codex::FULL_ACCESS_MODE
 }
 
 /// One entry of the effort picker.
@@ -794,6 +1040,17 @@ pub fn claude_efforts() -> Vec<EffortChoice> {
         level("xhigh", "Extra high"),
         level("max", "Max"),
     ]
+}
+
+/// The efforts offered for `provider`'s sessions. Codex's reasoning levels have the same names
+/// as Claude's efforts (codex-cli 0.177.4 lists low, medium, high, xhigh and max).
+pub fn efforts_for(provider: Provider) -> Vec<EffortChoice> {
+    match provider {
+        Provider::Claude => claude_efforts(),
+        Provider::Codex => {
+            claude_efforts().into_iter().filter(|e| e.id.as_deref().is_none_or(|id| crate::codex::effort_arg(Some(id)).is_some())).collect()
+        }
+    }
 }
 
 /// True when `ANTHROPIC_API_KEY` is set (and not empty) in the app's environment: what
@@ -845,14 +1102,42 @@ pub fn claude_models() -> Vec<ModelChoice> {
     ]
 }
 
-/// A running Claude Code CLI process for one conversation. Dropping it stops the process.
-/// For several conversations in a ticket, keep one `ClaudeSession` per conversation.
+/// The models offered for `provider`'s sessions: "Default" first. For Codex these are the
+/// models the CLI lists for the signed-in account, read from its model cache (a small file;
+/// only "Default" when it can not be read).
+pub fn models_for(provider: Provider) -> Vec<ModelChoice> {
+    match provider {
+        Provider::Claude => claude_models(),
+        Provider::Codex => std::iter::once(ModelChoice { id: None, label: "Default".to_string() })
+            .chain(crate::codex::listed_models().into_iter().map(|(id, label)| ModelChoice { id: Some(id), label }))
+            .collect(),
+    }
+}
+
+/// A conversation with Claude Code or Codex. For Claude a CLI process runs for the whole
+/// conversation; for Codex one runs per turn. Dropping it stops what runs. For several
+/// conversations in a ticket, keep one `ClaudeSession` per conversation.
 ///
 /// `on_event` is called on a background thread, one call at a time and in order. To reach the UI,
 /// send the event over a channel and read it in a task spawned with `cx.spawn` (see
 /// docs/GPUI_NOTES.md).
 pub struct ClaudeSession {
-    inner: crate::claude::Session,
+    inner: SessionInner,
+}
+
+enum SessionInner {
+    Claude(crate::claude::Session),
+    Codex(crate::codex::Session),
+}
+
+/// Calls the same method on whichever session runs.
+macro_rules! both {
+    ($self:ident, $session:ident => $call:expr) => {
+        match &$self.inner {
+            SessionInner::Claude($session) => $call,
+            SessionInner::Codex($session) => $call,
+        }
+    };
 }
 
 impl ClaudeSession {
@@ -867,7 +1152,11 @@ impl ClaudeSession {
         options: &ClaudeOptions,
         on_event: impl Fn(ClaudeEvent) + Send + Sync + 'static,
     ) -> Result<ClaudeSession, String> {
-        crate::claude::Session::start(cwd, options, on_event).map(|inner| ClaudeSession { inner })
+        let inner = match options.provider {
+            Provider::Claude => SessionInner::Claude(crate::claude::Session::start(cwd, options, on_event)?),
+            Provider::Codex => SessionInner::Codex(crate::codex::Session::start(cwd, options, on_event)?),
+        };
+        Ok(ClaudeSession { inner })
     }
 
     /// Sends a user prompt with its attachments. Returns at once; the answer arrives through
@@ -877,13 +1166,13 @@ impl ClaudeSession {
     /// type), there is neither text nor attachment, or the process has exited (start a new
     /// session with `resume`). A prompt sent while a turn runs is queued by the CLI.
     pub fn send(&self, prompt: &str, attachments: &[Attachment]) -> Result<(), String> {
-        self.inner.send(prompt, attachments)
+        both!(self, session => session.send(prompt, attachments))
     }
 
     /// Interrupts the current turn (a `Done { ok: false, .. }` follows, within about 5 seconds)
     /// or does nothing when idle. Returns at once.
     pub fn stop(&self) {
-        self.inner.stop()
+        both!(self, session => session.stop())
     }
 
     /// Chooses the model for the following turns; `None` is the CLI's default. Returns at once.
@@ -891,55 +1180,66 @@ impl ClaudeSession {
     /// restarted with `--resume` and the new `--model`, so the conversation continues. The session
     /// id stays the same.
     pub fn set_model(&self, model: Option<String>) {
-        self.inner.set_model(model)
+        both!(self, session => session.set_model(model))
     }
 
     /// The model chosen with `start` or `set_model`; `None` is the CLI's default.
     pub fn model(&self) -> Option<String> {
-        self.inner.model()
+        both!(self, session => session.model())
     }
 
     /// Chooses the effort for the following turns; `None` is the CLI's default. Returns at once.
     /// Like [`ClaudeSession::set_model`], the CLI restarts with `--resume` and the new `--effort`
     /// on the next send made while no turn runs.
     pub fn set_effort(&self, effort: Option<String>) {
-        self.inner.set_effort(effort)
+        both!(self, session => session.set_effort(effort))
     }
 
     /// The effort chosen with `start` or `set_effort`; `None` is the CLI's default.
     pub fn effort(&self) -> Option<String> {
-        self.inner.effort()
+        both!(self, session => session.effort())
     }
 
     /// Chooses the permission mode (one of [`claude_permission_modes`]) for the following turns.
     /// Returns at once. Like [`ClaudeSession::set_model`], the CLI restarts with `--resume` and
     /// the new `--permission-mode` on the next send made while no turn runs.
     pub fn set_permission_mode(&self, mode: Option<String>) {
-        self.inner.set_permission_mode(mode)
+        both!(self, session => session.set_permission_mode(mode))
     }
 
     /// The permission mode the following turns run with.
     pub fn permission_mode(&self) -> String {
-        self.inner.permission_mode()
+        both!(self, session => session.permission_mode())
     }
 
     /// True when the CLI process has exited by itself (it crashed, or quit): `send` would fail
-    /// and no `Done` will come. Start a new session with `resume`. Returns at once. Already
+    /// and no `Done` will come. Start a new session with `resume`. Always false for Codex, which
+    /// runs a process per turn and ends every turn with `Done`. Returns at once. Already
     /// correct while the `Error` event that reports the exit is handled.
     pub fn has_exited(&self) -> bool {
-        self.inner.has_exited()
+        both!(self, session => session.has_exited())
+    }
+
+    /// Which CLI this conversation runs on.
+    pub fn provider(&self) -> Provider {
+        match self.inner {
+            SessionInner::Claude(_) => Provider::Claude,
+            SessionInner::Codex(_) => Provider::Codex,
+        }
     }
 
     /// The session id, for [`ClaudeOptions::resume`] next time. `None` until it is known: for a
     /// new conversation it arrives asynchronously (see [`ClaudeEvent::SessionStarted`]).
     pub fn session_id(&self) -> Option<String> {
-        self.inner.session_id()
+        both!(self, session => session.session_id())
     }
 }
 
-/// A conversation found in Claude Code's own history, see [`list_past_sessions`].
+/// A conversation found in Claude Code's or Codex's own history, see [`list_past_sessions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PastSession {
+    /// Whose history it is in; resume it with that provider.
+    pub provider: Provider,
     /// The session id, for [`ClaudeOptions::resume`].
     pub id: String,
     /// The first prompt of the conversation, on one line, at most 60 characters.
@@ -948,15 +1248,19 @@ pub struct PastSession {
     pub modified_unix: u64,
 }
 
-/// The conversations Claude Code has stored for the folder `cwd` (a ticket folder), newest
-/// first. This includes conversations held in a terminal in that folder. Empty when there are
-/// none or the history folder does not exist; files that can not be read are skipped.
+/// The conversations Claude Code and Codex have stored for the folder `cwd` (a ticket folder),
+/// newest first. This includes conversations held in a terminal in that folder. Empty when there
+/// are none or the history folders do not exist; files that can not be read are skipped.
 ///
-/// This reads Claude Code's transcript files (`~/.claude/projects/<folder>/<session id>.jsonl`),
-/// an undocumented format that may change or break with any CLI update; treat the result as a
-/// convenience. See [`crate::history`] for what was and was not verified.
+/// This reads Claude Code's transcript files (`~/.claude/projects/<folder>/<session id>.jsonl`)
+/// and Codex's (`~/.codex/sessions/…/rollout-…-<thread id>.jsonl`), undocumented formats that
+/// may change or break with any CLI update; treat the result as a convenience. See
+/// [`crate::history`] and [`crate::codex`] for what was and was not verified.
 pub fn list_past_sessions(cwd: &Path) -> Vec<PastSession> {
-    crate::history::list_past_sessions_in(&crate::history::projects_dir(), cwd)
+    let mut found = crate::history::list_past_sessions_in(&crate::history::projects_dir(), cwd);
+    found.extend(crate::codex::list_past_sessions_in(&crate::codex::codex_home().join("sessions"), cwd));
+    found.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.id.cmp(&b.id)));
+    found
 }
 
 /// One step of a stored conversation, see [`load_past_transcript`].
@@ -970,12 +1274,16 @@ pub enum TranscriptItem {
     Tool { name: String, summary: String, ok: bool },
 }
 
-/// What was said in the stored conversation `id` ([`SessionInfo::id`], [`PastSession::id`]) of
-/// the folder `cwd`, oldest first, at most the newest 400 items. For showing a resumed
-/// conversation. Reads the same undocumented transcript files as [`list_past_sessions`], so it
-/// is best effort: empty when nothing can be read. Reads a whole file; call it off the UI thread.
-pub fn load_past_transcript(cwd: &Path, id: &str) -> Vec<TranscriptItem> {
-    crate::history::load_transcript_in(&crate::history::projects_dir(), cwd, id)
+/// What was said in `provider`'s stored conversation `id` ([`SessionInfo::id`],
+/// [`PastSession::id`]) of the folder `cwd`, oldest first, at most the newest 400 items. For
+/// showing a resumed conversation. Reads the same undocumented transcript files as
+/// [`list_past_sessions`], so it is best effort: empty when nothing can be read. Reads a whole
+/// file; call it off the UI thread.
+pub fn load_past_transcript(provider: Provider, cwd: &Path, id: &str) -> Vec<TranscriptItem> {
+    match provider {
+        Provider::Claude => crate::history::load_transcript_in(&crate::history::projects_dir(), cwd, id),
+        Provider::Codex => crate::codex::load_transcript_in(&crate::codex::codex_home().join("sessions"), id),
+    }
 }
 
 pub use crate::sound::Sound;
@@ -994,6 +1302,8 @@ pub fn play_sound(sound: Sound) {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SessionInfo {
+    /// Which CLI the conversation runs on. Missing in state files from before Codex: Claude.
+    pub provider: Provider,
     /// The CLI's session id; `None` for a conversation in which nothing was sent yet.
     pub id: Option<String>,
     /// What the session tab shows; empty until the UI names it (e.g. after the first prompt).
@@ -1006,8 +1316,8 @@ pub struct SessionInfo {
     pub resolved_model: Option<String>,
     /// The effort chosen for it; `None` is the CLI's default.
     pub effort: Option<String>,
-    /// The permission mode chosen for it in the composer; `None` follows
-    /// [`ClaudeSettings::permission_mode`].
+    /// The permission mode chosen for it in the composer; `None` follows the default of its
+    /// provider in the settings ([`ClaudeSettings::permission_mode_for`]).
     pub permission_mode: Option<String>,
 }
 
@@ -1113,32 +1423,128 @@ pub enum ClaudeConnection {
     ApiKeyEnv,
 }
 
-/// Settings of the Claude panel, stored in [`AppState`].
+/// Settings of the Claude panel (the AI agents panel), stored in [`AppState`]. What a new
+/// session of an agent starts with is in [`ClaudeSettings::defaults_for`]: Claude's own fields
+/// stay at the top level, as before there were more agents (so older state files keep them);
+/// every other agent has an entry in `agents`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ClaudeSettings {
+    /// The agent of new sessions.
+    #[serde(deserialize_with = "crate::state::lenient")]
+    pub provider: Provider,
+    /// How Claude Code signs in.
     pub connection: ClaudeConnection,
+    /// Claude: model for new sessions; `None` = the CLI's default.
+    pub default_model: Option<String>,
+    /// Claude: effort for new sessions; `None` = the CLI's default.
+    pub default_effort: Option<String>,
+    /// Claude: passed as `--permission-mode` for every session that has no mode of its own.
+    pub permission_mode: String,
+    /// The defaults of the other agents. Entries of agents this version does not know are
+    /// dropped when the file is read.
+    #[serde(deserialize_with = "crate::state::agents_from_any")]
+    pub agents: BTreeMap<Provider, ProviderDefaults>,
+    /// Play a sound when an agent finishes a turn.
+    pub sound_done: bool,
+    /// Play a sound when an agent needs an answer or a permission.
+    pub sound_question: bool,
+    /// Open a dev server an agent started (`npm run dev`, `php artisan serve`, ...) in a browser
+    /// tab; see [`crate::dev_server`].
+    pub open_dev_servers: bool,
+}
+
+/// What new sessions of one agent start with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProviderDefaults {
     /// Model for new sessions; `None` = the CLI's default.
     pub default_model: Option<String>,
     /// Effort for new sessions; `None` = the CLI's default.
     pub default_effort: Option<String>,
-    /// Passed as `--permission-mode` for every session that has no mode of its own.
+    /// The permission mode of every session that has no mode of its own; empty, or a mode the
+    /// agent does not have, is its [`Provider::default_permission_mode`].
     pub permission_mode: String,
-    /// Play a sound when Claude finishes a turn.
-    pub sound_done: bool,
-    /// Play a sound when Claude needs an answer or a permission.
-    pub sound_question: bool,
+}
+
+impl ClaudeSettings {
+    /// What new sessions of `provider` start with, as stored.
+    pub fn defaults_for(&self, provider: Provider) -> ProviderDefaults {
+        match provider {
+            Provider::Claude => ProviderDefaults {
+                default_model: self.default_model.clone(),
+                default_effort: self.default_effort.clone(),
+                permission_mode: self.permission_mode.clone(),
+            },
+            other => self.agents.get(&other).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Changes what new sessions of `provider` start with.
+    pub fn change_defaults(&mut self, provider: Provider, change: impl FnOnce(&mut ProviderDefaults)) {
+        let mut defaults = self.defaults_for(provider);
+        change(&mut defaults);
+        match provider {
+            Provider::Claude => {
+                self.default_model = defaults.default_model;
+                self.default_effort = defaults.default_effort;
+                self.permission_mode = defaults.permission_mode;
+            }
+            other => {
+                self.agents.insert(other, defaults);
+            }
+        }
+    }
+
+    /// The model new sessions of `provider` get; `None` = the CLI's default.
+    pub fn default_model_for(&self, provider: Provider) -> Option<String> {
+        self.defaults_for(provider).default_model
+    }
+
+    /// The effort new sessions of `provider` get; `None` = the CLI's default.
+    pub fn default_effort_for(&self, provider: Provider) -> Option<String> {
+        self.defaults_for(provider).default_effort
+    }
+
+    /// The permission mode of `provider`'s sessions that have no mode of their own; the
+    /// provider's own default when the stored one is not one of its modes.
+    pub fn permission_mode_for(&self, provider: Provider) -> String {
+        let stored = self.defaults_for(provider).permission_mode;
+        if provider.knows_permission_mode(&stored) {
+            stored
+        } else {
+            provider.default_permission_mode().to_string()
+        }
+    }
+
+    /// Sets the default model of `provider`.
+    pub fn set_default_model(&mut self, provider: Provider, model: Option<String>) {
+        self.change_defaults(provider, |d| d.default_model = model);
+    }
+
+    /// Sets the default effort of `provider`.
+    pub fn set_default_effort(&mut self, provider: Provider, effort: Option<String>) {
+        self.change_defaults(provider, |d| d.default_effort = effort);
+    }
+
+    /// Sets the default permission mode of `provider`.
+    pub fn set_permission_mode(&mut self, provider: Provider, mode: String) {
+        self.change_defaults(provider, |d| d.permission_mode = mode);
+    }
 }
 
 impl Default for ClaudeSettings {
     fn default() -> Self {
         ClaudeSettings {
+            provider: Provider::Claude,
+            agents: BTreeMap::new(),
             connection: ClaudeConnection::Login,
             default_model: None,
             default_effort: None,
             permission_mode: "acceptEdits".into(),
             sound_done: true,
             sound_question: false,
+            open_dev_servers: true,
         }
     }
 }
@@ -1391,13 +1797,6 @@ mod tests {
     }
 
     #[test]
-    fn open_in_refuses_a_missing_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let error = open_in(ExternalApp::Zed, &dir.path().join("gone")).unwrap_err();
-        assert!(error.ends_with("does not exist"), "{error}");
-    }
-
-    #[test]
     fn claude_surface() {
         let models = claude_models();
         assert_eq!(models[0], ModelChoice { id: None, label: "Default".into() });
@@ -1429,6 +1828,53 @@ mod tests {
         fs::write(&file, "x").unwrap();
         assert_eq!(attachment_from_path(&file), Ok(Attachment::File(file)));
         assert!(list_past_sessions(&gone).is_empty());
+    }
+
+    #[test]
+    fn providers() {
+        // Codex: the modes offered are the sandboxes the command line passes on
+        let modes: Vec<_> = codex_permission_modes().iter().map(|m| m.id).collect();
+        assert_eq!(modes, ["workspace-write", "read-only", "danger-full-access"]);
+        assert!(modes.iter().all(|id| crate::codex::sandbox_arg(Some(id)) == *id));
+        assert!(is_full_access("danger-full-access") && !is_full_access("workspace-write"));
+        let efforts: Vec<_> = efforts_for(Provider::Codex).iter().filter_map(|e| e.id.clone()).collect();
+        assert_eq!(efforts, crate::codex::EFFORTS);
+        assert_eq!(models_for(Provider::Codex)[0], ModelChoice { id: None, label: "Default".into() });
+        assert_eq!(models_for(Provider::Claude), claude_models());
+
+        // the settings keep a default per provider, and never hand out another provider's mode
+        let mut settings = ClaudeSettings::default();
+        assert_eq!(settings.permission_mode_for(Provider::Claude), "acceptEdits");
+        assert_eq!(settings.permission_mode_for(Provider::Codex), "workspace-write");
+        settings.set_permission_mode(Provider::Codex, "bypassPermissions".into());
+        assert_eq!(settings.permission_mode_for(Provider::Codex), "workspace-write");
+        settings.set_permission_mode(Provider::Codex, "read-only".into());
+        settings.set_default_model(Provider::Codex, Some("gpt-6-luna".into()));
+        assert_eq!(settings.permission_mode_for(Provider::Codex), "read-only");
+        assert_eq!(settings.default_model_for(Provider::Codex).as_deref(), Some("gpt-6-luna"));
+        assert_eq!(settings.default_model_for(Provider::Claude), None);
+
+        // settings from before Codex, and agents this version does not know
+        let old: ClaudeSettings = serde_json::from_str(r#"{"permissionMode":"plan"}"#).unwrap();
+        assert_eq!((old.provider, old.permission_mode_for(Provider::Claude)), (Provider::Claude, "plan".to_string()));
+        assert_eq!(old.permission_mode_for(Provider::Codex), "workspace-write");
+        let odd: ClaudeSettings =
+            serde_json::from_str(r#"{"provider":"gemini","agents":{"gemini":{"defaultModel":"x"},"codex":{"defaultModel":"gpt-6-luna"}}}"#).unwrap();
+        assert_eq!(odd.provider, Provider::Claude);
+        assert_eq!(odd.agents.keys().collect::<Vec<_>>(), [&Provider::Codex]);
+        assert_eq!(odd.default_model_for(Provider::Codex).as_deref(), Some("gpt-6-luna"));
+        let broken: ClaudeSettings = serde_json::from_str(r#"{"agents":7}"#).unwrap();
+        assert!(broken.agents.is_empty());
+        // round trip: Claude stays at the top level, the others under "agents"
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains(r#""agents":{"codex":{"defaultModel":"gpt-6-luna""#), "{text}");
+        assert_eq!(serde_json::from_str::<ClaudeSettings>(&text).unwrap(), settings);
+        assert!(Provider::ALL.iter().all(|p| !p.about().is_empty() && !p.sign_in_hint().is_empty() && !p.vendor().is_empty()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = ClaudeOptions { provider: Provider::Codex, resume: Some("t-1".into()), program: Some("/bin/sh".into()), ..ClaudeOptions::default() };
+        let session = ClaudeSession::start(dir.path(), &options, |_| {}).unwrap();
+        assert_eq!((session.provider(), session.session_id().as_deref(), session.has_exited()), (Provider::Codex, Some("t-1"), false));
     }
 
     #[test]

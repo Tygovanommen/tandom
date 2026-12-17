@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ws_core::api::{ClaudeSettings, Sound};
+use ws_core::api::{ClaudeSettings, ModelChoice, Provider, Sound};
 
 /// The tab title of a session nothing was sent in yet.
 pub const NEW_SESSION_TITLE: &str = "New session";
@@ -63,14 +63,16 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
     let (kind, verb) = match name {
         "Edit" | "MultiEdit" | "NotebookEdit" => (ToolKind::Edit, "Edit"),
         "Write" => (ToolKind::Create, "Create"),
+        "Delete" => (ToolKind::Edit, "Delete"),
         "Bash" => (ToolKind::Other, "Run"),
         "Grep" | "Glob" => (ToolKind::Other, "Search"),
         "Task" | "Agent" => (ToolKind::Other, "Agent"),
         "" => (ToolKind::Other, "Tool"),
         other => (ToolKind::Other, other),
     };
-    let has_path = matches!(name, "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit");
-    let (detail, repo) = if has_path { relative_to_roots(summary, roots) } else { (summary.to_string(), String::new()) };
+    let has_path = matches!(name, "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Delete");
+    let (detail, repo) =
+        if has_path { relative_to_roots(summary, roots) } else { (summary.to_string(), String::new()) };
     ToolLine { kind, verb: verb.to_string(), detail, repo, is_file: has_path && !summary.trim().is_empty() }
 }
 
@@ -128,7 +130,13 @@ pub fn pasted_paths(text: &str, exists: impl Fn(&Path) -> bool) -> Option<Vec<Pa
 ///   longer than [`QUIET_TURN`] (a quick answer in view needs no sound; one in another session,
 ///   ticket or app does).
 #[allow(dead_code)] // for the shell; claude_demo has no use for it
-pub fn sound_for_turn(settings: &ClaudeSettings, took: Duration, attention: bool, stopped: bool, watched: bool) -> Option<Sound> {
+pub fn sound_for_turn(
+    settings: &ClaudeSettings,
+    took: Duration,
+    attention: bool,
+    stopped: bool,
+    watched: bool,
+) -> Option<Sound> {
     if stopped {
         return None;
     }
@@ -142,7 +150,13 @@ pub fn sound_for_turn(settings: &ClaudeSettings, took: Duration, attention: bool
 /// "5 min ago", "3 h ago", "2 days ago" for the history list.
 pub fn ago(now_unix: u64, then_unix: u64) -> String {
     let seconds = now_unix.saturating_sub(then_unix);
-    let plural = |n: u64, unit: &str| if n == 1 { format!("1 {unit} ago") } else { format!("{n} {unit}s ago") };
+    let plural = |n: u64, unit: &str| {
+        if n == 1 {
+            format!("1 {unit} ago")
+        } else {
+            format!("{n} {unit}s ago")
+        }
+    };
     match seconds {
         0..=59 => "just now".to_string(),
         60..=3599 => format!("{} min ago", seconds / 60),
@@ -151,12 +165,14 @@ pub fn ago(now_unix: u64, then_unix: u64) -> String {
     }
 }
 
-/// The label of a model id in the picker; an id that is not listed is shown as it is.
-pub fn model_label(id: Option<&str>) -> String {
-    ws_core::api::claude_models()
-        .into_iter()
+/// The label of a model id among `models` (a provider's picker list); an id that is not listed
+/// is shown as it is.
+#[allow(dead_code)] // for the settings dialog; claude_demo has no use for it
+pub fn model_label(models: &[ModelChoice], id: Option<&str>) -> String {
+    models
+        .iter()
         .find(|choice| choice.id.as_deref() == id)
-        .map(|choice| choice.label)
+        .map(|choice| choice.label.clone())
         .unwrap_or_else(|| id.unwrap_or("Default").to_string())
 }
 
@@ -238,13 +254,22 @@ pub struct PickerLabel {
 /// The tooltip of the model button while nobody knows what "Default" stands for.
 pub const DEFAULT_MODEL_HINT: &str = "Set by Claude Code; shown after the first reply";
 
+/// The tooltip of a Codex session's model button on "Default": the CLI does not say which.
+pub const CODEX_DEFAULT_MODEL_HINT: &str = "Codex's own default model";
+
 /// The label of the model button: `chosen` is the session's model (`None` = Default),
-/// `resolved` the model id the CLI last reported while the session was on Default.
-pub fn picker_label(chosen: Option<&str>, resolved: Option<&str>) -> PickerLabel {
+/// `resolved` the model id the CLI last reported while the session was on Default, `models`
+/// the provider's picker list.
+pub fn picker_label(
+    provider: Provider,
+    models: &[ModelChoice],
+    chosen: Option<&str>,
+    resolved: Option<&str>,
+) -> PickerLabel {
     match chosen {
         Some(id) => {
-            let listed = ws_core::api::claude_models().into_iter().find(|choice| choice.id.as_deref() == Some(id));
-            let main = listed.map(|choice| choice.label).unwrap_or_else(|| friendly_model(id));
+            let listed = models.iter().find(|choice| choice.id.as_deref() == Some(id));
+            let main = listed.map(|choice| choice.label.clone()).unwrap_or_else(|| friendly_model(id));
             PickerLabel { main, detail: None, hint: "Model for this session".to_string() }
         }
         None => {
@@ -252,9 +277,12 @@ pub fn picker_label(chosen: Option<&str>, resolved: Option<&str>) -> PickerLabel
             PickerLabel {
                 main: "Default".to_string(),
                 detail: resolved.map(friendly_model),
-                hint: match resolved {
-                    Some(id) => format!("Claude Code's default model, currently {id}"),
-                    None => DEFAULT_MODEL_HINT.to_string(),
+                hint: match (resolved, provider) {
+                    (Some(id), _) => {
+                        format!("{}'s default model, currently {id}", provider.cli_name())
+                    }
+                    (None, Provider::Claude) => DEFAULT_MODEL_HINT.to_string(),
+                    (None, Provider::Codex) => CODEX_DEFAULT_MODEL_HINT.to_string(),
                 },
             }
         }
@@ -264,21 +292,41 @@ pub fn picker_label(chosen: Option<&str>, resolved: Option<&str>) -> PickerLabel
 /// What the shell is told when the CLI says it is not signed in.
 pub const LOGIN_REASON: &str = "Claude Code is not logged in. Run claude in a terminal and use /login.";
 
+/// What the shell is told when the Codex CLI says it is not signed in.
+pub const CODEX_LOGIN_REASON: &str = "Codex is not logged in. Run codex login in a terminal.";
+
+/// [`LOGIN_REASON`] for `provider`.
+pub fn login_reason(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => LOGIN_REASON,
+        Provider::Codex => CODEX_LOGIN_REASON,
+    }
+}
+
 /// Whether an error text of the CLI means that it is not signed in (or its key is refused), so
-/// that Claude cannot go on without the user.
+/// that the agent cannot go on without the user.
 pub fn login_needed(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
-    ["not logged in", "/login", "invalid api key", "authentication_failed", "authentication_error", "oauth token"]
-        .iter()
-        .any(|sign| message.contains(sign))
+    [
+        "not logged in",
+        "/login",
+        "codex login",
+        "invalid api key",
+        "authentication_failed",
+        "authentication_error",
+        "oauth token",
+    ]
+    .iter()
+    .any(|sign| message.contains(sign))
 }
 
 /// The one line the shell is told when tools were denied: "Claude was not allowed to use Bash".
-pub fn denied_reason(tools: &[String]) -> String {
+pub fn denied_reason(provider: Provider, tools: &[String]) -> String {
+    let name = provider.name();
     match tools {
-        [] => "Claude was not allowed to use a tool".to_string(),
-        [one] => format!("Claude was not allowed to use {one}"),
-        [first @ .., last] => format!("Claude was not allowed to use {} and {last}", first.join(", ")),
+        [] => format!("{name} was not allowed to use a tool"),
+        [one] => format!("{name} was not allowed to use {one}"),
+        [first @ .., last] => format!("{name} was not allowed to use {} and {last}", first.join(", ")),
     }
 }
 
@@ -287,10 +335,14 @@ pub fn turn_seconds(took: Duration) -> u64 {
     (took.as_millis() as u64 + 500) / 1000
 }
 
-/// The label of a permission mode; an unknown one is shown as it is.
+/// Every provider's permission modes (their ids do not overlap).
+fn all_permission_modes() -> impl Iterator<Item = ws_core::api::PermissionChoice> {
+    Provider::ALL.into_iter().flat_map(ws_core::api::permission_modes_for)
+}
+
+/// The label of a permission mode of any provider; an unknown one is shown as it is.
 pub fn permission_label(id: &str) -> String {
-    ws_core::api::claude_permission_modes()
-        .into_iter()
+    all_permission_modes()
         .find(|choice| choice.id == id)
         .map(|choice| choice.label.to_string())
         .unwrap_or_else(|| id.to_string())
@@ -313,12 +365,16 @@ pub fn tab_strip_scroll_fix(dx: f32, dy: f32) -> f32 {
 
 /// The one-line explanation of a permission mode; empty for an unknown one.
 pub fn permission_hint(id: &str) -> &'static str {
-    ws_core::api::claude_permission_modes().into_iter().find(|choice| choice.id == id).map(|choice| choice.hint).unwrap_or("")
+    all_permission_modes().find(|choice| choice.id == id).map(|choice| choice.hint).unwrap_or("")
 }
 
-/// The permission mode a session runs with: its own choice, else the one of the settings.
-pub fn session_permission_mode<'a>(own: Option<&'a str>, settings: &'a ClaudeSettings) -> &'a str {
-    own.map(str::trim).filter(|mode| !mode.is_empty()).unwrap_or(&settings.permission_mode)
+/// The permission mode a `provider` session runs with: its own choice when that is one of the
+/// provider's modes, else the provider's default in the settings.
+pub fn session_permission_mode(provider: Provider, own: Option<&str>, settings: &ClaudeSettings) -> String {
+    own.map(str::trim)
+        .filter(|mode| provider.knows_permission_mode(mode))
+        .map(String::from)
+        .unwrap_or_else(|| settings.permission_mode_for(provider))
 }
 
 /// The label of an effort level in the pickers ("Default" for none); an unknown one is shown as
@@ -342,9 +398,9 @@ pub fn effort_short(id: Option<&str>) -> String {
 }
 
 /// The effort line of the model button's tooltip.
-pub fn effort_hint(id: Option<&str>) -> String {
+pub fn effort_hint(provider: Provider, id: Option<&str>) -> String {
     match id {
-        None => "Effort for this session: Claude Code's default".to_string(),
+        None => format!("Effort for this session: {}'s default", provider.cli_name()),
         Some(_) => format!("Effort for this session: {}", effort_label(id)),
     }
 }
@@ -354,7 +410,114 @@ pub fn permission_short(id: &str) -> String {
     match id {
         "acceptEdits" => "Edits".to_string(),
         "plan" => "Plan".to_string(),
+        "workspace-write" => "Workspace".to_string(),
         other => permission_label(other),
+    }
+}
+
+/// A token count, short: "840", "22.6k", "380k", "1M", "1.3M".
+pub fn compact_tokens(tokens: u64) -> String {
+    fn trim(value: f64, unit: &str) -> String {
+        let text = if value < 99.95 { format!("{value:.1}") } else { format!("{value:.0}") };
+        format!("{}{unit}", text.strip_suffix(".0").unwrap_or(&text))
+    }
+    match tokens {
+        0..=999 => tokens.to_string(),
+        1_000..=999_499 => trim(tokens as f64 / 1_000., "k"),
+        _ => trim(tokens as f64 / 1_000_000., "M"),
+    }
+}
+
+/// The context window of `model` among the ones the CLI reported (full model id to tokens).
+/// The ids are compared without bracketed tags ("claude-opus-5-5[1m]" is "claude-opus-5-5"),
+/// and when several match the largest window counts.
+pub fn context_window(model: Option<&str>, windows: &[(String, u64)]) -> Option<u64> {
+    let bare = |id: &str| id.split('[').next().unwrap_or(id).trim().to_string();
+    let model = bare(model?);
+    windows.iter().filter(|(id, _)| bare(id) == model).map(|(_, tokens)| *tokens).max()
+}
+
+/// How much of a whole `part` is, 0.0 to 1.0; `None` without a whole.
+pub fn fraction(part: u64, whole: Option<u64>) -> Option<f64> {
+    whole.filter(|w| *w > 0).map(|w| (part as f64 / w as f64).clamp(0., 1.))
+}
+
+/// A fraction as a whole percentage, "0%" to "100%". Anything above zero shows as at least 1%.
+pub fn percent(fraction: f64) -> String {
+    let value = (fraction.clamp(0., 1.) * 100.).round() as u64;
+    format!("{}%", if value == 0 && fraction > 0. { 1 } else { value })
+}
+
+/// How worrying a filled fraction is: the meters turn amber, then red.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Normal,
+    Warning,
+    Critical,
+}
+
+pub fn level(fraction: f64) -> Level {
+    if fraction >= 0.95 {
+        Level::Critical
+    } else if fraction >= 0.8 {
+        Level::Warning
+    } else {
+        Level::Normal
+    }
+}
+
+/// The name of a usage limit as the CLI names it (`five_hour`, `seven_day`, `seven_day_opus`).
+pub fn limit_label(kind: &str) -> String {
+    match kind {
+        "five_hour" => "5-hour limit".to_string(),
+        "seven_day" => "Weekly limit".to_string(),
+        other => match other.strip_prefix("seven_day_") {
+            Some(model) => format!("Weekly limit ({})", capitalized(model)),
+            None => capitalized(&other.replace('_', " ")),
+        },
+    }
+}
+
+/// The name of a usage limit on the input box's button: "5h", "Week", "Week Opus".
+pub fn limit_short(kind: &str) -> String {
+    match kind {
+        "five_hour" => "5h".to_string(),
+        "seven_day" => "Week".to_string(),
+        other => match other.strip_prefix("seven_day_") {
+            Some(model) => format!("Week {}", capitalized(model)),
+            None => capitalized(&other.replace('_', " ")),
+        },
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// When a usage limit starts over, from now: "resets in 2 h 15 min", "resets in 3 days".
+pub fn resets_in(now_unix: u64, at_unix: u64) -> String {
+    let seconds = at_unix.saturating_sub(now_unix);
+    let minutes = seconds.div_ceil(60);
+    match minutes {
+        0 => "resets now".to_string(),
+        1..=59 => format!("resets in {minutes} min"),
+        60..=1439 => match minutes % 60 {
+            0 => format!("resets in {} h", minutes / 60),
+            rest => format!("resets in {} h {rest} min", minutes / 60),
+        },
+        _ => {
+            let hours = minutes / 60;
+            let days = hours / 24;
+            let day = if days == 1 { "1 day".to_string() } else { format!("{days} days") };
+            match hours % 24 {
+                0 => format!("resets in {day}"),
+                rest => format!("resets in {day} {rest} h"),
+            }
+        }
     }
 }
 
@@ -363,13 +526,77 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use ws_core::api::{ClaudeSettings, Sound};
+    use ws_core::api::{claude_models, ClaudeSettings, ModelChoice, Provider, Sound};
 
     use super::{
         ago, denied_reason, effort_hint, effort_label, effort_short, friendly_model, login_needed, model_label,
         pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
-        sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, DEFAULT_MODEL_HINT,
+        sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind,
+        CODEX_DEFAULT_MODEL_HINT, DEFAULT_MODEL_HINT,
     };
+    use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
+
+    #[test]
+    fn token_counts_are_short() {
+        assert_eq!(compact_tokens(0), "0");
+        assert_eq!(compact_tokens(840), "840");
+        assert_eq!(compact_tokens(1_000), "1k");
+        assert_eq!(compact_tokens(22_613), "22.6k");
+        assert_eq!(compact_tokens(99_960), "100k");
+        assert_eq!(compact_tokens(380_400), "380k");
+        assert_eq!(compact_tokens(999_499), "999k");
+        assert_eq!(compact_tokens(999_500), "1M");
+        assert_eq!(compact_tokens(1_000_000), "1M");
+        assert_eq!(compact_tokens(1_260_000), "1.3M");
+    }
+
+    #[test]
+    fn context_window_matches_the_model_without_tags() {
+        let windows = vec![("claude-haiku-5-5".to_string(), 200_000), ("claude-opus-5-5[1m]".to_string(), 1_000_000)];
+        assert_eq!(context_window(Some("claude-haiku-5-5"), &windows), Some(200_000));
+        assert_eq!(context_window(Some("claude-opus-5-5"), &windows), Some(1_000_000));
+        assert_eq!(context_window(Some("claude-opus-5-5[1m]"), &windows), Some(1_000_000));
+        assert_eq!(context_window(Some("claude-sonnet-5-5"), &windows), None);
+        assert_eq!(context_window(None, &windows), None);
+    }
+
+    #[test]
+    fn fractions_and_percentages() {
+        assert_eq!(fraction(250, Some(1_000)), Some(0.25));
+        assert_eq!(fraction(2_000, Some(1_000)), Some(1.0));
+        assert_eq!(fraction(5, Some(0)), None);
+        assert_eq!(fraction(5, None), None);
+        assert_eq!(percent(0.0), "0%");
+        assert_eq!(percent(0.001), "1%");
+        assert_eq!(percent(0.384), "38%");
+        assert_eq!(percent(1.7), "100%");
+        assert_eq!(level(0.5), Level::Normal);
+        assert_eq!(level(0.8), Level::Warning);
+        assert_eq!(level(0.95), Level::Critical);
+    }
+
+    #[test]
+    fn limit_names() {
+        assert_eq!(limit_label("five_hour"), "5-hour limit");
+        assert_eq!(limit_label("seven_day"), "Weekly limit");
+        assert_eq!(limit_label("seven_day_opus"), "Weekly limit (Opus)");
+        assert_eq!(limit_label("overage"), "Overage");
+        assert_eq!(limit_short("five_hour"), "5h");
+        assert_eq!(limit_short("seven_day"), "Week");
+        assert_eq!(limit_short("seven_day_sonnet"), "Week Sonnet");
+    }
+
+    #[test]
+    fn reset_times() {
+        assert_eq!(resets_in(1_000, 900), "resets now");
+        assert_eq!(resets_in(1_000, 1_000), "resets now");
+        assert_eq!(resets_in(0, 1), "resets in 1 min");
+        assert_eq!(resets_in(0, 59 * 60), "resets in 59 min");
+        assert_eq!(resets_in(0, 3_600), "resets in 1 h");
+        assert_eq!(resets_in(0, 2 * 3_600 + 15 * 60), "resets in 2 h 15 min");
+        assert_eq!(resets_in(0, 24 * 3_600), "resets in 1 day");
+        assert_eq!(resets_in(0, 3 * 86_400 + 4 * 3_600), "resets in 3 days 4 h");
+    }
 
     #[test]
     fn titles() {
@@ -408,11 +635,20 @@ mod tests {
         assert_eq!(tool_line("Read", "/p/acme/T-1/backend", &roots()).detail, "/p/acme/T-1/backend");
 
         let bash = tool_line("Bash", "php artisan test /p/acme/T-1/backend", &roots());
-        assert_eq!((bash.verb.as_str(), bash.detail.as_str(), bash.repo.as_str()), ("Run", "php artisan test /p/acme/T-1/backend", ""));
+        assert_eq!(
+            (bash.verb.as_str(), bash.detail.as_str(), bash.repo.as_str()),
+            ("Run", "php artisan test /p/acme/T-1/backend", "")
+        );
         assert!(!bash.is_file && !tool_line("Read", " ", &roots()).is_file);
         assert_eq!(tool_line("Grep", "TODO", &roots()).verb, "Search");
         assert_eq!(tool_line("WebFetch", "", &roots()).verb, "WebFetch");
         assert_eq!(tool_line("", "", &roots()).verb, "Tool");
+        // Codex deletes files
+        let delete = tool_line("Delete", "/p/acme/T-1/backend/old.php", &roots());
+        assert_eq!(
+            (delete.kind, delete.verb.as_str(), delete.detail.as_str(), delete.is_file),
+            (ToolKind::Edit, "Delete", "old.php", true)
+        );
     }
 
     #[test]
@@ -483,19 +719,31 @@ mod tests {
 
     #[test]
     fn model_button() {
-        let unknown = picker_label(None, None);
-        assert_eq!((unknown.main.as_str(), unknown.detail.as_deref(), unknown.hint.as_str()), ("Default", None, DEFAULT_MODEL_HINT));
-        assert_eq!(picker_label(None, Some("  ")), unknown);
+        let unknown = picker_label(Provider::Claude, &claude_models(), None, None);
+        assert_eq!(
+            (unknown.main.as_str(), unknown.detail.as_deref(), unknown.hint.as_str()),
+            ("Default", None, DEFAULT_MODEL_HINT)
+        );
+        assert_eq!(picker_label(Provider::Claude, &claude_models(), None, Some("  ")), unknown);
 
-        let known = picker_label(None, Some("claude-opus-5-5[1m]"));
+        let known = picker_label(Provider::Claude, &claude_models(), None, Some("claude-opus-5-5[1m]"));
         assert_eq!((known.main.as_str(), known.detail.as_deref()), ("Default", Some("Opus 5.5")));
         assert!(known.hint.contains("claude-opus-5-5[1m]"), "{}", known.hint);
 
         // a chosen model is shown alone, whatever the default was
-        let chosen = picker_label(Some("sonnet"), Some("claude-opus-5-5"));
+        let chosen = picker_label(Provider::Claude, &claude_models(), Some("sonnet"), Some("claude-opus-5-5"));
         assert_eq!((chosen.main.as_str(), chosen.detail.as_deref()), ("Sonnet", None));
-        assert_eq!(picker_label(Some("claude-fable-5-2"), None).main, "Fable 5.2");
-        assert_eq!(picker_label(Some("odd one"), None).main, "odd one");
+        assert_eq!(picker_label(Provider::Claude, &claude_models(), Some("claude-fable-5-2"), None).main, "Fable 5.2");
+        assert_eq!(picker_label(Provider::Claude, &claude_models(), Some("odd one"), None).main, "odd one");
+
+        // Codex: labels from its own list; its default is never named
+        let codex = [
+            ModelChoice { id: None, label: "Default".into() },
+            ModelChoice { id: Some("gpt-6-luna".into()), label: "GPT-6-Luna".into() },
+        ];
+        assert_eq!(picker_label(Provider::Codex, &codex, Some("gpt-6-luna"), None).main, "GPT-6-Luna");
+        assert_eq!(picker_label(Provider::Codex, &codex, Some("gpt-x"), None).main, "gpt-x");
+        assert_eq!(picker_label(Provider::Codex, &codex, None, None).hint, CODEX_DEFAULT_MODEL_HINT);
     }
 
     #[test]
@@ -505,12 +753,14 @@ mod tests {
         assert!(login_needed("API Error: 401 authentication_error"));
         assert!(!login_needed("boom: the fake CLI crashed on purpose"));
         assert!(!login_needed("Overloaded"));
-        assert_eq!(denied_reason(&["Bash".to_string()]), "Claude was not allowed to use Bash");
+        assert_eq!(denied_reason(Provider::Claude, &["Bash".to_string()]), "Claude was not allowed to use Bash");
         assert_eq!(
-            denied_reason(&["Bash".to_string(), "Write".to_string(), "WebFetch".to_string()]),
+            denied_reason(Provider::Claude, &["Bash".to_string(), "Write".to_string(), "WebFetch".to_string()]),
             "Claude was not allowed to use Bash, Write and WebFetch"
         );
-        assert_eq!(denied_reason(&[]), "Claude was not allowed to use a tool");
+        assert_eq!(denied_reason(Provider::Claude, &[]), "Claude was not allowed to use a tool");
+        assert_eq!(denied_reason(Provider::Codex, &["Bash".to_string()]), "Codex was not allowed to use Bash");
+        assert!(login_needed("Not logged in. Run codex login"));
         assert_eq!(turn_seconds(Duration::from_millis(0)), 0);
         assert_eq!(turn_seconds(Duration::from_millis(1499)), 1);
         assert_eq!(turn_seconds(Duration::from_millis(1500)), 2);
@@ -525,9 +775,9 @@ mod tests {
         assert_eq!(ago(1_000_000, 1_000_000 - 86_400), "1 day ago");
         assert_eq!(ago(1_000_000, 1_000_000 - 3 * 86_400), "3 days ago");
         assert_eq!(ago(5, 10), "just now");
-        assert_eq!(model_label(None), "Default");
-        assert_eq!(model_label(Some("opus")), "Opus");
-        assert_eq!(model_label(Some("claude-x-1")), "claude-x-1");
+        assert_eq!(model_label(&claude_models(), None), "Default");
+        assert_eq!(model_label(&claude_models(), Some("opus")), "Opus");
+        assert_eq!(model_label(&claude_models(), Some("claude-x-1")), "claude-x-1");
         assert_eq!(permission_label("acceptEdits"), "Accept edits");
         assert_eq!(permission_label("bypassPermissions"), "Full access");
         assert_eq!(permission_label("odd"), "odd");
@@ -536,6 +786,9 @@ mod tests {
         assert_eq!(permission_short("acceptEdits"), "Edits");
         assert_eq!(permission_short("auto"), "Auto");
         assert_eq!(permission_short("bypassPermissions"), "Full access");
+        assert_eq!(permission_label("danger-full-access"), "Full access");
+        assert_eq!(permission_short("workspace-write"), "Workspace");
+        assert!(permission_hint("read-only").contains("changes nothing"));
     }
 
     #[test]
@@ -546,8 +799,9 @@ mod tests {
         assert_eq!(effort_short(None), "Effort");
         assert_eq!(effort_short(Some("xhigh")), "XHigh");
         assert_eq!(effort_short(Some("max")), "Max");
-        assert!(effort_hint(None).contains("default"));
-        assert!(effort_hint(Some("low")).ends_with("Low"));
+        assert!(effort_hint(Provider::Claude, None).contains("Claude Code's default"));
+        assert!(effort_hint(Provider::Codex, None).contains("Codex's default"));
+        assert!(effort_hint(Provider::Claude, Some("low")).ends_with("Low"));
 
         // a mouse wheel (no dx) and a sideways swipe need nothing; a vertical swipe with a bit
         // of dx is made to scroll by its dy
@@ -558,8 +812,16 @@ mod tests {
         assert_eq!(0.5 + tab_strip_scroll_fix(0.5, -30.), -30.);
 
         let settings = ClaudeSettings { permission_mode: "plan".into(), ..Default::default() };
-        assert_eq!(session_permission_mode(None, &settings), "plan");
-        assert_eq!(session_permission_mode(Some(" "), &settings), "plan");
-        assert_eq!(session_permission_mode(Some("bypassPermissions"), &settings), "bypassPermissions");
+        assert_eq!(session_permission_mode(Provider::Claude, None, &settings), "plan");
+        assert_eq!(session_permission_mode(Provider::Claude, Some(" "), &settings), "plan");
+        assert_eq!(
+            session_permission_mode(Provider::Claude, Some("bypassPermissions"), &settings),
+            "bypassPermissions"
+        );
+        // another provider's mode is not taken over
+        assert_eq!(session_permission_mode(Provider::Claude, Some("read-only"), &settings), "plan");
+        assert_eq!(session_permission_mode(Provider::Codex, None, &settings), "workspace-write");
+        assert_eq!(session_permission_mode(Provider::Codex, Some("plan"), &settings), "workspace-write");
+        assert_eq!(session_permission_mode(Provider::Codex, Some("read-only"), &settings), "read-only");
     }
 }

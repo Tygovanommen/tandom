@@ -129,7 +129,7 @@ fn is_real_dir(path: &Path) -> bool {
 }
 
 /// A real folder (not a link to one) whose `.git` is a file: a git worktree, never a clone.
-fn is_worktree_dir(dir: &Path) -> bool {
+pub(crate) fn is_worktree_dir(dir: &Path) -> bool {
     is_real_dir(dir) && fs::symlink_metadata(dir.join(".git")).map(|m| m.file_type().is_file()).unwrap_or(false)
 }
 
@@ -562,7 +562,7 @@ fn finish_ctx(ticket: &Ticket) -> Result<(Ctx, PathBuf), String> {
 /// Why the commits of worktree `wt` would be lost with it, or `None` when they are safe: its HEAD
 /// is detached and has commits that no branch, tag or remote has. Nothing in the clone in `main`
 /// keeps those once the worktree is gone.
-fn orphan_commits(wt: &Path, st: &RepoStatus) -> Option<String> {
+pub(crate) fn orphan_commits(wt: &Path, st: &RepoStatus) -> Option<String> {
     if st.error.is_some() || st.branch.as_deref() != Some("(detached)") {
         return None;
     }
@@ -579,12 +579,12 @@ fn orphan_commits(wt: &Path, st: &RepoStatus) -> Option<String> {
 
 /// True when `dir/.idea/shelf` holds something: changes shelved in PhpStorm. They are work that
 /// git does not know about, unlike the rest of `.idea`.
-fn has_shelf(dir: &Path) -> bool {
+pub(crate) fn has_shelf(dir: &Path) -> bool {
     let shelf = dir.join(".idea").join("shelf");
     is_real_dir(&shelf) && !is_empty_dir(&shelf)
 }
 
-const SHELF_MESSAGE: &str = "shelved changes in .idea/shelf";
+pub(crate) const SHELF_MESSAGE: &str = "shelved changes in .idea/shelf";
 
 /// Entries of the ticket folder that are neither worktrees nor IDE metadata, sorted. An `.idea`
 /// with shelved changes is listed as `.idea/shelf`.

@@ -9,6 +9,7 @@
 //! - `WS_DEMO_DIR`: the ticket folder (default: the current folder). Its sub-folders `backend`
 //!   and `frontend`, when they exist, are the repos.
 //! - `WS_CLAUDE_CLI`: read by the panel itself: the CLI to run instead of `claude`.
+//! - `WS_CODEX_CLI`: the same for `codex` (Codex sessions; pick a Codex model in the picker).
 //! - `WS_DEMO_RESTORE`: saved sessions as `id=title;id=title` (shown as restored tabs).
 //! - `WS_DEMO_RESOLVED`: the model id the restored sessions remember for "Default".
 //! - `WS_DEMO_REDUCE_MOTION=1`: sets the `ReduceMotion` global, as the shell would.
@@ -68,23 +69,21 @@ impl Demo {
                         .iter()
                         .map(|s| {
                             format!(
-                                "[id={:?} title={:?} model={:?} resolved={:?} effort={:?} permissions={:?}]",
-                                s.id, s.title, s.model, s.resolved_model, s.effort, s.permission_mode
+                                "[provider={:?} id={:?} title={:?} model={:?} resolved={:?} effort={:?} permissions={:?}]",
+                                s.provider, s.id, s.title, s.model, s.resolved_model, s.effort, s.permission_mode
                             )
                         })
                         .collect();
                     format!("SessionsChanged active={active:?} {}", list.join(" "))
                 }
-                ClaudePanelEvent::SettingsChanged(settings) => {
-                    this.settings = settings.clone();
-                    format!("SettingsChanged {settings:?}")
-                }
                 ClaudePanelEvent::FilesTouched => "FilesTouched".to_string(),
-                ClaudePanelEvent::TurnFinished { session, session_title, ok, stopped, seconds, attention } => {
+                ClaudePanelEvent::TurnFinished { session, session_title, provider, ok, stopped, seconds, attention } => {
                     format!(
-                        "TurnFinished session={session} ok={ok} stopped={stopped} seconds={seconds} attention={attention:?} title={session_title:?}"
+                        "TurnFinished session={session} provider={provider:?} ok={ok} stopped={stopped} seconds={seconds} attention={attention:?} title={session_title:?}"
                     )
                 }
+                ClaudePanelEvent::OpenServer(url) => format!("OpenServer {url}"),
+                ClaudePanelEvent::OpenLink(url) => format!("OpenLink {url}"),
                 ClaudePanelEvent::Hide => "Hide".to_string(),
             };
             eprintln!("EVENT {line}");

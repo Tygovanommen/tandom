@@ -2,7 +2,7 @@
 # Builds the Claude panel demo with the driver feature and runs it on a virtual display against
 # the fake CLI (scripts/fake-claude.sh) and a fixture ticket folder with a fake Claude history.
 # Usage: scripts/run-claude-demo.sh            (extra environment is passed on, e.g. WS_DEMO_RESTORE)
-# Then:  scripts/drive.py /tmp/claude-demo.sock 'click id:claude-settings' 'shot "Claude demo" /tmp/shot.png' quit
+# Then:  scripts/drive.py /tmp/claude-demo.sock 'click id:claude-history' 'shot "Claude demo" /tmp/shot.png' quit
 # Logs:  /tmp/claude-demo.log (panel events as EVENT lines), /tmp/claude-demo/fake-cli/{args,stdin,env}.log
 set -euo pipefail
 cd "$(dirname "$0")/.."

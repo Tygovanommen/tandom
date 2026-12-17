@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# A stand-in for the Claude Code CLI, for the Claude panel demo and for driving the UI by script.
+# It reads stream-json lines on stdin and prints canned stream-json events with small delays.
+# Point the app at it with WS_CLAUDE_CLI=scripts/fake-claude.sh (see crates/app/src/bin/claude_demo.rs).
+#
+# The prompt text picks the scenario:
+#   ...error...   the turn fails ("Not logged in"), as a result with is_error
+#   ...crash...   the process writes to stderr and exits
+#   ...long...    streams text for about a minute; stop it with the Stop button
+#   ...deny...    a Bash call that is denied (permission_denials in the result)
+#   ...fail...    a tool call whose result is an error
+#   anything else text, three tool calls, text, result
+#
+# Everything it was started with is logged in $FAKE_CLAUDE_LOG (default /tmp/fake-claude):
+#   args.log (one line per start), stdin.log (every line received), env.log (is the API key set).
+log="${FAKE_CLAUDE_LOG:-/tmp/fake-claude}"
+mkdir -p "$log"
+printf '%s\n' "$*" >> "$log/args.log"
+printf 'ANTHROPIC_API_KEY=%s\n' "${ANTHROPIC_API_KEY:+set}" >> "$log/env.log"
+
+sid="fake-$$"
+model=default
+prev=
+for a in "$@"; do
+  [ "$prev" = "--resume" ] && sid=$a
+  [ "$prev" = "--model" ] && model=$a
+  prev=$a
+done
+step="${FAKE_CLAUDE_DELAY:-0.12}"
+
+init() { printf '{"type":"system","subtype":"init","session_id":"%s","tools":["Read"],"model":"%s"}\n' "$sid" "$model"; }
+# delta <json-escaped text>
+delta() { printf '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"%s"}},"session_id":"%s","parent_tool_use_id":null}\n' "$1" "$sid"; sleep "$step"; }
+# text <json-escaped text>: the complete block that follows its deltas
+text() { printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"%s"}]},"parent_tool_use_id":null}\n' "$1"; }
+# tool <id> <name> <input json>
+tool() { printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"%s","name":"%s","input":%s}]},"parent_tool_use_id":null}\n' "$1" "$2" "$3"; sleep "$step"; }
+# tool_result <id> [is_error]
+tool_result() { printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"%s","is_error":%s,"content":"x"}]},"parent_tool_use_id":null}\n' "$1" "${2:-false}"; sleep "$step"; }
+ok() { echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.0123}'; }
+aborted() {
+  echo '{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{"still_queued":[]}}}'
+  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Request was aborted."],"total_cost_usd":0.001}'
+}
+
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log/stdin.log"
+  case "$line" in
+    *control_request*) aborted ;;
+    *error*)
+      init
+      echo '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","total_cost_usd":0}' ;;
+    *crash*)
+      init
+      delta "Working "
+      echo "boom: the fake CLI crashed on purpose" >&2
+      exit 3 ;;
+    *long*)
+      init
+      delta "Let me go through the whole code base. "
+      stopped=0
+      for i in $(seq 1 200); do
+        delta "Step $i is done. "
+        # look for an interrupt while "working"
+        if IFS= read -r -t 0.2 next; then
+          printf '%s\n' "$next" >> "$log/stdin.log"
+          case "$next" in *control_request*) aborted; stopped=1; break ;; esac
+        fi
+      done
+      [ "$stopped" = 0 ] && ok ;;
+    *deny*)
+      init
+      delta "I need to run the tests."
+      text "I need to run the tests."
+      tool t1 Bash '{"command":"php artisan test --filter=LoginTest"}'
+      tool_result t1 true
+      delta "I was not allowed to run that command."
+      text "I was not allowed to run that command."
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.004,"permission_denials":[{"tool_name":"Bash","tool_use_id":"t1","tool_input":{}}]}' ;;
+    *fail*)
+      init
+      tool t1 Read "{\"file_path\":\"$PWD/backend/missing.php\"}"
+      tool_result t1 true
+      delta "That file does not exist."
+      text "That file does not exist."
+      ok ;;
+    *)
+      init
+      echo 'this line is not json'
+      delta "I'll add the controller and route in "
+      delta "**backend**, then the page in "
+      delta "**frontend**."
+      text "I'll add the controller and route in **backend**, then the page in **frontend**."
+      tool t1 Edit "{\"file_path\":\"$PWD/backend/app/Http/Controllers/LoginController.php\"}"
+      tool_result t1
+      tool t2 Edit "{\"file_path\":\"$PWD/backend/routes/api.php\"}"
+      tool_result t2
+      tool t3 Write "{\"file_path\":\"$PWD/frontend/pages/login.vue\"}"
+      tool_result t3
+      delta "Done (model: $model). The endpoint is "
+      delta "\`POST /api/login\`; the page posts to it "
+      delta "and stores the token.\\n\\n"
+      delta "\`\`\`php\\nRoute::post('/login', "
+      delta "[LoginController::class, 'store']);\\n\`\`\`"
+      text "Done (model: $model). The endpoint is \`POST /api/login\`; the page posts to it and stores the token.\\n\\n\`\`\`php\\nRoute::post('/login', [LoginController::class, 'store']);\\n\`\`\`"
+      ok ;;
+  esac
+done

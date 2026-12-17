@@ -9,7 +9,9 @@
 //! - **Other programs**: [`open_in`] ([`ExternalApp`]).
 //! - **Claude**: [`ClaudeSession`] (`start`, `send`, `stop`, `set_model`, `model`, `session_id`),
 //!   [`ClaudeOptions`], [`ClaudeEvent`], [`Attachment`], [`attachment_from_path`],
-//!   [`claude_models`] ([`ModelChoice`]), [`list_past_sessions`] ([`PastSession`]).
+//!   [`claude_models`] ([`ModelChoice`]), [`claude_permission_modes`], [`api_key_in_env`],
+//!   [`list_past_sessions`] ([`PastSession`]), [`load_past_transcript`] ([`TranscriptItem`]).
+//! - **Sound**: [`play_sound`] ([`Sound`]).
 //! - **App state**: [`AppState`] (`file`, `load`, `save`), [`SessionInfo`].
 //!
 //! All functions are blocking (git, disk, starting programs). The UI must call them from GPUI's
@@ -329,8 +331,9 @@ pub enum ClaudeEvent {
     /// The latest tool call finished. `ok` false: it failed or was not allowed.
     ToolResult { ok: bool },
     /// The turn ended. A new prompt can be sent. `ok` false: it failed (an `Error` came just
-    /// before) or was stopped.
-    Done { ok: bool, cost_usd: Option<f64> },
+    /// before) or was stopped. `denied_tools`: names of the tools Claude wanted to use in this
+    /// turn but was not allowed to (the CLI's `permission_denials`), each once; usually empty.
+    Done { ok: bool, cost_usd: Option<f64>, denied_tools: Vec<String> },
     /// The reason a turn failed (a `Done` follows), or the process crashed (no `Done` follows).
     Error(String),
 }
@@ -346,6 +349,45 @@ pub struct ClaudeOptions {
     /// `--add-dir` for each: folders outside `cwd` Claude may work in, e.g. the
     /// [`TicketRepo::dir`] of repos that are [`RepoKind::Attached`] (they live in `main`).
     pub add_dirs: Vec<PathBuf>,
+    /// `--permission-mode`: one of [`claude_permission_modes`]. `None`, or a value that is not
+    /// offered there, gives `acceptEdits`.
+    pub permission_mode: Option<String>,
+    /// How the CLI signs in. With [`ClaudeConnection::Login`] (the default) the CLI is started
+    /// without `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` in its environment, so that its
+    /// own login (the subscription) is used even when the app was started with a key set.
+    pub connection: ClaudeConnection,
+    /// The CLI to run instead of the `claude` found on the PATH (tests and demos point this at
+    /// a fake). `None` is the normal lookup.
+    pub program: Option<PathBuf>,
+}
+
+/// One entry of the permissions picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionChoice {
+    /// The value for [`ClaudeOptions::permission_mode`] / [`ClaudeSettings::permission_mode`].
+    pub id: &'static str,
+    /// What to show.
+    pub label: &'static str,
+    /// One line saying what it means.
+    pub hint: &'static str,
+}
+
+/// The permission modes offered in the settings, named as `claude --help` (v2.1.351) names
+/// them: `acceptEdits`, `plan`, `manual`. The CLI runs without a terminal, so nothing can be
+/// asked: a call that needs approval in the chosen mode is denied and reported in
+/// `Done { denied_tools, .. }`.
+pub fn claude_permission_modes() -> Vec<PermissionChoice> {
+    vec![
+        PermissionChoice { id: "acceptEdits", label: "Accept edits", hint: "Edits files without asking" },
+        PermissionChoice { id: "plan", label: "Plan only", hint: "Reads and plans, changes nothing" },
+        PermissionChoice { id: "manual", label: "Manual", hint: "Denies what would need approval" },
+    ]
+}
+
+/// True when `ANTHROPIC_API_KEY` is set (and not empty) in the app's environment: what
+/// [`ClaudeConnection::ApiKeyEnv`] needs.
+pub fn api_key_in_env() -> bool {
+    std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|key| !key.is_empty())
 }
 
 /// Something sent along with a prompt.
@@ -445,6 +487,13 @@ impl ClaudeSession {
         self.inner.model()
     }
 
+    /// True when the CLI process has exited by itself (it crashed, or quit): `send` would fail
+    /// and no `Done` will come. Start a new session with `resume`. Returns at once. Already
+    /// correct while the `Error` event that reports the exit is handled.
+    pub fn has_exited(&self) -> bool {
+        self.inner.has_exited()
+    }
+
     /// The session id, for [`ClaudeOptions::resume`] next time. `None` until it is known: for a
     /// new conversation it arrives asynchronously (see [`ClaudeEvent::SessionStarted`]).
     pub fn session_id(&self) -> Option<String> {
@@ -472,6 +521,33 @@ pub struct PastSession {
 /// convenience. See [`crate::history`] for what was and was not verified.
 pub fn list_past_sessions(cwd: &Path) -> Vec<PastSession> {
     crate::history::list_past_sessions_in(&crate::history::projects_dir(), cwd)
+}
+
+/// One step of a stored conversation, see [`load_past_transcript`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranscriptItem {
+    /// A prompt the user sent.
+    User(String),
+    /// A text block of Claude's answer (Markdown).
+    Assistant(String),
+    /// A tool call, as in [`ClaudeEvent::ToolUse`]; `ok` false when its result was an error.
+    Tool { name: String, summary: String, ok: bool },
+}
+
+/// What was said in the stored conversation `id` ([`SessionInfo::id`], [`PastSession::id`]) of
+/// the folder `cwd`, oldest first, at most the newest 400 items. For showing a resumed
+/// conversation. Reads the same undocumented transcript files as [`list_past_sessions`], so it
+/// is best effort: empty when nothing can be read. Reads a whole file; call it off the UI thread.
+pub fn load_past_transcript(cwd: &Path, id: &str) -> Vec<TranscriptItem> {
+    crate::history::load_transcript_in(&crate::history::projects_dir(), cwd, id)
+}
+
+pub use crate::sound::Sound;
+
+/// Plays a short system sound without waiting for it. Never fails: when the platform has no
+/// player, nothing is heard.
+pub fn play_sound(sound: Sound) {
+    crate::sound::play(sound)
 }
 
 // ---------------------------------------------------------------------------------------------

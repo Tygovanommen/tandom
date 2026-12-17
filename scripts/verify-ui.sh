@@ -25,6 +25,13 @@ start() {
   xdotool search --name Workspaces 2>/dev/null | head -1 | xargs -r xdotool windowfocus 2>/dev/null || true
 }
 stop() { scripts/drive.py "$sock" quit >/dev/null 2>&1; sleep 1; }
+running() { pgrep -x workspaces >/dev/null; }
+refocus() { # focus away and back: the app looks for workspaces again when its window becomes active
+  local win root
+  win="$(xdotool search --name Workspaces 2>/dev/null | head -1)"
+  root="$(xwininfo -root | awk '/Window id/ {print $4}')"
+  xdotool windowfocus "$root" 2>/dev/null; sleep 0.7; xdotool windowfocus "$win" 2>/dev/null; sleep 0.7
+}
 open_by_search() { d 'key ctrl-p' "type $1" 'wait 1200' 'key enter' 'wait 900'; }
 main_fingerprint() {
   (cd "$projects/acme/main" && for r in backend frontend; do git -C $r rev-parse HEAD; git -C $r status -s; git -C $r stash list; done
@@ -58,6 +65,27 @@ check "text hit opened LoginController.php as the active tab" grep -q "active.$t
 # ---- edit and save ---------------------------------------------------------------------------
 d 'key end' 'type // edited by verify-ui' 'wait 300' 'key ctrl-s' 'wait 1200'
 check "Ctrl+S wrote the edit to disk on the line of the text hit" bash -c "sed -n 10p '$t/backend/app/Http/Controllers/LoginController.php' | grep -q 'edited by verify-ui'"
+
+# ---- a file that changed on disk is not overwritten without asking ---------------------------
+lc="$t/backend/app/Http/Controllers/LoginController.php"
+d 'type //mine-unsaved' 'wait 400'
+echo '// theirs, written by another program' >> "$lc"
+d 'key ctrl-s' 'wait 1200' "shot $shots/save-conflict.png"
+check "Ctrl+S does not overwrite a file that changed on disk" bash -c "grep -q 'theirs, written' '$lc' && ! grep -q 'mine-unsaved' '$lc'"
+d 'click id:save-conflict-cancel' 'wait 500'
+check "Cancel leaves the other program's version on disk" bash -c "grep -q 'theirs, written' '$lc' && ! grep -q 'mine-unsaved' '$lc'"
+d 'key ctrl-s' 'wait 1200' 'click id:save-conflict-overwrite' 'wait 1200'
+check "Overwrite writes the tab's text" bash -c "grep -q 'mine-unsaved' '$lc' && ! grep -q 'theirs, written' '$lc'"
+
+# ---- quitting with unsaved files asks first --------------------------------------------------
+d 'type //quit-unsaved' 'wait 400' 'key ctrl-q' 'wait 1000' "shot $shots/quit-unsaved.png"
+check "Ctrl+Q with an unsaved file does not quit" bash -c "pgrep -x workspaces >/dev/null && ! grep -q 'quit-unsaved' '$lc'"
+d 'click id:quit-cancel' 'wait 500'
+python3 -I scripts/x11-close.py "$(xdotool search --name Workspaces | head -1)"
+d 'wait 1000'
+check "the window's close button does not close it either" running
+d 'click id:quit-cancel' 'wait 500' 'key ctrl-s' 'wait 1200'
+check "after Cancel the edit is still there and can be saved" grep -q 'quit-unsaved' "$lc"
 
 # ---- unsaved edits survive a workspace switch -----------------------------------------------
 d 'click id:editor-tab-1' 'wait 500' 'key ctrl-end' 'type <!-- kept across the switch -->' 'wait 300'
@@ -103,6 +131,21 @@ d 'click id:ticket-switcher' 'wait 600' 'click id:finish-ticket' 'wait 1500' 'cl
 check "a clean ticket is finished by the first Finish" bash -c "! test -e '$projects/acme/TEST-2'"
 check "main is still untouched" test "$before" = "$(main_fingerprint)"
 
+# ---- a ticket folder that disappears: its unsaved tabs are rescued ---------------------------
+d 'click id:ticket-switcher' 'wait 500' 'click id:new-ticket' 'wait 800' 'type TEST-3' 'click id:new-ticket-repo-1' 'wait 300' 'click id:new-ticket-create' 'wait 5000'
+open_by_search 'api.php'
+d 'key ctrl-end' 'type //rescue-me' 'wait 500'
+mv "$projects/acme/TEST-3" "$work/TEST-3-away"
+refocus
+d 'wait 2500' "shot $shots/rescued.png"
+check "the unsaved text of a ticket that vanished is written to the recovery folder" grep -rqs 'rescue-me' "$home/.config/workspaces-app/recovered"
+mv "$work/TEST-3-away" "$projects/acme/TEST-3"
+check "the ticket's own files were not written" bash -c "! grep -rqs 'rescue-me' '$projects/acme/TEST-3' '$projects/acme/main'"
+refocus
+d 'wait 2000' 'click id:ticket-switcher' 'wait 600' 'click id:ticket-item-2' 'wait 1500' \
+  'click id:ticket-switcher' 'wait 600' 'click id:finish-ticket' 'wait 1500' 'click id:finish-confirm' 'wait 3500' 'click id:finish-close' 'wait 600'
+check "the ticket that came back can be finished" bash -c "! test -e '$projects/acme/TEST-3'"
+
 # ---- restart ---------------------------------------------------------------------------------
 d 'click id:ticket-switcher' 'wait 500' 'click id:ticket-item-1' 'wait 1500'
 stop
@@ -111,7 +154,14 @@ d "shot $shots/after-restart.png"
 check "after a restart LOGIN-42 is the active tab again" bash -c "python3 -I -c \"import json,sys; s=json.load(open('$state')); sys.exit(0 if s['openTabs'][s['activeTab']]=='$t' else 1)\""
 check "its editor tabs are still remembered" bash -c "grep -q 'file.$t/frontend/pages/login.vue' '$ui' && grep -q 'active.$t' '$ui'"
 d 'key ctrl-s' 'wait 500'
-stop
+
+# ---- quit and discard ------------------------------------------------------------------------
+d 'type //never-saved' 'wait 400' 'key ctrl-q' 'wait 1000'
+check "Ctrl+Q asks again" running
+scripts/drive.py "$sock" 'click id:quit-discard' >>"$work/drive.log" 2>&1 || true # the app may be gone before it answers
+for _ in $(seq 20); do running || break; sleep 0.5; done
+check "Discard and quit ends the app and writes nothing" bash -c "! pgrep -x workspaces >/dev/null && ! grep -rqs 'never-saved' '$t'"
+running && stop
 
 echo
 if [ "$failed" = 0 ]; then echo "all checks passed; screenshots in docs/shots/"; else echo "SOME CHECKS FAILED (driver log: $work/drive.log)"; fi

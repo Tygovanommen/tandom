@@ -39,6 +39,9 @@ struct OpenFile {
     rel: String,
     editor: Entity<EditorState>,
     modified: bool,
+    /// The text as last read from or written to disk. Saving first checks that the file still
+    /// holds it, so changes another program made meanwhile are not replaced unseen.
+    on_disk: String,
     /// The text is still being read from disk.
     loading: bool,
     /// Why the file could not be read.
@@ -80,6 +83,11 @@ impl EditorPane {
 
     pub fn has_modified(&self) -> bool {
         self.tabs.iter().any(|t| t.modified)
+    }
+
+    /// Path and text of every tab with unsaved changes.
+    pub fn unsaved(&self, cx: &App) -> Vec<(PathBuf, String)> {
+        self.tabs.iter().filter(|t| t.modified).map(|t| (t.path.clone(), t.editor.read(cx).value().to_string())).collect()
     }
 
     /// Repo name and path inside it, for a file of this ticket.
@@ -134,6 +142,7 @@ impl EditorPane {
             rel,
             editor,
             modified: false,
+            on_disk: String::new(),
             loading: true,
             error: None,
             jump,
@@ -151,6 +160,7 @@ impl EditorPane {
                 };
                 match result {
                     Ok(text) => {
+                        tab.on_disk = text.clone();
                         tab.editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
                         if let Some(jump) = tab.jump.take() {
                             Self::jump_to(&tab.editor, jump, window, cx);
@@ -208,11 +218,13 @@ impl EditorPane {
     /// Writes the active tab to disk.
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.active {
-            self.save(ix, false, window, cx);
+            self.save(ix, false, false, window, cx);
         }
     }
 
-    fn save(&mut self, ix: usize, close_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Writes a tab to disk. When another program changed the file since it was read or saved
+    /// here, nothing is written and the user is asked; `overwrite` is their yes.
+    fn save(&mut self, ix: usize, close_after: bool, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
@@ -221,28 +233,86 @@ impl EditorPane {
         }
         let path = tab.path.clone();
         let text = tab.editor.read(cx).value().to_string();
+        let expected = tab.on_disk.clone();
         cx.spawn_in(window, async move |this, cx| {
             let write_path = path.clone();
-            let result = cx.background_spawn(async move { api::write_text(&write_path, &text) }).await;
+            let written = text.clone();
+            // None: the file was changed on disk and nothing was written.
+            let result = cx
+                .background_spawn(async move {
+                    if !overwrite && api::changed_on_disk(&write_path, &expected) {
+                        return None;
+                    }
+                    Some(api::write_text(&write_path, &text))
+                })
+                .await;
             this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(()) => {
+                    None => this.ask_overwrite(&path, close_after, window, cx),
+                    Some(Ok(())) => {
                         if let Some(ix) = this.tabs.iter().position(|t| t.path == path) {
-                            this.tabs[ix].modified = false;
-                            if close_after {
+                            // Typed while the file was being written: that is not on disk yet.
+                            let still_modified = this.tabs[ix].editor.read(cx).value().as_ref() != written.as_str();
+                            this.tabs[ix].modified = still_modified;
+                            this.tabs[ix].on_disk = written;
+                            if close_after && !still_modified {
                                 this.remove(ix, window, cx);
                             }
                         }
                         cx.emit(EditorEvent::Saved);
                         cx.emit(EditorEvent::Changed);
                     }
-                    Err(message) => window.push_notification(Notification::error(message), cx),
+                    Some(Err(message)) => window.push_notification(Notification::error(message), cx),
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// The file of a tab was changed by another program (Claude, git, an IDE) and the tab has
+    /// its own text: saving is the user's decision.
+    fn ask_overwrite(&mut self, path: &Path, close_after: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter().find(|t| t.path == path) else {
+            return;
+        };
+        let name = tab.name.clone();
+        let path = path.to_path_buf();
+        let pane = cx.entity();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let (pane, path) = (pane.clone(), path.clone());
+            dialog.title("File changed on disk").w(px(460.)).overlay_closable(false).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(div().text_color(theme::text_soft()).child(format!(
+                        "{name} was changed by another program after it was opened here. Nothing was saved. \
+                         Overwriting replaces those changes with the text in this tab."
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                ui::button("save-conflict-cancel", "Cancel", ui::ButtonKind::Secondary, false)
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(ui::button("save-conflict-overwrite", "Overwrite", ui::ButtonKind::Danger, false).on_click(
+                                move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    pane.update(cx, |pane, cx| {
+                                        if let Some(ix) = pane.tabs.iter().position(|t| t.path == path) {
+                                            pane.save(ix, close_after, true, window, cx);
+                                        }
+                                    });
+                                },
+                            )),
+                    ),
+            )
+        });
     }
 
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -301,7 +371,7 @@ impl EditorPane {
                                     window.close_dialog(cx);
                                     save_pane.update(cx, |pane, cx| {
                                         if let Some(ix) = save_find(pane) {
-                                            pane.save(ix, true, window, cx);
+                                            pane.save(ix, true, false, window, cx);
                                         }
                                     });
                                 },
@@ -366,6 +436,7 @@ impl EditorPane {
                     let position = editor.read(cx).cursor_position();
                     let focused = editor.read(cx).focus_handle(cx).is_focused(window);
                     tab.loading = true; // set_value must not count as an edit
+                    tab.on_disk = text.clone();
                     editor.update(cx, |editor, cx| {
                         editor.set_value(text, window, cx);
                         if focused {

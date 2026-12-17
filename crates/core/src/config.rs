@@ -81,7 +81,7 @@ impl WorkspaceConfig {
         if cfg.branch_pattern.trim().is_empty() {
             cfg.branch_pattern = DEFAULT_BRANCH_PATTERN.into();
         }
-        // names become folders: never "../x" or "a/b"
+        // names become folders: never "../x" or "a/b" (such entries are not used, but stay in the file)
         cfg.repos.retain(crate::model::is_valid_name);
         cfg.tickets.retain(crate::model::is_valid_name);
         Ok(cfg)
@@ -89,9 +89,13 @@ impl WorkspaceConfig {
 
     /// Writes next to the file and moves it over, so a crash never leaves a truncated config.
     pub fn save(&self, file: &Path) -> Result<(), String> {
+        use std::io::Write;
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
         let tmp = file.with_file_name(format!("{FILE_NAME}.tmp"));
-        std::fs::write(&tmp, text).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+        // on disk before the rename: a power cut must not leave an empty file under the real name
+        std::fs::File::create(&tmp)
+            .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+            .map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, file).map_err(|e| format!("Could not save {}: {e}", file.display()))
     }
 
@@ -143,18 +147,22 @@ pub mod indexmap_like {
     use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
     use serde::ser::{Serialize, SerializeMap, Serializer};
 
+    /// Entries this app can not use (a value it can not read, a name [`OrderedMap::retain`]
+    /// rejected) are kept aside in the second field: nothing here returns them, but they are
+    /// written back on save, after the others, so saving never removes them from the file.
     #[derive(Debug, Clone, PartialEq)]
-    pub struct OrderedMap<V>(pub Vec<(String, V)>);
+    pub struct OrderedMap<V>(pub Vec<(String, V)>, Vec<(String, serde_json::Value)>);
 
     impl<V> Default for OrderedMap<V> {
         fn default() -> Self {
-            OrderedMap(Vec::new())
+            OrderedMap(Vec::new(), Vec::new())
         }
     }
 
     impl<V> OrderedMap<V> {
+        /// True when nothing would be written, the entries kept aside included.
         pub fn is_empty(&self) -> bool {
-            self.0.is_empty()
+            self.0.is_empty() && self.1.is_empty()
         }
         pub fn get(&self, k: &str) -> Option<&V> {
             self.0.iter().find(|(key, _)| key == k).map(|(_, v)| v)
@@ -166,6 +174,7 @@ pub mod indexmap_like {
             self.0.iter().map(|(k, v)| (k, v))
         }
         pub fn insert(&mut self, k: String, v: V) {
+            self.1.retain(|(key, _)| *key != k);
             if let Some(slot) = self.0.iter_mut().find(|(key, _)| *key == k) {
                 slot.1 = v;
             } else {
@@ -175,8 +184,18 @@ pub mod indexmap_like {
         pub fn remove(&mut self, k: &str) {
             self.0.retain(|(key, _)| key != k);
         }
-        pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
-            self.0.retain(|(k, _)| keep(k));
+        /// Stops using the entries whose name `keep` rejects. They are kept aside, see the type.
+        pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool)
+        where
+            V: Serialize,
+        {
+            let (kept, rejected): (Vec<_>, Vec<_>) = std::mem::take(&mut self.0).into_iter().partition(|(k, _)| keep(k));
+            self.0 = kept;
+            for (k, v) in rejected {
+                if let Ok(v) = serde_json::to_value(&v) {
+                    self.1.push((k, v));
+                }
+            }
         }
         pub fn entry(&mut self, k: String) -> &mut V
         where
@@ -185,6 +204,7 @@ pub mod indexmap_like {
             if let Some(i) = self.0.iter().position(|(key, _)| *key == k) {
                 &mut self.0[i].1
             } else {
+                self.1.retain(|(key, _)| *key != k);
                 self.0.push((k, V::default()));
                 &mut self.0.last_mut().unwrap().1
             }
@@ -193,8 +213,11 @@ pub mod indexmap_like {
 
     impl<V: Serialize> Serialize for OrderedMap<V> {
         fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            let mut m = s.serialize_map(Some(self.0.len()))?;
+            let mut m = s.serialize_map(Some(self.0.len() + self.1.len()))?;
             for (k, v) in &self.0 {
+                m.serialize_entry(k, v)?;
+            }
+            for (k, v) in &self.1 {
                 m.serialize_entry(k, v)?;
             }
             m.end()
@@ -211,13 +234,15 @@ pub mod indexmap_like {
                 }
                 fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
                     let mut out = Vec::new();
+                    let mut unread = Vec::new();
                     while let Some((k, v)) = a.next_entry::<String, serde_json::Value>()? {
-                        // skip entries we can't read instead of rejecting the whole file
-                        if let Ok(v) = V::deserialize(v) {
-                            out.push((k, v));
+                        // set entries we can't read aside instead of rejecting the whole file
+                        match V::deserialize(v.clone()) {
+                            Ok(v) => out.push((k, v)),
+                            Err(_) => unread.push((k, v)),
                         }
                     }
-                    Ok(OrderedMap(out))
+                    Ok(OrderedMap(out, unread))
                 }
             }
             d.deserialize_map(Vis(std::marker::PhantomData))
@@ -300,5 +325,46 @@ mod tests {
         let cfg = WorkspaceConfig::load(&ws.join(FILE_NAME)).unwrap();
         assert_eq!(cfg.name, "acme");
         assert_eq!(cfg.repos.keys().cloned().collect::<Vec<_>>(), vec!["api"]);
+    }
+
+    /// Entries the app does not use (a name that is no folder name, a value it can not read)
+    /// used to be dropped from the file by the next create or finish.
+    #[test]
+    fn saving_keeps_the_entries_it_does_not_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join(FILE_NAME);
+        let text = r#"{
+  "name": "w",
+  "repos": {
+    "api": { "baseBranch": "develop" },
+    "my site": { "url": "git@x:site.git", "copy": ["a"] },
+    "odd": { "copy": "vendor" }
+  },
+  "tickets": { "OLD 1": { "branch": "feature/old" }, "T-2": "feature/t2", "T-3": 5 }
+}"#;
+        std::fs::write(&f, text).unwrap();
+        let cfg = WorkspaceConfig::load(&f).unwrap();
+        // still not used: these names never become folders
+        assert_eq!(cfg.repos.keys().cloned().collect::<Vec<_>>(), vec!["api"]);
+        assert!(cfg.tickets.keys().next().is_none() && !cfg.tickets.is_empty());
+
+        update(&f, |c| {
+            c.set_ticket_branch("NEW-1", "feature/NEW-1");
+            c.set_ticket_branch("T-2", "feature/T-2");
+            true
+        })
+        .unwrap();
+        update(&f, |c| c.remove_ticket("NEW-1")).unwrap();
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(on_disk["repos"]["my site"]["url"], "git@x:site.git");
+        assert_eq!(on_disk["repos"]["my site"]["copy"][0], "a");
+        assert_eq!(on_disk["repos"]["odd"]["copy"], "vendor");
+        assert_eq!(on_disk["repos"]["api"]["baseBranch"], "develop");
+        assert_eq!(on_disk["tickets"]["OLD 1"]["branch"], "feature/old");
+        assert_eq!(on_disk["tickets"]["T-3"], 5);
+        // an entry that is set replaces the unreadable one instead of doubling the key
+        assert_eq!(on_disk["tickets"]["T-2"]["branch"], "feature/T-2");
+        assert_eq!(on_disk["tickets"].as_object().unwrap().len(), 3);
+        assert!(!dir.path().join(format!("{FILE_NAME}.tmp")).exists());
     }
 }

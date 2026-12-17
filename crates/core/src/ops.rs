@@ -559,7 +559,35 @@ fn finish_ctx(ticket: &Ticket) -> Result<(Ctx, PathBuf), String> {
     Ok((ctx, dir))
 }
 
-/// Entries of the ticket folder that are neither worktrees nor IDE metadata, sorted.
+/// Why the commits of worktree `wt` would be lost with it, or `None` when they are safe: its HEAD
+/// is detached and has commits that no branch, tag or remote has. Nothing in the clone in `main`
+/// keeps those once the worktree is gone.
+fn orphan_commits(wt: &Path, st: &RepoStatus) -> Option<String> {
+    if st.error.is_some() || st.branch.as_deref() != Some("(detached)") {
+        return None;
+    }
+    let count = git::run(wt, &["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"]);
+    if !count.ok() {
+        return Some(format!("could not check the commits of the detached HEAD ({})", count.message()));
+    }
+    match count.out().parse::<u32>() {
+        Ok(0) => None,
+        Ok(n) => Some(format!("{n} commit(s) are on no branch (detached HEAD) and would be lost; create a branch for them first")),
+        Err(_) => Some("could not check the commits of the detached HEAD".into()),
+    }
+}
+
+/// True when `dir/.idea/shelf` holds something: changes shelved in PhpStorm. They are work that
+/// git does not know about, unlike the rest of `.idea`.
+fn has_shelf(dir: &Path) -> bool {
+    let shelf = dir.join(".idea").join("shelf");
+    is_real_dir(&shelf) && !is_empty_dir(&shelf)
+}
+
+const SHELF_MESSAGE: &str = "shelved changes in .idea/shelf";
+
+/// Entries of the ticket folder that are neither worktrees nor IDE metadata, sorted. An `.idea`
+/// with shelved changes is listed as `.idea/shelf`.
 pub fn leftovers(ticket_dir: &Path, worktree_names: &[String]) -> Vec<String> {
     if !is_real_dir(ticket_dir) {
         return Vec::new();
@@ -573,7 +601,9 @@ pub fn leftovers(ticket_dir: &Path, worktree_names: &[String]) -> Vec<String> {
         match entry {
             Ok(e) => {
                 let name = e.file_name().to_string_lossy().into_owned();
-                if name != ".idea" && name != ".DS_Store" && !worktree_names.contains(&name) {
+                if name == ".idea" && has_shelf(ticket_dir) {
+                    out.push(".idea/shelf".into());
+                } else if name != ".idea" && name != ".DS_Store" && !worktree_names.contains(&name) {
                     out.push(name);
                 }
             }
@@ -607,12 +637,18 @@ pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
             problems.push(Problem { repo: name.clone(), kind: ProblemKind::Error, message: format!("git error: {e}") });
             continue;
         }
+        if let Some(message) = orphan_commits(wt, &st) {
+            problems.push(Problem { repo: name.clone(), kind: ProblemKind::Error, message });
+        }
         if st.changed > 0 {
             problems.push(Problem {
                 repo: name.clone(),
                 kind: ProblemKind::Uncommitted,
                 message: format!("{} uncommitted change(s)", st.changed),
             });
+        }
+        if has_shelf(wt) {
+            problems.push(Problem { repo: name.clone(), kind: ProblemKind::Uncommitted, message: SHELF_MESSAGE.into() });
         }
         if st.unpushed > 0 {
             problems.push(Problem {
@@ -642,8 +678,9 @@ pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
 pub struct FinishReport {
     /// True when the ticket folder is gone.
     pub removed: bool,
-    /// True when nothing at all was removed because a worktree has uncommitted changes (or its
-    /// state could not be read) and `force` was off. `messages` says which.
+    /// True when nothing at all was removed because a worktree has uncommitted or shelved changes
+    /// (or its state could not be read) and `force` was off, or because a worktree has commits on
+    /// no branch (also with `force`). `messages` says which.
     pub refused: bool,
     /// One line per thing done or not done, in order, e.g. "backend: worktree removed".
     pub messages: Vec<String>,
@@ -668,7 +705,8 @@ impl FinishReport {
 /// Removes the ticket's worktrees and folder. This is what [`crate::api::finish_ticket`] runs.
 ///
 /// `Err`: the ticket is protected (see [`protection`]), or `force` is off and a worktree has
-/// uncommitted changes; in both cases nothing was removed. `Ok` with `removed` false: something
+/// uncommitted changes, or a worktree has commits on a detached HEAD that are on no branch (also
+/// with `force`); in all cases nothing was removed. `Ok` with `removed` false: something
 /// could not be removed or was kept on purpose; `kept` says what. Commits that are not pushed do
 /// not stop a finish: they stay on their branch in the clone in `main`.
 pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool) -> Result<FinishResult, String> {
@@ -702,13 +740,25 @@ pub fn finish_ticket_logged(
     let mut report = FinishReport::default();
     let worktrees = worktrees_in(&ctx, &dir);
     let statuses: Vec<RepoStatus> = worktrees.iter().map(|(_, wt)| RepoStatus::read(wt)).collect();
+    // commits on no branch would be gone with the worktree; `force` is only about uncommitted changes
+    for ((repo, wt), st) in worktrees.iter().zip(&statuses) {
+        if let Some(reason) = orphan_commits(wt, st) {
+            report.keep(format!("{repo}: {reason}"));
+        }
+    }
+    if !report.messages.is_empty() {
+        report.refused = true;
+        return Ok(report);
+    }
     if !force {
         // all or nothing: don't remove the clean worktrees and leave a half-finished ticket behind
-        for ((repo, _), st) in worktrees.iter().zip(&statuses) {
+        for ((repo, wt), st) in worktrees.iter().zip(&statuses) {
             if let Some(e) = &st.error {
                 report.keep(format!("{repo}: git error: {e}"));
             } else if st.changed > 0 {
                 report.keep(format!("{repo}: {} uncommitted change(s)", st.changed));
+            } else if has_shelf(wt) {
+                report.keep(format!("{repo}: {SHELF_MESSAGE}"));
             }
         }
         if !report.messages.is_empty() {
@@ -1520,5 +1570,157 @@ mod tests {
         assert!(t.dir.is_dir());
         assert_eq!(fx.config()["tickets"]["LOGIN-42"]["branch"], "feature/LOGIN-42");
         assert!(is_link(&fx.parent.join("acme-login-42-backend")));
+    }
+
+    // ------------------------------------------------------------------------------- review
+
+    #[test]
+    fn finish_never_drops_commits_on_a_detached_head() {
+        let (fx, t) = with_ticket();
+        let wt = t.dir.join("backend");
+        git(&wt, &["checkout", "-q", "--detach"]);
+        write(&wt.join("detached.txt"), "only here\n");
+        commit_all(&wt, "detached work");
+        let orphan = git(&wt, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&fx.main("backend"), &["branch", "-a", "--contains", &orphan]), "", "on no branch");
+
+        let problems = check_before_finish(&t);
+        assert!(
+            problems.iter().any(|p| p.repo == "backend" && p.kind == ProblemKind::Error && p.message.contains("on no branch")),
+            "{problems:?}"
+        );
+        // the worktree is clean, but removing it would leave the commit unreachable: refused, forced or not
+        for force in [false, true] {
+            let err = finish_ticket(&t, force, true).unwrap_err();
+            assert!(err.contains("backend: 1 commit(s) are on no branch"), "{err}");
+            assert!(wt.join("detached.txt").is_file() && t.dir.join("frontend/.git").is_file(), "nothing removed");
+            assert!(git::ref_exists(&fx.main("frontend"), "refs/heads/feature/LOGIN-42"));
+        }
+
+        // on a branch they are safe, and the finish goes through
+        git(&wt, &["switch", "-q", "-c", "feature/rescued"]);
+        let done = finish_ticket(&t, false, true).unwrap();
+        assert!(done.removed, "{done:?}");
+        assert_eq!(git(&fx.main("backend"), &["rev-parse", "refs/heads/feature/rescued"]), orphan);
+
+        // a detached HEAD without commits of its own does not stop a finish
+        let t = create_ticket(&fx.ws, "DET-2", "feature/DET-2", &[pick("frontend")]).unwrap();
+        git(&t.dir.join("frontend"), &["checkout", "-q", "--detach"]);
+        assert!(check_before_finish(&t).is_empty(), "{:?}", check_before_finish(&t));
+        assert!(finish_ticket(&t, false, false).unwrap().removed);
+    }
+
+    #[test]
+    fn shelved_changes_are_not_deleted_silently() {
+        let (_fx, t) = with_ticket();
+        // .idea is untracked metadata to git, but PhpStorm keeps shelved changes in it
+        let wt = t.dir.join("frontend");
+        write(&wt.join(".idea/workspace.xml"), "<project/>");
+        write(&wt.join(".idea/shelf/Fix_login/shelved.patch"), "diff --git a/x b/x\n");
+        write(&t.dir.join(".idea/shelf/Whole_ticket/shelved.patch"), "diff --git a/y b/y\n");
+        fs::create_dir_all(t.dir.join("backend/.idea/shelf")).unwrap(); // an empty shelf is nothing
+
+        let problems = check_before_finish(&t);
+        let lines: Vec<_> = problems.iter().map(|p| (p.repo.as_str(), p.kind, p.message.as_str())).collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("backend", ProblemKind::Unpushed, "1 commit(s) not pushed to any remote"),
+                ("frontend", ProblemKind::Uncommitted, "shelved changes in .idea/shelf"),
+                ("", ProblemKind::Leftover, "also contains .idea/shelf (the folder will be kept)"),
+            ]
+        );
+        let err = finish_ticket(&t, false, false).unwrap_err();
+        assert!(err.contains("frontend: shelved changes in .idea/shelf"), "{err}");
+        assert!(wt.join(".idea/shelf/Fix_login/shelved.patch").is_file() && t.dir.join("backend/.git").is_file());
+
+        // forced: the worktree's shelf goes with the worktree (the user confirmed), the ticket folder's is kept
+        let done = finish_ticket(&t, true, false).unwrap();
+        assert!(!done.removed, "{done:?}");
+        assert_eq!(done.kept, vec!["Kept LOGIN-42/ because it still contains .idea/shelf"]);
+        assert!(t.dir.join(".idea/shelf/Whole_ticket/shelved.patch").is_file());
+        assert!(!exists_no_follow(&wt));
+    }
+
+    /// A submodule's `.git` is a file too, so it looks like a worktree; git must still refuse it.
+    #[test]
+    fn a_plain_clone_with_a_submodule_is_never_removed() {
+        let fx = two_repos();
+        let tools = fx.root.join("tools");
+        fs::create_dir(&tools).unwrap();
+        git(&tools, &["init", "-q", "-b", "main"]);
+        write(&tools.join("a.txt"), "a\n");
+        commit_all(&tools, "init");
+        let remote = git(&fx.main("backend"), &["remote", "get-url", "origin"]);
+        git(&tools, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &remote, "lib"]);
+        commit_all(&tools, "submodule");
+        assert!(tools.join("lib/.git").is_file());
+        write(&tools.join("lib/wip.txt"), "wip\n");
+
+        // discovery lists the clone like a ticket, so it can be offered for finishing
+        let ws = crate::model::load_workspace(&fx.root).unwrap();
+        let listed = ws.tickets.iter().find(|t| t.name == "tools").expect("listed");
+        assert!(finish_ticket(listed, false, true).is_err(), "uncommitted work in the submodule");
+        let done = finish_ticket(listed, true, true).unwrap();
+        assert!(!done.removed && done.deleted_branches.is_empty(), "{done:?}");
+        assert!(done.kept.iter().any(|k| k.starts_with("lib: worktree not removed")), "{done:?}");
+        assert!(tools.join("lib/wip.txt").is_file() && tools.join("lib/README.md").is_file());
+        assert!(tools.join("a.txt").is_file() && tools.join(".git").is_dir());
+        assert_eq!(git(&tools.join("lib"), &["status", "--porcelain"]), "?? wip.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_ticket_whose_folder_was_replaced_is_refused() {
+        use std::os::unix::fs::symlink;
+        let (fx, t) = with_ticket();
+        let outside = fx.parent.join("outside");
+        write(&outside.join(".idea/misc.xml"), "<project/>"); // only metadata: deletable if it were a ticket
+        let moved = fx.parent.join("moved-away");
+        fs::rename(&t.dir, &moved).unwrap();
+
+        // replaced by a link to a folder outside the workspace
+        symlink(&outside, &t.dir).unwrap();
+        assert!(finish_ticket(&t, true, true).is_err());
+        assert!(outside.join(".idea/misc.xml").is_file());
+        fs::remove_file(&t.dir).unwrap();
+
+        // replaced by a workspace of its own
+        write(&t.dir.join(FILE_NAME), "{}");
+        write(&t.dir.join(".idea/misc.xml"), "<project/>");
+        assert!(finish_ticket(&t, true, true).unwrap_err().contains("is a workspace"));
+        assert!(t.dir.join(".idea/misc.xml").is_file());
+        fs::remove_dir_all(&t.dir).unwrap();
+
+        // replaced by a plain folder with the user's files: kept, and the moved worktrees are not touched
+        write(&t.dir.join("notes.md"), "mine\n");
+        let done = finish_ticket(&t, true, true).unwrap();
+        assert!(!done.removed && t.dir.join("notes.md").is_file(), "{done:?}");
+        assert!(moved.join("backend/new.txt").is_file() && moved.join("frontend/README.md").is_file());
+        assert!(git::ref_exists(&fx.main("backend"), "refs/heads/feature/LOGIN-42"));
+    }
+
+    #[test]
+    fn deleting_merged_branches_never_drops_commits() {
+        let (fx, t) = with_ticket();
+        let be = t.dir.join("backend");
+        let work = git(&be, &["rev-parse", "HEAD"]);
+        // frontend: a commit that was pushed, so its branch counts as merged into its upstream
+        let fe = t.dir.join("frontend");
+        write(&fe.join("pushed.txt"), "x\n");
+        commit_all(&fe, "pushed work");
+        git(&fe, &["push", "-q", "-u", "origin", "feature/LOGIN-42"]);
+        let pushed = git(&fe, &["rev-parse", "HEAD"]);
+
+        let done = finish_ticket(&t, false, true).unwrap();
+        assert!(done.removed, "{done:?}");
+        // the branch with commits that exist nowhere else is kept
+        assert_eq!(git(&fx.main("backend"), &["rev-parse", "refs/heads/feature/LOGIN-42"]), work);
+        assert_eq!(done.kept, vec!["backend: kept branch feature/LOGIN-42 (not fully merged)"]);
+        // the pushed one is deleted locally, its commit is still on the remote
+        assert_eq!(done.deleted_branches, vec!["frontend: feature/LOGIN-42"]);
+        assert_eq!(git(&fx.main("frontend"), &["rev-parse", "refs/remotes/origin/feature/LOGIN-42"]), pushed);
+        let remote = git(&fx.main("frontend"), &["remote", "get-url", "origin"]);
+        assert_eq!(git(Path::new(&remote), &["rev-parse", "refs/heads/feature/LOGIN-42"]), pushed);
     }
 }

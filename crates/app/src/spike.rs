@@ -18,7 +18,7 @@ use gpui_kit::component::{
     v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use ws_core::api::{self, ClaudeEvent, ClaudeSession, FileEntry, RepoStatus};
+use ws_core::api::{self, ClaudeEvent, ClaudeOptions, ClaudeSession, FileEntry, RepoStatus};
 
 use crate::{assets, theme, Save};
 
@@ -259,7 +259,7 @@ impl Spike {
         }
         self.chat.push(ChatLine::User(text.clone().into()));
         if let Some(session) = &self.claude {
-            match session.send(&text) {
+            match session.send(&text, &[]) {
                 Ok(()) => self.busy = true,
                 Err(message) => self.chat.push(ChatLine::Info(message.into())),
             }
@@ -271,7 +271,7 @@ impl Spike {
     /// A callback from another thread reaches the UI through a channel that a foreground task reads.
     fn start_claude(&mut self, cx: &mut Context<Self>) {
         let (tx, rx) = async_channel::unbounded::<ClaudeEvent>();
-        let started = ClaudeSession::start(&self.root, &[], None, move |event| {
+        let started = ClaudeSession::start(&self.root, &ClaudeOptions::default(), move |event| {
             let _ = tx.send_blocking(event);
         });
         match started {

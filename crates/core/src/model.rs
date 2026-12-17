@@ -103,16 +103,37 @@ fn multi_repos(config_repos: &[String], main: &Path, dir: &Path, is_main: bool) 
         .into_iter()
         .map(|name| {
             let here = dir.join(&name);
-            let (dir, kind) = if is_git_dir(&here) {
+            let in_main = main.join(&name);
+            let (dir, kind) = if !is_main && is_symlink(&here) {
+                // A link is never a checkout of this ticket (finishing treats it as a leftover).
+                // One that leads to the clone in main shows that clone; anything else is nothing.
+                if is_git_dir(&in_main) && same_dir(&here, &in_main) {
+                    (in_main, RepoKind::Attached)
+                } else {
+                    (here, RepoKind::Missing)
+                }
+            } else if is_git_dir(&here) {
                 (here, if is_main { RepoKind::Clone } else { RepoKind::Worktree })
-            } else if !is_main && is_git_dir(&main.join(&name)) {
-                (main.join(&name), RepoKind::Attached)
+            } else if !is_main && is_git_dir(&in_main) {
+                (in_main, RepoKind::Attached)
             } else {
                 (here, RepoKind::Missing)
             };
             TicketRepo { name, dir, kind }
         })
         .collect()
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+}
+
+/// True when both paths exist and lead to the same folder once links are followed.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn looks_like_ticket(dir: &Path) -> bool {
@@ -230,6 +251,45 @@ mod tests {
         assert_eq!(b7.repos[0].dir, main.join("frontend")); // attached: points into main
         assert_eq!(b7.repos[1].dir, ws.join("b-7/backend"));
         assert_eq!(b7.repos[2].dir, ws.join("b-7/gone"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_repo_is_never_a_worktree() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("acme");
+        let main = ws.join("main");
+        repo(&main.join("backend"));
+        repo(&main.join("frontend"));
+        repo(&main.join("api"));
+        let elsewhere = tmp.path().join("elsewhere");
+        repo(&elsewhere);
+        fs::write(ws.join(FILE_NAME), r#"{"repos":{"backend":{},"frontend":{},"api":{},"docs":{}}}"#).unwrap();
+        let ticket = ws.join("T-1");
+        worktree(&main.join("backend"), &ticket.join("backend"), "feature/T-1");
+        symlink(main.join("frontend"), ticket.join("frontend")).unwrap(); // to the clone in main
+        symlink(&elsewhere, ticket.join("api")).unwrap(); // to some other checkout
+        symlink(ticket.join("gone"), ticket.join("docs")).unwrap(); // dangling
+
+        let w = load_workspace(&ws).unwrap();
+        let t = &w.tickets[1];
+        assert_eq!(t.name, "T-1");
+        let got: Vec<_> = t.repos.iter().map(|r| (r.name.as_str(), r.kind, r.dir.clone())).collect();
+        assert_eq!(
+            got,
+            [
+                ("backend", RepoKind::Worktree, ticket.join("backend")),
+                ("frontend", RepoKind::Attached, main.join("frontend")),
+                ("api", RepoKind::Missing, ticket.join("api")),
+                ("docs", RepoKind::Missing, ticket.join("docs")),
+            ]
+        );
+        // main itself is not affected: a clone that is linked into main still counts
+        symlink(&elsewhere, main.join("docs")).unwrap();
+        let w = load_workspace(&ws).unwrap();
+        assert_eq!(w.tickets[0].repos[3].kind, RepoKind::Clone);
+        assert_eq!(w.tickets[1].repos[3].kind, RepoKind::Missing); // the ticket's own link still dangles
     }
 
     #[test]

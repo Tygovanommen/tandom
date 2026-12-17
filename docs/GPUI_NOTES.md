@@ -760,14 +760,117 @@ Our own SVGs:
 - Linux CI (if wanted for tests): the apt line above, then `cargo test -p ws_core`; UI tests can
   use `#[gpui_kit::test]` with the `test-support` feature (headless, no display needed; not tried).
 
-## Core API for the UI
+## Core API
 
-`crates/core/src/api.rs` (`ws_core::api`) has the types and function signatures the UI codes
-against: `discover_workspaces`, `repo_status`, `list_dir`, `read_text`, `write_text`,
-`create_ticket`, `check_before_finish`, `finish_ticket`, `open_in`, `ClaudeSession`
-(`start`/`send`/`stop`), `ClaudeEvent`, `AppState::load/save`. Functions marked **STUB** in their
-doc comment return sample data. `list_dir`, `read_text`, `write_text` and `repo_status` are real.
-The stub `ClaudeSession` plays a short scripted answer with delays, enough to build the chat panel.
+Everything the UI needs is in `ws_core::api` (`crates/core/src/api.rs`). All of it is real
+code. All calls block (git, disk, processes): run them with `cx.background_spawn`, except the ones
+marked *instant*. Errors are `String`s written for the user. Nothing panics.
+
+### Workspaces
+
+| Item | What it is |
+|---|---|
+| `discover_workspaces(projects_dir) -> Vec<Workspace>` | Every folder with a `.workspace.json` under the projects folder, sorted by name. File system only, fast. |
+| `load_workspace(root) -> Option<Workspace>` | One workspace, fresh from disk (after creating or finishing a ticket). |
+| `repo_status(repo_dir) -> RepoStatus` | Branch, upstream, ahead/behind, changed files of one checkout. Runs git. `error` is set on failure. |
+| `sync_links(&Workspace) -> Vec<String>` | Makes missing Herd links for main and each ticket's own worktrees, removes dangling ones. Returns warnings. |
+| `Workspace { name, root, single_repo, tickets }` | `tickets[0]` is always `main`, then ticket folders by name. |
+| `Ticket { name, dir, is_main, repos }` | `dir` is the cwd for Claude. |
+| `TicketRepo { name, dir, kind }` | `dir` is where the repo's files are for this ticket (may be in `main`, see `Attached`). |
+| `RepoKind` | `Clone` (in main), `Worktree` (the ticket's own checkout), `Attached` (nothing on disk in the ticket; shown from `main/<repo>`, `dir` points there), `Missing` (no checkout anywhere; `dir` does not exist). |
+| `RepoStatus`, `FileChange` | Re-exported from `ws_core::git`. |
+
+### Files
+
+| Item | What it is |
+|---|---|
+| `list_dir(path) -> Vec<FileEntry>` | One folder, not recursive; folders first, sorted ignoring case; `HIDDEN_NAMES` left out; no `.gitignore` handling. |
+| `FileEntry { name, path, is_dir }` | A link to a folder has `is_dir` true. |
+| `HIDDEN_NAMES` | `.git`, `node_modules`, `vendor`, `.DS_Store`, `.idea`. |
+| `read_text(path) -> Result<String, String>` | UTF-8 text; errors on folders, binary files and files over `MAX_TEXT_BYTES` (5 MB). |
+| `write_text(path, text) -> Result<(), String>` | Replaces the file in one step; keeps permissions and symlinks. |
+| `language_for(path) -> &'static str` | *instant*. `php`, `javascript`, `typescript`, `tsx`, `json`, `markdown`, `css`, `html` (also Vue, Blade), else `text`. |
+
+### Tickets
+
+| Item | What it is |
+|---|---|
+| `create_ticket(&Workspace, key, branch, &[RepoChoice]) -> Result<CreateResult, String>` | Creates the folder, worktrees, copies, links, config entry. Fetches, so it can take a while. `Err` = nothing was created. |
+| `RepoChoice { repo, worktree, base_branch }` | `worktree: false` (or leaving the repo out) creates nothing for that repo; it shows as `Attached`. `base_branch: None` = configured or default branch. |
+| `CreateResult { ticket, warnings }` | The ticket exists; show `warnings` (a repo that failed, a failed fetch or copy or link). |
+| `check_before_finish(&Ticket) -> Vec<Problem>` | What a finish would lose. Empty = safe. |
+| `Problem { repo, kind, message }`, `ProblemKind` | `Uncommitted` and `Error` make a finish without `force` refuse; `Unpushed` (commits stay on the branch in main) and `Leftover` (the folder is kept) are warnings. `repo` is empty for folder-level problems. |
+| `finish_ticket(&Ticket, force, delete_merged) -> Result<FinishResult, String>` | `Err` = refused, nothing was removed (main, not a ticket folder, or uncommitted changes without `force`). |
+| `FinishResult { removed, deleted_branches, kept, messages }` | `removed: true` = the folder is gone. `removed: false` = partly done: show `kept` (what is still there and why) and reload the workspace. `messages` is the full log, one line per step. |
+
+The destructive guards live in `ws_core::ops` and are not for the UI to second-guess: never pass
+anything but a `Ticket` that came from `discover_workspaces` / `load_workspace` / `create_ticket`.
+
+### Other programs
+
+| Item | What it is |
+|---|---|
+| `open_in(ExternalApp, dir) -> Result<(), String>` | Starts Zed, PhpStorm or a terminal in `dir`; errors when the program is not found. |
+| `ExternalApp` | `Zed`, `PhpStorm`, `Terminal`. |
+
+### Claude
+
+| Item | What it is |
+|---|---|
+| `ClaudeSession::start(cwd, &ClaudeOptions, on_event) -> Result<ClaudeSession, String>` | Starts the CLI for one conversation. Errors when the CLI is not installed or `cwd` is gone. Dropping the session stops the process. |
+| `ClaudeOptions { model, resume, add_dirs }` | `Default` = new conversation, default model. `resume` = a session id. `add_dirs` = folders outside `cwd` (the `dir` of `Attached` repos). |
+| `session.send(prompt, &[Attachment]) -> Result<(), String>` | *instant*. `Err` = nothing was sent (refused attachment, nothing to send, process gone). |
+| `session.stop()` | *instant*. Interrupts the turn; `Done { ok: false }` follows within about 5 s. No-op when idle. |
+| `session.set_model(Option<String>)` | *instant*. Takes effect on the next `send` made while no turn runs (the CLI restarts with `--resume` and the new `--model`; same session id). |
+| `session.model() -> Option<String>` | *instant*. `None` = the CLI's default. |
+| `session.session_id() -> Option<String>` | *instant*. `None` until the CLI reported it; prefer the `SessionStarted` event. |
+| `claude_models() -> Vec<ModelChoice>` | *instant*. For the picker: Default (`id: None`), `fable`, `opus`, `sonnet`, `haiku`. |
+| `ModelChoice { id, label }` | `id` goes into `ClaudeOptions::model` / `set_model`. |
+| `Attachment::File(path)` | Not inlined: the absolute path is appended to the prompt under "Attached files:". |
+| `Attachment::Image { media_type, data, name }` | Sent as a base64 image block. PNG, JPEG, GIF, WebP; at most 5 MB, else `send` errors. |
+| `attachment_from_path(path) -> Result<Attachment, String>` | `Image` for png/jpg/jpeg/gif/webp (reads the bytes), else `File`. Use for drag-and-drop and the file picker. |
+| `list_past_sessions(cwd) -> Vec<PastSession>` | Conversations Claude Code stored for that folder, newest first. Best effort: reads an undocumented format, may come back empty. |
+| `PastSession { id, title, modified_unix }` | `id` goes into `ClaudeOptions::resume`; `title` is the first prompt, at most 60 characters. |
+| `ClaudeEvent` | See below. |
+
+`on_event` runs on a background thread, one call at a time, in order. Send the events over an
+`async_channel` and read them in a `cx.spawn` task (see `spike.rs`, `start_claude`).
+
+Events of one turn, in order:
+
+- `SessionStarted { session_id }`: once per session (at once when started with `resume`,
+  otherwise when the CLI reports the id, possibly only after the first `send`). Store the id in
+  `AppState`.
+- `TextDelta(text)` then `Text(text)`: **the replace rule.** Keep one streaming buffer for the
+  block being written. Append every `TextDelta` to it. On `Text`, replace the buffer with that
+  text and close the block; the next `TextDelta` starts a new one. `ToolUse` and `Done` also close
+  it. Never show both the deltas and the `Text` (that doubles the answer).
+- `ToolUse { name, summary }`, then `ToolResult { ok }` for the latest call. `summary` can be
+  empty. A denied call arrives as `ToolResult { ok: false }`.
+- `Done { ok, cost_usd }`: the turn ended; enable the prompt box again.
+- `Error(message)`: **when a turn fails, `Error` comes first and `Done { ok: false }` right after
+  it**, so show the message and wait for `Done` to unlock. A turn the user stopped gives only
+  `Done { ok: false }`. An `Error` with no `Done` after it means the process died: the next `send`
+  fails; start a new `ClaudeSession` with `resume`.
+
+Several conversations per ticket: one `ClaudeSession` per conversation, each with its own
+`SessionInfo` in `AppState`.
+
+### App state
+
+| Item | What it is |
+|---|---|
+| `AppState { projects_dir, open_tabs, active_tab, sessions, active_session }` | Stored as JSON. `sessions: BTreeMap<String, Vec<SessionInfo>>` and `active_session: BTreeMap<String, usize>` are keyed by `AppState::key(ticket_dir)`. |
+| `SessionInfo { id, title, model }` | One conversation. `id: None` until the CLI reported it. |
+| `AppState::load() -> AppState` | Never fails; a missing or broken file gives the default. Old files (one session id per ticket) are read as a list of one. |
+| `state.save() -> Result<(), String>` | Writes `AppState::file()` in one step. |
+| `AppState::file() -> PathBuf` | `<OS config dir>/workspaces-app/state.json`. |
+| `AppState::key(ticket_dir) -> String` | *instant*. The map key for a ticket folder. |
+| `state.sessions_for(ticket_dir) -> &[SessionInfo]` | *instant*. Empty when there are none. |
+| `state.active_session_for(ticket_dir) -> Option<usize>` | *instant*. The stored index when in range, else 0; `None` without sessions. |
+
+Not in `api` but public in core, for the New Ticket dialog: `ws_core::config::WorkspaceConfig::load(&root.join(".workspace.json"))?.branch_for(key)`
+(the default branch name for a key) and `ws_core::git::list_branches(repo_dir)` (base branch picker).
 
 ## Build times in this container
 

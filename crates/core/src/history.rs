@@ -21,7 +21,7 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
-use crate::api::PastSession;
+use crate::api::{PastSession, TranscriptItem};
 
 /// Longest title, in characters (including the "…" of a cut one).
 pub const TITLE_CHARS: usize = 60;
@@ -91,6 +91,110 @@ pub fn list_past_sessions_in(projects_dir: &Path, cwd: &Path) -> Vec<PastSession
     }
     out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.id.cmp(&b.id)));
     out
+}
+
+/// At most this many items of a transcript are loaded (the newest ones).
+pub const TRANSCRIPT_ITEMS: usize = 400;
+
+/// Transcripts over this size are not loaded.
+const TRANSCRIPT_BYTES: u64 = 30 * 1024 * 1024;
+
+/// The stored conversation `id` of working directory `cwd`, oldest item first; see
+/// [`crate::api::load_past_transcript`]. Empty when the file is missing, too large or has a
+/// shape this does not know.
+pub fn load_transcript_in(projects_dir: &Path, cwd: &Path, id: &str) -> Vec<TranscriptItem> {
+    // an id is a file name here: never let it walk out of the folder
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Vec::new();
+    }
+    let mut folders = vec![folder_name(&crate::links::normalize(cwd))];
+    if let Ok(real) = std::fs::canonicalize(cwd) {
+        folders.push(folder_name(&real));
+    }
+    for folder in folders {
+        let file = projects_dir.join(folder).join(format!("{id}.jsonl"));
+        let small = std::fs::metadata(&file).map(|m| m.is_file() && m.len() <= TRANSCRIPT_BYTES).unwrap_or(false);
+        if !small {
+            continue;
+        }
+        let Ok(opened) = std::fs::File::open(&file) else {
+            continue;
+        };
+        let mut items = Vec::new();
+        let mut reader = BufReader::new(opened);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => transcript_items(&String::from_utf8_lossy(&line), &mut items),
+            }
+        }
+        if items.len() > TRANSCRIPT_ITEMS {
+            items.drain(..items.len() - TRANSCRIPT_ITEMS);
+        }
+        return items;
+    }
+    Vec::new()
+}
+
+/// Adds what one transcript line holds to `items`.
+fn transcript_items(line: &str, items: &mut Vec<TranscriptItem>) {
+    let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+        return;
+    };
+    let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
+    if flag("isSidechain") {
+        return;
+    }
+    let content = value.get("message").and_then(|m| m.get("content"));
+    let blocks = content.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let kind = |block: &Value| block.get("type").and_then(Value::as_str).map(str::to_string);
+    match value.get("type").and_then(Value::as_str) {
+        Some("user") => {
+            for block in blocks.iter().filter(|b| kind(b).as_deref() == Some("tool_result")) {
+                let failed = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                if let (true, Some(TranscriptItem::Tool { ok, .. })) = (failed, items.last_mut()) {
+                    *ok = false;
+                }
+            }
+            if flag("isMeta") {
+                return;
+            }
+            let text = match content {
+                Some(Value::String(text)) => text.clone(),
+                _ => blocks
+                    .iter()
+                    .filter(|b| kind(b).as_deref() == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            let text = text.trim();
+            if !text.is_empty() && !NOT_A_PROMPT.iter().any(|prefix| text.starts_with(prefix)) {
+                items.push(TranscriptItem::User(text.to_string()));
+            }
+        }
+        Some("assistant") => {
+            for block in blocks {
+                match kind(block).as_deref() {
+                    Some("text") => {
+                        let text = block.get("text").and_then(Value::as_str).unwrap_or_default().trim();
+                        if !text.is_empty() {
+                            items.push(TranscriptItem::Assistant(text.to_string()));
+                        }
+                    }
+                    Some("tool_use") => {
+                        let name = block.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+                        let summary = crate::claude::tool_summary(&name, block.get("input").unwrap_or(&Value::Null));
+                        items.push(TranscriptItem::Tool { name, summary, ok: true });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The first prompt in a transcript as a title; `None` when the file can not be read or has none.
@@ -212,6 +316,48 @@ mod tests {
         assert!(found[0].modified_unix > found[1].modified_unix);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         assert!((now - 20..=now).contains(&found[0].modified_unix), "{}", found[0].modified_unix);
+    }
+
+    #[test]
+    fn loads_a_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("acme/LOGIN-42");
+        fs::create_dir_all(&cwd).unwrap();
+        let projects = tmp.path().join("claude/projects");
+        let dir = projects.join(folder_name(&fs::canonicalize(&cwd).unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let assistant = |content: &str| format!(r#"{{"type":"assistant","message":{{"role":"assistant","content":{content}}}}}"#);
+        write(
+            &dir,
+            "abc-1",
+            &[
+                "not json".to_string(),
+                user(r#""Add a login endpoint""#),
+                r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Caveat: ignore"}}"#.to_string(),
+                assistant(r#"[{"type":"thinking","thinking":"hm"},{"type":"text","text":"I will add it."}]"#),
+                assistant(r#"[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/p/a.php"}}]"#),
+                user(r#"[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]"#),
+                assistant(r#"[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"php artisan test"}}]"#),
+                user(r#"[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"denied"}]"#),
+                r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"sub"}]}}"#.to_string(),
+                assistant(r#"[{"type":"text","text":"Done."}]"#),
+            ],
+            0,
+        );
+        let tool = |name: &str, summary: &str, ok: bool| TranscriptItem::Tool { name: name.into(), summary: summary.into(), ok };
+        assert_eq!(
+            load_transcript_in(&projects, &cwd, "abc-1"),
+            [
+                TranscriptItem::User("Add a login endpoint".into()),
+                TranscriptItem::Assistant("I will add it.".into()),
+                tool("Edit", "/p/a.php", true),
+                tool("Bash", "php artisan test", false),
+                TranscriptItem::Assistant("Done.".into()),
+            ]
+        );
+        assert!(load_transcript_in(&projects, &cwd, "missing").is_empty());
+        assert!(load_transcript_in(&projects, &cwd, "../abc-1").is_empty());
+        assert!(load_transcript_in(&projects, &cwd, "").is_empty());
     }
 
     #[test]

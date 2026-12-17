@@ -35,7 +35,7 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
     "icons",
     [
         "arrow-down-left", "arrow-up-right", "git-commit-horizontal", "file-diff", "columns-2", "rows-2", "fold-vertical",
-        "tag", "arrow-down-to-line", "github", "gitlab", "lock", "link",
+        "tag", "arrow-down-to-line", "github", "gitlab", "lock", "link", "git",
     ]
 );
 
@@ -132,6 +132,8 @@ pub const ICON_UNIFIED: &str = "icons/rows-2.svg";
 pub const ICON_TAG: &str = "icons/tag.svg";
 /// Fetch, next to the search field of the branches popup.
 pub const ICON_FETCH: &str = "icons/arrow-down-to-line.svg";
+/// The git logo, single colour: Clone repository.
+pub const ICON_GIT: &str = "icons/git.svg";
 /// The Clone repository dialog: its sources, and private repos.
 pub const ICON_GITHUB: &str = "icons/github.svg";
 pub const ICON_GITLAB: &str = "icons/gitlab.svg";

@@ -1465,7 +1465,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The Clone repository dialog (rail, workspace menu, All workspaces, File menu): a URL, or
+    /// The Clone repository dialog (workspace menu, All workspaces, File menu): a URL, or
     /// a repo of the GitHub or GitLab account, cloned into a new workspace or added to one.
     /// When it is done the workspace's main folder opens.
     pub fn open_clone_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1508,7 +1508,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// "Open folder…" (workspace menu, All workspaces, rail, File menu): the system's folder
+    /// "Open folder…" (workspace menu, All workspaces, File menu): the system's folder
     /// picker, then the folder opens on its own, without a workspace around it. A folder that
     /// is a workspace or one of its tickets opens as that.
     pub fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1739,11 +1739,11 @@ impl Render for Shell {
                     "Loading workspaces…".to_string()
                 } else if self.workspaces.is_empty() {
                     format!(
-                        "No workspaces found in {}. The + at the bottom left makes one, the folder next to it opens any folder; the gear sets the projects folder.",
+                        "No workspaces found in {}. The + at the bottom left makes one, the workspace menu at the top left opens or clones any folder; the gear sets the projects folder.",
                         self.projects_dir.display()
                     )
                 } else {
-                    "No workspace is open. Pick one with the All workspaces button at the bottom left, or open a folder with the folder button above it.".to_string()
+                    "No workspace is open. Pick one, open a folder or clone a repository from the workspace menu at the top left.".to_string()
                 })
                 .into_any_element(),
         };

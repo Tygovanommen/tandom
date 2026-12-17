@@ -1,7 +1,7 @@
 //! The workspace rail: one coloured badge per workspace that was opened (the newest on top, the
 //! active one ringed, a dot when Claude finished there; clicking the active one reopens a
-//! collapsed Files panel), the "New workspace" (+), "Open folder" and "All
-//! workspaces" buttons and the settings gear. Hovering a badge shows a card with the workspace's name, tickets and repos;
+//! collapsed Files panel), the "New workspace" (+) and Terminal buttons and the settings gear.
+//! Open folder, Clone repository and All workspaces live in the workspace switcher's menu. Hovering a badge shows a card with the workspace's name, tickets and repos;
 //! right-clicking it offers to close the workspace.
 
 use std::path::{Path, PathBuf};
@@ -163,7 +163,6 @@ impl Shell {
                 .active(|s| s.opacity(0.8))
                 .child(ui::glyph(icon, px(15.), theme::text_soft()))
         };
-        let all_open = self.menu == Some(Menu::AllWorkspaces);
 
         div()
             .id("rail")
@@ -206,25 +205,6 @@ impl Shell {
                 tool("rail-new-workspace", "icons/plus.svg")
                     .mt(px(4.))
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
-            )
-            .child(
-                tool("rail-open-folder", assets::ICON_FOLDER_OPEN)
-                    .mt(px(2.))
-                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open folder…").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
-            )
-            .child(
-                tool("rail-clone-repo", assets::ICON_FETCH)
-                    .mt(px(2.))
-                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Clone repository…").build(window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
-            )
-            .child(
-                div().relative().flex_none().mt(px(2.)).child(
-                    tool("all-workspaces", assets::ICON_GRID)
-                        .when(all_open, |b| b.bg(theme::raised()))
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::AllWorkspaces, window, cx))),
-                ),
             )
             // PhpStorm keeps the Terminal tool window button at the bottom left.
             .child(

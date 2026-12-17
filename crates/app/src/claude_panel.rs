@@ -21,6 +21,7 @@ use gpui_kit::component::{
     input::{InputEvent, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
+    scroll::ScrollableElement as _,
     spinner::Spinner,
     switch::Switch,
     text::{TextView, TextViewState},
@@ -54,6 +55,9 @@ const UI_SIZE: Pixels = px(13.); // move to theme.rs (UI font size of the brief)
 const SMALL_SIZE: Pixels = px(12.);
 const ROW: Pixels = px(26.);
 const SESSION_TAB_MAX: Pixels = px(150.);
+
+/// Shown above the input when Enter is pressed while a turn runs.
+const BUSY_NOTICE: &str = "Claude is still working. Wait for it or press Stop, then send.";
 
 /// The paperclip of the Attach button. Drawn as an image, so that the panel needs no entry in
 /// the shell's icon assets; the stroke colour is `TEXT_SOFT`.
@@ -439,7 +443,7 @@ impl ClaudePanel {
         let text = self.sessions[ix].input.read(cx).value().trim().to_string();
         if self.sessions[ix].running {
             // Nothing is queued: the text stays in the box.
-            self.notice = Some("Claude is still working. Wait for it or press Stop, then send.".into());
+            self.notice = Some(BUSY_NOTICE.into());
             cx.notify();
             return;
         }
@@ -480,6 +484,7 @@ impl ClaudePanel {
             self.start_and_send(key, options, text, attachments, cx);
         }
         if titled {
+            self.tabs_scroll.scroll_to_item(ix);
             self.emit_sessions(cx);
         }
         cx.notify();
@@ -654,6 +659,9 @@ impl ClaudePanel {
                     }
                 }
             }
+        }
+        if !self.is_running() && self.notice.as_ref().is_some_and(|notice| notice.as_ref() == BUSY_NOTICE) {
+            self.notice = None;
         }
         if sessions_changed {
             self.emit_sessions(cx);
@@ -900,7 +908,7 @@ impl ClaudePanel {
                     .anchor(Anchor::TopRight)
                     .open(self.history_open)
                     .on_open_change(cx.listener(|this, open: &bool, _, cx| this.open_history(*open, cx)))
-                    .trigger(Button::new("claude-history").ghost().small().label("History"))
+                    .trigger(Button::new("claude-history").ghost().small().label("History").text_color(hex(TEXT_SOFT)))
                     .p(px(6.))
                     .bg(theme::raised())
                     .border_color(hex(POPOVER_BORDER))
@@ -961,6 +969,7 @@ impl ClaudePanel {
     }
 
     fn render_settings(&mut self, view: Entity<Self>, _cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = hex(self.ctx.accent);
         let settings = &self.settings;
         let connection_label = match settings.connection {
             ClaudeConnection::Login => "Claude Code login",
@@ -1027,14 +1036,14 @@ impl ClaudePanel {
             .unwrap_or("");
         let sound_done = {
             let view = view.clone();
-            Switch::new("claude-set-sound-done").small().checked(settings.sound_done).on_click(move |on: &bool, _, cx| {
+            Switch::new("claude-set-sound-done").small().checked(settings.sound_done).color(accent).on_click(move |on: &bool, _, cx| {
                 let on = *on;
                 view.update(cx, |this, cx| this.change_settings(|s| s.sound_done = on, cx));
             })
         };
         let sound_question = {
             let view = view.clone();
-            Switch::new("claude-set-sound-question").small().checked(settings.sound_question).on_click(move |on: &bool, _, cx| {
+            Switch::new("claude-set-sound-question").small().checked(settings.sound_question).color(accent).on_click(move |on: &bool, _, cx| {
                 let on = *on;
                 view.update(cx, |this, cx| this.change_settings(|s| s.sound_question = on, cx));
             })
@@ -1170,10 +1179,10 @@ impl ClaudePanel {
                 .child(label)
         });
         let view = cx.entity().downgrade();
-        div()
+        let scroll = session.scroll.clone();
+        let chat = div()
             .id(("claude-chat", key as usize))
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .overflow_y_scroll()
             .track_scroll(&session.scroll)
             .on_scroll(move |_, _, cx| {
@@ -1186,13 +1195,13 @@ impl ClaudePanel {
                 })
                 .ok();
             })
-            .child(v_flex().p_3().gap(px(10.)).children(items).children(running))
+            .child(v_flex().p_3().pr(px(16.)).gap(px(10.)).children(items).children(running));
+        div().flex_1().min_h_0().relative().child(chat).vertical_scrollbar(&scroll)
             .into_any_element()
     }
 
     fn render_input(&mut self, accent: Hsla, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity();
-        let mono = cx.theme().mono_font_family.clone();
         let Some(session) = self.sessions.get(self.active) else {
             return div().into_any_element();
         };
@@ -1304,7 +1313,7 @@ impl ClaudePanel {
                 input.child(div().px(px(10.)).pt_2().text_size(SMALL_SIZE).text_color(hex(AMBER_TEXT)).child(notice))
             })
             .when(has_chips, |input| {
-                input.child(h_flex().flex_wrap().gap(px(6.)).px_2().pt_2().text_size(SMALL_SIZE).font_family(mono).children(chips))
+                input.child(h_flex().flex_wrap().gap(px(6.)).px_2().pt_2().text_size(SMALL_SIZE).children(chips))
             })
             .child(
                 Textarea::new(&session.input)
@@ -1354,7 +1363,7 @@ fn settings_hint(text: &'static str, colour: Hsla) -> impl IntoElement {
 
 /// The button of a choice in the settings popover: the current value and a chevron.
 fn picker_button(id: &'static str, label: impl Into<SharedString>) -> Button {
-    Button::new(id).small().label(label).dropdown_caret(true)
+    Button::new(id).small().label(label).dropdown_caret(true).bg(hex(CONTROL_BG))
 }
 
 fn render_item(key: u64, ix: usize, item: &Item, mono: &SharedString) -> AnyElement {

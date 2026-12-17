@@ -40,15 +40,6 @@ use ws_core::api::{ClaudeConnection, ClaudeSettings, SessionInfo};
 use claude_contract::{ClaudePanelEvent, PanelContext};
 use claude_panel::ClaudePanel;
 
-/// A 2x2 PNG, for the "copy image" test button.
-const TINY_PNG: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
-    0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73, 0x00, 0x00, 0x00, 0x16, 0x49,
-    0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf0, 0xca, 0x5f, 0xca, 0x90, 0x5f, 0xba, 0x94, 0xe1, 0xff, 0xff, 0xff, 0x0c,
-    0x00, 0x1c, 0xf3, 0x05, 0xf7, 0x0a, 0x6d, 0x5b, 0x9a, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
-    0x60, 0x82,
-];
-
 struct Demo {
     panel: Entity<ClaudePanel>,
     settings: ClaudeSettings,
@@ -111,9 +102,15 @@ impl Render for Demo {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         },
                     )))
-                    .child(Button::new("demo-copy-image").xsmall().ghost().label("copy image").on_click(|_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, TINY_PNG.to_vec())));
-                    }))
+                    .child(Button::new("demo-copy-image").xsmall().ghost().label("copy image").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            // the first PNG of WS_DEMO_ATTACH, as an image on the clipboard
+                            let png = this.attach.iter().find(|path| path.extension().is_some_and(|e| e == "png"));
+                            if let Some(bytes) = png.and_then(|path| std::fs::read(path).ok()) {
+                                cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, bytes)));
+                            }
+                        },
+                    )))
                     .child(Button::new("demo-set-settings").xsmall().ghost().label("set_settings").on_click(cx.listener(
                         |this, _, _, cx| {
                             // the shell passing on a change made in another panel

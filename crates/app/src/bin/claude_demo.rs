@@ -25,7 +25,6 @@ mod claude_contract;
 #[path = "../claude_panel.rs"]
 mod claude_panel;
 #[path = "../theme.rs"]
-#[allow(dead_code)]
 mod theme;
 
 use std::path::PathBuf;

@@ -1002,9 +1002,11 @@ anything but a `Ticket` that came from `discover_workspaces` / `load_workspace` 
 
 Events of one turn, in order:
 
-- `SessionStarted { session_id }`: once per session (at once when started with `resume`,
-  otherwise when the CLI reports the id, possibly only after the first `send`). Store the id in
-  `AppState`.
+- `SessionStarted { session_id, model }`: at once when started with `resume` (then `model` is
+  `None`), otherwise when the CLI reports the id, possibly only after the first `send`. `model` is
+  the full model id from the CLI's `system`/`init` line; the event comes again with the same id
+  when the CLI names a model for the first time or another one. Store the id in `AppState`; the
+  panel also stores the model in `SessionInfo::resolved_model` while the session is on "Default".
 - `TextDelta(text)` then `Text(text)`: **the replace rule.** Keep one streaming buffer for the
   block being written. Append every `TextDelta` to it. On `Text`, replace the buffer with that
   text and close the block; the next `TextDelta` starts a new one. `ToolUse` and `Done` also close

@@ -1,0 +1,43 @@
+//! Every colour, size and duration the Claude panel uses that `theme.rs` does not hand out as a
+//! function. They live here, in one place, so that the shell's theme can absorb them: each line
+//! names the `theme.rs` constant it equals today, or says that there is none yet.
+
+use std::time::Duration;
+
+use gpui_kit::{px, rgb, Hsla, Pixels};
+
+pub const INPUT_BG: u32 = 0x17181a; // theme::INPUT_BG
+pub const INPUT_BORDER: u32 = 0x393b40; // theme::BORDER_INPUT
+pub const POPOVER_BORDER: u32 = 0x43454a; // theme::BORDER_POPOVER
+pub const CONTROL_BG: u32 = 0x393b40; // none yet: a button or hovered row on a raised surface
+pub const CONTROL_PRESSED: u32 = 0x43454a; // none yet: the same while pressed
+pub const HOVER: u32 = 0x26282c; // theme::HOVER
+pub const PRESSED: u32 = 0x303236; // none yet: a ghost button or row on the panel while pressed
+pub const TEXT_SOFT: u32 = 0xb4b8bf; // theme::TEXT_SOFT
+pub const ON_ACCENT: u32 = 0x1a1305; // theme::ON_ACCENT
+pub const AMBER_TEXT: u32 = 0xf0b95a; // theme::AMBER_TEXT (modified; a denied tool)
+pub const GREEN_TEXT: u32 = 0x73bd79; // theme::GREEN_TEXT (added)
+pub const ERROR_TEXT: u32 = 0xf08a8a; // close to theme::RED_TEXT (0xf08a80); not in the brief
+pub const ERROR_BG: u32 = 0x3a2224; // none yet: error row background
+pub const ERROR_BORDER: u32 = 0x6b3338; // none yet: error row border
+
+pub const UI_SIZE: Pixels = px(13.); // theme::FONT_SIZE
+pub const SMALL_SIZE: Pixels = px(12.); // theme::FONT_SMALL
+pub const ROW: Pixels = px(26.); // theme::TAB_HEIGHT: session tabs and header buttons
+pub const CONTROL: Pixels = px(24.); // none yet: buttons in the input box, attachment chips
+pub const SESSION_TAB_MAX: Pixels = px(150.);
+
+/// Hover and press colours (point 10 of round 2: 120 ms ease).
+pub const HOVER_TIME: Duration = Duration::from_millis(120);
+/// Popovers, new messages and tool rows fading and rising in; the tab underline sliding.
+pub const ENTER_TIME: Duration = Duration::from_millis(160);
+/// One beat of the "Claude is working" dots.
+pub const PULSE_TIME: Duration = Duration::from_millis(1200);
+/// How far a popover rises while it fades in.
+pub const POPOVER_RISE: Pixels = px(6.);
+/// How far a new message or tool row rises while it fades in.
+pub const ITEM_RISE: Pixels = px(4.);
+
+pub fn hex(value: u32) -> Hsla {
+    rgb(value).into()
+}

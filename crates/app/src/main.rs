@@ -3,6 +3,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")] // no console window in release
 
 mod assets;
+#[cfg(target_os = "macos")]
+mod browser_panel;
 // Parts of the contract are only used by the real Claude panel.
 #[allow(dead_code)]
 mod claude_contract;

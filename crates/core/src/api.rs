@@ -608,6 +608,10 @@ pub struct AppState {
     pub active_session: BTreeMap<String, usize>,
     /// Settings of the Claude panel.
     pub claude: ClaudeSettings,
+    /// The Files panel is hidden.
+    pub files_collapsed: bool,
+    /// The Claude panel is hidden.
+    pub claude_collapsed: bool,
 }
 
 /// How the app talks to Claude, chosen in the Claude panel's settings.
@@ -657,6 +661,8 @@ impl Default for AppState {
             sessions: BTreeMap::new(),
             active_session: BTreeMap::new(),
             claude: ClaudeSettings::default(),
+            files_collapsed: false,
+            claude_collapsed: false,
         }
     }
 }

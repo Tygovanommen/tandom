@@ -1,1 +1,1757 @@
-//! Placeholder; filled in by its owner agent (see PLAN.md).
+//! A Claude Code CLI session: spawn the CLI, parse its stream-json output into
+//! [`ClaudeEvent`]s, send prompts, stop a turn.
+//!
+//! The CLI runs as one long-lived process per session:
+//!
+//! ```text
+//! claude -p --output-format stream-json --input-format stream-json --verbose
+//!        --include-partial-messages --permission-mode acceptEdits
+//!        [--resume <session_id>] [--add-dir <dir>]...
+//! ```
+//!
+//! with cwd = the ticket folder. Each prompt is one JSON line on stdin, each event one JSON line
+//! on stdout.
+//!
+//! # What this was checked against (2026-12-17)
+//!
+//! - <https://code.claude.com/docs/en/headless> ("Run Claude Code programmatically"): read in
+//!   full. Confirms `--output-format stream-json` + `--verbose` + `--include-partial-messages`,
+//!   the `stream_event` / `text_delta` shape (`.event.delta.type == "text_delta"`,
+//!   `.event.delta.text`), the `system`/`init` event and its `capabilities` list, `system`/
+//!   `api_retry`, `parent_tool_use_id` on subagent messages, `--resume <session_id>`,
+//!   `--permission-mode acceptEdits`, the SIGTERM behaviour (exit code 143, the turn is left
+//!   unfinished, Bash process trees are terminated) and that a turn can be ended with SIGINT or
+//!   the SDK's `interrupt()`.
+//! - <https://code.claude.com/docs/en/agent-sdk/typescript>: only partly readable (the fetch tool
+//!   cut the page off). Read: `Query.interrupt()`, `SDKControlInterruptResponse`, the
+//!   `interrupt_receipt_v1` / `interrupt_cancel_queued_v1` capabilities, and that a client driving
+//!   the control protocol directly may set `cancel_queued: true` on the `interrupt` control
+//!   request. The sections with the message types (`SDKAssistantMessage`, `SDKUserMessage`,
+//!   `SDKResultMessage`, `SDKSystemMessage`) were past the cut and were NOT read.
+//! - `claude --help` of the CLI in the build container, version 2.1.351: every flag used here
+//!   exists with the spelling used here. `--permission-mode` choices are `acceptEdits`, `auto`,
+//!   `bypassPermissions`, `manual`, `dontAsk`, `plan`. `--add-dir` takes `<directories...>`
+//!   (variadic), so it is passed last. No prompt was sent; nothing here was run against a real,
+//!   logged-in CLI.
+//! - NOT read (the fetch was refused): <https://code.claude.com/docs/en/cli-reference> and
+//!   <https://code.claude.com/docs/en/agent-sdk/streaming-output>.
+//!
+//! # Not confirmed by an official page
+//!
+//! - The stdin line for a prompt, `{"type":"user","message":{"role":"user","content":[...]}}`.
+//!   The headless page names `--input-format stream-json` but shows no example line.
+//! - The exact JSON of `assistant`, `user` (tool_result) and `result` lines (`message.content[]`
+//!   blocks, `is_error`, `total_cost_usd`, `subtype`, `errors`). The headless page only says that
+//!   a result holds "the running cost total" and that `--output-format json` has
+//!   `total_cost_usd` and `session_id`. The shapes parsed here are the long-standing ones.
+//! - The wire shape of the interrupt control request,
+//!   `{"type":"control_request","request_id":"...","request":{"subtype":"interrupt"}}`. The SDK
+//!   page says the request exists and has a `cancel_queued` field; the envelope comes from
+//!   third-party clients of the same protocol. Where `cancel_queued` sits (inside `request`) is
+//!   an assumption.
+//! - What follows an interrupt on stdout (the docs say the turn's result message follows the
+//!   interrupt receipt "on a clean interrupt", not what its `subtype` / `is_error` are).
+//! - When `system`/`init` is printed with stream-json input: at process start, or only once the
+//!   first prompt arrives. If it is the latter, `SessionStarted` for a new conversation arrives
+//!   after the first [`Session::send`], not right after [`Session::start`].
+//! - Whether an error result (for example "not logged in") is also printed as assistant text.
+//!   If it is, the UI shows it twice: once as `Text`, once as `Error`.
+//!
+//! Because of this, the parser is lenient: anything it does not recognise gives no events.
+//!
+//! # Streamed text and the final text
+//!
+//! With `--include-partial-messages` the CLI prints `text_delta` events while a text block
+//! streams, then the complete `assistant` message. Both are passed on: [`ClaudeEvent::TextDelta`]
+//! for each delta, then [`ClaudeEvent::Text`] with the whole block. The rule for the UI: keep one
+//! "streaming" buffer; append every `TextDelta` to it; on `Text`, replace the buffer with that
+//! text and close it (the next `TextDelta` starts a new one). `ToolUse` and `Done` also close it.
+//!
+//! Text of subagents (lines with a non-null `parent_tool_use_id`) is dropped; their tool calls
+//! and tool results are passed on like those of the main conversation.
+//!
+//! # Stopping
+//!
+//! [`Session::stop`] writes an `interrupt` control request to stdin (with `cancel_queued: true`,
+//! so prompts sent while the turn ran do not start once it stops; CLIs before v2.1.219 ignore the
+//! field). The CLI ends the turn and prints its result, which reaches the UI as
+//! `Done { ok: false, .. }`. If no result arrives within [`INTERRUPT_GRACE`], the process is
+//! stopped (SIGTERM, then kill) and `Done { ok: false, cost_usd: None }` is emitted; the next
+//! [`Session::send`] starts a new process with `--resume <last session id>`. SIGINT is the other
+//! documented way to end a turn; it is not used because it needs a libc call on Unix and has no
+//! equivalent for a piped child on Windows.
+//!
+//! # Permissions
+//!
+//! v0 passes `--permission-mode acceptEdits`: file edits and common filesystem commands (`mkdir`,
+//! `touch`, `mv`, `cp`) run without asking; reads in the working directories and read-only
+//! commands need no approval in any mode. Per the headless page, in a `-p` run a call that still
+//! needs approval (most other shell commands, network requests) "is denied unless something
+//! approves it", such as a `PermissionRequest` hook, a `--permission-prompt-tool`, or an
+//! `--allowedTools` / `permissions.allow` rule in the user's settings. Nothing blocks: Claude is
+//! told the call was denied and carries on.
+//!
+//! How the UI learns about it today: the denied call arrives as `ToolUse` followed by
+//! `ToolResult { ok: false }`, and Claude usually says in its answer that it was not allowed.
+//! The docs also say the final result message lists the denials in `permission_denials`, and that
+//! `permission_denied` system messages appear in the stream (stated for
+//! `--permission-prompts none`). Neither is parsed yet; a permission UI would add a
+//! `ClaudeEvent` for them, or answer `can_use_tool` control requests over stdin.
+
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use wait_timeout::ChildExt;
+
+use crate::api::ClaudeEvent;
+
+/// The error when the `claude` program is not on the PATH.
+pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `claude` once to log in";
+
+/// How long [`Session::stop`] waits for the CLI to end the turn before the process is killed.
+pub const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a process gets to exit after SIGTERM before it is killed.
+const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Longest tool summary, in characters.
+const SUMMARY_CHARS: usize = 80;
+
+/// At most this much of stderr is kept for the error message.
+const STDERR_BYTES: usize = 8 * 1024;
+
+// ---------------------------------------------------------------------------------------------
+// Parsing
+// ---------------------------------------------------------------------------------------------
+
+/// Turns one line of the CLI's stream-json output into events. Unknown or malformed lines give
+/// no events; this never panics.
+pub fn parse_line(line: &str) -> Vec<ClaudeEvent> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+    let Some(kind) = value.get("type").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    // Lines of a subagent carry the id of the tool call that started it.
+    let from_subagent = value.get("parent_tool_use_id").is_some_and(|id| !id.is_null());
+
+    match kind {
+        "system" => parse_system(&value),
+        "stream_event" => parse_stream_event(&value, from_subagent),
+        "assistant" => parse_assistant(&value, from_subagent),
+        "user" => parse_user(&value),
+        "result" => parse_result(&value),
+        "error" => vec![ClaudeEvent::Error(error_message(&value))],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_system(value: &Value) -> Vec<ClaudeEvent> {
+    if str_field(value, "subtype") != Some("init") {
+        return Vec::new();
+    }
+    match str_field(value, "session_id") {
+        Some(id) if !id.is_empty() => vec![ClaudeEvent::SessionStarted { session_id: id.to_string() }],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_stream_event(value: &Value, from_subagent: bool) -> Vec<ClaudeEvent> {
+    let Some(event) = value.get("event") else {
+        return Vec::new();
+    };
+    match str_field(event, "type") {
+        Some("content_block_delta") if !from_subagent => {
+            let Some(delta) = event.get("delta") else {
+                return Vec::new();
+            };
+            match (str_field(delta, "type"), str_field(delta, "text")) {
+                (Some("text_delta"), Some(text)) if !text.is_empty() => vec![ClaudeEvent::TextDelta(text.to_string())],
+                _ => Vec::new(),
+            }
+        }
+        Some("error") => vec![ClaudeEvent::Error(error_message(event))],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_assistant(value: &Value, from_subagent: bool) -> Vec<ClaudeEvent> {
+    let mut events = Vec::new();
+    for block in content_blocks(value) {
+        match str_field(block, "type") {
+            Some("text") if !from_subagent => {
+                if let Some(text) = str_field(block, "text").filter(|t| !t.is_empty()) {
+                    events.push(ClaudeEvent::Text(text.to_string()));
+                }
+            }
+            Some("tool_use") => {
+                let name = str_field(block, "name").unwrap_or_default().to_string();
+                let summary = tool_summary(&name, block.get("input").unwrap_or(&Value::Null));
+                events.push(ClaudeEvent::ToolUse { name, summary });
+            }
+            _ => {}
+        }
+    }
+    events
+}
+
+fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
+    content_blocks(value)
+        .iter()
+        .filter(|block| str_field(block, "type") == Some("tool_result"))
+        .map(|block| {
+            let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            ClaudeEvent::ToolResult { ok: !is_error }
+        })
+        .collect()
+}
+
+fn parse_result(value: &Value) -> Vec<ClaudeEvent> {
+    let subtype = str_field(value, "subtype");
+    let is_error = value
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| subtype.is_some_and(|s| s != "success"));
+    let cost_usd = value.get("total_cost_usd").and_then(Value::as_f64);
+
+    let mut events = Vec::new();
+    if is_error {
+        // Done has no room for the reason, so it goes ahead as an Error.
+        events.push(ClaudeEvent::Error(result_error_text(value, subtype)));
+    }
+    events.push(ClaudeEvent::Done { ok: !is_error, cost_usd });
+    events
+}
+
+fn result_error_text(value: &Value, subtype: Option<&str>) -> String {
+    if let Some(text) = str_field(value, "result").map(str::trim).filter(|t| !t.is_empty()) {
+        return text.to_string();
+    }
+    let errors: Vec<&str> = value
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !errors.is_empty() {
+        return errors.join("\n");
+    }
+    match subtype {
+        Some("error_max_turns") => "Claude stopped: the turn limit was reached".to_string(),
+        Some("error_max_budget_usd") => "Claude stopped: the budget limit was reached".to_string(),
+        Some(other) if other != "success" => format!("Claude stopped with an error ({other})"),
+        _ => "Claude stopped with an error".to_string(),
+    }
+}
+
+/// The message of a `{"type":"error", ...}` object, whichever way it is nested.
+fn error_message(value: &Value) -> String {
+    let error = value.get("error");
+    error
+        .and_then(|e| str_field(e, "message"))
+        .or_else(|| error.and_then(Value::as_str))
+        .or_else(|| str_field(value, "message"))
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("Claude reported an error")
+        .to_string()
+}
+
+/// `message.content` as a list of blocks; empty when it is a plain string or missing.
+fn content_blocks(value: &Value) -> &[Value] {
+    value
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+/// One line describing a tool call, e.g. the file path or the command. Empty for tools we have
+/// no rule for.
+fn tool_summary(name: &str, input: &Value) -> String {
+    let key = match name {
+        "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
+        "NotebookEdit" => "notebook_path",
+        "Bash" => "command",
+        "Grep" | "Glob" => "pattern",
+        "Task" | "Agent" => "description",
+        _ => return String::new(),
+    };
+    one_line(str_field(input, key).unwrap_or_default(), SUMMARY_CHARS)
+}
+
+/// Collapses whitespace (newlines included) and cuts to `max` characters, ending in "…" if cut.
+fn one_line(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    for word in text.split_whitespace() {
+        if count > 0 {
+            if count == max {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count == max {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Command line and stdin lines
+// ---------------------------------------------------------------------------------------------
+
+/// The arguments for the CLI. `--add-dir` comes last because it takes a list.
+pub fn build_args(resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-mode",
+        "acceptEdits",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    if let Some(id) = resume.filter(|id| !id.is_empty()) {
+        args.push("--resume".into());
+        args.push(id.into());
+    }
+    for dir in add_dirs {
+        args.push("--add-dir".into());
+        args.push(dir.into());
+    }
+    args
+}
+
+/// The stdin line (without the newline) that sends `prompt` as a user message.
+pub fn user_message_line(prompt: &str) -> String {
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": [{ "type": "text", "text": prompt }] }
+    })
+    .to_string()
+}
+
+/// The stdin line (without the newline) that asks the CLI to end the current turn.
+fn interrupt_line(request_id: &str) -> String {
+    json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": { "subtype": "interrupt", "cancel_queued": true }
+    })
+    .to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------------------------
+
+type Callback = Arc<dyn Fn(ClaudeEvent) + Send + Sync>;
+
+/// A running Claude Code CLI process for one tab. Same surface as the `api::ClaudeSession` stub.
+///
+/// `on_event` is called on background threads, one call at a time and in order. It may call
+/// [`Session::send`] and [`Session::stop`]. Dropping the session stops the process.
+pub struct Session {
+    shared: Arc<Shared>,
+}
+
+struct Config {
+    program: PathBuf,
+    /// Arguments before those of [`build_args`]. Tests run the fake CLI as `sh <script>`.
+    pre_args: Vec<OsString>,
+    interrupt_grace: Duration,
+}
+
+struct Shared {
+    config: Config,
+    cwd: PathBuf,
+    add_dirs: Vec<PathBuf>,
+    on_event: Callback,
+    state: Mutex<State>,
+    /// Signalled whenever `state` changes in a way a waiting thread cares about.
+    changed: Condvar,
+    /// Held while events are handed to `on_event`, so calls never overlap. Lock order: `emit`
+    /// before `state`; `state` is never held during a callback.
+    emit: Mutex<()>,
+    /// The first session id we learned; what [`Session::session_id`] returns.
+    first_id: OnceLock<String>,
+}
+
+struct State {
+    /// The live process. `None` after it exited or was killed.
+    process: Option<Process>,
+    next_generation: u64,
+    /// A turn is running (a prompt was sent or output is arriving, and no result yet).
+    busy: bool,
+    /// `stop` was called and the turn's result has not arrived yet.
+    interrupted: bool,
+    /// We killed the process ourselves; the next `send` starts a new one with `--resume`.
+    restart_on_send: bool,
+    /// The session was dropped.
+    closed: bool,
+    last_session_id: Option<String>,
+    next_request: u64,
+    watchdogs: Vec<JoinHandle<()>>,
+}
+
+struct Process {
+    /// Tells this process apart from an earlier one whose reader thread is still finishing.
+    generation: u64,
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    reader: JoinHandle<()>,
+}
+
+impl Session {
+    /// Starts the CLI in `cwd` (the ticket folder) with `--add-dir` for each of `add_dirs`, and
+    /// `--resume <id>` when `resume` is given.
+    ///
+    /// With `resume`, `SessionStarted` is emitted at once. Without it, it is emitted when the
+    /// CLI reports its id (possibly only after the first `send`, see the module docs).
+    pub fn start(
+        cwd: &Path,
+        add_dirs: &[PathBuf],
+        resume: Option<String>,
+        on_event: impl Fn(ClaudeEvent) + Send + Sync + 'static,
+    ) -> Result<Session, String> {
+        let program = crate::env::find("claude").ok_or_else(|| NOT_FOUND.to_string())?;
+        Session::start_with_program(&program, cwd, add_dirs, resume, on_event)
+    }
+
+    /// Like [`Session::start`], with the CLI at `program` instead of the `claude` on the PATH.
+    pub fn start_with_program(
+        program: &Path,
+        cwd: &Path,
+        add_dirs: &[PathBuf],
+        resume: Option<String>,
+        on_event: impl Fn(ClaudeEvent) + Send + Sync + 'static,
+    ) -> Result<Session, String> {
+        let config =
+            Config { program: program.to_path_buf(), pre_args: Vec::new(), interrupt_grace: INTERRUPT_GRACE };
+        Session::start_with_config(config, cwd, add_dirs, resume, Arc::new(on_event))
+    }
+
+    fn start_with_config(
+        config: Config,
+        cwd: &Path,
+        add_dirs: &[PathBuf],
+        resume: Option<String>,
+        on_event: Callback,
+    ) -> Result<Session, String> {
+        if !cwd.is_dir() {
+            return Err(format!("Folder not found: {}", cwd.display()));
+        }
+        let resume = resume.filter(|id| !id.is_empty());
+        let shared = Arc::new(Shared {
+            config,
+            cwd: cwd.to_path_buf(),
+            add_dirs: add_dirs.to_vec(),
+            on_event,
+            state: Mutex::new(State {
+                process: None,
+                next_generation: 0,
+                busy: false,
+                interrupted: false,
+                restart_on_send: false,
+                closed: false,
+                last_session_id: resume.clone(),
+                next_request: 0,
+                watchdogs: Vec::new(),
+            }),
+            changed: Condvar::new(),
+            emit: Mutex::new(()),
+            first_id: OnceLock::new(),
+        });
+        {
+            let mut state = lock(&shared.state);
+            spawn_process(&shared, &mut state, resume.as_deref())?;
+        }
+        if let Some(id) = resume {
+            let _ = shared.first_id.set(id.clone());
+            let _emit = lock(&shared.emit);
+            (shared.on_event)(ClaudeEvent::SessionStarted { session_id: id });
+        }
+        Ok(Session { shared })
+    }
+
+    /// Sends a user prompt. Returns at once; the answer arrives through `on_event`, ending with
+    /// `Done` or `Error`.
+    ///
+    /// Fails when the process has exited by itself. After `stop` had to kill the process, this
+    /// starts a new one that resumes the conversation.
+    pub fn send(&self, prompt: &str) -> Result<(), String> {
+        let line = user_message_line(prompt);
+        let stdin = {
+            let mut state = lock(&self.shared.state);
+            if state.process.is_none() {
+                if !state.restart_on_send {
+                    return Err("Claude is not running (the process has exited)".to_string());
+                }
+                let resume = state.last_session_id.clone();
+                spawn_process(&self.shared, &mut state, resume.as_deref())?;
+                state.restart_on_send = false;
+            }
+            state.busy = true;
+            match &state.process {
+                Some(process) => process.stdin.clone(),
+                None => return Err("Claude is not running".to_string()),
+            }
+        };
+        // Written without the state lock: a full pipe must not block the reader thread.
+        write_line(&stdin, &line).map_err(|e| {
+            lock(&self.shared.state).busy = false;
+            format!("Could not send the prompt, Claude has exited: {e}")
+        })
+    }
+
+    /// Interrupts the current turn (a `Done { ok: false, .. }` follows) or does nothing when idle.
+    /// Returns at once.
+    pub fn stop(&self) {
+        let shared = &self.shared;
+        let (stdin, generation, request_id) = {
+            let mut state = lock(&shared.state);
+            if state.closed || !state.busy || state.interrupted {
+                return;
+            }
+            let Some(process) = &state.process else {
+                return;
+            };
+            let found = (process.stdin.clone(), process.generation);
+            state.interrupted = true;
+            state.next_request += 1;
+            (found.0, found.1, format!("ws-interrupt-{}", state.next_request))
+        };
+        let asked = write_line(&stdin, &interrupt_line(&request_id)).is_ok();
+        let grace = if asked { shared.config.interrupt_grace } else { Duration::ZERO };
+
+        let for_thread = shared.clone();
+        let watchdog = std::thread::Builder::new()
+            .name("claude-stop".into())
+            .spawn(move || for_thread.kill_unless_stopped(generation, grace));
+        match watchdog {
+            Ok(handle) => {
+                let mut state = lock(&shared.state);
+                state.watchdogs.retain(|w| !w.is_finished());
+                state.watchdogs.push(handle);
+            }
+            // No thread to wait on: stop the hard way now.
+            Err(_) => shared.kill_turn(generation),
+        }
+    }
+
+    /// The session id for `resume` next time: the one given to `start`, else the first one the
+    /// CLI reported. Empty until it is known.
+    pub fn session_id(&self) -> &str {
+        self.shared.first_id.get().map(String::as_str).unwrap_or_default()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let (process, watchdogs) = {
+            let mut state = lock(&self.shared.state);
+            state.closed = true;
+            self.shared.changed.notify_all();
+            (state.process.take(), std::mem::take(&mut state.watchdogs))
+        };
+        if let Some(process) = process {
+            process.shut_down();
+        }
+        for watchdog in watchdogs {
+            join_within(watchdog, TERM_GRACE + Duration::from_secs(1));
+        }
+    }
+}
+
+impl Process {
+    /// Closes stdin, stops the process and waits for its reader thread.
+    fn shut_down(self) {
+        let Process { child, stdin, reader, .. } = self;
+        drop(stdin);
+        terminate(child);
+        // Normally immediate: the reader sees end-of-file. Not waited for without limit, because
+        // a grandchild that inherited the pipe could keep it open.
+        join_within(reader, Duration::from_secs(2));
+    }
+}
+
+impl Shared {
+    /// Passes the events of one stdout line of process `generation` to the callback. False when
+    /// that process is no longer the live one (its output is dropped).
+    fn dispatch(&self, generation: u64, events: Vec<ClaudeEvent>) -> bool {
+        let _emit = lock(&self.emit);
+        let mut out = Vec::with_capacity(events.len());
+        {
+            let mut state = lock(&self.state);
+            if state.process.as_ref().map(|p| p.generation) != Some(generation) {
+                return false;
+            }
+            let ends_interrupted_turn =
+                state.interrupted && events.iter().any(|e| matches!(e, ClaudeEvent::Done { .. }));
+            for event in events {
+                match event {
+                    ClaudeEvent::SessionStarted { session_id } => {
+                        // init can be printed again (every turn, or after a restart).
+                        if state.last_session_id.as_deref() == Some(session_id.as_str()) {
+                            continue;
+                        }
+                        state.last_session_id = Some(session_id.clone());
+                        let _ = self.first_id.set(session_id.clone());
+                        out.push(ClaudeEvent::SessionStarted { session_id });
+                    }
+                    ClaudeEvent::Done { ok, cost_usd } => {
+                        state.busy = false;
+                        state.interrupted = false;
+                        out.push(ClaudeEvent::Done { ok: ok && !ends_interrupted_turn, cost_usd });
+                    }
+                    // The error text of a turn the user stopped is not news.
+                    ClaudeEvent::Error(_) if ends_interrupted_turn => {}
+                    ClaudeEvent::Error(message) => out.push(ClaudeEvent::Error(message)),
+                    other => {
+                        // Output means a turn runs, also one we did not start (a queued prompt).
+                        state.busy = true;
+                        out.push(other);
+                    }
+                }
+            }
+            self.changed.notify_all();
+        }
+        for event in out {
+            (self.on_event)(event);
+        }
+        true
+    }
+
+    /// Runs on the reader thread when stdout of process `generation` ends.
+    fn process_ended(&self, generation: u64, stderr: Arc<Mutex<Vec<u8>>>, stderr_thread: Option<JoinHandle<()>>) {
+        let (process, was_busy) = {
+            let mut state = lock(&self.state);
+            if state.process.as_ref().map(|p| p.generation) != Some(generation) {
+                return; // we stopped it ourselves; whoever did reports it
+            }
+            let was_busy = state.busy;
+            state.busy = false;
+            state.interrupted = false;
+            self.changed.notify_all();
+            (state.process.take(), was_busy)
+        };
+        let Some(Process { mut child, stdin, .. }) = process else {
+            return;
+        };
+        drop(stdin);
+        let status = match child.wait_timeout(Duration::from_secs(5)) {
+            Ok(Some(status)) => Some(status),
+            _ => {
+                let _ = child.kill();
+                child.wait().ok()
+            }
+        };
+        if let Some(handle) = stderr_thread {
+            join_within(handle, Duration::from_millis(500));
+        }
+        let stderr_text = String::from_utf8_lossy(&lock(&stderr)).trim().to_string();
+
+        let message = match status {
+            Some(status) if status.success() => {
+                was_busy.then(|| "Claude exited before the turn was finished".to_string())
+            }
+            Some(status) if stderr_text.is_empty() => Some(format!("Claude exited unexpectedly ({status})")),
+            None if stderr_text.is_empty() => Some("Claude exited unexpectedly".to_string()),
+            _ => Some(stderr_text),
+        };
+        if let Some(message) = message {
+            let _emit = lock(&self.emit);
+            (self.on_event)(ClaudeEvent::Error(message));
+        }
+    }
+
+    /// Runs on a watchdog thread after `stop`: waits up to `grace` for the turn's result, then
+    /// kills the process.
+    fn kill_unless_stopped(&self, generation: u64, grace: Duration) {
+        let deadline = Instant::now() + grace;
+        let mut state = lock(&self.state);
+        loop {
+            let same_process = state.process.as_ref().map(|p| p.generation) == Some(generation);
+            if state.closed || !state.interrupted || !same_process {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            state = match self.changed.wait_timeout(state, deadline - now) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        drop(state);
+        self.kill_turn(generation);
+    }
+
+    /// Kills process `generation` if its interrupted turn is still running, and reports the turn
+    /// as ended.
+    fn kill_turn(&self, generation: u64) {
+        let emit = lock(&self.emit);
+        let process = {
+            let mut state = lock(&self.state);
+            let same_process = state.process.as_ref().map(|p| p.generation) == Some(generation);
+            if state.closed || !state.interrupted || !same_process {
+                return;
+            }
+            state.busy = false;
+            state.interrupted = false;
+            state.restart_on_send = true;
+            self.changed.notify_all();
+            state.process.take()
+        };
+        (self.on_event)(ClaudeEvent::Done { ok: false, cost_usd: None });
+        drop(emit);
+        if let Some(process) = process {
+            process.shut_down();
+        }
+    }
+}
+
+/// Starts the CLI and its reader threads, and makes it the live process in `state`.
+fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) -> Result<(), String> {
+    let config = &shared.config;
+    let mut command = crate::env::command(&config.program);
+    command
+        .args(&config.pre_args)
+        .args(build_args(resume, &shared.add_dirs))
+        .current_dir(&shared.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            NOT_FOUND.to_string()
+        } else {
+            format!("Could not start Claude ({}): {e}", config.program.display())
+        }
+    })?;
+
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        terminate(child);
+        return Err("Could not start Claude: no pipes to the process".to_string());
+    };
+    let stderr = child.stderr.take();
+
+    state.next_generation += 1;
+    let generation = state.next_generation;
+
+    let stderr_buffer = Arc::new(Mutex::new(Vec::new()));
+    let stderr_thread = stderr.and_then(|stderr| {
+        let buffer = stderr_buffer.clone();
+        std::thread::Builder::new().name("claude-stderr".into()).spawn(move || collect_stderr(stderr, &buffer)).ok()
+    });
+
+    let for_thread = shared.clone();
+    let reader = std::thread::Builder::new()
+        .name("claude-stdout".into())
+        .spawn(move || read_stdout(&for_thread, generation, stdout, stderr_buffer, stderr_thread));
+    let reader = match reader {
+        Ok(handle) => handle,
+        Err(e) => {
+            drop(stdin);
+            terminate(child);
+            return Err(format!("Could not start Claude: {e}"));
+        }
+    };
+
+    // The reader thread waits for the state lock our caller holds, so it sees this process.
+    state.process = Some(Process { generation, child, stdin: Arc::new(Mutex::new(stdin)), reader });
+    Ok(())
+}
+
+/// The reader thread: parses stdout lines until end-of-file, then reports how the process ended.
+fn read_stdout(
+    shared: &Shared,
+    generation: u64,
+    stdout: ChildStdout,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_thread: Option<JoinHandle<()>>,
+) {
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // Lossy, so one bad byte does not end the session.
+        let events = parse_line(&String::from_utf8_lossy(&line));
+        if !events.is_empty() && !shared.dispatch(generation, events) {
+            break;
+        }
+    }
+    drop(reader);
+    shared.process_ended(generation, stderr, stderr_thread);
+}
+
+/// Keeps the last [`STDERR_BYTES`] of stderr.
+fn collect_stderr(mut stderr: ChildStderr, buffer: &Mutex<Vec<u8>>) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                let mut buffer = lock(buffer);
+                buffer.extend_from_slice(&chunk[..n]);
+                if buffer.len() > STDERR_BYTES {
+                    let cut = buffer.len() - STDERR_BYTES;
+                    buffer.drain(..cut);
+                }
+            }
+        }
+    }
+}
+
+fn write_line(stdin: &Mutex<ChildStdin>, line: &str) -> std::io::Result<()> {
+    let mut stdin = lock(stdin);
+    stdin.write_all(line.as_bytes())?;
+    stdin.write_all(b"\n")?;
+    stdin.flush()
+}
+
+/// Stops a process: politely first (the CLI then also stops the commands it started), then by
+/// force. Always reaps it.
+fn terminate(mut child: Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let pid = child.id().to_string();
+    #[cfg(unix)]
+    {
+        let asked = crate::env::command("kill")
+            .args(["-TERM", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if asked.is_ok() && matches!(child.wait_timeout(TERM_GRACE), Ok(Some(_))) {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        // /T: the whole tree. `claude.cmd` runs under cmd.exe, and killing only that leaves node.
+        let _ = crate::env::command("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Joins a thread if it ends within `limit`; otherwise lets it finish on its own. Never joins
+/// the current thread.
+fn join_within(handle: JoinHandle<()>, limit: Duration) {
+    if handle.thread().id() == std::thread::current().id() {
+        return;
+    }
+    let deadline = Instant::now() + limit;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
+/// Locks a mutex; a panic in another thread (for example in the callback) does not spread.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- parser --------------------------------------------------------------------------------
+
+    const INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/Users/t/PhpstormProjects/acme/LOGIN-42","session_id":"0b1f3c1e-8f5a-4c59-9d0e-2f6a7c1d9e11","tools":["Task","Bash","Glob","Grep","Read","Edit","Write"],"mcp_servers":[],"model":"claude-sonnet-4-5","permissionMode":"acceptEdits","slash_commands":["review"],"apiKeySource":"none","capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1"],"claude_code_version":"2.1.351","uuid":"5d0c9a0e-0000-4000-8000-000000000001"}"#;
+
+    fn delta(text_json: &str) -> String {
+        format!(
+            r#"{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":{text_json}}}}},"session_id":"s1","parent_tool_use_id":null,"uuid":"u1"}}"#
+        )
+    }
+
+    fn assistant(content_json: &str, parent: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":{content_json},"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":4,"output_tokens":12}}}},"parent_tool_use_id":{parent},"session_id":"s1","uuid":"u2"}}"#
+        )
+    }
+
+    fn tool_use(name: &str, input_json: &str) -> Vec<ClaudeEvent> {
+        let content = format!(r#"[{{"type":"tool_use","id":"toolu_01","name":"{name}","input":{input_json}}}]"#);
+        parse_line(&assistant(&content, "null"))
+    }
+
+    fn tool(name: &str, summary: &str) -> Vec<ClaudeEvent> {
+        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into() }]
+    }
+
+    fn user(content_json: &str) -> String {
+        format!(
+            r#"{{"type":"user","message":{{"role":"user","content":{content_json}}},"parent_tool_use_id":null,"session_id":"s1","uuid":"u3"}}"#
+        )
+    }
+
+    #[test]
+    fn init_gives_session_started() {
+        assert_eq!(
+            parse_line(INIT),
+            vec![ClaudeEvent::SessionStarted { session_id: "0b1f3c1e-8f5a-4c59-9d0e-2f6a7c1d9e11".into() }]
+        );
+    }
+
+    #[test]
+    fn other_system_lines_give_nothing() {
+        for line in [
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"system","subtype":"init","session_id":""}"#,
+            r#"{"type":"system","subtype":"init","session_id":42}"#,
+            r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1000,"error_status":529,"error":"overloaded","uuid":"u","session_id":"s1"}"#,
+            r#"{"type":"system","subtype":"status","status":"requesting","session_id":"s1"}"#,
+            r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","session_id":"s1"}"#,
+            r#"{"type":"system","subtype":"hook_started","hook_name":"SessionStart","session_id":"s1"}"#,
+            r#"{"type":"system","session_id":"s1"}"#,
+        ] {
+            assert_eq!(parse_line(line), vec![], "{line}");
+        }
+    }
+
+    #[test]
+    fn text_delta_gives_text_delta() {
+        assert_eq!(parse_line(&delta(r#""Let me look ""#)), vec![ClaudeEvent::TextDelta("Let me look ".into())]);
+        // whitespace-only deltas matter (newlines between paragraphs)
+        assert_eq!(parse_line(&delta(r#""\n\n""#)), vec![ClaudeEvent::TextDelta("\n\n".into())]);
+        assert_eq!(parse_line(&delta(r#""""#)), vec![]);
+    }
+
+    #[test]
+    fn other_stream_events_give_nothing() {
+        for event in [
+            r#"{"type":"message_start","message":{"id":"msg_01","role":"assistant","content":[]}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":7}}"#,
+            r#"{"type":"content_block_delta","index":0}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#,
+            r#"{"type":"message_stop"}"#,
+            r#"{"type":"ping"}"#,
+            r#"{}"#,
+            r#""text_delta""#,
+        ] {
+            let line = format!(r#"{{"type":"stream_event","event":{event},"session_id":"s1","parent_tool_use_id":null}}"#);
+            assert_eq!(parse_line(&line), vec![], "{event}");
+        }
+        assert_eq!(parse_line(r#"{"type":"stream_event","session_id":"s1"}"#), vec![]);
+    }
+
+    #[test]
+    fn stream_error_event_gives_error() {
+        let line = r#"{"type":"stream_event","event":{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}},"session_id":"s1"}"#;
+        assert_eq!(parse_line(line), vec![ClaudeEvent::Error("Overloaded".into())]);
+    }
+
+    #[test]
+    fn assistant_text_gives_text() {
+        let line = assistant(r#"[{"type":"text","text":"Let me look at the code."}]"#, "null");
+        assert_eq!(parse_line(&line), vec![ClaudeEvent::Text("Let me look at the code.".into())]);
+    }
+
+    #[test]
+    fn assistant_blocks_keep_their_order() {
+        let content = r#"[
+            {"type":"thinking","thinking":"The user wants the version.","signature":"abc"},
+            {"type":"text","text":"I'll check."},
+            {"type":"tool_use","id":"toolu_01","name":"Read","input":{"file_path":"/p/acme/main/backend/composer.json"}},
+            {"type":"text","text":""},
+            {"type":"tool_use","id":"toolu_02","name":"Bash","input":{"command":"git status","description":"Show status"}},
+            {"type":"server_tool_use","id":"x","name":"web_search","input":{}},
+            "not a block",
+            {"no":"type"}
+        ]"#
+        .replace('\n', " ");
+        assert_eq!(
+            parse_line(&assistant(&content, "null")),
+            vec![
+                ClaudeEvent::Text("I'll check.".into()),
+                ClaudeEvent::ToolUse { name: "Read".into(), summary: "/p/acme/main/backend/composer.json".into() },
+                ClaudeEvent::ToolUse { name: "Bash".into(), summary: "git status".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn assistant_without_blocks_gives_nothing() {
+        assert_eq!(parse_line(&assistant("[]", "null")), vec![]);
+        assert_eq!(parse_line(&assistant(r#""plain string""#, "null")), vec![]);
+        assert_eq!(parse_line(r#"{"type":"assistant","session_id":"s1"}"#), vec![]);
+        assert_eq!(parse_line(r#"{"type":"assistant","message":null}"#), vec![]);
+    }
+
+    #[test]
+    fn tool_summaries() {
+        assert_eq!(tool_use("Read", r#"{"file_path":"/p/a.php","limit":50}"#), tool("Read", "/p/a.php"));
+        assert_eq!(
+            tool_use("Edit", r#"{"file_path":"/p/b.vue","old_string":"a","new_string":"b"}"#),
+            tool("Edit", "/p/b.vue")
+        );
+        assert_eq!(tool_use("Write", r#"{"file_path":"/p/c.md","content":"x"}"#), tool("Write", "/p/c.md"));
+        assert_eq!(tool_use("NotebookEdit", r#"{"notebook_path":"/p/n.ipynb"}"#), tool("NotebookEdit", "/p/n.ipynb"));
+        assert_eq!(tool_use("Bash", r#"{"command":"php artisan test"}"#), tool("Bash", "php artisan test"));
+        assert_eq!(tool_use("Grep", r#"{"pattern":"fn \\w+\\(","path":"src"}"#), tool("Grep", r"fn \w+\("));
+        assert_eq!(tool_use("Glob", r#"{"pattern":"**/*.vue"}"#), tool("Glob", "**/*.vue"));
+        assert_eq!(
+            tool_use("Task", r#"{"description":"Find the login form","prompt":"...","subagent_type":"Explore"}"#),
+            tool("Task", "Find the login form")
+        );
+        assert_eq!(tool_use("Agent", r#"{"description":"Review the diff","prompt":"..."}"#), tool("Agent", "Review the diff"));
+        // tools without a rule, and inputs that are not what we expect
+        assert_eq!(tool_use("WebFetch", r#"{"url":"https://example.com"}"#), tool("WebFetch", ""));
+        assert_eq!(tool_use("mcp__jira__get_issue", r#"{"key":"LOGIN-42"}"#), tool("mcp__jira__get_issue", ""));
+        assert_eq!(tool_use("Read", r#"{}"#), tool("Read", ""));
+        assert_eq!(tool_use("Read", r#"{"file_path":12}"#), tool("Read", ""));
+        assert_eq!(tool_use("Bash", "null"), tool("Bash", ""));
+        assert_eq!(tool_use("Bash", r#""ls""#), tool("Bash", ""));
+        // no name and no input at all
+        let line = assistant(r#"[{"type":"tool_use","id":"toolu_01"}]"#, "null");
+        assert_eq!(parse_line(&line), tool("", ""));
+    }
+
+    #[test]
+    fn bash_summary_is_one_short_line() {
+        let long = "x".repeat(200);
+        let ClaudeEvent::ToolUse { summary, .. } = &tool_use("Bash", &format!(r#"{{"command":"{long}"}}"#))[0] else {
+            panic!("no tool use");
+        };
+        assert_eq!(summary.chars().count(), 81);
+        assert_eq!(*summary, format!("{}…", "x".repeat(80)));
+
+        // exactly 80 characters is not cut
+        let exact = "y".repeat(80);
+        assert_eq!(tool_use("Bash", &format!(r#"{{"command":"{exact}"}}"#)), tool("Bash", &exact));
+
+        // newlines and runs of spaces become one space
+        assert_eq!(
+            tool_use("Bash", r#"{"command":"cd backend &&\n  composer install\t--no-dev\n"}"#),
+            tool("Bash", "cd backend && composer install --no-dev")
+        );
+
+        // cut on characters, not bytes
+        let unicode = "é😀".repeat(50);
+        let ClaudeEvent::ToolUse { summary, .. } = &tool_use("Bash", &format!(r#"{{"command":"{unicode}"}}"#))[0] else {
+            panic!("no tool use");
+        };
+        assert_eq!(*summary, format!("{}…", "é😀".repeat(40)));
+    }
+
+    #[test]
+    fn one_line_edges() {
+        assert_eq!(one_line("", 5), "");
+        assert_eq!(one_line("   \n ", 5), "");
+        assert_eq!(one_line("abcde", 5), "abcde");
+        assert_eq!(one_line("abcdef", 5), "abcde…");
+        assert_eq!(one_line("ab cd", 5), "ab cd");
+        assert_eq!(one_line("ab cde", 5), "ab cd…");
+        assert_eq!(one_line("abcde f", 5), "abcde…");
+        assert_eq!(one_line("abcde   ", 5), "abcde");
+        assert_eq!(one_line("anything", 0), "…");
+    }
+
+    #[test]
+    fn tool_result_gives_tool_result() {
+        let ok = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":"{\n  \"name\": \"acme/backend\"\n}"}]"#);
+        assert_eq!(parse_line(&ok), vec![ClaudeEvent::ToolResult { ok: true }]);
+
+        let explicit = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":[{"type":"text","text":"done"}],"is_error":false}]"#);
+        assert_eq!(parse_line(&explicit), vec![ClaudeEvent::ToolResult { ok: true }]);
+
+        let denied = user(
+            r#"[{"type":"tool_result","content":"Claude requested permissions to use Bash, but you haven't granted it yet.","is_error":true,"tool_use_id":"toolu_02"}]"#,
+        );
+        assert_eq!(parse_line(&denied), vec![ClaudeEvent::ToolResult { ok: false }]);
+
+        let two = user(
+            r#"[{"type":"tool_result","tool_use_id":"a","content":"x"},{"type":"text","text":"note"},{"type":"tool_result","tool_use_id":"b","content":"y","is_error":true}]"#,
+        );
+        assert_eq!(parse_line(&two), vec![ClaudeEvent::ToolResult { ok: true }, ClaudeEvent::ToolResult { ok: false }]);
+    }
+
+    #[test]
+    fn user_lines_without_tool_results_give_nothing() {
+        // a replayed prompt, and a subagent's prompt
+        assert_eq!(parse_line(&user(r#""What does the auth module do?""#)), vec![]);
+        assert_eq!(parse_line(&user(r#"[{"type":"text","text":"Find the login form"}]"#)), vec![]);
+        assert_eq!(parse_line(r#"{"type":"user"}"#), vec![]);
+    }
+
+    #[test]
+    fn subagent_text_is_dropped_but_tools_are_kept() {
+        let text = assistant(r#"[{"type":"text","text":"Searching..."}]"#, r#""toolu_parent""#);
+        assert_eq!(parse_line(&text), vec![]);
+
+        let tools = assistant(r#"[{"type":"tool_use","id":"t","name":"Grep","input":{"pattern":"login"}}]"#, r#""toolu_parent""#);
+        assert_eq!(parse_line(&tools), tool("Grep", "login"));
+
+        let streamed = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sub"}},"session_id":"s1","parent_tool_use_id":"toolu_parent"}"#;
+        assert_eq!(parse_line(streamed), vec![]);
+
+        let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"3 files"}]},"parent_tool_use_id":"toolu_parent","session_id":"s1"}"#;
+        assert_eq!(parse_line(result), vec![ClaudeEvent::ToolResult { ok: true }]);
+    }
+
+    #[test]
+    fn result_gives_done() {
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":5321,"duration_api_ms":4870,"num_turns":3,"result":"The backend is on Laravel 11.","session_id":"s1","total_cost_usd":0.0123,"usage":{"input_tokens":12,"output_tokens":80},"permission_denials":[],"uuid":"u9"}"#;
+        assert_eq!(parse_line(ok), vec![ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123) }]);
+
+        // an integer cost, no cost, a cost of the wrong type
+        assert_eq!(
+            parse_line(r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0}"#),
+            vec![ClaudeEvent::Done { ok: true, cost_usd: Some(0.0) }]
+        );
+        assert_eq!(
+            parse_line(r#"{"type":"result","subtype":"success","is_error":false}"#),
+            vec![ClaudeEvent::Done { ok: true, cost_usd: None }]
+        );
+        assert_eq!(
+            parse_line(r#"{"type":"result","subtype":"success","total_cost_usd":"free"}"#),
+            vec![ClaudeEvent::Done { ok: true, cost_usd: None }]
+        );
+        // nothing but the type: no sign of an error
+        assert_eq!(parse_line(r#"{"type":"result"}"#), vec![ClaudeEvent::Done { ok: true, cost_usd: None }]);
+    }
+
+    #[test]
+    fn error_result_gives_error_then_done() {
+        let login = r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":40,"num_turns":1,"result":"Invalid API key · Please run /login","session_id":"s1","total_cost_usd":0}"#;
+        assert_eq!(
+            parse_line(login),
+            vec![
+                ClaudeEvent::Error("Invalid API key · Please run /login".into()),
+                ClaudeEvent::Done { ok: false, cost_usd: Some(0.0) }
+            ]
+        );
+
+        let errors = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Request was aborted.","second"],"session_id":"s1","total_cost_usd":0.004}"#;
+        assert_eq!(
+            parse_line(errors),
+            vec![
+                ClaudeEvent::Error("Request was aborted.\nsecond".into()),
+                ClaudeEvent::Done { ok: false, cost_usd: Some(0.004) }
+            ]
+        );
+
+        // no is_error: the subtype decides
+        let max_turns = r#"{"type":"result","subtype":"error_max_turns","num_turns":25,"session_id":"s1","total_cost_usd":1.5}"#;
+        assert_eq!(
+            parse_line(max_turns),
+            vec![
+                ClaudeEvent::Error("Claude stopped: the turn limit was reached".into()),
+                ClaudeEvent::Done { ok: false, cost_usd: Some(1.5) }
+            ]
+        );
+        assert_eq!(
+            parse_line(r#"{"type":"result","subtype":"error_new_kind"}"#),
+            vec![
+                ClaudeEvent::Error("Claude stopped with an error (error_new_kind)".into()),
+                ClaudeEvent::Done { ok: false, cost_usd: None }
+            ]
+        );
+        assert_eq!(
+            parse_line(r#"{"type":"result","is_error":true,"result":"  "}"#),
+            vec![ClaudeEvent::Error("Claude stopped with an error".into()), ClaudeEvent::Done { ok: false, cost_usd: None }]
+        );
+    }
+
+    #[test]
+    fn error_lines_give_error() {
+        for (line, message) in [
+            (r#"{"type":"error","error":{"type":"invalid_request_error","message":"Prompt is too long"}}"#, "Prompt is too long"),
+            (r#"{"type":"error","error":"Session not found"}"#, "Session not found"),
+            (r#"{"type":"error","message":" No conversation found "}"#, "No conversation found"),
+            (r#"{"type":"error"}"#, "Claude reported an error"),
+            (r#"{"type":"error","error":{"message":""}}"#, "Claude reported an error"),
+        ] {
+            assert_eq!(parse_line(line), vec![ClaudeEvent::Error(message.into())], "{line}");
+        }
+    }
+
+    #[test]
+    fn malformed_lines_give_nothing() {
+        let deep = format!("{}1{}", "[".repeat(5000), "]".repeat(5000));
+        for line in [
+            "",
+            "   ",
+            "\n",
+            "not json",
+            "Waiting for background work to finish",
+            "{",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"cut off"#,
+            r#"{"type":"result"}{"type":"result"}"#,
+            "null",
+            "true",
+            "42",
+            r#""result""#,
+            "[]",
+            r#"[{"type":"result"}]"#,
+            "{}",
+            r#"{"type":null}"#,
+            r#"{"type":7}"#,
+            r#"{"type":["result"]}"#,
+            r#"{"TYPE":"result"}"#,
+            "\u{feff}{\"type\":\"result\"}",
+            deep.as_str(),
+        ] {
+            assert_eq!(parse_line(line), vec![], "{}", line.chars().take(60).collect::<String>());
+        }
+    }
+
+    #[test]
+    fn unknown_types_give_nothing() {
+        for line in [
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"ws-interrupt-1","response":{"still_queued":[]}}}"#,
+            r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf /"}}}"#,
+            r#"{"type":"prompt_suggestion","suggestion":"run the tests"}"#,
+            r#"{"type":"tool_progress","tool_use_id":"t","elapsed_time_seconds":3}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+            r#"{"type":"something_new","text":"hello"}"#,
+            r#"{"type":""}"#,
+        ] {
+            assert_eq!(parse_line(line), vec![], "{line}");
+        }
+    }
+
+    #[test]
+    fn unicode_survives() {
+        // raw UTF-8, \u escapes, a surrogate pair, and escaped control characters
+        assert_eq!(
+            parse_line(&delta(r#""héllo — 日本語 👍 \u00e9 \ud83d\ude00 \"q\" \\ \n\t""#)),
+            vec![ClaudeEvent::TextDelta("héllo — 日本語 👍 é 😀 \"q\" \\ \n\t".into())]
+        );
+        let text = assistant(r#"[{"type":"text","text":"Klaar ✅ — zie `größe.php`\nعربى"}]"#, "null");
+        assert_eq!(parse_line(&text), vec![ClaudeEvent::Text("Klaar ✅ — zie `größe.php`\nعربى".into())]);
+        assert_eq!(
+            tool_use("Read", r#"{"file_path":"/Users/t/Projecten/café/naïve file.php"}"#),
+            tool("Read", "/Users/t/Projecten/café/naïve file.php")
+        );
+        // a lone surrogate is invalid JSON for serde: no events, no panic
+        assert_eq!(parse_line(&delta(r#""\ud83d""#)), vec![]);
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_ignored() {
+        let line = format!("  {INIT}\r\n");
+        assert!(matches!(parse_line(&line)[..], [ClaudeEvent::SessionStarted { .. }]));
+    }
+
+    // -- command line and stdin lines ----------------------------------------------------------
+
+    fn strings(args: &[OsString]) -> Vec<String> {
+        args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    const BASE_ARGS: [&str; 9] = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-mode",
+        "acceptEdits",
+    ];
+
+    #[test]
+    fn args_for_a_new_session() {
+        assert_eq!(strings(&build_args(None, &[])), BASE_ARGS);
+        assert_eq!(strings(&build_args(Some(""), &[])), BASE_ARGS);
+    }
+
+    #[test]
+    fn args_with_resume_and_dirs() {
+        let dirs = [PathBuf::from("/p/acme/LOGIN-42/backend"), PathBuf::from("/p/acme/LOGIN-42/front end")];
+        let args = strings(&build_args(Some("0b1f3c1e"), &dirs));
+        assert_eq!(args[..9], BASE_ARGS);
+        assert_eq!(
+            args[9..],
+            ["--resume", "0b1f3c1e", "--add-dir", "/p/acme/LOGIN-42/backend", "--add-dir", "/p/acme/LOGIN-42/front end"]
+        );
+
+        let only_dirs = strings(&build_args(None, &dirs[..1]));
+        assert_eq!(only_dirs[9..], ["--add-dir", "/p/acme/LOGIN-42/backend"]);
+    }
+
+    #[test]
+    fn user_message_is_one_json_line() {
+        let prompt = "Regel 1\nregel \"2\" \\ 👍\r\n\ttab";
+        let line = user_message_line(prompt);
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["type"], "user");
+        assert_eq!(value["message"]["role"], "user");
+        assert_eq!(value["message"]["content"][0]["type"], "text");
+        assert_eq!(value["message"]["content"][0]["text"], prompt);
+        assert_eq!(value["message"]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupt_is_a_control_request() {
+        let line = interrupt_line("ws-interrupt-3");
+        assert!(!line.contains('\n'));
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["type"], "control_request");
+        assert_eq!(value["request_id"], "ws-interrupt-3");
+        assert_eq!(value["request"]["subtype"], "interrupt");
+        assert_eq!(value["request"]["cancel_queued"], true);
+    }
+
+    #[test]
+    fn session_can_cross_threads() {
+        fn check<T: Send + Sync>() {}
+        check::<Session>();
+    }
+
+    #[test]
+    fn missing_program_is_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = Session::start_with_program(&dir.path().join("no-claude-here"), dir.path(), &[], None, |_| {});
+        assert_eq!(result.err().as_deref(), Some(NOT_FOUND));
+    }
+
+    #[test]
+    fn missing_folder_is_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let result = Session::start_with_program(Path::new("/bin/sh"), &gone, &[], None, |_| {});
+        assert_eq!(result.err(), Some(format!("Folder not found: {}", gone.display())));
+    }
+
+    // -- process plumbing, against a fake CLI --------------------------------------------------
+
+    #[cfg(unix)]
+    mod process {
+        use super::super::*;
+        use std::sync::mpsc::{channel, Receiver};
+
+        /// Stands in for `claude`: logs its arguments and pid, then answers each stdin line with
+        /// canned stream-json. The prompt text picks the scenario.
+        const FAKE_CLI: &str = r#"
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/args.log"
+echo $$ > "$dir/pid"
+sid=fake-1
+prev=
+for a in "$@"; do
+  if [ "$prev" = "--resume" ]; then sid=$a; fi
+  prev=$a
+done
+deaf=0
+init() { printf '{"type":"system","subtype":"init","session_id":"%s","tools":["Read"],"model":"fake"}\n' "$sid"; }
+delta() { printf '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"%s"}},"session_id":"%s","parent_tool_use_id":null}\n' "$1" "$sid"; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$dir/stdin.log"
+  case "$line" in
+    *control_request*)
+      if [ "$deaf" = 0 ]; then
+        echo '{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{"still_queued":[]}}}'
+        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Request was aborted."],"total_cost_usd":0.001}'
+      fi ;;
+    *crash*)
+      init
+      echo "boom: something broke" >&2
+      exit 3 ;;
+    *quit*)
+      init
+      exit 0 ;;
+    *deaf*)
+      deaf=1
+      init
+      delta "working " ;;
+    *hang*)
+      init
+      delta "working " ;;
+    *)
+      init
+      echo 'this line is not json'
+      delta "Let me look "
+      delta "at the code."
+      echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Let me look at the code."}]},"parent_tool_use_id":null}'
+      echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"backend/composer.json"}}]},"parent_tool_use_id":null}'
+      echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"{}"}]},"parent_tool_use_id":null}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.0123}'
+      ;;
+  esac
+done
+"#;
+
+        struct Fake {
+            dir: tempfile::TempDir,
+            session: Session,
+            events: Receiver<ClaudeEvent>,
+        }
+
+        const WAIT: Duration = Duration::from_secs(10);
+
+        impl Fake {
+            fn start(resume: Option<&str>, add_dirs: &[PathBuf], interrupt_grace: Duration) -> Fake {
+                let dir = tempfile::tempdir().unwrap();
+                let script = dir.path().join("fake-claude.sh");
+                std::fs::write(&script, FAKE_CLI).unwrap();
+                // Run as `sh <script>`: executing a file just written can fail with "text file
+                // busy" when another test thread forks at the wrong moment.
+                let config =
+                    Config { program: PathBuf::from("/bin/sh"), pre_args: vec![script.into()], interrupt_grace };
+                let (tx, events) = channel();
+                let session = Session::start_with_config(
+                    config,
+                    dir.path(),
+                    add_dirs,
+                    resume.map(String::from),
+                    Arc::new(move |event| {
+                        let _ = tx.send(event);
+                    }),
+                )
+                .unwrap();
+                Fake { dir, session, events }
+            }
+
+            fn next(&self) -> ClaudeEvent {
+                self.events.recv_timeout(WAIT).expect("no event from the fake CLI")
+            }
+
+            /// Events up to and including the first that matches.
+            fn until(&self, last: impl Fn(&ClaudeEvent) -> bool) -> Vec<ClaudeEvent> {
+                let mut seen = Vec::new();
+                loop {
+                    let event = self.next();
+                    let stop = last(&event);
+                    seen.push(event);
+                    if stop {
+                        return seen;
+                    }
+                }
+            }
+
+            fn until_done(&self) -> Vec<ClaudeEvent> {
+                self.until(|e| matches!(e, ClaudeEvent::Done { .. }))
+            }
+
+            fn assert_quiet(&self) {
+                let extra = self.events.recv_timeout(Duration::from_millis(300));
+                assert!(extra.is_err(), "unexpected event: {extra:?}");
+            }
+
+            fn log(&self, name: &str) -> Vec<String> {
+                let text = std::fs::read_to_string(self.dir.path().join(name)).unwrap_or_default();
+                text.lines().map(String::from).collect()
+            }
+
+            fn pid(&self) -> String {
+                wait_for(|| self.log("pid").first().cloned())
+            }
+        }
+
+        fn wait_for<T>(get: impl Fn() -> Option<T>) -> T {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                if let Some(value) = get() {
+                    return value;
+                }
+                assert!(Instant::now() < deadline, "timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn is_running(pid: &str) -> bool {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+
+        fn answer(session_id: &str) -> Vec<ClaudeEvent> {
+            let mut events = vec![ClaudeEvent::SessionStarted { session_id: session_id.into() }];
+            events.extend(answer_without_init());
+            events
+        }
+
+        fn answer_without_init() -> Vec<ClaudeEvent> {
+            vec![
+                ClaudeEvent::TextDelta("Let me look ".into()),
+                ClaudeEvent::TextDelta("at the code.".into()),
+                ClaudeEvent::Text("Let me look at the code.".into()),
+                ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into() },
+                ClaudeEvent::ToolResult { ok: true },
+                ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123) },
+            ]
+        }
+
+        #[test]
+        fn send_streams_events_in_order() {
+            let dirs = [PathBuf::from("/p/backend"), PathBuf::from("/p/frontend")];
+            let fake = Fake::start(None, &dirs, INTERRUPT_GRACE);
+            assert_eq!(fake.session.session_id(), "");
+            fake.session.send("What framework is \"this\"?\nSecond line").unwrap();
+            assert_eq!(fake.until_done(), answer("fake-1"));
+            assert_eq!(fake.session.session_id(), "fake-1");
+
+            let expected_args = strings_of(&build_args(None, &dirs)).join(" ");
+            assert_eq!(fake.log("args.log"), [expected_args]);
+
+            // the prompt arrived as one JSON line
+            let stdin = fake.log("stdin.log");
+            assert_eq!(stdin.len(), 1);
+            let value: Value = serde_json::from_str(&stdin[0]).unwrap();
+            assert_eq!(value["message"]["content"][0]["text"], "What framework is \"this\"?\nSecond line");
+        }
+
+        fn strings_of(args: &[OsString]) -> Vec<String> {
+            args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+        }
+
+        #[test]
+        fn second_prompt_uses_the_same_process() {
+            let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            fake.session.send("one").unwrap();
+            assert_eq!(fake.until_done(), answer("fake-1"));
+            fake.session.send("two").unwrap();
+            // init is printed again by the fake; the same id is not reported twice
+            assert_eq!(fake.until_done(), answer_without_init());
+            assert_eq!(fake.log("args.log").len(), 1);
+            assert_eq!(fake.log("stdin.log").len(), 2);
+        }
+
+        #[test]
+        fn resume_is_passed_and_reported_at_once() {
+            let fake = Fake::start(Some("abc-123"), &[], INTERRUPT_GRACE);
+            assert_eq!(fake.next(), ClaudeEvent::SessionStarted { session_id: "abc-123".into() });
+            assert_eq!(fake.session.session_id(), "abc-123");
+            fake.session.send("hi").unwrap();
+            assert_eq!(fake.until_done(), answer_without_init());
+            let args = fake.log("args.log");
+            assert_eq!(args.len(), 1);
+            assert!(args[0].ends_with("--resume abc-123"), "{}", args[0]);
+        }
+
+        #[test]
+        fn stop_interrupts_the_turn_and_keeps_the_process() {
+            let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            fake.session.send("hang").unwrap();
+            fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_)));
+            let pid = fake.pid();
+
+            fake.session.stop();
+            fake.session.stop(); // a second click changes nothing
+            // the fake's result says is_error with an error text: neither is passed on as Error
+            assert_eq!(fake.next(), ClaudeEvent::Done { ok: false, cost_usd: Some(0.001) });
+            fake.assert_quiet();
+
+            let stdin = fake.log("stdin.log");
+            assert_eq!(stdin.len(), 2, "{stdin:?}");
+            let request: Value = serde_json::from_str(&stdin[1]).unwrap();
+            assert_eq!(request["type"], "control_request");
+            assert_eq!(request["request"]["subtype"], "interrupt");
+
+            // same process answers the next prompt
+            fake.session.send("again").unwrap();
+            assert_eq!(fake.until_done(), answer_without_init());
+            assert_eq!(fake.log("args.log").len(), 1);
+            assert!(is_running(&pid));
+        }
+
+        #[test]
+        fn stop_kills_a_deaf_process_and_send_resumes() {
+            let fake = Fake::start(None, &[], Duration::from_millis(200));
+            fake.session.send("deaf").unwrap();
+            assert_eq!(
+                fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_))),
+                vec![ClaudeEvent::SessionStarted { session_id: "fake-1".into() }, ClaudeEvent::TextDelta("working ".into())]
+            );
+            let first_pid = fake.pid();
+
+            fake.session.stop();
+            assert_eq!(fake.next(), ClaudeEvent::Done { ok: false, cost_usd: None });
+            wait_for(|| (!is_running(&first_pid)).then_some(()));
+            fake.assert_quiet(); // the kill is not reported as a crash
+
+            fake.session.send("continue").unwrap();
+            assert_eq!(fake.until_done(), answer_without_init());
+            let args = fake.log("args.log");
+            assert_eq!(args.len(), 2, "{args:?}");
+            assert!(!args[0].contains("--resume"));
+            assert!(args[1].ends_with("--resume fake-1"), "{}", args[1]);
+            assert_ne!(fake.pid(), first_pid);
+            assert_eq!(fake.session.session_id(), "fake-1");
+        }
+
+        #[test]
+        fn stop_when_idle_does_nothing() {
+            let fake = Fake::start(None, &[], Duration::from_millis(100));
+            fake.session.stop();
+            fake.session.send("hi").unwrap();
+            assert_eq!(fake.until_done(), answer("fake-1"));
+            fake.session.stop();
+            fake.assert_quiet();
+            assert_eq!(fake.log("stdin.log").len(), 1); // no control request was written
+            assert!(is_running(&fake.pid()));
+        }
+
+        #[test]
+        fn crash_reports_stderr_and_send_fails_afterwards() {
+            let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            fake.session.send("crash").unwrap();
+            let events = fake.until(|e| matches!(e, ClaudeEvent::Error(_)));
+            assert_eq!(
+                events,
+                vec![
+                    ClaudeEvent::SessionStarted { session_id: "fake-1".into() },
+                    ClaudeEvent::Error("boom: something broke".into())
+                ]
+            );
+            let error = fake.session.send("hello?").unwrap_err();
+            assert!(error.contains("exited"), "{error}");
+            fake.session.stop(); // nothing to stop
+            fake.assert_quiet();
+            assert_eq!(fake.log("args.log").len(), 1); // not restarted
+        }
+
+        #[test]
+        fn clean_exit_in_the_middle_of_a_turn_is_an_error() {
+            let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            fake.session.send("quit").unwrap();
+            let events = fake.until(|e| matches!(e, ClaudeEvent::Error(_)));
+            assert_eq!(events.last(), Some(&ClaudeEvent::Error("Claude exited before the turn was finished".into())));
+            assert!(fake.session.send("hello?").is_err());
+        }
+
+        #[test]
+        fn drop_stops_the_process() {
+            let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            fake.session.send("hang").unwrap();
+            fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_)));
+            let pid = fake.pid();
+            assert!(is_running(&pid));
+
+            let Fake { session, events, dir } = fake;
+            drop(session);
+            assert!(!is_running(&pid));
+            // the callback (and with it the sender) is gone once every thread has ended
+            let deadline = Instant::now() + WAIT;
+            loop {
+                match events.recv_timeout(Duration::from_millis(50)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(event) => panic!("event after drop: {event:?}"),
+                    Err(_) => assert!(Instant::now() < deadline, "threads still alive"),
+                }
+            }
+            drop(dir);
+        }
+
+        #[test]
+        fn drop_while_a_stop_is_pending() {
+            let fake = Fake::start(None, &[], Duration::from_secs(30));
+            fake.session.send("deaf").unwrap();
+            fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_)));
+            let pid = fake.pid();
+            fake.session.stop();
+            let started = Instant::now();
+            drop(fake.session);
+            assert!(started.elapsed() < Duration::from_secs(10), "drop waited for the watchdog");
+            assert!(!is_running(&pid));
+        }
+
+        #[test]
+        fn callback_may_call_the_session() {
+            // The UI's callback sends the next prompt from inside the Done event.
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("fake-claude.sh");
+            std::fs::write(&script, FAKE_CLI).unwrap();
+            let config = Config {
+                program: PathBuf::from("/bin/sh"),
+                pre_args: vec![script.into()],
+                interrupt_grace: INTERRUPT_GRACE,
+            };
+            let slot: Arc<Mutex<Option<Session>>> = Arc::new(Mutex::new(None));
+            let (tx, rx) = channel();
+            let for_callback = slot.clone();
+            let dones = std::sync::atomic::AtomicUsize::new(0);
+            let session = Session::start_with_config(
+                config,
+                dir.path(),
+                &[],
+                None,
+                Arc::new(move |event| {
+                    if matches!(event, ClaudeEvent::Done { .. })
+                        && dones.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+                    {
+                        if let Some(session) = lock(&for_callback).as_ref() {
+                            session.stop();
+                            session.send("from the callback").unwrap();
+                        }
+                    }
+                    let _ = tx.send(event);
+                }),
+            )
+            .unwrap();
+            *lock(&slot) = Some(session);
+            lock(&slot).as_ref().unwrap().send("first").unwrap();
+
+            let mut dones_seen = 0;
+            while dones_seen < 2 {
+                if matches!(rx.recv_timeout(WAIT).unwrap(), ClaudeEvent::Done { ok: true, .. }) {
+                    dones_seen += 1;
+                }
+            }
+            let session = lock(&slot).take();
+            drop(session);
+        }
+    }
+}

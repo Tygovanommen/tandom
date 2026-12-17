@@ -283,6 +283,34 @@ mod tests {
     }
 
     #[test]
+    fn terminal_panel_state_round_trips_and_stays_in_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        // A file from before the terminal: closed, default height.
+        std::fs::write(&file, r#"{"openTabs": ["/x"], "filesCollapsed": true}"#).unwrap();
+        let old = load_from(&file);
+        assert!(!old.terminal_open);
+        assert_eq!(old.terminal_height(), AppState::DEFAULT_TERMINAL_HEIGHT);
+        let state = AppState { terminal_open: true, terminal_height: 333.0, ..old };
+        save_to(&state, &file).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"terminalOpen\": true"));
+        assert_eq!(load_from(&file), state);
+        for (text, height) in [
+            (r#"{"terminalHeight": "tall", "terminalOpen": 1, "openTabs": ["/x"]}"#, AppState::DEFAULT_TERMINAL_HEIGHT),
+            (r#"{"terminalHeight": 5}"#, AppState::MIN_TERMINAL_HEIGHT),
+            (r#"{"terminalHeight": 99999}"#, AppState::MAX_TERMINAL_HEIGHT),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let state = load_from(&file);
+            assert_eq!(state.terminal_height(), height, "{text}");
+            assert!(!state.terminal_open, "{text}");
+        }
+        assert_eq!(load_from(&file).open_tabs.len(), 0);
+        std::fs::write(&file, r#"{"terminalHeight": "tall", "openTabs": ["/x"]}"#).unwrap();
+        assert_eq!(load_from(&file).open_tabs.len(), 1); // a bad value does not lose the rest
+    }
+
+    #[test]
     fn default_file_location() {
         assert!(default_file().ends_with("workspaces-app/state.json"));
     }

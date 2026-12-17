@@ -1,0 +1,458 @@
+//! One terminal: draws the screen of a `ws_core::terminal::Terminal` cell by cell in the code
+//! font and hands it keys, pastes, the mouse wheel and selections.
+//!
+//! The emulator (PTY, parser, grid) is in core; this view only knows how to paint a
+//! [`Screen`] and how GPUI events map to terminal input. The screen is drawn in a `canvas`:
+//! its prepaint knows the size, so it resizes the terminal there and reads the screen right
+//! after, in the same frame.
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::*;
+use ws_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, SelectionKind, Terminal, TerminalEvent, TerminalOptions};
+
+use crate::theme;
+
+actions!(terminal, [Copy, Paste, SelectAll, NewTerminalTab, CloseTerminalTab]);
+
+/// Space between the panel's edge and the first cell.
+const PADDING: Pixels = px(8.);
+/// Line height as a multiple of the font size.
+const LINE_HEIGHT: f32 = 1.3;
+/// Commands queued for a new shell are typed once its line editor is ready (it enables
+/// bracketed paste), or once its output went quiet for this long, or after `RUN_MAX_WAIT`.
+const RUN_QUIET: Duration = Duration::from_millis(400);
+const RUN_MAX_WAIT: Duration = Duration::from_secs(5);
+
+pub enum TerminalViewEvent {
+    /// The shell exited. `quick_failure`: it failed right after starting, so the tab should
+    /// stay to show why.
+    Exited { quick_failure: bool },
+}
+
+/// Where the cells were drawn in the last frame, for mapping the mouse to cells.
+#[derive(Clone, Copy, Default)]
+struct Layout {
+    origin: Point<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    columns: usize,
+    lines: usize,
+}
+
+impl Layout {
+    /// The cell under a window position: (line, column, on its right half).
+    fn cell_at(&self, position: Point<Pixels>) -> (usize, usize, bool) {
+        if self.cell_width <= px(0.) || self.line_height <= px(0.) {
+            return (0, 0, false);
+        }
+        let x = ((position.x - self.origin.x) / self.cell_width).max(0.);
+        let y = ((position.y - self.origin.y) / self.line_height).max(0.);
+        let column = (x as usize).min(self.columns.saturating_sub(1));
+        let line = (y as usize).min(self.lines.saturating_sub(1));
+        (line, column, x.fract() > 0.5)
+    }
+}
+
+pub struct TerminalView {
+    terminal: Option<Arc<Terminal>>,
+    /// Why the shell could not be started.
+    error: Option<SharedString>,
+    focus: FocusHandle,
+    layout: Rc<Cell<Layout>>,
+    started: Instant,
+    exited: bool,
+    /// Commands to type once the shell is ready.
+    pending_run: Option<String>,
+    last_output: Option<Instant>,
+    selecting: bool,
+    /// Wheel movement not yet worth a whole line.
+    scroll_rest: Pixels,
+    _events: Option<Task<()>>,
+    _run: Option<Task<()>>,
+}
+
+impl EventEmitter<TerminalViewEvent> for TerminalView {}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+/// The terminal colours, from the theme tokens.
+fn palette() -> Palette {
+    Palette { foreground: Rgb::hex(theme::TEXT), background: Rgb::hex(theme::PANEL), ..Palette::default() }
+}
+
+fn color(rgb: Rgb) -> Hsla {
+    gpui_kit::rgb(((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32).into()
+}
+
+impl TerminalView {
+    /// Starts the user's shell in `cwd`.
+    pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
+        let (tx, rx) = async_channel::unbounded::<TerminalEvent>();
+        let started = Terminal::start(
+            TerminalOptions { cwd, program: None, columns: 100, lines: 24, palette: palette() },
+            move |event| {
+                let _ = tx.send_blocking(event);
+            },
+        );
+        let (terminal, error) = match started {
+            Ok(terminal) => (Some(Arc::new(terminal)), None),
+            Err(message) => (None, Some(message.into())),
+        };
+        let events = terminal.is_some().then(|| {
+            cx.spawn(async move |this, cx| {
+                while let Ok(event) = rx.recv().await {
+                    if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        TerminalView {
+            terminal,
+            error,
+            focus: cx.focus_handle(),
+            layout: Rc::default(),
+            started: Instant::now(),
+            exited: false,
+            pending_run: None,
+            last_output: None,
+            selecting: false,
+            scroll_rest: px(0.),
+            _events: events,
+            _run: None,
+        }
+    }
+
+    fn on_event(&mut self, event: TerminalEvent, cx: &mut Context<Self>) {
+        match event {
+            TerminalEvent::Changed => {
+                self.last_output = Some(Instant::now());
+                cx.notify();
+            }
+            TerminalEvent::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            TerminalEvent::Title(_) | TerminalEvent::Bell => {}
+            TerminalEvent::Exited(code) => {
+                self.exited = true;
+                let quick_failure = code != Some(0) && self.started.elapsed() < Duration::from_secs(2);
+                cx.emit(TerminalViewEvent::Exited { quick_failure });
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    /// Types `commands` (as a paste, then Enter) as soon as the shell is ready for them.
+    pub fn run_when_ready(&mut self, commands: String, cx: &mut Context<Self>) {
+        self.pending_run = Some(commands);
+        self._run = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+            let done = this.update(cx, |this, cx| this.flush_run(cx)).unwrap_or(true);
+            if done {
+                break;
+            }
+        }));
+    }
+
+    /// Types the queued commands when the shell looks ready; true when nothing is left to do.
+    fn flush_run(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(terminal) = self.terminal.clone() else {
+            return true;
+        };
+        if self.pending_run.is_none() || self.exited {
+            return true;
+        }
+        let quiet = self.last_output.is_some_and(|at| at.elapsed() >= RUN_QUIET);
+        if terminal.accepts_paste() || quiet || self.started.elapsed() >= RUN_MAX_WAIT {
+            if let Some(commands) = self.pending_run.take() {
+                terminal.run(&commands);
+                cx.notify();
+            }
+            return true;
+        }
+        false
+    }
+
+    // ----- input ---------------------------------------------------------------------------
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminal.clone() else {
+            return;
+        };
+        let keystroke = &event.keystroke;
+        let m = keystroke.modifiers;
+        // Shift+PageUp/PageDown scroll the history, as in most terminals.
+        if m.shift && !m.control && !m.alt && !m.platform && !terminal.alt_screen() {
+            if let "pageup" | "pagedown" = keystroke.key.as_str() {
+                terminal.scroll_page(keystroke.key == "pageup");
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        let mods = KeyMods { ctrl: m.control, alt: m.alt, shift: m.shift, cmd: m.platform };
+        if terminal.key(&keystroke.key, keystroke.key_char.as_deref(), mods) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.terminal.as_ref().and_then(|t| t.selection_text()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminal.clone() else {
+            return;
+        };
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            terminal.paste(&text);
+            cx.notify();
+        }
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(terminal) = &self.terminal {
+            terminal.select_all();
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        let Some(terminal) = self.terminal.clone() else {
+            return;
+        };
+        let (line, column, right) = self.layout.get().cell_at(event.position);
+        let kind = match event.click_count {
+            2 => SelectionKind::Word,
+            n if n >= 3 => SelectionKind::Line,
+            _ => SelectionKind::Simple,
+        };
+        terminal.select_start(line, column, right, kind);
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        if let Some(terminal) = &self.terminal {
+            let (line, column, right) = self.layout.get().cell_at(event.position);
+            terminal.select_update(line, column, right);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.selecting = false;
+    }
+
+    fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminal.clone() else {
+            return;
+        };
+        let layout = self.layout.get();
+        let line_height = if layout.line_height > px(0.) { layout.line_height } else { px(17.) };
+        self.scroll_rest += event.delta.pixel_delta(line_height).y;
+        let lines = (self.scroll_rest / line_height) as i32;
+        if lines != 0 {
+            self.scroll_rest -= line_height * lines as f32;
+            let (line, column, _) = layout.cell_at(event.position);
+            terminal.scroll(lines, line, column);
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    // ----- drawing -------------------------------------------------------------------------
+
+    fn render_screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let terminal = self.terminal.clone();
+        let layout_slot = self.layout.clone();
+        let focus = self.focus.clone();
+        let family = cx.theme().mono_font_family.clone();
+        let font_size = cx.theme().mono_font_size;
+        let font = Font {
+            family,
+            features: FontFeatures::disable_ligatures(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        };
+        let measure_font = font.clone();
+        canvas(
+            move |bounds, window, _cx| {
+                let text_system = window.text_system();
+                let font_id = text_system.resolve_font(&measure_font);
+                let cell_width = text_system.advance(font_id, font_size, 'm').map(|size| size.width).unwrap_or(font_size * 0.6);
+                let line_height = (font_size * LINE_HEIGHT).round();
+                let inner = bounds.size.width - PADDING * 2.;
+                let columns = ((inner / cell_width).floor() as usize).max(2);
+                let lines = (((bounds.size.height - PADDING) / line_height).floor() as usize).max(1);
+                let origin = point(bounds.origin.x + PADDING, bounds.origin.y + PADDING / 2.);
+                layout_slot.set(Layout { origin, cell_width, line_height, columns, lines });
+                let screen = terminal.map(|terminal| {
+                    terminal.resize(columns, lines, f32::from(cell_width), f32::from(line_height));
+                    terminal.screen()
+                });
+                (screen, origin, cell_width, line_height)
+            },
+            move |_bounds, (screen, origin, cell_width, line_height), window, cx| {
+                if let Some(screen) = screen {
+                    let focused = focus.is_focused(window);
+                    paint_screen(&screen, &font, font_size, origin, cell_width, line_height, focused, window, cx);
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+/// Paints backgrounds, the selection, the cursor and the text of a screen.
+#[allow(clippy::too_many_arguments)]
+fn paint_screen(
+    screen: &Screen,
+    font: &Font,
+    font_size: Pixels,
+    origin: Point<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    focused: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let cell_bounds = |line: usize, column: usize, cells: usize| {
+        Bounds::new(
+            point(origin.x + cell_width * column as f32, origin.y + line_height * line as f32),
+            size(cell_width * cells as f32, line_height),
+        )
+    };
+    let selection = theme::selected();
+    // Backgrounds first, so wide glyphs and italics are not cut by a neighbour's background.
+    for (line, runs) in screen.rows.iter().enumerate() {
+        for run in runs {
+            let bg = if run.selected { Some(selection) } else { run.bg.map(color) };
+            if let Some(bg) = bg {
+                window.paint_quad(fill(cell_bounds(line, run.column, run.cells), bg));
+            }
+        }
+    }
+    let cursor_color = theme::accent();
+    let mut cursor_text: Option<(usize, usize, Rgb)> = None;
+    if let Some(cursor) = screen.cursor {
+        let cells = if cursor.wide { 2 } else { 1 };
+        let bounds = cell_bounds(cursor.line, cursor.column, cells);
+        match (cursor.shape, focused) {
+            (CursorShape::Block, true) => {
+                window.paint_quad(fill(bounds, cursor_color));
+                cursor_text = Some((cursor.line, cursor.column, Rgb::hex(theme::PANEL)));
+            }
+            (CursorShape::Block, false) => window.paint_quad(outline(bounds, cursor_color, BorderStyle::Solid)),
+            (CursorShape::Beam, _) => window.paint_quad(fill(Bounds::new(bounds.origin, size(px(2.), line_height)), cursor_color)),
+            (CursorShape::Underline, _) => window.paint_quad(fill(
+                Bounds::new(point(bounds.origin.x, bounds.bottom() - px(2.)), size(bounds.size.width, px(2.))),
+                cursor_color,
+            )),
+        }
+    }
+    for (line, runs) in screen.rows.iter().enumerate() {
+        for run in runs {
+            if run.text.trim().is_empty() && !run.underline && !run.strike {
+                continue;
+            }
+            let mut run_font = font.clone();
+            if run.bold {
+                run_font.weight = FontWeight::BOLD;
+            }
+            if run.italic {
+                run_font.style = FontStyle::Italic;
+            }
+            let fg = color(run.fg);
+            let paint_text = |text: String, column: usize, fg: Hsla, window: &mut Window, cx: &mut App| {
+                let len = text.len();
+                let shaped = window.text_system().shape_line(
+                    text.into(),
+                    font_size,
+                    &[TextRun {
+                        len,
+                        font: run_font.clone(),
+                        color: fg,
+                        background_color: None,
+                        underline: run.underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(fg), wavy: false }),
+                        strikethrough: run.strike.then(|| StrikethroughStyle { thickness: px(1.), color: Some(fg) }),
+                    }],
+                    None,
+                );
+                let at = point(origin.x + cell_width * column as f32, origin.y + line_height * line as f32);
+                let _ = shaped.paint(at, line_height, TextAlign::Left, None, window, cx);
+            };
+            match cursor_text.filter(|(l, c, _)| *l == line && *c >= run.column && *c < run.column + run.cells) {
+                // The character under a block cursor is drawn in the background colour.
+                Some((_, column, under)) => {
+                    let chars: Vec<char> = run.text.chars().collect();
+                    for (ix, ch) in chars.iter().enumerate() {
+                        let at = run.column + ix;
+                        let ink = if at == column { color(under) } else { fg };
+                        paint_text(ch.to_string(), at, ink, window, cx);
+                    }
+                }
+                None => paint_text(run.text.clone(), run.column, fg, window, cx),
+            }
+        }
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match &self.error {
+            Some(error) => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(24.))
+                .text_color(theme::red_text())
+                .child(error.clone())
+                .into_any_element(),
+            None => self.render_screen(cx).into_any_element(),
+        };
+        div()
+            .id("terminal")
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .cursor(CursorStyle::IBeam)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::select_all))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .child(body)
+    }
+}

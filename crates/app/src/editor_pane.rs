@@ -2,6 +2,7 @@
 //! edits, the cursor and undo history survive switching tabs, tickets and workspaces.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use ws_core::api;
 use crate::file_tree::RepoRoot;
 #[cfg(target_os = "macos")]
 use crate::browser_panel::BrowserPanel;
+use crate::markdown_preview::{self, MarkdownDoc, MdMode, PreviewAction, PREVIEW_DELAY};
 use crate::{assets, file_icons, theme, ui};
 
 /// Which tab is shown: an open file, or the in-app browser (macOS only), appended after the
@@ -33,6 +35,9 @@ pub enum EditorEvent {
     Changed,
     /// A file was written to disk.
     Saved,
+    /// A Run button of a Markdown preview: type `commands` into a new terminal tab named
+    /// `title`, started in `cwd`.
+    RunInTerminal { cwd: PathBuf, title: String, commands: String },
 }
 
 /// What the status bar and title bar show about the active tab.
@@ -63,6 +68,8 @@ struct OpenFile {
     error: Option<SharedString>,
     /// Where to put the cursor once the text is there (0-based line and column).
     jump: Option<(u32, u32)>,
+    /// Markdown files: the preview and how the tab is shown.
+    markdown: Option<MarkdownDoc>,
     _subscription: Subscription,
 }
 
@@ -78,6 +85,11 @@ pub struct EditorPane {
     /// navigation history survives switching away and back.
     #[cfg(target_os = "macos")]
     browser: Option<Entity<BrowserPanel>>,
+    /// Editor / Split / Preview per Markdown file, for this session (kept when its tab closes).
+    md_modes: HashMap<PathBuf, MdMode>,
+    /// Where the Markdown previews put their clicks; made with the first Markdown tab.
+    preview_actions: Option<async_channel::Sender<PreviewAction>>,
+    _preview_actions: Option<Task<()>>,
 }
 
 /// How long the active tab's underline takes to slide to another tab.
@@ -95,6 +107,9 @@ impl EditorPane {
             tab_bounds: Rc::default(),
             #[cfg(target_os = "macos")]
             browser: None,
+            md_modes: HashMap::new(),
+            preview_actions: None,
+            _preview_actions: None,
         }
     }
 
@@ -139,6 +154,10 @@ impl EditorPane {
     pub fn open(&mut self, path: PathBuf, at: Option<(usize, usize)>, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let jump = at.map(|(line, column)| (line.saturating_sub(1) as u32, column.saturating_sub(1) as u32));
         if let Some(ix) = self.tabs.iter().position(|t| t.path == path) {
+            // A search hit must be visible: a preview-only tab shows the text next to it.
+            if jump.is_some() && self.tabs[ix].markdown.as_ref().is_some_and(|doc| doc.mode == MdMode::Preview) {
+                self.set_md_mode(ix, MdMode::Split, false, window, cx);
+            }
             self.activate(ix, focus, window, cx);
             if let Some(jump) = jump {
                 if self.tabs[ix].loading {
@@ -160,12 +179,22 @@ impl EditorPane {
                 return;
             }
             if let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == editor) {
+                if tab.markdown.is_some() {
+                    Self::schedule_preview(tab, cx);
+                }
                 if !tab.modified && !tab.loading {
                     tab.modified = true;
                     cx.emit(EditorEvent::Changed);
                     cx.notify();
                 }
             }
+        });
+        // Markdown: the mode it had in this session; else Preview (a README is opened to be
+        // read), or Split when opened at a search hit.
+        let markdown = (language == "markdown").then(|| {
+            self.ensure_preview_actions(window, cx);
+            let default = if jump.is_some() { MdMode::Split } else { MdMode::Preview };
+            MarkdownDoc::new(self.md_modes.get(&path).copied().unwrap_or(default), cx)
         });
         let (repo, rel) = self.place(&path);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| rel.clone());
@@ -180,6 +209,7 @@ impl EditorPane {
             loading: true,
             error: None,
             jump,
+            markdown,
             _subscription: subscription,
         });
         let ix = self.tabs.len() - 1;
@@ -195,6 +225,9 @@ impl EditorPane {
                 match result {
                     Ok(text) => {
                         tab.on_disk = text.clone();
+                        if let Some(doc) = tab.markdown.as_mut() {
+                            doc.set_text(&text, cx);
+                        }
                         tab.editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
                         if let Some(jump) = tab.jump.take() {
                             Self::jump_to(&tab.editor, jump, window, cx);
@@ -222,7 +255,7 @@ impl EditorPane {
         self.active = Some(Tab::File(ix));
         self.tab_scroll.scroll_to_item(ix);
         if focus {
-            self.tabs[ix].editor.update(cx, |editor, cx| editor.focus(window, cx));
+            Self::focus_tab(&self.tabs[ix], window, cx);
         }
         cx.emit(EditorEvent::Changed);
         cx.notify();
@@ -238,7 +271,7 @@ impl EditorPane {
     pub fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Tab::File(ix)) = self.active {
             if let Some(tab) = self.tabs.get(ix) {
-                tab.editor.update(cx, |editor, cx| editor.focus(window, cx));
+                Self::focus_tab(tab, window, cx);
             }
         }
     }
@@ -432,7 +465,7 @@ impl EditorPane {
             other => other,
         };
         if let Some(Tab::File(active)) = self.active {
-            self.tabs[active].editor.update(cx, |editor, cx| editor.focus(window, cx));
+            Self::focus_tab(&self.tabs[active], window, cx);
         }
         cx.emit(EditorEvent::Changed);
         cx.notify();
@@ -462,7 +495,7 @@ impl EditorPane {
         if self.active == Some(Tab::Browser) {
             self.active = if self.tabs.is_empty() { None } else { Some(Tab::File(self.tabs.len() - 1)) };
             if let Some(Tab::File(active)) = self.active {
-                self.tabs[active].editor.update(cx, |editor, cx| editor.focus(window, cx));
+                Self::focus_tab(&self.tabs[active], window, cx);
             }
         }
         cx.emit(EditorEvent::Changed);
@@ -507,6 +540,9 @@ impl EditorPane {
                     let focused = editor.read(cx).focus_handle(cx).is_focused(window);
                     tab.loading = true; // set_value must not count as an edit
                     tab.on_disk = text.clone();
+                    if let Some(doc) = tab.markdown.as_mut() {
+                        doc.set_text(&text, cx);
+                    }
                     editor.update(cx, |editor, cx| {
                         editor.set_value(text, window, cx);
                         if focused {
@@ -523,6 +559,168 @@ impl EditorPane {
             .ok();
         })
         .detach();
+    }
+
+    // ----- Markdown ------------------------------------------------------------------------
+
+    /// Gives a tab keyboard focus: its editor, or its preview when the editor is hidden (so
+    /// typing never edits text that is not on screen).
+    fn focus_tab(tab: &OpenFile, window: &mut Window, cx: &mut App) {
+        match &tab.markdown {
+            Some(doc) if !doc.mode.shows_editor() => {
+                let handle = doc.state.read(cx).focus_handle().clone();
+                handle.focus(window, cx);
+            }
+            _ => tab.editor.update(cx, |editor, cx| editor.focus(window, cx)),
+        }
+    }
+
+    /// Parses the edited text again once typing pauses.
+    fn schedule_preview(tab: &mut OpenFile, cx: &mut Context<Self>) {
+        let editor = tab.editor.clone();
+        let Some(doc) = tab.markdown.as_mut() else {
+            return;
+        };
+        doc.update = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_DELAY).await;
+            this.update(cx, |this, cx| {
+                let text = editor.read(cx).value().to_string();
+                if let Some(doc) = this.tabs.iter_mut().find(|t| t.editor == editor).and_then(|t| t.markdown.as_mut()) {
+                    doc.set_text(&text, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// The channel the previews' Run buttons and links write to, read here.
+    fn ensure_preview_actions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview_actions.is_some() {
+            return;
+        }
+        let (tx, rx) = async_channel::unbounded::<PreviewAction>();
+        self.preview_actions = Some(tx);
+        self._preview_actions = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Ok(action) = rx.recv().await {
+                let alive = this.update_in(cx, |this, window, cx| this.on_preview_action(action, window, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn on_preview_action(&mut self, action: PreviewAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            PreviewAction::Run { file, title, commands } => {
+                let cwd = file.parent().map(Path::to_path_buf).unwrap_or_default();
+                cx.emit(EditorEvent::RunInTerminal { cwd, title, commands });
+            }
+            PreviewAction::Open(path) => {
+                if path.is_file() {
+                    self.open(path, None, true, window, cx);
+                } else {
+                    window.push_notification(Notification::warning(format!("{} does not exist.", path.display())), cx);
+                }
+            }
+        }
+    }
+
+    fn set_md_mode(&mut self, ix: usize, mode: MdMode, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        let Some(doc) = tab.markdown.as_mut() else {
+            return;
+        };
+        doc.mode = mode;
+        self.md_modes.insert(tab.path.clone(), mode);
+        if focus {
+            Self::focus_tab(&self.tabs[ix], window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Runs every shell block of a Markdown tab, top to bottom, in one terminal tab.
+    fn run_all(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let Some(doc) = &tab.markdown else {
+            return;
+        };
+        let commands: Vec<String> = doc.runnable().iter().map(|block| block.commands()).filter(|c| !c.trim().is_empty()).collect();
+        if commands.is_empty() {
+            return;
+        }
+        let cwd = tab.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let title = markdown_preview::run_title(&tab.path, Some("all"));
+        cx.emit(EditorEvent::RunInTerminal { cwd, title, commands: commands.join("\n") });
+    }
+
+    /// The row above a Markdown tab: Run all, and the Editor / Split / Preview switch.
+    fn render_md_toolbar(&self, ix: usize, doc: &MarkdownDoc, cx: &mut Context<Self>) -> impl IntoElement {
+        let runnable = doc.runnable().len();
+        let segment = |mode: MdMode| {
+            let active = doc.mode == mode;
+            let icon = match mode {
+                MdMode::Editor => assets::ICON_FILE_TEXT,
+                MdMode::Split => assets::ICON_PANEL_RIGHT_CLOSE,
+                MdMode::Preview => assets::ICON_EYE,
+            };
+            ui::clickable(mode.id())
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(theme::RADIUS_ROW)
+                .cursor_pointer()
+                .text_size(theme::FONT_SMALL)
+                .map(|el| if active { el.bg(theme::raised()).text_color(theme::text()) } else { el.text_color(theme::muted()).hover(|s| s.text_color(theme::text())) })
+                .child(ui::glyph(icon, px(13.), if active { theme::text_soft() } else { theme::muted() }))
+                .child(mode.label())
+                .on_click(cx.listener(move |this, _, window, cx| this.set_md_mode(ix, mode, true, window, cx)))
+        };
+        div()
+            .h(px(32.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(theme::border())
+            .when(runnable > 0 && doc.mode.shows_preview(), |row| {
+                row.child(
+                    ui::clickable("md-run-all")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .h(px(22.))
+                        .px(px(8.))
+                        .rounded(theme::RADIUS_ROW)
+                        .cursor_pointer()
+                        .text_size(theme::FONT_SMALL)
+                        .text_color(theme::green_text())
+                        .hover(|s| s.bg(theme::raised()))
+                        .child(ui::glyph(assets::ICON_PLAY, px(12.), theme::green_text()))
+                        .child(if runnable == 1 { "Run block".to_string() } else { format!("Run all {runnable} blocks") })
+                        .on_click(cx.listener(move |this, _, _, cx| this.run_all(ix, cx))),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(theme::RADIUS)
+                    .bg(theme::switcher_bg())
+                    .children(MdMode::ALL.map(segment)),
+            )
     }
 
     // ----- rendering -----------------------------------------------------------------------
@@ -707,27 +905,58 @@ impl Render for EditorPane {
                 .into_any_element()
         };
         let file = match self.active {
-            Some(Tab::File(ix)) => self.tabs.get(ix),
+            Some(Tab::File(ix)) => self.tabs.get(ix).map(|tab| (ix, tab)),
             _ => None,
         };
         let body = match file {
             None => empty(),
-            Some(tab) => match &tab.error {
+            Some((ix, tab)) => match &tab.error {
                 Some(error) => message(error.clone()).into_any_element(),
-                None => div()
-                    .flex_1()
-                    .min_h_0()
-                    .pt(px(6.))
-                    .child(
-                        Editor::new(&tab.editor)
-                            .appearance(false)
-                            .bordered(false)
-                            .h_full()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .font_features(FontFeatures::disable_ligatures())
-                            .text_size(cx.theme().mono_font_size),
-                    )
-                    .into_any_element(),
+                None => {
+                    let (mono, mono_size) = (cx.theme().mono_font_family.clone(), cx.theme().mono_font_size);
+                    let editor = || {
+                        div().flex_1().min_w_0().min_h_0().pt(px(6.)).child(
+                            Editor::new(&tab.editor)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full()
+                                .font_family(mono.clone())
+                                .font_features(FontFeatures::disable_ligatures())
+                                .text_size(mono_size),
+                        )
+                    };
+                    match (&tab.markdown, &self.preview_actions) {
+                        (Some(doc), Some(actions)) => {
+                            let preview = div()
+                                .id("md-preview")
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .px(px(20.))
+                                .pt(px(12.))
+                                .child(markdown_preview::preview(doc, &tab.path, actions.clone()));
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_md_toolbar(ix, doc, cx))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .flex()
+                                        .when(doc.mode.shows_editor(), |row| row.child(editor()))
+                                        .when(doc.mode == MdMode::Split, |row| {
+                                            row.child(div().w(px(1.)).h_full().flex_none().bg(theme::border()))
+                                        })
+                                        .when(doc.mode.shows_preview(), |row| row.child(preview)),
+                                )
+                                .into_any_element()
+                        }
+                        _ => editor().into_any_element(),
+                    }
+                }
             },
         };
         #[cfg(target_os = "macos")]

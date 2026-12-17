@@ -1,0 +1,217 @@
+//! Fenced code blocks of a Markdown file, for the preview's Run buttons: which blocks there are,
+//! under which heading, and what to type into a terminal for them.
+//!
+//! Only blocks tagged with a shell language run (`bash`, `sh`, `zsh`, `shell`, `console`);
+//! untagged blocks never do, however much they look like commands.
+
+/// One fenced code block (```` ``` ```` or `~~~`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FencedBlock {
+    /// The first word of the info string, lower case (`"bash"`); empty when untagged.
+    pub lang: String,
+    /// The code between the fences, with the fence's indentation taken off.
+    pub code: String,
+    /// Byte offsets of the block in the text, from the start of the opening fence line to the
+    /// end of the closing fence line (or of the text, when the block is not closed).
+    pub start: usize,
+    pub end: usize,
+    /// 0-based line of the opening fence.
+    pub line: usize,
+    /// The nearest heading above the block (`## Install` gives `"Install"`).
+    pub heading: Option<String>,
+}
+
+impl FencedBlock {
+    pub fn is_runnable(&self) -> bool {
+        is_runnable(&self.lang)
+    }
+
+    /// What to type into a terminal for this block; see [`commands`].
+    pub fn commands(&self) -> String {
+        commands(&self.lang, &self.code)
+    }
+}
+
+/// The languages whose blocks get a Run button.
+pub const RUNNABLE: &[&str] = &["bash", "sh", "zsh", "shell", "console"];
+
+/// Whether a block in `lang` (a fence's info word, any case) can be run.
+pub fn is_runnable(lang: &str) -> bool {
+    let lang = lang.trim().to_ascii_lowercase();
+    RUNNABLE.contains(&lang.as_str())
+}
+
+/// The commands of a runnable block, as they are typed. In a `console` block (a transcript)
+/// only the lines with a `$ ` prompt are commands: the prompt is taken off and the output lines
+/// in between are left out; a `console` block without any prompt is taken as it is.
+/// Other blocks are typed whole. Blank lines at the ends are dropped.
+pub fn commands(lang: &str, code: &str) -> String {
+    let code = code.trim_matches(['\n', '\r']);
+    if !lang.trim().eq_ignore_ascii_case("console") {
+        return code.to_string();
+    }
+    let prompted: Vec<&str> = code
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            line.strip_prefix("$ ").or_else(|| (line == "$").then_some(""))
+        })
+        .collect();
+    if prompted.is_empty() { code.to_string() } else { prompted.join("\n") }
+}
+
+/// Every fenced code block in `text`, in order. Follows CommonMark's fence rules closely
+/// enough for READMEs: up to three spaces of indentation, three or more backticks or tildes,
+/// closed by a fence of the same character at least as long; an unclosed block runs to the end.
+/// Fences inside list items indented four or more spaces are not seen.
+pub fn fenced_blocks(text: &str) -> Vec<FencedBlock> {
+    struct Open {
+        fence: char,
+        len: usize,
+        indent: usize,
+        lang: String,
+        start: usize,
+        line: usize,
+        code: Vec<String>,
+    }
+    let mut blocks = Vec::new();
+    let mut heading: Option<String> = None;
+    let mut open: Option<Open> = None;
+    let mut offset = 0;
+    for (line_ix, raw) in text.split_inclusive('\n').enumerate() {
+        let line_start = offset;
+        offset += raw.len();
+        let line = raw.trim_end_matches(['\n', '\r']);
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = &line[indent..];
+        if let Some(block) = open.as_mut() {
+            // Fence characters are ASCII: the count is also the byte length.
+            let run = rest.chars().take_while(|c| *c == block.fence).count();
+            if indent <= 3 && run >= block.len && rest[run..].trim().is_empty() {
+                if let Some(done) = open.take() {
+                    let code = join_code(&done.code);
+                    blocks.push(FencedBlock { lang: done.lang, code, start: done.start, end: offset, line: done.line, heading: heading.clone() });
+                }
+            } else {
+                // Take off up to the fence's own indentation.
+                block.code.push(line[indent.min(block.indent)..].to_string());
+            }
+            continue;
+        }
+        if indent > 3 {
+            continue;
+        }
+        if let Some(fence) = ['`', '~'].into_iter().find(|c| rest.starts_with(*c)) {
+            let len = rest.chars().take_while(|c| *c == fence).count();
+            let info = rest[len..].trim();
+            // A backtick fence's info string may not contain backticks (that is inline code).
+            if len >= 3 && !(fence == '`' && info.contains('`')) {
+                let lang = info.split_whitespace().next().unwrap_or("").trim_matches(['{', '}', '.']).to_ascii_lowercase();
+                open = Some(Open { fence, len, indent, lang, start: line_start, line: line_ix, code: Vec::new() });
+                continue;
+            }
+        }
+        if let Some(title) = atx_heading(rest) {
+            heading = Some(title);
+        }
+    }
+    if let Some(block) = open {
+        let code = join_code(&block.code);
+        blocks.push(FencedBlock { lang: block.lang, code, start: block.start, end: text.len(), line: block.line, heading });
+    }
+    blocks
+}
+
+fn join_code(lines: &[String]) -> String {
+    let mut code = lines.join("\n");
+    if !lines.is_empty() {
+        code.push('\n');
+    }
+    code
+}
+
+/// The text of an ATX heading line (`## Title ##`), without the markers.
+fn atx_heading(line: &str) -> Option<String> {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &line[hashes..];
+    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let title = rest.trim().trim_end_matches('#').trim();
+    // Inline markup that would look odd in a tab title.
+    let title: String = title.chars().filter(|c| !matches!(c, '`' | '*' | '_')).collect();
+    (!title.is_empty()).then_some(title)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const README: &str = "# Shop\n\nSome text.\n\n## Install\n\n```bash\ncomposer install\nnpm ci\n```\n\n```\nnot runnable\n```\n\n### Run it\n\n~~~console\n$ php artisan serve\nServer running on http://127.0.0.1:8000\n$ npm run dev\n~~~\n\n```php\necho 1;\n```\n";
+
+    #[test]
+    fn finds_blocks_languages_and_headings() {
+        let blocks = fenced_blocks(README);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].lang, "bash");
+        assert_eq!(blocks[0].code, "composer install\nnpm ci\n");
+        assert_eq!(blocks[0].heading.as_deref(), Some("Install"));
+        assert_eq!(blocks[0].line, 6);
+        assert!(README[blocks[0].start..blocks[0].end].starts_with("```bash\n"));
+        assert!(README[blocks[0].start..blocks[0].end].ends_with("```\n"));
+        assert_eq!(blocks[1].lang, "");
+        assert!(!blocks[1].is_runnable());
+        assert_eq!(blocks[2].lang, "console");
+        assert_eq!(blocks[2].heading.as_deref(), Some("Run it"));
+        assert_eq!(blocks[3].lang, "php");
+        assert!(blocks[0].is_runnable() && blocks[2].is_runnable() && !blocks[3].is_runnable());
+    }
+
+    #[test]
+    fn console_blocks_keep_only_prompted_lines() {
+        let blocks = fenced_blocks(README);
+        assert_eq!(blocks[2].commands(), "php artisan serve\nnpm run dev");
+        assert_eq!(commands("console", "ls -la\n"), "ls -la");
+        assert_eq!(commands("console", "  $ make\n$\n"), "make\n");
+        // Other languages are typed whole, `$ ` and all.
+        assert_eq!(commands("bash", "$ echo hi\n\n"), "$ echo hi");
+        assert_eq!(blocks[0].commands(), "composer install\nnpm ci");
+    }
+
+    #[test]
+    fn runnable_languages_are_explicit() {
+        for lang in ["bash", "sh", "zsh", "shell", "console", "BASH", " Shell "] {
+            assert!(is_runnable(lang), "{lang}");
+        }
+        for lang in ["", "php", "js", "text", "shellsession", "powershell", "fish"] {
+            assert!(!is_runnable(lang), "{lang}");
+        }
+    }
+
+    #[test]
+    fn fence_rules() {
+        // Longer fences close only with as long a fence; inner shorter fences are code.
+        let text = "````md\n```bash\nls\n```\n````\n";
+        let blocks = fenced_blocks(text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].lang, "md");
+        assert_eq!(blocks[0].code, "```bash\nls\n```\n");
+        // Info string with attributes, indentation taken off, unclosed block runs to the end.
+        let text = "  ```{.bash title=x}\n  echo a\n    echo b\n";
+        let blocks = fenced_blocks(text);
+        assert_eq!((blocks[0].lang.as_str(), blocks[0].code.as_str()), ("bash", "echo a\n  echo b\n"));
+        assert_eq!(blocks[0].end, text.len());
+        // Inline code is not a fence; indented four spaces is not a fence.
+        assert!(fenced_blocks("```not a fence```\n    ```bash\n    ls\n").is_empty());
+        // `#hashtag` is not a heading; a heading inside a block is not one either.
+        let blocks = fenced_blocks("#tag\n```sh\n# comment\n```\n## Real `code` title ##\n```sh\nx\n```\n");
+        assert_eq!(blocks[0].heading, None);
+        assert_eq!(blocks[1].heading.as_deref(), Some("Real code title"));
+        // Windows line ends.
+        let blocks = fenced_blocks("```sh\r\nls\r\n```\r\n");
+        assert_eq!(blocks[0].code, "ls\n");
+    }
+}

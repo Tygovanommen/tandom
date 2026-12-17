@@ -16,10 +16,13 @@ mod file_icons;
 mod file_tree;
 mod files_panel;
 mod finish_dialog;
+mod markdown_preview;
 mod new_ticket_dialog;
 mod search_view;
 mod settings_dialog;
 mod shell;
+mod terminal_panel;
+mod terminal_view;
 mod theme;
 mod ui;
 mod ui_state;
@@ -30,7 +33,7 @@ use shell::Shell;
 
 // Actions are unit structs. `gpui_kit::actions!` (not gpui's own macro) so that the app only
 // depends on gpui-kit.
-actions!(workspaces, [Save, CloseTab, NextTab, FocusSearch, Quit, GitCommit, GitPush, GitPull, OpenSettings, DebugInject]);
+actions!(workspaces, [Save, CloseTab, NextTab, FocusSearch, Quit, GitCommit, GitPush, GitPull, OpenSettings, DebugInject, ToggleTerminal]);
 
 /// The main window's view, for the app-wide key bindings.
 struct MainShell(WeakEntity<Shell>, AnyWindowHandle);
@@ -49,6 +52,52 @@ fn with_shell(cx: &mut App, f: impl FnOnce(&mut Shell, &mut Window, &mut Context
             let _ = shell.update(cx, |shell, cx| f(shell, window, cx));
         });
     });
+}
+
+/// Keys of the terminal panel. Must be bound after the app-wide keys: a binding with the
+/// "Terminal" context and one without are of equal rank while a terminal has focus, and then
+/// the one bound later wins.
+///
+/// - Alt+F12 (PhpStorm) and Ctrl+` show, focus or hide the panel, from anywhere.
+/// - In a terminal, Cmd+C/Cmd+V copy and paste (Ctrl+Shift+C/V elsewhere), Cmd+W closes the
+///   terminal tab instead of the editor tab, Cmd+T opens another terminal tab (instead of Pull).
+/// - Keys the shell needs are taken away from the app and the library while a terminal has
+///   focus (`NoAction`): Tab and Shift+Tab (focus moving), Escape, and off macOS the Ctrl
+///   combinations the app uses (Ctrl+W, Ctrl+K, Ctrl+P, Ctrl+T, Ctrl+S, Ctrl+Q, ...), so
+///   readline and editors get them. The terminal's own key handler then sends them.
+fn terminal_bindings(cx: &mut App) {
+    use terminal_view::{CloseTerminalTab, Copy, NewTerminalTab, Paste, SelectAll};
+    const CONTEXT: Option<&str> = Some("Terminal");
+    cx.bind_keys([
+        KeyBinding::new("alt-f12", ToggleTerminal, None),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
+        KeyBinding::new("tab", NoAction, CONTEXT),
+        KeyBinding::new("shift-tab", NoAction, CONTEXT),
+        KeyBinding::new("escape", NoAction, CONTEXT),
+        KeyBinding::new("ctrl-tab", NoAction, CONTEXT),
+    ]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-c", Copy, CONTEXT),
+        KeyBinding::new("cmd-v", Paste, CONTEXT),
+        KeyBinding::new("cmd-a", SelectAll, CONTEXT),
+        KeyBinding::new("cmd-w", CloseTerminalTab, CONTEXT),
+        KeyBinding::new("cmd-t", NewTerminalTab, CONTEXT),
+    ]);
+    #[cfg(not(target_os = "macos"))]
+    {
+        cx.bind_keys([
+            KeyBinding::new("ctrl-shift-c", Copy, CONTEXT),
+            KeyBinding::new("ctrl-shift-v", Paste, CONTEXT),
+            KeyBinding::new("ctrl-shift-a", SelectAll, CONTEXT),
+            KeyBinding::new("ctrl-shift-w", CloseTerminalTab, CONTEXT),
+            KeyBinding::new("ctrl-shift-t", NewTerminalTab, CONTEXT),
+        ]);
+        cx.bind_keys(
+            ["ctrl-s", "ctrl-w", "ctrl-p", "ctrl-q", "ctrl-k", "ctrl-t", "ctrl-shift-k", "ctrl-,", "ctrl-a", "ctrl-e", "ctrl-c", "ctrl-v", "ctrl-z", "ctrl-y", "ctrl-x", "ctrl-d", "ctrl-u", "ctrl-l", "ctrl-r", "ctrl-f", "ctrl-b", "ctrl-n", "ctrl-h"]
+                .map(|key| KeyBinding::new(key, NoAction, CONTEXT)),
+        );
+    }
 }
 
 fn main() {
@@ -82,6 +131,8 @@ fn main() {
         // beats one without, so Commit is bound in that context too.
         #[cfg(not(target_os = "macos"))]
         cx.bind_keys([KeyBinding::new("ctrl-k", GitCommit, Some("Input"))]);
+        terminal_bindings(cx);
+        cx.on_action(|_: &ToggleTerminal, cx| with_shell(cx, |shell, window, cx| shell.toggle_terminal(window, cx)));
         // Tests inject Claude panel events through a file (see `Shell::debug_inject`).
         if std::env::var_os("WS_DEBUG_INJECT").is_some() {
             cx.bind_keys([KeyBinding::new("ctrl-alt-shift-f9", DebugInject, None)]);
@@ -120,6 +171,8 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("Search Files and Text", FocusSearch),
                     MenuItem::action("Next Tab", NextTab),
+                    MenuItem::separator(),
+                    MenuItem::action("Terminal", ToggleTerminal),
                 ],
             },
             gpui_kit::Menu {

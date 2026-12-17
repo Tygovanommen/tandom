@@ -1,9 +1,7 @@
 //! The git menu behind each repo of the status bar: commit, push, pull, fetch, branches, the
-//! list of changed files, and pull/push for all repos of the ticket. The work itself is in
-//! `ws_core::gitops`; here it is run in the background and ends in a notification card.
-//! Nothing in this menu forces a push, resets, or discards changes.
-
-use std::path::PathBuf;
+//! list of changed files (a click opens the diff), and pull/push for all repos of the ticket.
+//! The work itself is in `ws_core::gitops`; here it is run in the background and ends in a
+//! notification card. Nothing in this menu forces a push, resets, or discards changes.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
@@ -14,7 +12,6 @@ use ws_core::api::{self, GitError, GitErrorKind};
 use super::cards::{CardAction, Tone};
 use super::{ahead_of, Menu, Shell};
 use crate::branch_dialog::{BranchDialog, BranchEvent, BranchMode};
-use crate::commit_dialog::{CommitDialog, CommitEvent};
 use crate::file_tree::RepoRoot;
 use crate::{file_icons, theme, ui};
 
@@ -58,7 +55,7 @@ impl GitOp {
 }
 
 /// "⌘K" on macOS, "Ctrl+K" elsewhere; with shift "⇧⌘K" / "Ctrl+Shift+K".
-fn shortcut(key: &str, shift: bool) -> String {
+pub(super) fn shortcut(key: &str, shift: bool) -> String {
     match (cfg!(target_os = "macos"), shift) {
         (true, false) => format!("⌘{key}"),
         (true, true) => format!("⇧⌘{key}"),
@@ -73,29 +70,19 @@ impl Shell {
         self.active_ticket().map(Self::repo_roots).unwrap_or_default()
     }
 
-    /// The repo the keyboard shortcuts act on: the one the active file is in, else the first.
-    fn shortcut_repo(&self, cx: &App) -> Option<usize> {
-        let repos = self.active_repos();
-        let file = self.active_view().and_then(|view| view.editor.read(cx).active_file());
-        file.and_then(|file| repos.iter().position(|repo| file.path.starts_with(&repo.dir))).or(if repos.is_empty() { None } else { Some(0) })
-    }
-
+    /// Cmd+K, as in PhpStorm: the Commit tool window (the Commit view of the left panel).
     pub fn commit_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(repo) = self.shortcut_repo(cx) {
-            self.open_commit(repo, window, cx);
-        }
+        self.show_commit_view(window, cx);
     }
 
+    /// Cmd+Shift+K, as in PhpStorm: the Push dialog for the ticket's repos.
     pub fn push_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(repo) = self.shortcut_repo(cx).and_then(|ix| self.active_repos().into_iter().nth(ix)) {
-            self.run_git(GitOp::Push, vec![repo], window, cx);
-        }
+        self.open_push_dialog(window, cx);
     }
 
+    /// Cmd+T, as in PhpStorm: Update Project for the ticket's repos.
     pub fn pull_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(repo) = self.shortcut_repo(cx).and_then(|ix| self.active_repos().into_iter().nth(ix)) {
-            self.run_git(GitOp::Pull, vec![repo], window, cx);
-        }
+        self.open_update_project(window, cx);
     }
 
     /// Runs one git action on one or more repos in the background, one after the other, and
@@ -153,94 +140,36 @@ impl Shell {
         .detach();
     }
 
-    /// Opens the Commit dialog of a repo. The changed files are read from git first, so the list
-    /// is what is on disk now and not what the last poll saw.
-    pub(super) fn open_commit(&mut self, repo_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// "New branch…" (in one or more repos, optionally from another branch) or "Switch
+    /// branch…" (in the first repo).
+    pub(super) fn open_branch_dialog_for(
+        &mut self,
+        repos: Vec<RepoRoot>,
+        mode: BranchMode,
+        start: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
-        cx.notify();
-        let Some(repo) = self.active_repos().into_iter().nth(repo_ix) else {
+        let Some(first) = repos.first().cloned() else {
             return;
         };
         let Some(ticket_dir) = self.active.clone() else {
             return;
         };
-        let dir = repo.dir.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let status = cx.background_spawn(async move { api::repo_status(&dir) }).await;
-            this.update_in(cx, |this, window, cx| {
-                // The user went elsewhere while git was read.
-                if this.active.as_ref() != Some(&ticket_dir) {
-                    return;
-                }
-                this.statuses.insert(repo.dir.clone(), status.clone());
-                this.push_statuses(cx);
-                this.show_commit_dialog(repo, status, window, cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn show_commit_dialog(&mut self, repo: RepoRoot, status: api::RepoStatus, window: &mut Window, cx: &mut Context<Self>) {
-        let badge = self.active.clone().and_then(|dir| self.badge_for(&dir));
-        if let Some(error) = &status.error {
-            self.push_card(badge, format!("Commit · {}", repo.name), error, Tone::Error, None, cx);
-            return;
-        }
-        if status.files.is_empty() {
-            self.push_card(badge, format!("Commit · {}", repo.name), "There are no changes to commit.", Tone::Info, None, cx);
-            return;
-        }
-        // The commit takes what is on disk: say so when editor tabs of this repo are not saved.
-        let unsaved = self
-            .active_view()
-            .map(|view| view.editor.read(cx).unsaved(cx).iter().filter(|(path, _)| path.starts_with(&repo.dir)).count())
-            .unwrap_or(0);
-        let branch = status.branch.clone().unwrap_or_else(|| "detached".into());
-        let title = format!("Commit to {}", repo.name);
-        let dialog = cx.new(|cx| CommitDialog::new(repo.clone(), branch, status.files, unsaved, window, cx));
-        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, move |this, _, event: &CommitEvent, window, cx| {
-            let CommitEvent::Done { summary, push } = event;
-            window.close_dialog(cx);
-            let badge = this.active.clone().and_then(|dir| this.badge_for(&dir));
-            this.push_card(badge, format!("Commit · {}", repo.name), summary, Tone::Info, None, cx);
-            this.refresh_git(window, cx);
-            if *push {
-                this.run_git(GitOp::Push, vec![repo.clone()], window, cx);
-            }
-        }));
-        let content = dialog.clone();
-        window.open_dialog(cx, move |d, _, _| {
-            d.title(SharedString::from(title.clone())).w(px(560.))
-                .overlay_closable(false)
-                // Enter belongs to the dialog's own field (and must not close it before git answered).
-                .on_ok(|_, _, _| false)
-                .child(content.clone())
-        });
-        dialog.update(cx, |dialog, cx| dialog.focus_message(window, cx));
-        cx.notify();
-    }
-
-    fn open_branch_dialog(&mut self, repo_ix: usize, mode: BranchMode, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        let Some(repo) = self.active_repos().into_iter().nth(repo_ix) else {
-            return;
+        let names = repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ");
+        let title = match (mode, &start) {
+            (BranchMode::New, Some(start)) => format!("New branch from {start}"),
+            (BranchMode::New, None) => format!("New branch in {names}"),
+            (BranchMode::Switch, _) => format!("Switch branch in {}", first.name),
         };
-        let Some(ticket_dir) = self.active.clone() else {
-            return;
-        };
-        let title = match mode {
-            BranchMode::New => format!("New branch in {}", repo.name),
-            BranchMode::Switch => format!("Switch branch in {}", repo.name),
-        };
-        let current = self.statuses.get(&repo.dir).and_then(|s| s.branch.clone());
-        let name = repo.name.clone();
-        let dialog = cx.new(|cx| BranchDialog::new(repo, mode, current, window, cx));
+        let current = self.statuses.get(&first.dir).and_then(|s| s.branch.clone());
+        let dialog = cx.new(|cx| BranchDialog::new(repos, mode, current, start, window, cx));
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, move |this, _, event: &BranchEvent, window, cx| {
             let BranchEvent::Done(summary) = event;
             window.close_dialog(cx);
             let badge = this.badge_for(&ticket_dir);
-            this.push_card(badge, format!("Branch · {name}"), summary, Tone::Info, None, cx);
+            this.push_card(badge, format!("Branch · {names}"), summary, Tone::Info, None, cx);
             // Another branch means other files.
             this.refresh_files_of(&ticket_dir, window, cx);
             this.refresh_git(window, cx);
@@ -257,12 +186,10 @@ impl Shell {
         cx.notify();
     }
 
-    fn open_changed_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        if let Some(view) = self.active_view() {
-            view.editor.update(cx, |editor, cx| editor.open(path, None, true, window, cx));
+    fn open_branch_dialog(&mut self, repo_ix: usize, mode: BranchMode, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repos().into_iter().nth(repo_ix) {
+            self.open_branch_dialog_for(vec![repo], mode, None, window, cx);
         }
-        cx.notify();
     }
 
     /// The menu that hangs above a repo of the status bar.
@@ -326,7 +253,7 @@ impl Shell {
             )
             .child(
                 item("git-commit", "Commit…", commit_hint, true)
-                    .when(!busy, |row| row.on_click(cx.listener(move |this, _, window, cx| this.open_commit(repo_ix, window, cx)))),
+                    .when(!busy, |row| row.on_click(cx.listener(move |this, _, window, cx| this.show_commit_view(window, cx)))),
             )
             .child(item("git-push", "Push", push_hint, false).when(!busy, |row| row.on_click(run(GitOp::Push, one.clone()))))
             .child(item("git-pull", "Pull", pull_hint, false).when(!busy, |row| row.on_click(run(GitOp::Pull, one.clone()))))
@@ -359,20 +286,23 @@ impl Shell {
         anchor.child(deferred(ui::pop_in("git-menu", surface)).with_priority(1))
     }
 
-    /// "Show changes": the changed files of a repo; a click opens the file.
+    /// "Show changes": the changed files of a repo; a click opens the file's diff, the undo
+    /// arrow at the end of a row rolls it back (after asking).
     pub(super) fn render_changes_menu(&self, repo_ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let anchor = div().absolute().bottom(px(24.)).left_0();
         let Some(repo) = self.active_repos().into_iter().nth(repo_ix) else {
             return anchor;
         };
         let files = self.statuses.get(&repo.dir).map(|s| s.files.clone()).unwrap_or_default();
+        let busy = self.git_running.is_some();
         let rows = files.iter().enumerate().map(|(ix, file)| {
             let (word, colour) = change_word(&file.kind);
             let name = file.path.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
             let folder = file.path.ends_with('/');
-            // A deleted file has nothing to open, a new folder is opened in the tree.
-            let openable = file.kind != "D" && !folder;
-            let path = repo.dir.join(&file.path);
+            // A new folder has no diff of its own: its files are opened from the tree.
+            let openable = !folder;
+            let (diff_repo, diff_file) = (repo.clone(), file.clone());
+            let (back_repo, back_file) = (repo.clone(), file.clone());
             let row = if openable { ui::menu_row(ui::eid("change-item", ix), false) } else { ui::menu_row_disabled(ui::eid("change-item", ix)).opacity(0.7) };
             row.map(|row| {
                 if folder {
@@ -383,7 +313,25 @@ impl Shell {
             })
             .child(div().flex_1().min_w_0().truncate().text_color(colour).child(file.path.clone()))
             .child(ui::menu_hint(word))
-            .when(openable, |row| row.on_click(cx.listener(move |this, _, window, cx| this.open_changed_file(path.clone(), window, cx))))
+            .when(!busy, |row| {
+                row.child(
+                    ui::clickable(ui::eid("change-rollback", ix))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::border_popover()))
+                        .child(ui::glyph(crate::assets::ICON_ROLLBACK, px(13.), theme::muted()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.request_rollback(vec![(back_repo.clone(), vec![back_file.clone()])], window, cx);
+                        })),
+                )
+            })
+            .when(openable, |row| row.on_click(cx.listener(move |this, _, window, cx| this.open_change(diff_repo.clone(), diff_file.clone(), window, cx))))
         });
         let surface = ui::popup()
             .w(px(380.))

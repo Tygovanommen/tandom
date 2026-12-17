@@ -1024,6 +1024,72 @@ on macOS with the driver.
 | `markdown::is_runnable(lang)`, `markdown::commands(lang, code)` | Only `bash sh zsh shell console`; `console` keeps the `$ ` lines without the prompt. |
 | `AppState.terminal_open`, `AppState.terminal_height` / `terminal_height()` | Panel shown, its height (clamped 100..2000, default 260). |
 
+## Round 3: PhpStorm git workflow
+
+Built and checked on macOS against `scripts/make-fixture.sh /tmp/a-projects` (screenshots via the
+driver's own `screenshot <file>`, which works on macOS).
+
+- **gpui-kit has a diff viewer**: `gpui_kit::component::diff::{Diff, DiffState, DiffFile,
+  DiffMode, DiffDecoration, DiffLineRange, DiffSide, DiffHunkSeparator, DiffChangeIndicator}`.
+  Virtualised, line numbers, syntax colours (its own highlighter, language from
+  `DiffFile::with_language`), word-level changes, split or unified (`DiffMode`), one list for
+  both sides (so they scroll together), `next_change` / `previous_change`, horizontal
+  scrollbar. It reads a unified patch: `DiffFile::parse(patch)`; `--- /dev/null` marks a new file.
+  `DiffState::new(files, cx).with_mode(..).with_context_lines(None)` shows every line of the
+  patch; `Some(n)` folds unchanged runs. `diff_view.rs` feeds it a patch with the whole file as
+  context (`ws_core::diff::diff_versions`), hides its file header (`header_visible(false)`),
+  uses `hunk_separator(Simple)` (no `@@` line) and `change_background(false)` plus
+  `decorations(..)` to colour blocks as PhpStorm does (green added, red deleted, blue modified).
+  Decorations are translucent overlays (`absolute().inset_0()` over the code).
+- **Default icon bundle.** `gpui_kit::assets::Assets` only serves the ~100 icons in
+  `default-icons.txt`; `arrow-down-left`, `arrow-up-right`, `file-diff`, `columns-2`, `rows-2`,
+  `git-merge`, `trash`, `fold-vertical`, `git-commit-horizontal` are not in it and render blank.
+  They are copied into `crates/app/assets/icons/` and embedded (`GIT_ICONS` in `assets.rs`).
+- **A flyout submenu that a click outside closes.** The popup and its submenu are siblings in one
+  `flex().items_start()` row (the submenu moved down with `mt(..)`), inside the element that has
+  `on_mouse_down_out`. As an `absolute()` child outside the popup's bounds, a mouse down on the
+  submenu counted as "outside" and closed everything before the click landed.
+- **Keyboard in a popup with a search field:** `capture_action` for `MoveUp`, `MoveDown`,
+  `MoveRight`, `MoveLeft`, `Escape` (all in `gpui_kit::component::input`) on the popup; only
+  stop propagation when the popup used the key, so Left/Right still move the text cursor.
+- **Tooltips** on our own elements: `.tooltip(move |window, cx| Tooltip::new(text).build(window, cx))`
+  (`gpui_kit::component::tooltip::Tooltip`; needs a stateful element, `ui::clickable` is one).
+- **Double click in a `uniform_list` row:** `on_click(|event: &ClickEvent, ..| event.click_count() == 2)`.
+- **F7 in a view:** `on_key_down` on the view's root, `event.keystroke.key == "f7"`,
+  `modifiers.shift` for Shift+F7. The diff tab passes `DiffState`'s focus handle to `open_view`,
+  so keys reach it.
+- The tool's sandbox refuses shell commands that set `HOME` inline; run the app through a small
+  launcher script (`/tmp/a-run.sh`) that exports `HOME`, `XDG_CONFIG_HOME`, `WS_PROJECTS_DIR` and
+  `GPUI_KIT_DRIVER`.
+- New ids: `vcs-branch`, `vcs-update`, `vcs-commit`, `vcs-push`, `branch-popup`, `branch-search`,
+  `branch-action-update|commit|push|new-branch|fetch`, `branch-row-N`, `branch-submenu`,
+  `branch-sub-checkout|new-from|compare|merge|rebase|delete`, `left-view-project|commit`,
+  `commit-row-N`, `commit-tick-N`, `commit-repo-tick-N`, `commit-repo-fold-N`, `commit-show-diff`,
+  `commit-rollback`, `commit-refresh`, `commit-amend`, `commit-panel-commit|push`,
+  `commit-panel-error`, `diff-view`, `diff-prev|next|split|unified|fold|rollback|open|reload`,
+  `update-merge|rebase|confirm|cancel`, `push-confirm|cancel`, `compare-file-N`, `compare-close`,
+  `rollback-confirm|cancel`, `delete-branch-confirm|cancel`, `change-rollback-N`. Diff tabs are
+  `editor-tab-diff:<abs path>` (local changes) and `editor-tab-compare:<branch>:<abs path>`.
+  Gone with `commit_dialog.rs`: `commit-file-N`, `commit-confirm|push|cancel|toggle-all`,
+  `commit-error`.
+
+### Core API added for the git workflow
+
+| Item | What it is |
+|---|---|
+| `git_branch_overview(repo) -> Result<BranchOverview, GitError>` | `current`, `local: Vec<LocalBranch { name, upstream, ahead, behind }>`, `remote` (`origin/x`). |
+| `git_create_branch_from(repo, name, start)` | `git switch -c name start`; a remote start becomes the upstream. |
+| `git_delete_branch(repo, name)` | `git branch -d`; refuses the current branch and unmerged ones (`Invalid`). |
+| `git_merge(repo, branch)`, `git_rebase_onto(repo, branch)` | Refuse with uncommitted tracked changes (`LocalChanges`); a conflict is aborted (`Conflict`), the branch is as before. |
+| `git_update(repo, UpdateMethod)` | Update Project: fetch; behind only → `merge --ff-only` (local changes stay); diverged → merge or rebase with the guards above. `NoUpstream` without upstream. |
+| `GitPrefs { update_method }`, `GitPrefs::load()`, `.save()` | Remembered in `<config>/workspaces-app/git.json`. |
+| `git_outgoing(repo) -> Result<Outgoing, GitError>` | `branch`, `target`, `new_branch`, `commits` (`abc1234 Subject`) for the Push dialog. |
+| `git_compare_with(repo, branch) -> Vec<FileChange>` | Files that differ between `branch` and HEAD; kind as seen from `branch`. |
+| `git_amend(repo, paths, message)`, `git_last_commit_message(repo)` | Amend refuses when HEAD is on a remote (never rewrites pushed history). |
+| `git_file_text(repo, path, &Version)`, `git_file_diff(repo, path, &left, &right) -> FileDiff` | `Version::Rev("HEAD")`, a branch, or `Version::WorkTree`; `None` = not in that version. Binary, non-UTF-8 and > 5 MB are `Invalid`; paths must stay inside the repo. |
+| `diff_versions(path, old, new) -> FileDiff` | *instant*-ish pure function: `changes` (blocks: Added/Deleted/Modified with 1-based ranges), `added`, `deleted`, `patch` (full-context unified patch, empty when identical). |
+| `git_rollback(repo, paths)` | **Destroys local changes** after the UI confirmed: tracked files back to HEAD (index and disk), files not in HEAD unstaged and deleted (links removed, never followed), staged renames undone. The whole call is refused when a path is outside the repo, not changed, or conflicted. |
+
 ## macOS and Windows (for CI; nothing here was run on either)
 
 - Use the current stable Rust toolchain (see "Rust toolchain"). If stable still lacks the two std

@@ -213,20 +213,20 @@ check "New branch creates the branch, switches to it and carries the changes alo
 d 'click id:git-repo-0' 'wait 500' 'click id:git-switch-branch' 'wait 1200' 'type LOGIN-42' 'wait 500' 'key enter' 'wait 1800'
 check "Switch branch goes back when nothing is in the way" test "$(git -C "$be" branch --show-current)" = feature/LOGIN-42
 
-# ---- commit: a subset, Ctrl+K with commit and push, Ctrl+Shift+K -----------------------------
-d 'click id:git-repo-1' 'wait 500' 'click id:git-commit' 'wait 1200' 'type Add the login page' 'wait 300' 'click id:commit-file-0' 'wait 400' "shot $shots/r2-commit-dialog.png" 'click id:commit-confirm' 'wait 2500'
+# ---- commit: the Commit view (Ctrl+K), a subset, commit and push, Ctrl+Shift+K -----------------
+# Rows: 0 backend, 1 routes/api.php, 2 frontend, 3 assets/css/main.css, 4 pages/login.vue. Tracked
+# changes start ticked, the new login.vue does not (as in PhpStorm).
+d 'key ctrl-k' 'wait 1500' "shot $shots/r3-commit-view.png"
+check "Ctrl+K opens the Commit view of the left panel" has id:commit-panel-commit
+d 'click id:commit-repo-tick-0' 'click id:commit-tick-3' 'click id:commit-tick-4' 'click id:commit-message' 'type Add the login page' 'wait 300' 'click id:commit-panel-commit' 'wait 2500'
 check "Commit took exactly the ticked file" bash -c "test \"\$(git -C '$fe' show --name-only --format= HEAD)\" = pages/login.vue && test \"\$(git -C '$fe' log -1 --format=%s)\" = 'Add the login page'"
 check "the file that was not ticked is still modified and not staged" bash -c "test \"\$(git -C '$fe' status --porcelain)\" = ' M assets/css/main.css'"
-open_by_search 'main.css'
-d 'key ctrl-shift-o' 'key escape' 'wait 600' 'key ctrl-k' 'wait 1500'
-check "Ctrl+K opens the commit dialog for the repo of the active file (focus in the editor)" has id:commit-confirm
-d 'type Style the login form' 'wait 300' 'click id:commit-push' 'wait 4000'
+d 'click id:commit-tick-3' 'click id:commit-message' 'type Style the login form' 'wait 300' 'click id:commit-panel-push' 'wait 4000'
 check "Commit and push committed the rest and pushed frontend's branch to origin" bash -c "test -z \"\$(git -C '$fe' status --porcelain)\" && test \"\$(git -C '$origin_fe' rev-parse feature/LOGIN-42)\" = \"\$(git -C '$fe' rev-parse HEAD)\""
-d 'click id:git-repo-0' 'wait 500' 'click id:git-commit' 'wait 1200' 'type Login route and controller notes' 'wait 300' 'click id:commit-confirm' 'wait 2500'
+d 'click id:commit-repo-tick-0' 'click id:commit-message' 'type Login route and controller notes' 'wait 300' 'click id:commit-panel-commit' 'wait 2500'
 check "Commit with everything ticked leaves backend clean" bash -c "test -z \"\$(git -C '$be' status --porcelain)\" && test \"\$(git -C '$be' rev-list --count origin/feature/LOGIN-42..HEAD)\" = 1"
-open_by_search 'LogoutController'
-d 'key ctrl-shift-o' 'key escape' 'wait 600' 'key ctrl-shift-k' 'wait 3000'
-check "Ctrl+Shift+K pushed backend" bash -c "test \"\$(git -C '$origin_be' rev-parse feature/LOGIN-42)\" = \"\$(git -C '$be' rev-parse HEAD)\""
+d 'key ctrl-shift-k' 'wait 2000' "shot $shots/r3-push-dialog.png" 'click id:push-confirm' 'wait 3000'
+check "Ctrl+Shift+K opens Push and pushes backend" bash -c "test \"\$(git -C '$origin_be' rev-parse feature/LOGIN-42)\" = \"\$(git -C '$be' rev-parse HEAD)\""
 
 # ---- pull that can not fast-forward: nothing changes, rebase is a separate button -------------
 other -C "$work/other-be" pull -q
@@ -248,7 +248,7 @@ check "nothing in the git menu rewrote origin (no force): the colleague's commit
 # ---- show changes ------------------------------------------------------------------------------
 echo "/* changed for show changes */" >> "$fe/assets/css/main.css"
 d 'click id:git-repo-1' 'wait 1500' 'click id:git-show-changes' 'wait 700' "shot $shots/r2-show-changes.png" 'click id:change-item-0' 'wait 1500'
-check "Show changes lists the changed file and a click opens it" grep -q "active.$fe/assets/css/main.css" "$ui"
+check "Show changes lists the changed file and a click opens its diff" has id:diff-view
 
 # ---- settings ----------------------------------------------------------------------------------
 d 'click id:settings' 'wait 900' 'click id:settings-font-plus' 'wait 200' 'click id:settings-font-plus' 'wait 200' 'click id:settings-reduce-motion' 'wait 200' 'click id:settings-notify-in-app' 'wait 1200' "shot $shots/r2-settings.png"

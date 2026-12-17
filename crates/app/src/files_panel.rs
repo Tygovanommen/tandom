@@ -1,5 +1,6 @@
-//! The Files panel of one ticket: a search box, and below it either the file tree (one root per
-//! repo) or the search results.
+//! The Files panel of one ticket, with a "Project | Commit" switch at the top as PhpStorm's
+//! left tool windows: Project is a search box with either the file tree (one root per repo) or
+//! the search results below it; Commit is the Commit tool window (`commit_panel.rs`).
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -12,9 +13,10 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, ExternalApp, RepoStatus};
+use ws_core::api::{self, ExternalApp, FileChange, RepoStatus};
 use ws_core::search;
 
+use crate::commit_panel::{CommitPanel, CommitPanelEvent, CommitRequest};
 use crate::file_tree::{self, Change, Changes, RepoRoot, Row, RowKind, TreeModel};
 use crate::search_view::{self, SearchResults, SearchRow, FILE_LIMIT, TEXT_LIMIT};
 use crate::{assets, file_icons, theme, ui};
@@ -27,9 +29,26 @@ pub enum FilesEvent {
     Open { path: PathBuf, at: Option<(usize, usize)> },
     /// A folder was opened or closed (for remembering the tree between runs).
     TreeChanged,
+    /// From the Commit view: show the diff of a changed file.
+    OpenDiff { repo: RepoRoot, file: FileChange },
+    /// From the Commit view: commit (and push) the ticked files.
+    Commit(CommitRequest),
+    /// From the Commit view: roll these files back (after asking).
+    Rollback(Vec<(RepoRoot, Vec<FileChange>)>),
+    /// From the Commit view: read git state again.
+    RefreshGit,
+}
+
+/// Which view the panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftView {
+    Project,
+    Commit,
 }
 
 pub struct FilesPanel {
+    view: LeftView,
+    commit: Entity<CommitPanel>,
     tree: TreeModel,
     rows: Rc<Vec<Row>>,
     loading: Vec<PathBuf>,
@@ -53,13 +72,28 @@ impl EventEmitter<FilesEvent> for FilesPanel {}
 impl FilesPanel {
     pub fn new(repos: Vec<RepoRoot>, expanded: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files and text"));
-        let subscriptions = vec![cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => this.query_changed(cx),
-            InputEvent::PressEnter { .. } => this.open_selected(window, cx),
-            _ => {}
-        })];
+        let commit = cx.new(|cx| CommitPanel::new(repos.clone(), window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.query_changed(cx),
+                InputEvent::PressEnter { .. } => this.open_selected(window, cx),
+                _ => {}
+            }),
+            cx.subscribe(&commit, |_, _, event: &CommitPanelEvent, cx| {
+                cx.emit(match event {
+                    CommitPanelEvent::OpenDiff { repo, file } => FilesEvent::OpenDiff { repo: repo.clone(), file: file.clone() },
+                    CommitPanelEvent::Commit(request) => FilesEvent::Commit(request.clone()),
+                    CommitPanelEvent::Rollback(files) => FilesEvent::Rollback(files.clone()),
+                    CommitPanelEvent::Refresh => FilesEvent::RefreshGit,
+                })
+            }),
+            // The changed-file count on the switch follows the panel.
+            cx.observe(&commit, |_, _, cx| cx.notify()),
+        ];
         let statuses = vec![None; repos.len()];
         let mut this = FilesPanel {
+            view: LeftView::Project,
+            commit,
             tree: TreeModel::new(repos, expanded),
             rows: Rc::new(Vec::new()),
             loading: Vec::new(),
@@ -142,6 +176,7 @@ impl FilesPanel {
         if statuses == self.statuses {
             return;
         }
+        self.commit.update(cx, |commit, cx| commit.set_statuses(statuses.clone(), cx));
         self.changes = Rc::new(Changes::from_statuses(
             self.tree.roots().iter().zip(&statuses).filter_map(|(root, status)| Some((root.dir.as_path(), status.as_ref()?))),
         ));
@@ -188,9 +223,75 @@ impl FilesPanel {
         .detach();
     }
 
+    // ----- Project | Commit ----------------------------------------------------------------
+
+    /// Shows the Commit view and puts the cursor in its message (Cmd+K).
+    pub fn show_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = LeftView::Commit;
+        self.commit.update(cx, |commit, cx| commit.focus_message(window, cx));
+        cx.notify();
+    }
+
+    /// The shell's answer to [`FilesEvent::Commit`].
+    pub fn commit_finished(&mut self, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit.update(cx, |commit, cx| commit.commit_finished(result, window, cx));
+    }
+
+    fn set_view(&mut self, view: LeftView, window: &mut Window, cx: &mut Context<Self>) {
+        if view == LeftView::Commit {
+            self.show_commit(window, cx);
+        } else {
+            self.view = view;
+            cx.notify();
+        }
+    }
+
+    /// "Project | Commit (n)" at the top of the panel.
+    fn render_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.commit.read(cx).changed_count();
+        let tab = |id: &'static str, label: &'static str, view: LeftView, cx: &mut Context<Self>| {
+            let active = self.view == view;
+            ui::clickable(id)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(px(24.))
+                .px(px(10.))
+                .rounded(theme::RADIUS)
+                .cursor_pointer()
+                .text_color(if active { theme::text() } else { theme::muted() })
+                .when(active, |t| t.bg(theme::raised()).font_weight(FontWeight::SEMIBOLD))
+                .when(!active, |t| t.hover(|s| s.bg(theme::hover())))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.set_view(view, window, cx)))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .px(px(8.))
+            .pt(px(8.))
+            .text_size(theme::FONT_SMALL)
+            .child(tab("left-view-project", "Project", LeftView::Project, cx))
+            .child(tab("left-view-commit", "Commit", LeftView::Commit, cx).when(count > 0, |t| {
+                t.child(
+                    div()
+                        .px(px(5.))
+                        .rounded(px(7.))
+                        .bg(theme::border_input())
+                        .text_size(theme::FONT_TINY)
+                        .text_color(theme::text_soft())
+                        .child(count.to_string()),
+                )
+            }))
+    }
+
     // ----- search --------------------------------------------------------------------------
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = LeftView::Project;
+        cx.notify();
         self.search_input.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
@@ -594,10 +695,11 @@ impl FilesPanel {
 
 impl Render for FilesPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
+        let panel = div().size_full().flex().flex_col().child(self.render_switch(cx));
+        if self.view == LeftView::Commit {
+            return panel.child(div().flex_1().min_h_0().child(self.commit.clone()));
+        }
+        panel
             .child(self.render_search_box(cx))
             .map(|panel| match self.results.clone() {
                 Some(results) => panel.child(self.render_results(&results, cx)),

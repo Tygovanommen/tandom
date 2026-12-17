@@ -9,6 +9,7 @@ pub mod model;
 pub mod notify;
 pub mod claude;
 pub mod copy;
+pub mod diff;
 pub mod files;
 pub mod history;
 pub mod launch;

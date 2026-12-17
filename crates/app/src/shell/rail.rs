@@ -1,6 +1,6 @@
 //! The workspace rail: one coloured badge per workspace that was opened (the newest on top, the
 //! active one ringed, a dot when Claude finished there; clicking the active one reopens a
-//! collapsed Files panel), the "New workspace" (+) and Terminal buttons and the settings gear.
+//! collapsed Files panel), the "New workspace" (+), Terminal and Git buttons and the settings gear.
 //! Open folder, Clone repository and All workspaces live in the workspace switcher's menu. Hovering a badge shows a card with the workspace's name, tickets and repos;
 //! right-clicking it offers to close the workspace.
 
@@ -11,7 +11,8 @@ use gpui_kit::*;
 use ws_core::api::Workspace;
 
 use super::title_bar::badge;
-use super::{Menu, Shell};
+use super::{BottomTool, Menu, Shell};
+use gpui_kit::component::tooltip::Tooltip;
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
 
@@ -210,8 +211,17 @@ impl Shell {
             .child(
                 tool("toggle-terminal-panel", assets::ICON_TERMINAL)
                     .mt(px(2.))
-                    .when(self.state.terminal_open, |b| b.bg(theme::raised()))
+                    .when(self.state.terminal_open && self.bottom == BottomTool::Terminal, |b| b.bg(theme::raised()))
+                    .tooltip(|window, cx| Tooltip::new("Terminal").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal_panel(window, cx))),
+            )
+            // PhpStorm's Git tool window, in the same place at the bottom: one of the two shows.
+            .child(
+                tool("toggle-git-panel", assets::ICON_GIT_BRANCH)
+                    .mt(px(2.))
+                    .when(self.state.terminal_open && self.bottom == BottomTool::Git, |b| b.bg(theme::raised()))
+                    .tooltip(|window, cx| Tooltip::new("Git").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_git_panel(window, cx))),
             )
             .child(
                 tool("settings", assets::ICON_GEAR)

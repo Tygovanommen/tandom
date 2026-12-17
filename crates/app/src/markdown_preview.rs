@@ -1,6 +1,6 @@
 //! The Markdown preview of an editor tab: the library's rich text view over the editor's text,
-//! with a Run button on shell code blocks, links that open in the browser (or, for other files
-//! of the repo, in a tab), and images found next to the file.
+//! with a Run button on shell code blocks, links that open in a browser tab (or, for other files
+//! of the repo, in an editor tab), and images found next to the file.
 //!
 //! The preview's callbacks must be `Send + Sync`, so they do not touch the pane: they put a
 //! [`PreviewAction`] on a channel that the pane reads.
@@ -73,6 +73,8 @@ pub enum PreviewAction {
     Run { file: PathBuf, title: String, commands: String },
     /// Open another file of the repo in a tab.
     Open(PathBuf),
+    /// Open a web link (`http://`, `https://`) in a browser tab.
+    OpenUrl(String),
 }
 
 /// The preview side of a Markdown tab.
@@ -237,6 +239,10 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
             let url = url.to_string();
             if url.starts_with('#') {
                 return; // an anchor in the same file: not handled
+            }
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let _ = actions.try_send(PreviewAction::OpenUrl(url));
+                return;
             }
             if url.contains("://") || url.starts_with("mailto:") {
                 cx.open_url(&url);

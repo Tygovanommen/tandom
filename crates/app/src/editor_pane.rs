@@ -7,8 +7,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::base::input::InputContextMenuCapabilities;
 use gpui_kit::base::motion::{transition, Transition};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
+use gpui_kit::component::input::{
+    Copy, Cut, Editor, EditorState, GoToDefinition, InputEvent, Paste, Position, SelectAll,
+    ToggleCodeActions,
+};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -124,6 +128,9 @@ pub struct EditorPane {
     tab_list_open: bool,
     /// The right-click menu of a tab, and where it was opened.
     tab_menu: Option<(TabId, Point<Pixels>)>,
+    /// The right-click menu inside an editor, drawn like the other menus instead of the
+    /// platform's own (which follows the system appearance, not Tandom's).
+    text_menu: Option<TextMenu>,
     /// Files whose tabs were closed, most recent last, for "Reopen Closed Tab".
     closed: Vec<PathBuf>,
     /// Numbers the browser tabs, so each gets its own key.
@@ -134,6 +141,13 @@ pub struct EditorPane {
     /// Where the Markdown previews put their clicks; made with the first Markdown tab.
     preview_actions: Option<async_channel::Sender<PreviewAction>>,
     _preview_actions: Option<Task<()>>,
+}
+
+/// The right-click menu inside an editor: which editor, where, and what it can do then.
+struct TextMenu {
+    editor: Entity<EditorState>,
+    at: Point<Pixels>,
+    can: InputContextMenuCapabilities,
 }
 
 /// How many closed files "Reopen Closed Tab" remembers.
@@ -155,6 +169,7 @@ impl EditorPane {
             tab_bounds: Rc::default(),
             tab_list_open: false,
             tab_menu: None,
+            text_menu: None,
             closed: Vec::new(),
             #[cfg(target_os = "macos")]
             next_browser: 0,
@@ -162,6 +177,11 @@ impl EditorPane {
             preview_actions: None,
             _preview_actions: None,
         }
+    }
+
+    /// The ticket's repos changed (Edit workspace): tabs opened from now on are placed in these.
+    pub fn set_repos(&mut self, repos: Vec<RepoRoot>) {
+        self.repos = repos;
     }
 
     pub fn active_file(&self) -> Option<ActiveFile> {
@@ -548,9 +568,26 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_view_focused(key, icon, view, title, focus, true, window, cx);
+    }
+
+    /// [`Self::open_view`]; with `take_focus` false the tab comes to the front but the keyboard
+    /// focus stays where it is (a tab opened for the user, not by them).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_view_focused<V: Render>(
+        &mut self,
+        key: impl Into<SharedString>,
+        icon: TabIcon,
+        view: Entity<V>,
+        title: impl Fn(&V, &App) -> SharedString + 'static,
+        focus: Option<FocusHandle>,
+        take_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = key.into();
         if let Some(ix) = self.views.iter().position(|v| v.key == key) {
-            self.activate_tab(Tab::View(ix), true, window, cx);
+            self.activate_tab(Tab::View(ix), take_focus, window, cx);
             return;
         }
         let observe = cx.observe(&view, |_, _, cx| cx.notify());
@@ -564,7 +601,7 @@ impl EditorPane {
             _observe: observe,
         });
         let ix = self.views.len() - 1;
-        self.activate_tab(Tab::View(ix), true, window, cx);
+        self.activate_tab(Tab::View(ix), take_focus, window, cx);
     }
 
     /// Shows the open view tab with `key`; false when there is none.
@@ -839,6 +876,29 @@ impl EditorPane {
     /// Opens a new browser tab, optionally loading `url` right away.
     #[cfg(target_os = "macos")]
     pub fn new_browser_tab(&mut self, url: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_browser_tab(url, true, window, cx);
+    }
+
+    /// A dev server Claude started: shows it in a new browser tab, without taking the keyboard
+    /// focus (the user may be typing). Nothing happens when a browser tab already shows that
+    /// server (same host and port), so a restarted server keeps the tab the user has.
+    #[cfg(target_os = "macos")]
+    pub fn open_server(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.views.iter().filter(|v| v.key.starts_with("browser-")).any(|v| {
+            v.view
+                .clone()
+                .downcast::<BrowserPanel>()
+                .ok()
+                .and_then(|browser| browser.read(cx).url(cx))
+                .is_some_and(|open| ws_core::dev_server::same_server(&open, &url))
+        });
+        if !shown {
+            self.open_browser_tab(Some(url), false, window, cx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_browser_tab(&mut self, url: Option<String>, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.next_browser += 1;
         let key = format!("browser-{}", self.next_browser);
         let browser = cx.new(|cx| BrowserPanel::new(window, cx));
@@ -850,7 +910,8 @@ impl EditorPane {
         })
         .detach();
         let focus = browser.read(cx).focus_handle(cx);
-        self.open_view(key, TabIcon::Glyph(assets::ICON_GLOBE), browser, |browser, _| browser.tab_title(), Some(focus), window, cx);
+        let title = |browser: &BrowserPanel, _: &App| browser.tab_title();
+        self.open_view_focused(key, TabIcon::Glyph(assets::ICON_GLOBE), browser, title, Some(focus), take_focus, window, cx);
     }
 
     /// Whether any browser tab is open.
@@ -980,6 +1041,13 @@ impl EditorPane {
                 } else {
                     window.push_notification(Notification::warning(format!("{} does not exist.", path.display())), cx);
                 }
+            }
+            // macOS shows web pages in a browser tab; elsewhere the system browser opens them.
+            PreviewAction::OpenUrl(url) => {
+                #[cfg(target_os = "macos")]
+                self.new_browser_tab(Some(url), window, cx);
+                #[cfg(not(target_os = "macos"))]
+                cx.open_url(&url);
             }
         }
     }
@@ -1371,6 +1439,105 @@ impl EditorPane {
         Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1))
     }
 
+    /// The right-click menu inside an editor: the editing commands, run on that editor as the
+    /// platform menu ran them.
+    fn render_text_menu(&self, menu: &TextMenu, cx: &mut Context<Self>) -> impl IntoElement {
+        let TextMenu { editor, at, can } = menu;
+        let editable = can.is_editable();
+        let row = |id: &'static str,
+                   label: &'static str,
+                   hint: Option<SharedString>,
+                   enabled: bool,
+                   action: fn() -> Box<dyn Action>| {
+            let editor = editor.clone();
+            if enabled {
+                ui::menu_row(id, false)
+            } else {
+                ui::menu_row_disabled(id)
+            }
+            .child(div().flex_1().child(label))
+            .children(hint.map(ui::menu_hint))
+            .when(enabled, |row| {
+                row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.text_menu = None;
+                    // The action goes to what has focus; make sure that is this editor.
+                    let focus = editor.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
+                    window.dispatch_action(action(), cx);
+                    cx.notify();
+                }))
+            })
+        };
+        let code = (can.has_definition() || can.has_code_actions()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .when(can.has_definition(), |el| {
+                    el.child(row(
+                        "text-menu-definition",
+                        "Go to Definition",
+                        None,
+                        true,
+                        || Box::new(GoToDefinition),
+                    ))
+                })
+                .when(can.has_code_actions(), |el| {
+                    el.child(row(
+                        "text-menu-code-actions",
+                        "Show Code Actions",
+                        None,
+                        editable,
+                        || Box::new(ToggleCodeActions),
+                    ))
+                })
+                .child(ui::menu_separator())
+        });
+        let popup = ui::popup()
+            .id("editor-text-menu")
+            .w(px(220.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.text_menu = None;
+                cx.notify();
+            }))
+            .children(code)
+            .child(row(
+                "text-menu-cut",
+                "Cut",
+                Some(ui::shortcut("X")),
+                editable && can.is_copyable(),
+                || Box::new(Cut),
+            ))
+            .child(row(
+                "text-menu-copy",
+                "Copy",
+                Some(ui::shortcut("C")),
+                can.is_copyable(),
+                || Box::new(Copy),
+            ))
+            .child(row(
+                "text-menu-paste",
+                "Paste",
+                Some(ui::shortcut("V")),
+                editable,
+                || Box::new(Paste),
+            ))
+            .child(ui::menu_separator())
+            .child(row(
+                "text-menu-select-all",
+                "Select All",
+                Some(ui::shortcut("A")),
+                true,
+                || Box::new(SelectAll),
+            ));
+        deferred(
+            anchored()
+                .position(*at)
+                .snap_to_window_with_margin(px(8.))
+                .child(popup),
+        )
+        .with_priority(1)
+    }
+
     /// The dropdown with every open tab, for when the row does not show them all.
     fn render_tab_list(&self, order: &[Tab], cx: &mut Context<Self>) -> impl IntoElement {
         let rows = order.iter().enumerate().map(|(pos, tab)| {
@@ -1425,10 +1592,28 @@ impl Render for EditorPane {
             Some((ix, tab)) => match &tab.error {
                 Some(error) => message(error.clone()).into_any_element(),
                 None => {
-                    let (mono, mono_size) = (cx.theme().mono_font_family.clone(), cx.theme().mono_font_size);
+                    let (mono, mono_size) = (
+                        cx.theme().mono_font_family.clone(),
+                        cx.theme().mono_font_size,
+                    );
+                    let pane = cx.weak_entity();
                     let editor = || {
+                        let (pane, state) = (pane.clone(), tab.editor.clone());
                         div().flex_1().min_w_0().min_h_0().pt(px(6.)).child(
                             Editor::new(&tab.editor)
+                                // Draw the menu ourselves; an empty native menu is not shown.
+                                .context_menu(move |menu, window, cx| {
+                                    let at = window.mouse_position();
+                                    let can = state.read(cx).context_menu_capabilities();
+                                    let editor = state.clone();
+                                    pane.update(cx, |this, cx| {
+                                        this.tab_menu = None;
+                                        this.text_menu = Some(TextMenu { editor, at, can });
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                    menu
+                                })
                                 .appearance(false)
                                 .bordered(false)
                                 .h_full()
@@ -1480,7 +1665,14 @@ impl Render for EditorPane {
         };
         let show_tabs = !self.tabs.is_empty() || !self.views.is_empty();
 
-        let menu = self.tab_menu.clone().and_then(|(id, at)| self.render_tab_menu(&id, at, cx));
+        let menu = self
+            .tab_menu
+            .clone()
+            .and_then(|(id, at)| self.render_tab_menu(&id, at, cx));
+        let text_menu = self
+            .text_menu
+            .as_ref()
+            .map(|menu| self.render_text_menu(menu, cx));
         div()
             .size_full()
             .min_w_0()
@@ -1489,6 +1681,7 @@ impl Render for EditorPane {
             .when(show_tabs, |pane| pane.child(self.render_tabs(window, cx)))
             .child(body)
             .children(menu)
+            .children(text_menu)
     }
 }
 

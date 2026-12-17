@@ -597,7 +597,7 @@ impl Shell {
     // ----- branches ------------------------------------------------------------------------------
 
     /// "Compare with current", or with `working_tree` "Show Diff with Working Tree".
-    fn open_compare(&mut self, repo: RepoRoot, branch: String, working_tree: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_compare(&mut self, repo: RepoRoot, branch: String, working_tree: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.statuses.get(&repo.dir).and_then(|s| s.branch.clone()).unwrap_or_else(|| "HEAD".into());
         let title = if working_tree {
             format!("{} · {branch} ↔ working tree", repo.name)
@@ -613,6 +613,7 @@ impl Shell {
                 path: file.path.clone(),
                 left: api::Version::Rev(branch.clone()),
                 right: if working_tree { api::Version::WorkTree } else { api::Version::Rev("HEAD".into()) },
+                left_path: None,
             };
             this.open_diff(source, window, cx);
         }));

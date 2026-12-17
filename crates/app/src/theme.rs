@@ -159,6 +159,25 @@ pub fn white() -> Hsla {
 pub fn red() -> Hsla {
     hsla(RED)
 }
+/// Blue text: modified files in a commit (as PhpStorm's changes lists).
+pub fn blue_text() -> Hsla {
+    hsla(BLUE_TEXT)
+}
+/// Violet text: remote branches in the Git Log.
+pub fn violet_text() -> Hsla {
+    hsla(VIOLET_TEXT)
+}
+
+pub const BLUE_TEXT: u32 = 0x6ea6f0;
+pub const VIOLET_TEXT: u32 = 0xb9a5f5;
+
+/// The lane colours of the Git Log's commit graph, in turn.
+pub const GRAPH: [u32; 8] = [0x5c9df5, 0xe2a53a, 0x73bd79, 0xc77dbb, 0x2aacb8, 0xf08a80, 0xb9a5f5, 0xcf8e6d];
+
+/// The colour of graph lane number `n`.
+pub fn graph_color(n: usize) -> Hsla {
+    hsla(GRAPH[n % GRAPH.len()])
+}
 
 /// `color` with its lightness multiplied by `factor` (hover on filled buttons: 1.18).
 pub fn brighten(color: Hsla, factor: f32) -> Hsla {

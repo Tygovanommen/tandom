@@ -56,7 +56,7 @@ pub struct GitError {
 }
 
 impl GitError {
-    fn new(kind: GitErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: GitErrorKind, message: impl Into<String>) -> Self {
         GitError { kind, message: message.into() }
     }
 }
@@ -97,7 +97,7 @@ pub fn credential_hint(command: &str, repo: &Path) -> String {
 }
 
 /// Turns a failed git call into an error for the user. `command` is what to run in a terminal.
-fn failure(result: &GitResult, command: &str, repo: &Path) -> GitError {
+pub(crate) fn failure(result: &GitResult, command: &str, repo: &Path) -> GitError {
     let output = format!("{}\n{}", result.stderr, result.stdout);
     let text = output.to_lowercase();
     let message = result.message();
@@ -132,7 +132,7 @@ fn failure(result: &GitResult, command: &str, repo: &Path) -> GitError {
     GitError::new(kind, message)
 }
 
-fn current_branch(repo: &Path) -> Option<String> {
+pub(crate) fn current_branch(repo: &Path) -> Option<String> {
     let result = git::run(repo, &["branch", "--show-current"]);
     Some(result.out()).filter(|name| result.ok() && !name.is_empty())
 }
@@ -521,7 +521,7 @@ pub fn branch_overview(repo: &Path) -> Result<BranchOverview, GitError> {
 }
 
 /// A name that git takes as an existing commit (a branch, `origin/x`, a hash), never an option.
-fn existing_ref(repo: &Path, name: &str) -> Result<(), GitError> {
+pub(crate) fn existing_ref(repo: &Path, name: &str) -> Result<(), GitError> {
     if name.is_empty() || name.starts_with('-') {
         return Err(GitError::new(GitErrorKind::Invalid, "Choose a branch."));
     }
@@ -585,7 +585,7 @@ fn merge_in_progress(repo: &Path) -> bool {
     git::run(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok()
 }
 
-fn refuse_local_changes(repo: &Path, what: &str) -> Result<(), GitError> {
+pub(crate) fn refuse_local_changes(repo: &Path, what: &str) -> Result<(), GitError> {
     if has_tracked_changes(repo) {
         return Err(GitError::new(
             GitErrorKind::LocalChanges,
@@ -1094,7 +1094,7 @@ pub enum Version {
 }
 
 /// A path inside the repository that can not leave it: relative, no `..`, not empty.
-fn inside(path: &str) -> bool {
+pub(crate) fn inside(path: &str) -> bool {
     let plain = path.trim_end_matches('/');
     !plain.is_empty() && Path::new(plain).components().all(|c| matches!(c, Component::Normal(_)))
 }
@@ -1154,7 +1154,12 @@ pub fn file_text(repo: &Path, path: &str, version: &Version) -> Result<Option<St
 /// Reads `path` in both versions and compares them (left = old, right = new). A file that is in
 /// neither version is an error.
 pub fn file_diff(repo: &Path, path: &str, left: &Version, right: &Version) -> Result<crate::diff::FileDiff, GitError> {
-    let old = file_text(repo, path, left)?;
+    file_diff_renamed(repo, path, path, left, right)
+}
+
+/// [`file_diff`] of a file that was called `left_path` in the old version (a rename).
+pub fn file_diff_renamed(repo: &Path, left_path: &str, path: &str, left: &Version, right: &Version) -> Result<crate::diff::FileDiff, GitError> {
+    let old = file_text(repo, left_path, left)?;
     let new = file_text(repo, path, right)?;
     if old.is_none() && new.is_none() {
         return Err(GitError::new(GitErrorKind::Invalid, format!("{path} exists in neither version.")));

@@ -43,9 +43,7 @@ shot model-picker
 # a chosen model is shown alone; the fake CLI is restarted with --model and names it in the answer
 drive 'click id:claude-model-choice-3' 'wait 300' 'type Use the attached files, slow please' 'key enter' 'wait 8500'
 shot model-chosen
-drive 'click id:claude-settings' 'wait 500'
-shot settings
-drive 'key escape' 'click id:claude-history' 'wait 700'
+drive 'click id:claude-history' 'wait 700'
 shot history
 drive 'key escape' 'click id:claude-new-session' 'type Please deny this' 'key enter' 'wait 2000'
 shot denied

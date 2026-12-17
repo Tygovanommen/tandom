@@ -5,6 +5,7 @@
 mod all_workspaces;
 mod cards;
 mod git_menu;
+mod log_view;
 mod rail;
 pub(crate) use rail::small_badge;
 mod status_bar;
@@ -23,7 +24,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, 
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
-use ws_core::api::{self, AppState, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
+use ws_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
 
 use crate::claude_contract::{ClaudePanelEvent, PanelContext};
 use crate::collapse::{PanelSlide, SidePanel};
@@ -36,6 +37,7 @@ use crate::new_ticket_dialog::{NewTicketDialog, NewTicketEvent};
 use crate::clone_dialog::{CloneDialog, CloneEvent};
 use crate::new_workspace_dialog::{NewWorkspaceDialog, NewWorkspaceEvent};
 use crate::settings_dialog::{SettingsDialog, SettingsEvent};
+use crate::git_panel::{GitPanel, GitPanelEvent};
 use crate::terminal_panel::{TerminalPanel, TerminalPanelEvent};
 use crate::theme::{self, WorkspaceAccent};
 use crate::ui_state::{self, TicketUi, UiState};
@@ -44,6 +46,8 @@ use crate::ui_state::{self, TicketUi, UiState};
 const GIT_POLL: Duration = Duration::from_secs(5);
 /// How long after a change the tab and folder state is written.
 const UI_SAVE_DELAY: Duration = Duration::from_millis(600);
+/// The least height of the bottom panel when it shows a Git Log.
+const GIT_PANEL_HEIGHT: f32 = 420.;
 
 /// A Claude turn that ended, for [`Shell::claude_attention`].
 struct ClaudeTurn<'a> {
@@ -63,7 +67,17 @@ struct TicketView {
     claude: Entity<ClaudePanel>,
     /// The terminal tabs of the ticket; their shells run while other tickets are shown.
     terminal: Entity<TerminalPanel>,
+    /// The Git Log and Git History tabs of the ticket. Shown in the terminal's place.
+    git: Entity<GitPanel>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Which panel the bottom of the window shows: the terminal or the Git panel, never both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BottomTool {
+    #[default]
+    Terminal,
+    Git,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,15 +171,18 @@ pub struct Shell {
     menu: Option<Menu>,
     /// The menu a click outside just closed, so the click on its own button does not reopen it.
     menu_closed: Option<(Menu, Instant)>,
+    /// Files and editor | Claude, above the terminal.
     columns: Entity<ResizableState>,
     /// Files | editor, inside the left column.
     work_columns: Entity<ResizableState>,
-    /// Files and editor above, the terminal below.
+    /// Files, editor and Claude above, the terminal below at the full width.
     rows: Entity<ResizableState>,
     /// The Files, Claude and terminal panels sliding in and out.
     files_slide: SidePanel,
     claude_slide: SidePanel,
     terminal_slide: SidePanel,
+    /// What the bottom panel shows when it is open.
+    bottom: BottomTool,
     git_busy: bool,
     git_again: bool,
     state_save: Option<Task<()>>,
@@ -258,6 +275,7 @@ impl Shell {
             files_slide: SidePanel::default(),
             claude_slide: SidePanel::default(),
             terminal_slide: SidePanel::default(),
+            bottom: BottomTool::default(),
             git_busy: false,
             git_again: false,
             state_save: None,
@@ -432,7 +450,7 @@ impl Shell {
         if let Some(view) = self.views.get(&dir) {
             view.editor.update(cx, |editor, cx| editor.focus_active(window, cx));
             // The panel is open: this ticket gets a shell too.
-            if self.state.terminal_open {
+            if self.state.terminal_open && self.bottom == BottomTool::Terminal {
                 view.terminal.update(cx, |terminal, cx| terminal.ensure_tab(cx));
             }
         }
@@ -465,6 +483,7 @@ impl Shell {
             )
         });
         let terminal = cx.new(|_| TerminalPanel::new(dir.clone()));
+        let git = cx.new(|_| GitPanel::new());
 
         let subscriptions = vec![
             cx.subscribe_in(&terminal, window, {
@@ -472,6 +491,16 @@ impl Shell {
                 move |this, _, event: &TerminalPanelEvent, window, cx| match event {
                     TerminalPanelEvent::Hide => {
                         if this.active.as_deref() == Some(dir.as_path()) {
+                            this.hide_terminal(window, cx);
+                        }
+                    }
+                }
+            }),
+            cx.subscribe_in(&git, window, {
+                let dir = dir.clone();
+                move |this, _, event: &GitPanelEvent, window, cx| match event {
+                    GitPanelEvent::Hide => {
+                        if this.active.as_deref() == Some(dir.as_path()) && this.bottom == BottomTool::Git {
                             this.hide_terminal(window, cx);
                         }
                     }
@@ -500,7 +529,7 @@ impl Shell {
                 pane.activate_path(active, window, cx);
             }
         });
-        TicketView { ticket: ticket.clone(), files, editor, claude, terminal, _subscriptions: subscriptions }
+        TicketView { ticket: ticket.clone(), files, editor, claude, terminal, git, _subscriptions: subscriptions }
     }
 
     /// Rail, workspace menu and All workspaces: go to the ticket of the workspace in which
@@ -655,6 +684,7 @@ impl Shell {
                     this.rescue_unsaved(&dir, window, cx);
                     this.forget_ticket(&dir, cx);
                 }
+                this.sync_view_repos(window, cx);
                 let target = then
                     .filter(|dir| this.find_ticket(dir).is_some())
                     .or_else(|| this.active.clone().filter(|dir| this.find_ticket(dir).is_some()));
@@ -822,6 +852,7 @@ impl Shell {
         view.files.update(cx, |files, cx| files.refresh(cx));
         view.editor.update(cx, |editor, cx| editor.reload_unmodified(window, cx));
         self.reload_diffs(dir, cx);
+        self.reload_git_logs(dir, cx);
     }
 
     // ----- events from the panels ----------------------------------------------------------
@@ -844,6 +875,15 @@ impl Shell {
                     self.toggle_files_panel(window, cx);
                 }
             }
+            FilesEvent::AddToClaude(paths) => {
+                if self.state.claude_collapsed {
+                    self.toggle_claude_panel(window, cx);
+                }
+                if let Some(view) = self.views.get(dir) {
+                    view.claude.update(cx, |panel, cx| panel.attach_paths(paths.clone(), cx));
+                }
+            }
+            FilesEvent::ShowGitLog(target) => self.open_git_log(target.clone(), window, cx),
         }
     }
 
@@ -882,22 +922,21 @@ impl Shell {
                 };
                 self.save_state(cx);
             }
-            ClaudePanelEvent::SettingsChanged(settings) => {
-                self.state.claude = settings.clone();
-                self.save_state(cx);
-                for (other, view) in &self.views {
-                    if other != dir {
-                        view.claude.update(cx, |panel, cx| panel.set_settings(settings.clone(), cx));
-                    }
-                }
-            }
             ClaudePanelEvent::FilesTouched => {
                 self.refresh_files_of(dir, window, cx);
                 if self.active.as_deref() == Some(dir) {
                     self.refresh_git(window, cx);
                 }
             }
-            ClaudePanelEvent::TurnFinished { session, session_title, ok, stopped, seconds, attention } => {
+            ClaudePanelEvent::TurnFinished {
+                session,
+                session_title,
+                provider,
+                ok,
+                stopped,
+                seconds,
+                attention,
+            } => {
                 let watched = self.session_watched(dir, *session, window, cx);
                 let took = Duration::from_secs(*seconds);
                 if let Some(sound) = crate::claude_panel::sound_for_turn(&self.state.claude, took, attention.is_some(), *stopped, watched) {
@@ -909,14 +948,49 @@ impl Shell {
                         view.claude.update(cx, |panel, cx| panel.mark_seen(cx));
                     }
                 }
-                let turn = ClaudeTurn { dir, session: *session, session_title, watched };
+                let turn = ClaudeTurn {
+                    dir,
+                    session: *session,
+                    session_title,
+                    watched,
+                };
+                let name = provider.name();
                 if let Some(reason) = attention {
-                    self.claude_attention(turn, "Claude needs you", Some(reason), true, window, cx);
+                    self.claude_attention(
+                        turn,
+                        &format!("{name} needs you"),
+                        Some(reason),
+                        true,
+                        window,
+                        cx,
+                    );
                 } else if !*stopped {
                     // (the user pressed Stop: nothing to tell)
-                    let title = if *ok { "Claude finished" } else { "Claude stopped with an error" };
-                    self.claude_attention(turn, title, None, !*ok, window, cx);
+                    let title = if *ok {
+                        format!("{name} finished")
+                    } else {
+                        format!("{name} stopped with an error")
+                    };
+                    self.claude_attention(turn, &title, None, !*ok, window, cx);
                 }
+            }
+            // macOS shows web pages in a browser tab of the ticket; elsewhere the system
+            // browser opens them.
+            ClaudePanelEvent::OpenServer(url) => {
+                #[cfg(target_os = "macos")]
+                if let Some(view) = self.views.get(dir) {
+                    view.editor.update(cx, |editor, cx| editor.open_server(url.clone(), window, cx));
+                }
+                #[cfg(not(target_os = "macos"))]
+                cx.open_url(url);
+            }
+            ClaudePanelEvent::OpenLink(url) => {
+                #[cfg(target_os = "macos")]
+                if let Some(view) = self.views.get(dir) {
+                    view.editor.update(cx, |editor, cx| editor.new_browser_tab(Some(url.clone()), window, cx));
+                }
+                #[cfg(not(target_os = "macos"))]
+                cx.open_url(url);
             }
             ClaudePanelEvent::Hide => {
                 if !self.state.claude_collapsed {
@@ -968,7 +1042,7 @@ impl Shell {
 
     /// Claude finished or is stuck in a session. When the user is not looking at that session:
     /// a card (when the window is active), the dot on the workspace badge (another ticket), and
-    /// Tandom's desktop notification at the bottom right of the screen (when the window is not
+    /// Tandom's desktop notification at the top right of the screen (when the window is not
     /// active). Clicking the card or the notification shows the session.
     fn claude_attention(
         &mut self,
@@ -1043,6 +1117,7 @@ impl Shell {
                         ["finished", _, title, outcome] => ClaudePanelEvent::TurnFinished {
                             session,
                             session_title: title.to_string(),
+                            provider: Default::default(),
                             ok: *outcome == "ok",
                             stopped: *outcome == "stopped",
                             seconds: 1,
@@ -1051,6 +1126,7 @@ impl Shell {
                         ["attention", _, title, reason] => ClaudePanelEvent::TurnFinished {
                             session,
                             session_title: title.to_string(),
+                            provider: Default::default(),
                             ok: true,
                             stopped: false,
                             seconds: 1,
@@ -1077,15 +1153,20 @@ impl Shell {
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        let (settings, dir, count) = (self.state.ui.clone(), self.projects_dir.clone(), self.workspaces.len());
-        let dialog = cx.new(|cx| SettingsDialog::new(settings, dir, count, window, cx));
+        let (settings, claude) = (self.state.ui.clone(), self.state.claude.clone());
+        let (dir, count) = (self.projects_dir.clone(), self.workspaces.len());
+        let dialog = cx.new(|cx| SettingsDialog::new(settings, claude, dir, count, window, cx));
         self.settings_dialog = Some(dialog.downgrade());
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &SettingsEvent, window, cx| match event {
             SettingsEvent::Ui(settings) => this.set_ui_settings(settings.clone(), cx),
             SettingsEvent::ProjectsDir(dir) => this.set_projects_dir(dir.clone(), window, cx),
+            SettingsEvent::Claude(settings) => this.set_claude_settings(settings.clone(), cx),
         }));
         // `on_ok` false: Enter in the folder field applies the folder, it does not close the dialog.
-        window.open_dialog(cx, move |d, _, _| d.title("Settings").w(px(520.)).on_ok(|_, _, _| false).child(dialog.clone()));
+        // No padding, title or close button: the dialog draws its own tree, page and footer.
+        window.open_dialog(cx, move |d, _, _| {
+            d.w(crate::settings_dialog::WIDTH).p_0().close_button(false).centered().on_ok(|_, _, _| false).child(dialog.clone())
+        });
         cx.notify();
     }
 
@@ -1097,6 +1178,18 @@ impl Shell {
         self.apply_ui_settings(cx);
         self.save_state(cx);
         cx.notify();
+    }
+
+    /// Claude settings changed in the Settings dialog: saved, and passed to every open panel.
+    fn set_claude_settings(&mut self, settings: ClaudeSettings, cx: &mut Context<Self>) {
+        if self.state.claude == settings {
+            return;
+        }
+        self.state.claude = settings.clone();
+        self.save_state(cx);
+        for view in self.views.values() {
+            view.claude.update(cx, |panel, cx| panel.set_settings(settings.clone(), cx));
+        }
     }
 
     /// Another projects folder: saved, and the workspaces are looked for there. This also
@@ -1334,7 +1427,7 @@ impl Shell {
         let Some(terminal) = self.active_view().map(|view| view.terminal.clone()) else {
             return;
         };
-        if self.state.terminal_open && terminal.read(cx).is_focused(window, cx) {
+        if self.state.terminal_open && self.bottom == BottomTool::Terminal && terminal.read(cx).is_focused(window, cx) {
             self.hide_terminal(window, cx);
         } else {
             self.show_terminal(window, cx);
@@ -1343,7 +1436,7 @@ impl Shell {
 
     /// The title bar button: shows or hides the panel.
     pub(super) fn toggle_terminal_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.terminal_open {
+        if self.state.terminal_open && self.bottom == BottomTool::Terminal {
             self.hide_terminal(window, cx);
         } else {
             self.show_terminal(window, cx);
@@ -1355,12 +1448,28 @@ impl Shell {
         let Some(terminal) = self.active_view().map(|view| view.terminal.clone()) else {
             return;
         };
+        self.bottom = BottomTool::Terminal;
         self.open_terminal_panel(window, cx);
         terminal.update(cx, |terminal, cx| {
             terminal.ensure_tab(cx);
             terminal.focus_active(window, cx);
         });
         cx.notify();
+    }
+
+    /// Opens the bottom panel for a Git Log at least [`GIT_PANEL_HEIGHT`] high: a log needs
+    /// more room than a terminal.
+    pub(super) fn open_bottom_panel_for_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bottom = BottomTool::Git;
+        if self.state.terminal_height() < GIT_PANEL_HEIGHT {
+            self.state.terminal_height = GIT_PANEL_HEIGHT;
+            if self.state.terminal_open {
+                let size = px(GIT_PANEL_HEIGHT) + theme::GAP / 2.;
+                self.rows.update(cx, |rows, cx| rows.resize_panel(1, size, window, cx));
+            }
+            self.save_state(cx);
+        }
+        self.open_terminal_panel(window, cx);
     }
 
     /// Marks the panel open. It slides in at its remembered height (`collapse::SidePanel`).
@@ -1389,6 +1498,7 @@ impl Shell {
             return;
         };
         if self.active.as_deref() == Some(dir) {
+            self.bottom = BottomTool::Terminal;
             self.open_terminal_panel(window, cx);
         }
         terminal.update(cx, |terminal, cx| terminal.run(cwd, title, commands, window, cx));
@@ -1449,7 +1559,9 @@ impl Shell {
         let projects_dir = self.projects_dir.clone();
         let dialog = cx.new(|cx| NewWorkspaceDialog::new(projects_dir, taken, window, cx));
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &NewWorkspaceEvent, window, cx| {
-            let NewWorkspaceEvent::Created(workspace) = event;
+            let NewWorkspaceEvent::Created(workspace) = event else {
+                return;
+            };
             // as discovery will name it, so the ticket is found
             let main = this.projects_dir.join(workspace.root.file_name().unwrap_or_default()).join(ws_core::model::MAIN);
             this.reload_workspaces(Some(main), window, cx);
@@ -1469,6 +1581,87 @@ impl Shell {
         });
         dialog.update(cx, |dialog, cx| dialog.focus_name(window, cx));
         cx.notify();
+    }
+
+    /// Edit workspace (workspace menu): the New workspace screen for the active workspace, to
+    /// add and remove its repos. Refused while one of its tickets has unsaved files: a removed
+    /// repo would take their folder away.
+    pub(super) fn open_edit_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.rail_hover = None;
+        let Some((_, ws)) = self.active_workspace().filter(|(_, ws)| !ws.folder) else {
+            return;
+        };
+        let ws = ws.clone();
+        let unsaved: Vec<&str> = ws
+            .tickets
+            .iter()
+            .filter(|t| self.views.get(&t.dir).is_some_and(|view| view.editor.read(cx).has_modified()))
+            .map(|t| t.name.as_str())
+            .collect();
+        if !unsaved.is_empty() {
+            let note = format!("{} has files with unsaved changes. Save or close them first.", unsaved.join(", "));
+            window.push_notification(Notification::warning(note), cx);
+            cx.notify();
+            return;
+        }
+        let title = format!("Edit workspace {}", ws.name);
+        let dialog = cx.new(|cx| NewWorkspaceDialog::edit(ws, window, cx));
+        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &NewWorkspaceEvent, window, cx| {
+            if let NewWorkspaceEvent::Edited = event {
+                this.reload_workspaces(None, window, cx);
+            }
+        }));
+        let content = dialog.clone();
+        window.open_dialog(cx, move |d, _, cx| {
+            // Closing while it clones or moves would leave that running unseen.
+            let busy = content.read(cx).is_busy();
+            d.title(SharedString::from(title.clone()))
+                .w(px(600.))
+                .overlay_closable(false)
+                .keyboard(!busy)
+                .close_button(!busy)
+                // Enter is handled by the fields; the library would close the dialog on it.
+                .on_ok(|_, _, _| false)
+                .child(content.clone())
+        });
+        cx.notify();
+    }
+
+    /// Open ticket views whose repos changed on disk (Edit workspace, Clone repository into a
+    /// workspace) get the new list: a new Files panel and the editor's repos. Their terminals and
+    /// Claude sessions stay as they are.
+    fn sync_view_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let changed: Vec<(PathBuf, Ticket)> = self
+            .views
+            .iter()
+            .filter_map(|(dir, view)| {
+                let (_, fresh) = self.find_ticket(dir)?;
+                (Self::repo_roots(fresh) != Self::repo_roots(&view.ticket)).then(|| (dir.clone(), fresh.clone()))
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        for (dir, ticket) in changed {
+            self.remember_ui(&dir, cx);
+            let roots = Self::repo_roots(&ticket);
+            let expanded = self.ui_state.get(&dir).map(|ui| ui.dirs.clone()).unwrap_or_default();
+            let files = cx.new(|cx| FilesPanel::new(roots.clone(), expanded, window, cx));
+            let subscription = cx.subscribe_in(&files, window, {
+                let dir = dir.clone();
+                move |this, _, event: &FilesEvent, window, cx| this.on_files_event(&dir, event, window, cx)
+            });
+            let Some(view) = self.views.get_mut(&dir) else {
+                continue;
+            };
+            view.editor.update(cx, |editor, _| editor.set_repos(roots));
+            view.files = files;
+            view.ticket = ticket;
+            view._subscriptions.push(subscription);
+        }
+        self.push_statuses(cx);
+        self.refresh_git(window, cx);
     }
 
     /// The Clone repository dialog (workspace menu, All workspaces, File menu): a URL, or
@@ -1692,8 +1885,7 @@ impl Render for Shell {
                 // The appearance paints an empty element: returning `None` would fall back to
                 // base's built-in hairline. The drag band itself stays.
                 let no_handle = || std::rc::Rc::new(|_: &_, _: &mut Window, _: &mut App| Some(div().into_any_element()));
-                // Files | editor, with the terminal under both (PhpStorm's layout); Claude keeps
-                // the full height on the right.
+                // Files | editor | Claude, with the terminal under all three at the full width.
                 let work_columns = h_resizable("work-columns")
                     .with_state(&self.work_columns)
                     .with_handle_appearance(no_handle())
@@ -1708,29 +1900,39 @@ impl Render for Shell {
                             .child(div().size_full().pl(half).child(island().child(view.editor.clone()))),
                     );
                 // The containers of the splits clip: a sliding panel moves out over their edge.
+                let columns = h_resizable("columns")
+                    .with_state(&self.columns)
+                    .with_handle_appearance(no_handle())
+                    .child(resizable_panel().size_range(px(520.)..Pixels::MAX).child(div().size_full().pr(half).overflow_hidden().child(work_columns)))
+                    .child(
+                        slid(resizable_panel().size(px(380.) + half), &claude, px(280.))
+                            .mr(claude.margin())
+                            .child(div().relative().size_full().pl(half).child(island().child(view.claude.clone())).child(claude.measure(false))),
+                    );
                 let rows = v_resizable("rows")
                     .with_state(&self.rows)
                     .with_handle_appearance(no_handle())
                     .child(
                         resizable_panel()
                             .size_range(px(160.)..Pixels::MAX)
-                            .child(div().size_full().overflow_hidden().when(terminal.visible(), |top| top.pb(half)).child(work_columns)),
+                            .child(div().size_full().overflow_hidden().when(terminal.visible(), |top| top.pb(half)).child(columns)),
                     )
                     .child(
                         slid(resizable_panel().size(px(self.state.terminal_height()) + half), &terminal, px(AppState::MIN_TERMINAL_HEIGHT) + half)
                             .mb(terminal.margin())
-                            .child(div().relative().size_full().pt(half).child(island().child(view.terminal.clone())).child(terminal.measure(true))),
+                            .child(
+                                div()
+                                    .relative()
+                                    .size_full()
+                                    .pt(half)
+                                    .child(island().map(|island| match self.bottom {
+                                        BottomTool::Terminal => island.child(view.terminal.clone()),
+                                        BottomTool::Git => island.child(view.git.clone()),
+                                    }))
+                                    .child(terminal.measure(true)),
+                            ),
                     );
-                let columns = h_resizable("columns")
-                    .with_state(&self.columns)
-                    .with_handle_appearance(no_handle())
-                    .child(resizable_panel().size_range(px(520.)..Pixels::MAX).child(div().size_full().pr(half).overflow_hidden().child(rows)))
-                    .child(
-                        slid(resizable_panel().size(px(380.) + half), &claude, px(280.))
-                            .mr(claude.margin())
-                            .child(div().relative().size_full().pl(half).child(island().child(view.claude.clone())).child(claude.measure(false))),
-                    );
-                div().flex_1().min_w_0().h_full().overflow_hidden().child(columns).into_any_element()
+                div().flex_1().min_w_0().h_full().overflow_hidden().child(rows).into_any_element()
             }
             None => div()
                 .flex_1()

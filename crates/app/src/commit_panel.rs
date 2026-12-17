@@ -5,6 +5,9 @@
 //!
 //! The panel only collects what to do: committing, pushing and rolling back are done by the
 //! shell (`shell/vcs.rs`), which runs one git action at a time and reports in cards.
+//!
+//! The sparkles button next to "Amend" has Claude write the message from the ticked changes
+//! (`api::generate_commit_message`), as PhpStorm's AI Assistant does.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -68,6 +71,8 @@ pub struct CommitPanel {
     /// The message "Amend" filled in, so unticking it can take it out again.
     amend_message: Option<String>,
     busy: bool,
+    /// Claude is writing the message.
+    generating: bool,
     error: Option<SharedString>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -99,6 +104,7 @@ impl CommitPanel {
             amend: false,
             amend_message: None,
             busy: false,
+            generating: false,
             error: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -289,8 +295,53 @@ impl CommitPanel {
         .detach();
     }
 
+    /// Has Claude write the message for the ticked files; it replaces what the box holds.
+    fn generate_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.generating {
+            return;
+        }
+        let repos: Vec<api::CommitChanges> = self
+            .ticked_files()
+            .into_iter()
+            .map(|(root, files)| api::CommitChanges {
+                name: root.name,
+                dir: root.dir,
+                paths: files.into_iter().map(|f| f.path).collect(),
+            })
+            .collect();
+        if repos.is_empty() {
+            return;
+        }
+        let amend = self.amend;
+        self.generating = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let connection = api::AppState::load().claude.connection;
+                    api::generate_commit_message(&repos, amend, connection)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.generating = false;
+                match result {
+                    Ok(message) => {
+                        this.message
+                            .update(cx, |m, cx| m.set_value(message, window, cx));
+                        this.error = None;
+                    }
+                    Err(error) => this.error = Some(error.into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn commit(&mut self, push: bool, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.generating {
             return;
         }
         let message = self.message.read(cx).value().to_string();
@@ -497,10 +548,16 @@ impl Render for CommitPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::active_accent(cx).color();
         let busy = self.busy;
-        let ticked: usize = self.ticked_files().iter().map(|(_, files)| files.len()).sum();
+        let generating = self.generating;
+        let ticked: usize = self
+            .ticked_files()
+            .iter()
+            .map(|(_, files)| files.len())
+            .sum();
         let total = self.changed_count();
         let has_message = !self.message.read(cx).value().trim().is_empty();
-        let disabled = busy || ticked == 0 || !has_message;
+        let disabled = busy || generating || ticked == 0 || !has_message;
+        let can_generate = !busy && !generating && ticked > 0;
         let selected_file = match self.selected.and_then(|ix| self.rows.get(ix)) {
             Some(Row::File(..)) => self.selected,
             _ => None,
@@ -555,7 +612,10 @@ impl Render for CommitPanel {
             .border_t_1()
             .border_color(theme::border())
             // The id lets scripts click into the message.
-            .child(ui::clickable("commit-message").child(Textarea::new(&self.message).disabled(busy)))
+            .child(
+                ui::clickable("commit-message")
+                    .child(Textarea::new(&self.message).disabled(busy || generating)),
+            )
             .when_some(self.error.clone(), |col, error| {
                 col.child(div().id("commit-panel-error").test_support().text_size(theme::FONT_SMALL).text_color(theme::red_text()).child(error))
             })
@@ -569,7 +629,37 @@ impl Render for CommitPanel {
                             .when(!busy, |c| c.on_click(cx.listener(|this, _, window, cx| this.toggle_amend(window, cx)))),
                     )
                     .child(div().flex_1())
-                    .when(busy, |row| row.child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child("Committing…"))),
+                    .when(busy, |row| {
+                        row.child(
+                            div()
+                                .text_size(theme::FONT_SMALL)
+                                .text_color(theme::muted())
+                                .child("Committing…"),
+                        )
+                    })
+                    .when(generating, |row| {
+                        row.child(
+                            div()
+                                .text_size(theme::FONT_SMALL)
+                                .text_color(theme::muted())
+                                .child("Writing message…"),
+                        )
+                    })
+                    .child(
+                        tool(
+                            "commit-generate-message",
+                            assets::ICON_SPARKLES,
+                            "Generate commit message with Claude",
+                            !can_generate,
+                        )
+                        .when(can_generate, |b| {
+                            b.on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.generate_message(window, cx)
+                                }),
+                            )
+                        }),
+                    ),
             )
             .child(
                 div()

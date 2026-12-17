@@ -14,13 +14,15 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, ExternalApp, FileChange, RepoStatus};
+use ws_core::api::{self, FileChange, RepoStatus};
 use ws_core::search;
 
+use crate::collapse::{self, Disclosure};
 use crate::commit_panel::{CommitPanel, CommitPanelEvent, CommitRequest};
+use crate::file_menu::{self, NameDialog, NameEvent, NewKind};
+use crate::git_log::LogTarget;
 use crate::file_tree::{self, Change, Changes, RepoRoot, Row, RowKind, TreeModel};
 use crate::search_view::{self, SearchResults, SearchRow, FILE_LIMIT, TEXT_LIMIT};
-use crate::collapse::{self, Disclosure};
 use crate::{assets, file_icons, theme, ui};
 
 /// Row numbers given to the rows of a closing folder while they fade, so their ids do not
@@ -45,6 +47,25 @@ pub enum FilesEvent {
     RefreshGit,
     /// The collapse button right of the switch: hide the panel.
     Hide,
+    /// "Add to Claude" in the tree's menu: attach these files or folders to the Claude input.
+    AddToClaude(Vec<PathBuf>),
+    /// "Show Git History" / "Show Git Log" in the tree's menu: open the log tab.
+    ShowGitLog(LogTarget),
+}
+
+/// What a row of the tree's menu does.
+type MenuAction = Box<dyn Fn(&mut FilesPanel, &mut Window, &mut Context<FilesPanel>)>;
+
+/// The right-click menu of a row of the tree.
+struct TreeMenu {
+    path: PathBuf,
+    kind: RowKind,
+    at: Point<Pixels>,
+    /// The files on the clipboard when the menu opened, for Paste.
+    paste: Vec<PathBuf>,
+    /// The repo the row is in, with its local changes in the row, for Show Diff and Rollback.
+    /// `None` outside a git repo.
+    git: Option<(RepoRoot, Vec<FileChange>)>,
 }
 
 /// Which view the panel shows.
@@ -74,8 +95,10 @@ pub struct FilesPanel {
     results_scroll: UniformListScrollHandle,
     search_generation: usize,
     search_cancel: Arc<AtomicBool>,
-    /// The repo whose "Open in" menu is open, and where.
-    repo_menu: Option<(usize, Point<Pixels>)>,
+    /// The open right-click menu of the tree.
+    menu: Option<TreeMenu>,
+    /// The New File / New Directory dialog's events.
+    dialog_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -93,7 +116,9 @@ impl FilesPanel {
             }),
             cx.subscribe(&commit, |_, _, event: &CommitPanelEvent, cx| {
                 cx.emit(match event {
-                    CommitPanelEvent::OpenDiff { repo, file } => FilesEvent::OpenDiff { repo: repo.clone(), file: file.clone() },
+                    CommitPanelEvent::OpenDiff { repo, file } => {
+                        FilesEvent::OpenDiff { repo: repo.clone(), file: file.clone() }
+                    }
                     CommitPanelEvent::Commit(request) => FilesEvent::Commit(request.clone()),
                     CommitPanelEvent::Rollback(files) => FilesEvent::Rollback(files.clone()),
                     CommitPanelEvent::Refresh => FilesEvent::RefreshGit,
@@ -120,7 +145,8 @@ impl FilesPanel {
             results_scroll: UniformListScrollHandle::new(),
             search_generation: 0,
             search_cancel: Arc::new(AtomicBool::new(false)),
-            repo_menu: None,
+            menu: None,
+            dialog_subscription: None,
             _subscriptions: subscriptions,
         };
         this.rebuild_rows();
@@ -214,7 +240,11 @@ impl FilesPanel {
         }
         self.commit.update(cx, |commit, cx| commit.set_statuses(statuses.clone(), cx));
         self.changes = Rc::new(Changes::from_statuses(
-            self.tree.roots().iter().zip(&statuses).filter_map(|(root, status)| Some((root.dir.as_path(), status.as_ref()?))),
+            self.tree
+                .roots()
+                .iter()
+                .zip(&statuses)
+                .filter_map(|(root, status)| Some((root.dir.as_path(), status.as_ref()?))),
         ));
         self.statuses = statuses;
         cx.notify();
@@ -244,17 +274,153 @@ impl FilesPanel {
         }
     }
 
-    fn open_in(&mut self, app: ExternalApp, repo: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.repo_menu = None;
+    // ----- right-click menu ----------------------------------------------------------------
+
+    fn open_menu(&mut self, path: PathBuf, kind: RowKind, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let paste = file_menu::files_on_clipboard(cx);
+        let git = self.git_of(&path);
+        self.menu = Some(TreeMenu { path, kind, at, paste, git });
         cx.notify();
-        let Some(dir) = self.tree.roots().get(repo).map(|r| r.dir.clone()) else {
-            return;
-        };
-        cx.spawn_in(window, async move |_, cx| {
-            let result = cx.background_spawn(async move { api::open_in(app, &dir) }).await;
-            if let Err(message) = result {
-                cx.update(|window, cx| window.push_notification(Notification::error(message), cx)).ok();
+    }
+
+    /// The repo `path` is in (the innermost root) and its index.
+    fn root_of(&self, path: &Path) -> Option<(usize, &RepoRoot)> {
+        self.tree
+            .roots()
+            .iter()
+            .enumerate()
+            .filter(|(_, root)| path.starts_with(&root.dir))
+            .max_by_key(|(_, root)| root.dir.as_os_str().len())
+    }
+
+    /// The repo of `path` when git can read it, with the changed files at or under `path`.
+    fn git_of(&self, path: &Path) -> Option<(RepoRoot, Vec<FileChange>)> {
+        let (ix, root) = self.root_of(path)?;
+        let status = self.statuses.get(ix)?.as_ref().filter(|status| status.error.is_none())?;
+        let rel = relative(path, &root.dir)?;
+        let files = status
+            .files
+            .iter()
+            .filter(|file| {
+                let changed = file.path.trim_end_matches('/');
+                rel.is_empty()
+                    || changed == rel
+                    || changed.strip_prefix(rel.as_str()).is_some_and(|rest| rest.starts_with('/'))
+            })
+            .cloned()
+            .collect();
+        Some((root.clone(), files))
+    }
+
+    /// The folder New and Paste put things in: the row's folder, or the folder of its file.
+    fn folder_for(path: &Path, kind: RowKind) -> PathBuf {
+        match kind {
+            RowKind::File => path.parent().unwrap_or(path).to_path_buf(),
+            _ => path.to_path_buf(),
+        }
+    }
+
+    /// Reads the tree again with `path` (just made or pasted) on screen.
+    fn show_new(&mut self, path: Option<&Path>, cx: &mut Context<Self>) {
+        if let Some(path) = path {
+            self.tree.reveal(path);
+            self.rebuild_rows();
+            cx.emit(FilesEvent::TreeChanged);
+        }
+        self.refresh(cx);
+        self.load_missing(cx);
+        cx.emit(FilesEvent::RefreshGit);
+        cx.notify();
+    }
+
+    fn new_entry(&mut self, kind: NewKind, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| NameDialog::new(kind, dir, window, cx));
+        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &NameEvent, window, cx| {
+            let NameEvent::Created(path) = event;
+            window.close_dialog(cx);
+            this.show_new(Some(path), cx);
+            if path.is_file() {
+                cx.emit(FilesEvent::Open { path: path.clone(), at: None });
             }
+        }));
+        let content = dialog.clone();
+        window.open_dialog(cx, move |d, _, _| {
+            d.title(SharedString::from(kind.title()))
+                .w(px(440.))
+                .overlay_closable(false)
+                // Enter belongs to the dialog's own field.
+                .on_ok(|_, _, _| false)
+                .child(content.clone())
+        });
+        dialog.update(cx, |dialog, cx| dialog.focus_input(window, cx));
+    }
+
+    fn paste(&mut self, dir: PathBuf, sources: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { api::paste_into(&dir, &sources) }).await;
+            this.update_in(cx, |this, window, cx| {
+                let first = result.as_ref().ok().and_then(|made| made.first().cloned());
+                this.show_new(first.as_deref(), cx);
+                if let Err(message) = result {
+                    window.push_notification(Notification::error(message), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Asks, then moves `path` to the Trash.
+    fn request_delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let what =
+            if path.is_dir() { format!("the folder \"{name}\" and everything in it") } else { format!("\"{name}\"") };
+        let (title, text, confirm) = if file_menu::TRASH {
+            ("Move to Trash", format!("Move {what} to the Trash?"), "Move to Trash")
+        } else {
+            ("Delete", format!("Delete {what}? This can not be undone."), "Delete")
+        };
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let path = path.clone();
+            dialog.title(title).w(px(440.)).overlay_closable(false).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(div().text_color(theme::text_soft()).child(text.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                ui::button("delete-cancel", "Cancel", ui::ButtonKind::Secondary, false)
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(ui::button("delete-confirm", confirm, ui::ButtonKind::Danger, false).on_click(
+                                move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let path = path.clone();
+                                    view.update(cx, |this, cx| this.delete(path, window, cx));
+                                },
+                            )),
+                    ),
+            )
+        });
+    }
+
+    fn delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { file_menu::move_to_trash(&path) }).await;
+            this.update_in(cx, |this, window, cx| {
+                this.show_new(None, cx);
+                if let Err(message) = result {
+                    window.push_notification(Notification::error(message), cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -472,12 +638,16 @@ impl FilesPanel {
                     }
                 }))
                 .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
+                .child(div().flex_1().min_w_0().child(
+                    Input::new(&self.search_input).id("search").appearance(false).bordered(false).focus_bordered(false),
+                ))
                 .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.search_input).id("search").appearance(false).bordered(false).focus_bordered(false),
-                    ),
-                )
-                .child(div().flex_none().text_size(theme::FONT_TINY).text_color(theme::muted()).child(ui::search_shortcut())),
+                    div()
+                        .flex_none()
+                        .text_size(theme::FONT_TINY)
+                        .text_color(theme::muted())
+                        .child(ui::search_shortcut()),
+                ),
         )
     }
 
@@ -507,166 +677,174 @@ impl FilesPanel {
                 uniform_list("file-tree", rows.len(), move |range, _window, _cx| {
                     // Draws a row; `ix` is its number, which ids and clicks use.
                     let draw = |ix: usize, row: &Row| -> AnyElement {
-                            let is_active = active.as_deref() == Some(row.path.as_path());
-                            let name_colour = match row.kind {
-                                RowKind::File => match changes.of(&row.path) {
-                                    Some(Change::Modified) => Some(theme::amber_text()),
-                                    Some(Change::Added) => Some(theme::green_text()),
-                                    None => None,
-                                },
-                                _ => None,
-                            };
-                            let chevron = match row.kind {
-                                RowKind::File => div().w(theme::CHEVRON_SIZE).flex_none().into_any_element(),
-                                _ => collapse::chevron(
-                                    ElementId::Name(format!("tree-chevron:{}", row.path.display()).into()),
-                                    row.expanded,
-                                    theme::muted(),
-                                )
-                                .into_any_element(),
-                            };
-                            // Folders are thin outline glyphs (the root in the workspace colour),
-                            // files get their type icon.
-                            let icon = match row.kind {
-                                RowKind::Root(_) => {
-                                    ui::glyph(file_icons::for_folder(row.expanded), theme::ICON_SIZE, accent).into_any_element()
-                                }
-                                RowKind::Dir => {
-                                    ui::glyph(file_icons::for_folder(row.expanded), theme::ICON_SIZE, theme::muted()).into_any_element()
-                                }
-                                RowKind::File => ui::file_icon(file_icons::for_file(&row.label)).into_any_element(),
-                            };
-                            let path = row.path.clone();
-                            let kind = row.kind;
-                            let click_view = view.clone();
-                            let line = if is_active {
-                                ui::fade(ui::eid("tree-row", ix), theme::selected(), theme::selected()).text_color(theme::white())
-                            } else {
-                                ui::fade_row(ui::eid("tree-row", ix), theme::hover())
+                        let is_active = active.as_deref() == Some(row.path.as_path());
+                        let name_colour = match row.kind {
+                            RowKind::File => match changes.of(&row.path) {
+                                Some(Change::Modified) => Some(theme::amber_text()),
+                                Some(Change::Added) => Some(theme::green_text()),
+                                None => None,
+                            },
+                            _ => None,
+                        };
+                        let chevron = match row.kind {
+                            RowKind::File => div().w(theme::CHEVRON_SIZE).flex_none().into_any_element(),
+                            _ => collapse::chevron(
+                                ElementId::Name(format!("tree-chevron:{}", row.path.display()).into()),
+                                row.expanded,
+                                theme::muted(),
+                            )
+                            .into_any_element(),
+                        };
+                        // Folders are thin outline glyphs (the root in the workspace colour),
+                        // files get their type icon.
+                        let icon = match row.kind {
+                            RowKind::Root(_) => {
+                                ui::glyph(file_icons::for_folder(row.expanded), theme::ICON_SIZE, accent)
+                                    .into_any_element()
                             }
-                            .group("tree-row")
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(theme::TREE_ROW_HEIGHT)
-                            .w_full()
-                            .pl(px(6.) + theme::TREE_INDENT * row.depth as f32)
-                            .pr(px(8.))
-                            .rounded(theme::RADIUS_ROW)
-                            .whitespace_nowrap();
-                            let line = line
-                                .child(chevron)
-                                .child(icon)
-                                .on_click(move |_, _window, cx| {
+                            RowKind::Dir => {
+                                ui::glyph(file_icons::for_folder(row.expanded), theme::ICON_SIZE, theme::muted())
+                                    .into_any_element()
+                            }
+                            RowKind::File => ui::file_icon(file_icons::for_file(&row.label)).into_any_element(),
+                        };
+                        let path = row.path.clone();
+                        let kind = row.kind;
+                        let click_view = view.clone();
+                        let line = if is_active {
+                            ui::fade(ui::eid("tree-row", ix), theme::selected(), theme::selected())
+                                .text_color(theme::white())
+                        } else {
+                            ui::fade_row(ui::eid("tree-row", ix), theme::hover())
+                        }
+                        .group("tree-row")
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(theme::TREE_ROW_HEIGHT)
+                        .w_full()
+                        .pl(px(6.) + theme::TREE_INDENT * row.depth as f32)
+                        .pr(px(8.))
+                        .rounded(theme::RADIUS_ROW)
+                        .whitespace_nowrap();
+                        let line = line
+                            .child(chevron)
+                            .child(icon)
+                            .on_click({
+                                let path = path.clone();
+                                move |_, _window, cx| {
                                     click_view.update(cx, |this, cx| match kind {
                                         RowKind::File => cx.emit(FilesEvent::Open { path: path.clone(), at: None }),
                                         _ => this.toggle_dir(&path, cx),
                                     });
-                                });
-                            let line = match row.kind {
-                                RowKind::Root(repo) => {
-                                    let menu_view = view.clone();
-                                    let button_view = view.clone();
-                                    // The name has priority: it keeps its full width while the
-                                    // branch is there, the branch shortens with an ellipsis, and
-                                    // when not even a few characters of it fit it wraps onto a
-                                    // second line that the row's height cuts off. Only then does
-                                    // the name itself shorten.
-                                    line.child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .h(theme::TREE_ROW_HEIGHT)
-                                            .overflow_hidden()
-                                            .gap_x(px(6.))
-                                            .child(
-                                                div()
-                                                    .h(theme::TREE_ROW_HEIGHT)
-                                                    .flex()
-                                                    .items_center()
-                                                    .flex_shrink(1.)
-                                                    .min_w_0()
-                                                    .max_w_full()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(div().truncate().child(SharedString::from(row.label.clone()))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .h(theme::TREE_ROW_HEIGHT)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_end()
-                                                    .flex_grow(1.)
-                                                    .flex_shrink(1.)
-                                                    .flex_basis(px(0.))
-                                                    .min_w(theme::BRANCH_MIN_WIDTH)
-                                                    .font_family(mono.clone())
-                                                    .text_size(theme::FONT_TINY)
-                                                    .text_color(theme::muted())
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .child(branches.get(repo).cloned().unwrap_or_default()),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        // Over the end of the row, so that it takes no room from the
-                                        // branch while it is hidden.
-                                        ui::clickable(ui::eid("repo-menu", repo))
-                                            .absolute()
-                                            .right(px(4.))
-                                            .top(px(3.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .size(px(18.))
-                                            .rounded(px(4.))
-                                            .bg(theme::raised())
-                                            .invisible()
-                                            .group_hover("tree-row", |s| s.visible())
-                                            .hover(|s| s.bg(theme::border_input()))
-                                            .child(ui::glyph(assets::ICON_MORE, px(14.), theme::text_soft()))
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                let at = window.mouse_position();
-                                                button_view.update(cx, |this, cx| {
-                                                    this.repo_menu = Some((repo, at));
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    )
-                                    .on_mouse_down(MouseButton::Right, move |event, _window, cx| {
-                                        let at = event.position;
-                                        menu_view.update(cx, |this, cx| {
-                                            this.repo_menu = Some((repo, at));
-                                            cx.notify();
-                                        });
-                                    })
                                 }
-                                _ => line
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .when_some(name_colour.filter(|_| !is_active), |name, colour| name.text_color(colour))
-                                            .child(SharedString::from(row.label.clone())),
-                                    ),
-                            };
-                            // The list gives each row its full width; the 6 px at the sides
-                            // are padding of this wrapper, not margin of the row.
-                            div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line).into_any_element()
+                            })
+                            .on_mouse_down(MouseButton::Right, {
+                                let (view, path) = (view.clone(), path.clone());
+                                move |event, _window, cx| {
+                                    let at = event.position;
+                                    view.update(cx, |this, cx| this.open_menu(path.clone(), kind, at, cx));
+                                }
+                            });
+                        let line = match row.kind {
+                            RowKind::Root(repo) => {
+                                let button_view = view.clone();
+                                // The name has priority: it keeps its full width while the
+                                // branch is there, the branch shortens with an ellipsis, and
+                                // when not even a few characters of it fit it wraps onto a
+                                // second line that the row's height cuts off. Only then does
+                                // the name itself shorten.
+                                line.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(theme::TREE_ROW_HEIGHT)
+                                        .overflow_hidden()
+                                        .gap_x(px(6.))
+                                        .child(
+                                            div()
+                                                .h(theme::TREE_ROW_HEIGHT)
+                                                .flex()
+                                                .items_center()
+                                                .flex_shrink(1.)
+                                                .min_w_0()
+                                                .max_w_full()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(div().truncate().child(SharedString::from(row.label.clone()))),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(theme::TREE_ROW_HEIGHT)
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .flex_grow(1.)
+                                                .flex_shrink(1.)
+                                                .flex_basis(px(0.))
+                                                .min_w(theme::BRANCH_MIN_WIDTH)
+                                                .font_family(mono.clone())
+                                                .text_size(theme::FONT_TINY)
+                                                .text_color(theme::muted())
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(branches.get(repo).cloned().unwrap_or_default()),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    // Over the end of the row, so that it takes no room from the
+                                    // branch while it is hidden.
+                                    ui::clickable(ui::eid("repo-menu", repo))
+                                        .absolute()
+                                        .right(px(4.))
+                                        .top(px(3.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(18.))
+                                        .rounded(px(4.))
+                                        .bg(theme::raised())
+                                        .invisible()
+                                        .group_hover("tree-row", |s| s.visible())
+                                        .hover(|s| s.bg(theme::border_input()))
+                                        .child(ui::glyph(assets::ICON_MORE, px(14.), theme::text_soft()))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            let at = window.mouse_position();
+                                            button_view
+                                                .update(cx, |this, cx| this.open_menu(path.clone(), kind, at, cx));
+                                        }),
+                                )
+                            }
+                            _ => line.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when_some(name_colour.filter(|_| !is_active), |name, colour| {
+                                        name.text_color(colour)
+                                    })
+                                    .child(SharedString::from(row.label.clone())),
+                            ),
+                        };
+                        // The list gives each row its full width; the 6 px at the sides
+                        // are padding of this wrapper, not margin of the row.
+                        div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line).into_any_element()
                     };
                     range
                         .map(|ix| match &disclosure {
-                            Some(frame) => frame.uniform_row(ix, draw(ix, &rows[ix]), theme::TREE_ROW_HEIGHT, theme::panel(), |n, row| {
-                                draw(GHOST_ROWS + n, row)
-                            }),
+                            Some(frame) => frame.uniform_row(
+                                ix,
+                                draw(ix, &rows[ix]),
+                                theme::TREE_ROW_HEIGHT,
+                                theme::panel(),
+                                |n, row| draw(GHOST_ROWS + n, row),
+                            ),
                             None => draw(ix, &rows[ix]),
                         })
                         .collect::<Vec<_>>()
@@ -726,29 +904,215 @@ impl FilesPanel {
             .child(ui::scrollbar(&self.results_scroll, true))
     }
 
-    fn render_repo_menu(&self, repo: usize, at: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = self.tree.roots().get(repo).map(|r| r.name.clone()).unwrap_or_default();
-        let item = |id: &'static str, label: &'static str, app: ExternalApp, cx: &mut Context<Self>| {
-            ui::menu_row(id, false)
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| this.open_in(app, repo, window, cx)))
+    fn render_menu(&self, menu: &TreeMenu, cx: &mut Context<Self>) -> impl IntoElement {
+        let TreeMenu { path, kind, at, paste, git } = menu;
+        let (kind, at) = (*kind, *at);
+        let title = match kind {
+            RowKind::Root(repo) => self.tree.roots().get(repo).map(|r| r.name.clone()).unwrap_or_default(),
+            _ => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         };
+        let folder = Self::folder_for(path, kind);
+        let rel = self.root_of(path).and_then(|(_, root)| relative(path, &root.dir)).filter(|rel| !rel.is_empty());
+        let item = |id: &'static str, label: &'static str, hint: String, cx: &mut Context<Self>, action: MenuAction| {
+            ui::menu_row(id, false).child(div().flex_1().child(label)).child(ui::menu_hint(hint)).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.menu = None;
+                    action(this, window, cx);
+                    cx.notify();
+                },
+            ))
+        };
+        let disabled =
+            |id: &'static str, label: &'static str| ui::menu_row_disabled(id).child(div().flex_1().child(label));
+
+        let new_file = {
+            let folder = folder.clone();
+            item(
+                "tree-new-file",
+                "New File…",
+                String::new(),
+                cx,
+                Box::new(move |this, window, cx| this.new_entry(NewKind::File, folder.clone(), window, cx)),
+            )
+        };
+        let new_dir = {
+            let folder = folder.clone();
+            item(
+                "tree-new-dir",
+                "New Directory…",
+                String::new(),
+                cx,
+                Box::new(move |this, window, cx| this.new_entry(NewKind::Directory, folder.clone(), window, cx)),
+            )
+        };
+        let copy = {
+            let path = path.clone();
+            item(
+                "tree-copy",
+                "Copy",
+                String::new(),
+                cx,
+                Box::new(move |_, _, cx| file_menu::copy_files(std::slice::from_ref(&path), cx)),
+            )
+        };
+        let copy_path = {
+            let text = path.display().to_string();
+            item(
+                "tree-copy-path",
+                "Copy Path",
+                String::new(),
+                cx,
+                Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))),
+            )
+        };
+        let copy_relative = rel.clone().map(|rel| {
+            item(
+                "tree-copy-relative",
+                "Copy Relative Path",
+                String::new(),
+                cx,
+                Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()))),
+            )
+        });
+        let paste_row = if paste.is_empty() {
+            disabled("tree-paste", "Paste").into_any_element()
+        } else {
+            let hint = match paste.as_slice() {
+                [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                many => format!("{} items", many.len()),
+            };
+            let (folder, sources) = (folder.clone(), paste.clone());
+            item(
+                "tree-paste",
+                "Paste",
+                hint,
+                cx,
+                Box::new(move |this, window, cx| this.paste(folder.clone(), sources.clone(), window, cx)),
+            )
+            .into_any_element()
+        };
+        let add_to_claude = {
+            let path = path.clone();
+            item(
+                "tree-add-to-claude",
+                "Add to Claude",
+                String::new(),
+                cx,
+                Box::new(move |_, _, cx| cx.emit(FilesEvent::AddToClaude(vec![path.clone()]))),
+            )
+        };
+        let git_rows: Vec<AnyElement> = match git {
+            None => Vec::new(),
+            Some((root, changes)) => {
+                let mut rows = Vec::new();
+                let rel = rel.clone().unwrap_or_default();
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .pb(px(4.))
+                        .text_size(theme::FONT_TINY)
+                        .text_color(theme::muted())
+                        .child(ui::glyph(assets::ICON_GIT, px(12.), theme::muted()))
+                        .child(format!("Git · {}", root.name))
+                        .into_any_element(),
+                );
+                let target = LogTarget {
+                    repo: root.clone(),
+                    path: Some(rel.clone()).filter(|r| !r.is_empty()),
+                    is_file: kind == RowKind::File,
+                };
+                let history_label = if target.path.is_none() { "Show Git Log" } else { "Show Git History" };
+                rows.push(
+                    item(
+                        "tree-history",
+                        history_label,
+                        String::new(),
+                        cx,
+                        Box::new(move |_, _, cx| cx.emit(FilesEvent::ShowGitLog(target.clone()))),
+                    )
+                    .into_any_element(),
+                );
+                let own_change = changes.iter().find(|change| kind == RowKind::File && change.path == rel).cloned();
+                rows.push(match own_change {
+                    Some(change) => {
+                        let root = root.clone();
+                        item(
+                            "tree-diff",
+                            "Show Diff",
+                            String::new(),
+                            cx,
+                            Box::new(move |_, _, cx| {
+                                cx.emit(FilesEvent::OpenDiff { repo: root.clone(), file: change.clone() })
+                            }),
+                        )
+                        .into_any_element()
+                    }
+                    None if kind == RowKind::File => disabled("tree-diff", "Show Diff").into_any_element(),
+                    None => div().into_any_element(),
+                });
+                rows.push(if changes.is_empty() {
+                    disabled("tree-rollback", "Rollback…").into_any_element()
+                } else {
+                    let files = vec![(root.clone(), changes.clone())];
+                    let hint = if kind == RowKind::File { String::new() } else { changes.len().to_string() };
+                    item(
+                        "tree-rollback",
+                        "Rollback…",
+                        hint,
+                        cx,
+                        Box::new(move |_, _, cx| cx.emit(FilesEvent::Rollback(files.clone()))),
+                    )
+                    .into_any_element()
+                });
+                rows
+            }
+        };
+        let delete = (!matches!(kind, RowKind::Root(_))).then(|| {
+            let path = path.clone();
+            let label = if file_menu::TRASH { "Move to Trash…" } else { "Delete…" };
+            item(
+                "tree-delete",
+                label,
+                String::new(),
+                cx,
+                Box::new(move |this, window, cx| this.request_delete(path.clone(), window, cx)),
+            )
+            .text_color(theme::red_text())
+        });
+
         deferred(
             anchored().position(at).snap_to_window_with_margin(px(8.)).child(
                 ui::popup()
-                    .w(px(200.))
+                    .w(px(240.))
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.repo_menu = None;
+                        this.menu = None;
                         cx.notify();
                     }))
-                    .child(ui::menu_title(name))
-                    .child(item("open-in-zed", "Open in Zed", ExternalApp::Zed, cx))
-                    .child(item("open-in-phpstorm", "Open in PhpStorm", ExternalApp::PhpStorm, cx))
-                    .child(item("open-in-terminal", "Open in Terminal", ExternalApp::Terminal, cx)),
+                    .child(ui::menu_title(title))
+                    .child(new_file)
+                    .child(new_dir)
+                    .child(ui::menu_separator())
+                    .child(copy)
+                    .child(copy_path)
+                    .children(copy_relative)
+                    .child(paste_row)
+                    .child(ui::menu_separator())
+                    .child(add_to_claude)
+                    .when(!git_rows.is_empty(), |menu| menu.child(ui::menu_separator()).children(git_rows))
+                    .when_some(delete, |menu, delete| menu.child(ui::menu_separator()).child(delete)),
             ),
         )
         .with_priority(1)
     }
+}
+
+/// `path` relative to `root` with `/` between the parts, as git writes paths; empty for the root.
+fn relative(path: &Path, root: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    Some(rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
 }
 
 impl Render for FilesPanel {
@@ -763,6 +1127,6 @@ impl Render for FilesPanel {
                 Some(results) => panel.child(self.render_results(&results, cx)),
                 None => panel.child(self.render_tree(window, cx)),
             })
-            .when_some(self.repo_menu, |panel, (repo, at)| panel.child(self.render_repo_menu(repo, at, cx)))
+            .when_some(self.menu.as_ref(), |panel, menu| panel.child(self.render_menu(menu, cx)))
     }
 }

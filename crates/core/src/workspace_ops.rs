@@ -1,11 +1,13 @@
 //! Creating a workspace, and adding repos to one: clone a URL, or adopt a clone that is already
-//! on disk by moving it into `main/`. Ported from the plugin's WorkspaceOps (`createWorkspace`,
+//! on disk by moving it into `main/`. Editing one: [`edit_workspace_logged`] also removes repos
+//! (their clone is moved out of the workspace, never deleted). Ported from the plugin's WorkspaceOps (`createWorkspace`,
 //! `moveAsideForWorkspace`, `addRepoByClone`, `adoptRepo`, `newRepoTarget`, `registerRepo`,
 //! `detectDefaultBranch`). Undo Workspace is not ported, but `adoptedFrom` is written the same
 //! way, so the plugin's Undo Workspace can still move an adopted clone back.
 //!
 //! Layout: one repo goes in `main/` itself (a single-repo workspace); with more, each gets
-//! `main/<name>`. A single-repo workspace can not take a second repo.
+//! `main/<name>`. [`add_repos_logged`] gives a single-repo workspace no second repo;
+//! [`edit_workspace_logged`] first moves `main/` to `main/<repo>` when it has no tickets.
 //!
 //! Guards, as in the plugin: names must be valid folder names; an existing workspace or a folder
 //! with something in it is never used; a link, a worktree, a folder that is not a git checkout,
@@ -25,6 +27,7 @@ use crate::copy::{self, exists_no_follow, remove_link};
 use crate::git;
 use crate::links::{self, normalize, LinkScope};
 use crate::model::{is_valid_name, MAIN};
+use crate::api::RepoKind;
 use crate::ops::Log;
 
 /// One repo for a new workspace (or for [`add_repos`]).
@@ -520,6 +523,392 @@ pub fn add_repos_logged(root: &Path, repos: &[NewRepo], log: &mut dyn Log) -> Re
     made.map_err(|error| undo.fail(error))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Edit
+// ---------------------------------------------------------------------------------------------
+
+/// Removes the repos named in `remove` from the workspace in `root` and adds `add` (like
+/// [`add_repos_logged`]). Returns what the user should know afterwards, one sentence each: where
+/// each removed clone went.
+///
+/// Removing a repo removes its worktrees in the tickets (`git worktree remove`) and moves its
+/// clone **out** of the workspace, never deletes it. The clone goes back to where it was adopted
+/// from when that path is free, else next to the workspace as `<repo>` (`<repo>-2`, ...). Its
+/// branches, unpushed commits and ignored files (`.env`, `vendor`) go with it. Up front, nothing
+/// is done when a worktree has uncommitted or shelved changes, or commits on no branch. In a
+/// single-repo workspace the ticket folders *are* the worktrees, so removing its repo finishes
+/// those tickets.
+///
+/// Adding to a single-repo workspace (keeping its repo) first moves `main/` to `main/<repo>`.
+/// That is refused while a ticket has a checkout of it.
+///
+/// `Err`: refused, or failed before anything changed (nothing was changed). Once something has
+/// changed, a later failure goes to `log.warn` and the steps after it are skipped.
+pub fn edit_workspace_logged(root: &Path, remove: &[String], add: &[NewRepo], log: &mut dyn Log) -> Result<Vec<String>, String> {
+    let root = normalize(root);
+    let config_file = root.join(FILE_NAME);
+    let cfg = WorkspaceConfig::load(&config_file)?;
+    let ws = crate::model::load_workspace(&root).ok_or_else(|| format!("{} is not a workspace", root.display()))?;
+    if remove.is_empty() && add.is_empty() {
+        return Err("Nothing to change".to_string());
+    }
+    let main_repos: Vec<String> =
+        ws.tickets.iter().find(|t| t.is_main).map(|t| t.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
+    let mut removing: Vec<&str> = Vec::new();
+    for name in remove {
+        if !main_repos.iter().any(|r| r == name) {
+            return Err(format!("{} has no repo called {name}", cfg.name));
+        }
+        if !removing.contains(&name.as_str()) {
+            removing.push(name);
+        }
+    }
+    for repo in add {
+        let name = repo.name().trim();
+        if let Some(gone) = removing.iter().find(|r| r.eq_ignore_ascii_case(name)) {
+            return Err(format!("{gone} is being removed; save that first, then add the new {name}"));
+        }
+    }
+
+    let single = ws.single_repo;
+    // A single-repo workspace has one repo: removing it empties main/, and the new ones fit.
+    let convert = single && removing.is_empty() && !add.is_empty();
+    let single_key = main_repos.first().cloned().unwrap_or_else(|| cfg.name.clone());
+    if convert {
+        let checked_out: Vec<&str> = ws
+            .tickets
+            .iter()
+            .filter(|t| !t.is_main && t.repos.iter().any(|r| r.kind == RepoKind::Worktree))
+            .map(|t| t.name.as_str())
+            .collect();
+        if !checked_out.is_empty() {
+            return Err(format!(
+                "{} has its one repo in main/ itself and tickets with a checkout of it ({}). Finish those before adding repos.",
+                cfg.name,
+                checked_out.join(", ")
+            ));
+        }
+        if !is_valid_name(&single_key) {
+            return Err(format!("main/ can't become main/{single_key}: that is not a valid folder name"));
+        }
+        if let Some(repo) = add.iter().find(|r| r.name().trim().eq_ignore_ascii_case(&single_key)) {
+            return Err(format!("The workspace already has a repo called {}", repo.name().trim()));
+        }
+        if !git::is_git_dir(&root.join(MAIN)) || is_symlink(&root.join(MAIN)) {
+            return Err(format!("{} is not a clone that can be moved", root.join(MAIN).display()));
+        }
+    }
+
+    // Read-only checks first: nothing is removed when one worktree would lose work.
+    let mut problems = Vec::new();
+    for name in &removing {
+        let clone = if single { root.join(MAIN) } else { root.join(MAIN).join(name) };
+        if is_symlink(&clone) {
+            return Err(format!("{} is a link, not a clone; remove it by hand", rel(&root, &clone)));
+        }
+        for ticket in ws.tickets.iter().filter(|t| !t.is_main) {
+            for repo in ticket.repos.iter().filter(|r| r.name == *name && r.kind == RepoKind::Worktree) {
+                for problem in worktree_problems(&repo.dir) {
+                    problems.push(format!("{name} in {}: {problem}", ticket.name));
+                }
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(format!("Nothing was changed. Commit or discard this work first:\n{}", problems.join("\n")));
+    }
+
+    let mut notes = Vec::new();
+    let mut changed = false;
+    if single && !removing.is_empty() {
+        // main/ itself goes; the new repos then each get main/<name>
+        if let Err(e) = remove_repos(&root, &cfg.name, true, &ws, &removing, &mut notes, &mut changed, log) {
+            return if changed {
+                log.warn(&e);
+                Ok(notes)
+            } else {
+                Err(format!("{e}. Nothing was changed."))
+            };
+        }
+        if !add.is_empty() {
+            if let Err(e) = add_repos_logged(&root, add, log) {
+                log.warn(&format!("The new repos were not added: {e}"));
+            }
+        }
+        return Ok(notes);
+    }
+
+    let config_added = if convert { Some(convert_to_multi(&root, &cfg.name, &single_key, log)?) } else { None };
+    if !add.is_empty() {
+        if let Err(e) = add_repos_logged(&root, add, log) {
+            let Some(config_added) = config_added else {
+                return Err(e);
+            };
+            let left = convert_back(&root, &cfg.name, &single_key, config_added, log);
+            if left.is_empty() {
+                return Err(e);
+            }
+            log.warn(&format!("The new repos were not added: {e}"));
+            log.warn(&format!("main/ stayed main/{single_key}: {}", left.join("; ")));
+            return Ok(notes);
+        }
+        changed = true;
+    }
+    changed |= convert;
+    if let Err(e) = remove_repos(&root, &cfg.name, false, &ws, &removing, &mut notes, &mut changed, log) {
+        if !changed {
+            return Err(format!("{e}. Nothing was changed."));
+        }
+        log.warn(&e);
+    }
+    Ok(notes)
+}
+
+/// Why worktree `wt` can't be removed without losing work; empty when it can.
+fn worktree_problems(wt: &Path) -> Vec<String> {
+    let st = git::RepoStatus::read(wt);
+    if let Some(e) = &st.error {
+        return vec![format!("git error: {e}")];
+    }
+    let mut out = Vec::new();
+    if let Some(message) = crate::ops::orphan_commits(wt, &st) {
+        out.push(message);
+    }
+    if st.changed > 0 {
+        out.push(format!("{} uncommitted change(s)", st.changed));
+    }
+    if crate::ops::has_shelf(wt) {
+        out.push(crate::ops::SHELF_MESSAGE.to_string());
+    }
+    out
+}
+
+/// Removes `names` one by one; stops at the first that fails. `changed` turns true at the first
+/// change on disk.
+#[allow(clippy::too_many_arguments)]
+fn remove_repos(
+    root: &Path,
+    ws_name: &str,
+    single: bool,
+    ws: &crate::api::Workspace,
+    names: &[&str],
+    notes: &mut Vec<String>,
+    changed: &mut bool,
+    log: &mut dyn Log,
+) -> Result<(), String> {
+    for (ix, name) in names.iter().enumerate() {
+        match remove_one(root, ws_name, single, ws, name, changed, log) {
+            Ok(note) => notes.push(note),
+            Err(e) => {
+                let rest = &names[ix + 1..];
+                return Err(if rest.is_empty() { e } else { format!("{e}. Not removed either: {}", rest.join(", ")) });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes repo `name`: its worktrees in the tickets, its links, its clone (moved out) and its
+/// config entry. Returns where the clone went, for the user.
+fn remove_one(
+    root: &Path,
+    ws_name: &str,
+    single: bool,
+    ws: &crate::api::Workspace,
+    name: &str,
+    changed: &mut bool,
+    log: &mut dyn Log,
+) -> Result<String, String> {
+    let config_file = root.join(FILE_NAME);
+    let scope = LinkScope { root, name: ws_name, single_repo: single };
+    let main = root.join(MAIN);
+    let clone = if single { main.clone() } else { main.join(name) };
+    let clone_is_git = git::is_git_dir(&clone);
+
+    for ticket in ws.tickets.iter().filter(|t| !t.is_main) {
+        let Some(repo) = ticket.repos.iter().find(|r| r.name == name && r.kind == RepoKind::Worktree) else {
+            continue;
+        };
+        if !crate::ops::is_worktree_dir(&repo.dir) {
+            continue;
+        }
+        log.step(&format!("{name}: removing the worktree in {}", ticket.name));
+        // untracked IDE metadata isn't work, but would make git refuse the removal
+        git::run(&repo.dir, &["clean", "-f", "-d", "-q", "--", ".idea", ".DS_Store", "*/.DS_Store"]);
+        let wt = repo.dir.to_string_lossy().into_owned();
+        let rm = git::run_timeout(if clone_is_git { &clone } else { &repo.dir }, git::CLONE_TIMEOUT, &["worktree", "remove", &wt]);
+        if !rm.ok() {
+            return Err(format!("{name}: the worktree in {} could not be removed ({})", ticket.name, rm.message()));
+        }
+        *changed = true;
+        if let Err(e) = links::remove(&scope, &ticket.name, name) {
+            log.warn(&format!("{name}: {e}"));
+        }
+        if single {
+            // the ticket folder was the worktree: the ticket is gone with it
+            if let Err(e) = config::update(&config_file, |c| c.remove_ticket(&ticket.name)) {
+                log.warn(&format!("Could not remove ticket {} from {FILE_NAME}: {e}", ticket.name));
+            }
+        }
+    }
+
+    let note = if exists_no_follow(&clone) {
+        if clone_is_git {
+            git::run(&clone, &["worktree", "prune"]);
+        }
+        // the link first: an adopted clone's old path is usually that link
+        let unlinked = matches!(links::remove(&scope, MAIN, name), Ok(Some(_)));
+        let adopted_from = WorkspaceConfig::load(&config_file).ok().and_then(|c| c.repos.get(name).and_then(|rc| rc.adopted_from.clone()));
+        match move_out(root, &clone, name, adopted_from.as_deref(), log) {
+            Ok(dest) => {
+                *changed = true;
+                format!("{name} was moved out of the workspace to {}", dest.display())
+            }
+            Err(e) => {
+                if unlinked {
+                    links::create(&scope, MAIN, name, &mut |w| log.warn(&w));
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        format!("{name} had no clone in main/; it was taken off the list")
+    };
+    match config::update(&config_file, |c| {
+        let known = c.repos.get(name).is_some();
+        c.repos.remove(name);
+        known
+    }) {
+        Ok(_) => *changed = true,
+        Err(e) => log.warn(&format!("Could not remove {name} from {FILE_NAME}: {e}")),
+    }
+    Ok(note)
+}
+
+/// Moves `clone` out of the workspace: to `adopted_from` when that is free, else next to the
+/// workspace as `<name>`, `<name>-2`, ... Returns where it went.
+fn move_out(root: &Path, clone: &Path, name: &str, adopted_from: Option<&str>, log: &mut dyn Log) -> Result<PathBuf, String> {
+    let mut targets = Vec::new();
+    if let Some(from) = adopted_from.map(|f| normalize(Path::new(f))) {
+        let free = !exists_no_follow(&from) && from.parent().is_some_and(is_real_dir);
+        if free && !from.starts_with(root) && !root.starts_with(&from) {
+            targets.push(from);
+        }
+    }
+    if let Some(parent) = root.parent() {
+        let mut dest = parent.join(name);
+        let mut i = 2;
+        while exists_no_follow(&dest) || exists_other_case(parent, &file_name(&dest)) {
+            dest = parent.join(format!("{name}-{i}"));
+            i += 1;
+        }
+        targets.push(dest);
+    }
+    let mut failed = format!("{name}: there is no place to move it to");
+    for dest in targets {
+        log.step(&format!("Moving {name} to {}", dest.display()));
+        match fs::rename(clone, &dest) {
+            Ok(()) => {
+                if git::is_git_dir(&dest) {
+                    // worktrees outside the workspace keep working
+                    let repair = git::run(&dest, &["worktree", "repair"]);
+                    if !repair.ok() {
+                        log.warn(&format!("{name}: git worktree repair: {}", repair.message()));
+                    }
+                }
+                return Ok(dest);
+            }
+            Err(e) => failed = format!("Could not move {} to {}: {e}", clone.display(), dest.display()),
+        }
+    }
+    Err(failed)
+}
+
+/// Turns a single-repo workspace into one with `main/<key>`, with its link and config entry.
+/// Returns whether the config entry was added (it was missing). Nothing changed on `Err`.
+fn convert_to_multi(root: &Path, ws_name: &str, key: &str, log: &mut dyn Log) -> Result<bool, String> {
+    let main = root.join(MAIN);
+    let target = main.join(key);
+    log.step(&format!("Moving main/ to main/{key}"));
+    let aside = aside_path(&main);
+    fs::rename(&main, &aside).map_err(|e| format!("Could not move {} aside: {e}", main.display()))?;
+    if let Err(e) = fs::create_dir(&main) {
+        let _ = fs::rename(&aside, &main);
+        return Err(format!("Could not create {}: {e}", main.display()));
+    }
+    if let Err(e) = fs::rename(&aside, &target) {
+        let _ = fs::remove_dir(&main);
+        let _ = fs::rename(&aside, &main);
+        return Err(format!("Could not move main/ to main/{key}: {e}"));
+    }
+    let repair = git::run(&target, &["worktree", "repair"]);
+    if !repair.ok() {
+        log.warn(&format!("{key}: git worktree repair: {}", repair.message()));
+    }
+    let mut added = false;
+    let config_file = root.join(FILE_NAME);
+    let registered = config::update(&config_file, |c| {
+        if c.repos.get(key).is_some() {
+            return false;
+        }
+        added = true;
+        let origin = git::run(&target, &["remote", "get-url", "origin"]);
+        let rc = c.repos.entry(key.to_string());
+        rc.url = origin.ok().then(|| origin.out()).filter(|u| !u.is_empty());
+        rc.base_branch = Some(detect_default_branch(&target));
+        true
+    });
+    if let Err(e) = registered {
+        log.warn(&format!("Could not add {key} to {FILE_NAME}: {e}"));
+        added = false;
+    }
+    let single_scope = LinkScope { root, name: ws_name, single_repo: true };
+    if let Err(e) = links::remove(&single_scope, MAIN, key) {
+        log.warn(&e);
+    }
+    let multi_scope = LinkScope { root, name: ws_name, single_repo: false };
+    links::create(&multi_scope, MAIN, key, &mut |w| log.warn(&w));
+    Ok(added)
+}
+
+/// Undoes [`convert_to_multi`]; returns what could not be undone.
+fn convert_back(root: &Path, ws_name: &str, key: &str, config_added: bool, log: &mut dyn Log) -> Vec<String> {
+    let mut problems = Vec::new();
+    let main = root.join(MAIN);
+    let target = main.join(key);
+    let multi_scope = LinkScope { root, name: ws_name, single_repo: false };
+    let _ = links::remove(&multi_scope, MAIN, key);
+    let aside = aside_path(&main);
+    if let Err(e) = fs::rename(&target, &aside) {
+        problems.push(format!("could not move it back: {e}"));
+        links::create(&multi_scope, MAIN, key, &mut |w| log.warn(&w));
+        return problems;
+    }
+    if let Err(e) = fs::remove_dir(&main) {
+        let _ = fs::rename(&aside, &target);
+        problems.push(format!("main/ is not empty: {e}"));
+        links::create(&multi_scope, MAIN, key, &mut |w| log.warn(&w));
+        return problems;
+    }
+    if let Err(e) = fs::rename(&aside, &main) {
+        problems.push(format!("{} could not be moved back to main/: {e}", aside.display()));
+        return problems;
+    }
+    let _ = git::run(&main, &["worktree", "repair"]);
+    if config_added {
+        let removed = config::update(&root.join(FILE_NAME), |c| {
+            c.repos.remove(key);
+            true
+        });
+        if let Err(e) = removed {
+            problems.push(format!("could not remove {key} from {FILE_NAME}: {e}"));
+        }
+    }
+    let single_scope = LinkScope { root, name: ws_name, single_repo: true };
+    links::create(&single_scope, MAIN, key, &mut |w| log.warn(&w));
+    problems
+}
+
 /// The workspace a repo is added to.
 struct Target<'a> {
     root: &'a Path,
@@ -987,6 +1376,122 @@ mod tests {
         let solo = create_workspace_logged(&fx.projects, "solo", &[clone_repo("site", &fx.frontend)], &mut CollectLog::default()).unwrap();
         let err = add_repos_logged(&solo, &[clone_repo("api", &fx.backend)], &mut CollectLog::default()).unwrap_err();
         assert!(err.contains("main/ itself"), "{err}");
+    }
+
+    fn ticket(root: &Path, key: &str, repos: &[&str]) -> PathBuf {
+        let ws = crate::model::load_workspace(root).unwrap();
+        let choices: Vec<crate::api::RepoChoice> =
+            repos.iter().map(|r| crate::api::RepoChoice { repo: r.to_string(), worktree: true, base_branch: None }).collect();
+        crate::ops::create_ticket(&ws, key, &format!("feature/{key}"), &choices).unwrap().dir
+    }
+
+    fn edit(root: &Path, remove: &[&str], add: &[NewRepo]) -> Result<(Vec<String>, CollectLog), String> {
+        let remove: Vec<String> = remove.iter().map(|r| r.to_string()).collect();
+        let mut log = CollectLog::default();
+        edit_workspace_logged(root, &remove, add, &mut log).map(|notes| (notes, log))
+    }
+
+    #[test]
+    fn edit_removes_a_repo_and_its_worktrees_and_moves_the_clone_out() {
+        let fx = fixture();
+        let repos = [clone_repo("backend", &fx.backend), clone_repo("frontend", &fx.frontend)];
+        let root = create_workspace_logged(&fx.projects, "acme", &repos, &mut CollectLog::default()).unwrap();
+        let t = ticket(&root, "LOGIN-42", &["backend", "frontend"]);
+        assert!(fx.projects.join("acme-login-42-frontend").exists());
+        // work in the ticket blocks it, and nothing changes
+        write(&t.join("frontend/new.txt"), "x");
+        let err = edit(&root, &["frontend"], &[]).unwrap_err();
+        assert!(err.contains("frontend in LOGIN-42: 1 uncommitted change(s)"), "{err}");
+        assert!(root.join("main/frontend/.git").is_dir() && t.join("frontend/new.txt").is_file());
+        fs::remove_file(t.join("frontend/new.txt")).unwrap();
+        // a commit only on the ticket branch goes with the clone
+        write(&t.join("frontend/work.txt"), "x");
+        git(&t.join("frontend"), &["add", "-A"]);
+        git(&t.join("frontend"), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"]);
+
+        let (notes, log) = edit(&root, &["frontend"], &[]).unwrap();
+        assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+        let moved = fx.projects.join("frontend");
+        assert_eq!(notes, [format!("frontend was moved out of the workspace to {}", moved.display())]);
+        assert_eq!(listing(&root.join("main")), ["backend"]);
+        assert_eq!(listing(&t), ["backend"]);
+        assert!(config(&root)["repos"].get("frontend").is_none());
+        assert!(!fx.projects.join("acme-frontend").exists() && !fx.projects.join("acme-login-42-frontend").exists());
+        assert!(fx.projects.join("acme-backend").exists() && fx.projects.join("acme-login-42-backend").exists());
+        assert!(git(&moved, &["log", "--oneline", "feature/LOGIN-42"]).contains("work"));
+        assert_eq!(git(&moved, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+        let ws = crate::model::load_workspace(&root).unwrap();
+        let names: Vec<&str> = ws.tickets[1].repos.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["backend"]);
+
+        // the next one with the same name gets -2; an adopted clone goes back where it came from
+        let other = create_workspace_logged(&fx.projects, "shop", &[clone_repo("frontend", &fx.frontend), clone_repo("api", &fx.backend)], &mut CollectLog::default()).unwrap();
+        let (notes, _) = edit(&other, &["frontend"], &[]).unwrap();
+        assert!(notes[0].ends_with("/p/frontend-2"), "{notes:?}");
+        let old = fx.base.join("elsewhere/docs");
+        clone_to(&fx.frontend, &old);
+        add_repos_logged(&other, &[adopt("docs", &old)], &mut CollectLog::default()).unwrap();
+        assert!(!old.exists());
+        let (notes, _) = edit(&other, &["docs"], &[]).unwrap();
+        assert!(notes[0].ends_with("/elsewhere/docs"), "{notes:?}");
+        assert!(old.join(".git").is_dir());
+
+        // an unknown repo, nothing to do, re-adding a name that is being removed
+        assert!(edit(&root, &["nope"], &[]).unwrap_err().contains("no repo called nope"));
+        assert!(edit(&root, &[], &[]).is_err());
+        let err = edit(&root, &["backend"], &[clone_repo("Backend", &fx.backend)]).unwrap_err();
+        assert!(err.contains("being removed"), "{err}");
+    }
+
+    #[test]
+    fn edit_adds_to_a_single_repo_workspace_by_moving_main() {
+        let fx = fixture();
+        let solo = create_workspace_logged(&fx.projects, "solo", &[clone_repo("site", &fx.frontend)], &mut CollectLog::default()).unwrap();
+        // a failed clone puts main/ back as it was
+        let err = edit(&solo, &[], &[clone_repo("broken", &fx.base.join("remotes/missing.git"))]).unwrap_err();
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(solo.join("main/.git").is_dir());
+        assert_eq!(link_target(&fx.projects.join("solo-main")), solo.join("main"));
+
+        let (notes, log) = edit(&solo, &[], &[clone_repo("api", &fx.backend)]).unwrap();
+        assert!(notes.is_empty() && log.warnings.is_empty(), "{notes:?} {:?}", log.warnings);
+        assert_eq!(listing(&solo.join("main")), ["api", "site"]);
+        assert!(solo.join("main/site/.git").is_dir());
+        assert!(!fx.projects.join("solo-main").exists());
+        assert_eq!(link_target(&fx.projects.join("solo-site")), solo.join("main/site"));
+        assert_eq!(link_target(&fx.projects.join("solo-api")), solo.join("main/api"));
+        let ws = crate::model::load_workspace(&solo).unwrap();
+        assert!(!ws.single_repo);
+        let names: Vec<&str> = ws.tickets[0].repos.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["site", "api"]);
+
+        // not while a ticket has a checkout of it
+        let busy = create_workspace_logged(&fx.projects, "busy", &[clone_repo("site", &fx.frontend)], &mut CollectLog::default()).unwrap();
+        ticket(&busy, "T-1", &["site"]);
+        let err = edit(&busy, &[], &[clone_repo("api", &fx.backend)]).unwrap_err();
+        assert!(err.contains("(T-1)"), "{err}");
+        assert!(busy.join("main/.git").is_dir());
+    }
+
+    #[test]
+    fn edit_replaces_the_repo_of_a_single_repo_workspace() {
+        let fx = fixture();
+        let solo = create_workspace_logged(&fx.projects, "solo", &[clone_repo("site", &fx.frontend)], &mut CollectLog::default()).unwrap();
+        let t = ticket(&solo, "T-1", &["site"]);
+        assert!(t.join(".git").is_file());
+        let (notes, log) = edit(&solo, &["site"], &[clone_repo("api", &fx.backend)]).unwrap();
+        assert!(log.warnings.is_empty(), "{:?}", log.warnings);
+        assert_eq!(notes, [format!("site was moved out of the workspace to {}", fx.projects.join("site").display())]);
+        assert!(!t.exists(), "the ticket folder was the worktree");
+        assert_eq!(listing(&solo.join("main")), ["api"]);
+        assert!(fx.projects.join("site/.git").is_dir());
+        assert!(!fx.projects.join("solo-main").exists() && !fx.projects.join("solo-t-1").exists());
+        assert_eq!(link_target(&fx.projects.join("solo-api")), solo.join("main/api"));
+        let cfg = config(&solo);
+        assert!(cfg["repos"].get("site").is_none());
+        assert!(cfg.get("tickets").is_none_or(|t| t.get("T-1").is_none()), "{cfg}");
+        let ws = crate::model::load_workspace(&solo).unwrap();
+        assert_eq!(ws.tickets.len(), 1);
     }
 
     #[test]

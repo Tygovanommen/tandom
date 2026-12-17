@@ -1,6 +1,10 @@
 //! The New workspace dialog: a name, and the repos it starts with. Each repo is a git URL to
 //! clone or a folder with a clone that is already on disk (moved into the workspace). Names
 //! are filled in from the URL or folder until the user types their own.
+//!
+//! The same screen edits a workspace (workspace menu > Edit workspace…): its name is fixed, the
+//! repos it has are listed read-only and can be marked for removal (their clone is moved out of
+//! the workspace, never deleted), and new ones are added as above.
 
 use std::path::PathBuf;
 
@@ -8,17 +12,41 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, NewRepo, RepoSource, Workspace};
+use ws_core::api::{self, NewRepo, RepoKind, RepoSource, Workspace};
 use ws_core::model;
 
 use crate::{assets, theme, ui};
 
-/// Lucide "plus", bundled with gpui-kit (served by the fallback in `assets.rs`).
-const ICON_PLUS: &str = "icons/plus.svg";
-
 pub enum NewWorkspaceEvent {
     /// The workspace exists on disk now (possibly with warnings, which the dialog keeps showing).
     Created(Workspace),
+    /// Edit workspace changed the workspace on disk (possibly with notes and warnings, which the
+    /// dialog keeps showing).
+    Edited,
+}
+
+enum Mode {
+    Create {
+        projects_dir: PathBuf,
+        /// Names of the workspaces that exist, to say so before trying.
+        taken: Vec<String>,
+    },
+    Edit {
+        ws: Workspace,
+        /// The repos it has, in the order of its main folder.
+        existing: Vec<ExistingRow>,
+    },
+}
+
+/// A repo the edited workspace already has: shown read-only, can be marked for removal.
+struct ExistingRow {
+    name: String,
+    name_input: Entity<InputState>,
+    /// Its URL (or folder), filled in once read.
+    source: Entity<InputState>,
+    /// Tickets with their own worktree of it; removing the repo removes those.
+    worktrees: Vec<String>,
+    removing: bool,
 }
 
 struct RepoRow {
@@ -40,14 +68,15 @@ enum Phase {
     /// Running; the step the core reported last.
     Creating(SharedString),
     Failed(SharedString),
-    /// Created, with things the user should know about.
-    Warnings(Vec<SharedString>),
+    /// Done, with things the user should know about: where removed clones went, and warnings.
+    Done {
+        notes: Vec<SharedString>,
+        warnings: Vec<SharedString>,
+    },
 }
 
 pub struct NewWorkspaceDialog {
-    projects_dir: PathBuf,
-    /// Names of the workspaces that exist, to say so before trying.
-    taken: Vec<String>,
+    mode: Mode,
     name: Entity<InputState>,
     name_touched: bool,
     rows: Vec<RepoRow>,
@@ -61,19 +90,72 @@ impl EventEmitter<NewWorkspaceEvent> for NewWorkspaceDialog {}
 
 impl NewWorkspaceDialog {
     pub fn new(projects_dir: PathBuf, taken: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::with_mode(Mode::Create { projects_dir, taken }, window, cx);
+        this.add_row(window, cx);
+        this
+    }
+
+    /// Edit workspace: `ws` must be a workspace, not a folder.
+    pub fn edit(ws: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let main = ws.tickets.iter().find(|t| t.is_main);
+        let existing: Vec<ExistingRow> = main
+            .map(|main| main.repos.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|repo| {
+                let name_input = cx.new(|cx| InputState::new(window, cx));
+                name_input.update(cx, |input, cx| input.set_value(repo.name.clone(), window, cx));
+                let source = cx.new(|cx| InputState::new(window, cx));
+                source.update(cx, |input, cx| input.set_value(repo.dir.display().to_string(), window, cx));
+                let worktrees = ws
+                    .tickets
+                    .iter()
+                    .filter(|t| {
+                        !t.is_main && t.repos.iter().any(|r| r.name == repo.name && r.kind == RepoKind::Worktree)
+                    })
+                    .map(|t| t.name.clone())
+                    .collect();
+                ExistingRow { name: repo.name.clone(), name_input, source, worktrees, removing: false }
+            })
+            .collect();
+        let ws_name = ws.name.clone();
+        let read = ws.clone();
+        let mut this = Self::with_mode(Mode::Edit { ws, existing }, window, cx);
+        this.name.update(cx, |input, cx| input.set_value(ws_name, window, cx));
+        this.name_touched = true;
+        // URLs come from the config or git: off the UI thread.
+        cx.spawn_in(window, async move |this, cx| {
+            let sources = cx.background_spawn(async move { api::repo_sources(&read) }).await;
+            this.update_in(cx, |this, window, cx| {
+                if let Mode::Edit { existing, .. } = &this.mode {
+                    for (name, source) in sources {
+                        if let Some(row) = existing.iter().find(|row| row.name == name) {
+                            row.source.update(cx, |input, cx| input.set_value(source, window, cx));
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        this
+    }
+
+    fn with_mode(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("klant-x"));
-        let subscriptions = vec![cx.subscribe_in(&name, window, |this, input, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => {
-                // set_value (filling it in) does not emit Change: this is the user typing
-                this.name_touched = !input.read(cx).value().trim().is_empty();
-                this.edited(cx);
-            }
-            InputEvent::PressEnter { .. } => this.create(window, cx),
-            _ => {}
-        })];
-        let mut this = NewWorkspaceDialog {
-            projects_dir,
-            taken,
+        let subscriptions =
+            vec![cx.subscribe_in(&name, window, |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    // set_value (filling it in) does not emit Change: this is the user typing
+                    this.name_touched = !input.read(cx).value().trim().is_empty();
+                    this.edited(cx);
+                }
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
+                _ => {}
+            })];
+        NewWorkspaceDialog {
+            mode,
             name,
             name_touched: false,
             rows: Vec::new(),
@@ -81,9 +163,7 @@ impl NewWorkspaceDialog {
             phase: Phase::Editing,
             _progress: None,
             _subscriptions: subscriptions,
-        };
-        this.add_row(window, cx);
-        this
+        }
     }
 
     pub fn focus_name(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -93,6 +173,13 @@ impl NewWorkspaceDialog {
     /// True while cloning: the dialog must not be closed then.
     pub fn is_busy(&self) -> bool {
         matches!(self.phase, Phase::Creating(_))
+    }
+
+    fn editing(&self) -> Option<(&Workspace, &[ExistingRow])> {
+        match &self.mode {
+            Mode::Edit { ws, existing } => Some((ws, existing)),
+            Mode::Create { .. } => None,
+        }
     }
 
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -109,24 +196,46 @@ impl NewWorkspaceDialog {
                     }
                     this.edited(cx);
                 }
-                InputEvent::PressEnter { .. } => this.create(window, cx),
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
                 _ => {}
             }),
             cx.subscribe_in(&source, window, move |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.source_changed(id, window, cx),
-                InputEvent::PressEnter { .. } => this.create(window, cx),
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
                 _ => {}
             }),
         ];
-        self.rows.push(RepoRow { id, name, source, name_touched: false, parsed: None, refused: None, _subscriptions: subscriptions });
+        if self.editing().is_some() {
+            source.update(cx, |source, cx| source.focus(window, cx));
+        }
+        self.rows.push(RepoRow {
+            id,
+            name,
+            source,
+            name_touched: false,
+            parsed: None,
+            refused: None,
+            _subscriptions: subscriptions,
+        });
         cx.notify();
     }
 
     fn remove_row(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.rows.len() > 1 {
+        // a new workspace keeps one row to type in; an edit may add none
+        if self.rows.len() > 1 || self.editing().is_some() {
             self.rows.retain(|r| r.id != id);
             self.edited(cx);
         }
+    }
+
+    /// Marks a repo of the edited workspace for removal, or takes the mark back.
+    fn toggle_removing(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Mode::Edit { existing, .. } = &mut self.mode {
+            if let Some(row) = existing.get_mut(ix) {
+                row.removing = !row.removing;
+            }
+        }
+        self.edited(cx);
     }
 
     /// Any edit clears an error from the last try.
@@ -176,13 +285,16 @@ impl NewWorkspaceDialog {
                         return;
                     };
                     if let Some(row) = this.rows.iter().find(|r| r.id == id) {
-                        row.source.update(cx, |input, cx| input.set_value(dir.to_string_lossy().into_owned(), window, cx));
+                        row.source
+                            .update(cx, |input, cx| input.set_value(dir.to_string_lossy().into_owned(), window, cx));
                         this.source_changed(id, window, cx);
                     }
                 }
                 Ok(Ok(None)) => {}
                 Ok(Err(error)) => {
-                    this.phase = Phase::Failed(format!("The folder picker could not be opened ({error}). Type the path instead.").into());
+                    this.phase = Phase::Failed(
+                        format!("The folder picker could not be opened ({error}). Type the path instead.").into(),
+                    );
                     cx.notify();
                 }
                 Err(_) => {}
@@ -209,21 +321,59 @@ impl NewWorkspaceDialog {
             .collect()
     }
 
+    /// The edited workspace's repos marked for removal.
+    fn removing(&self) -> Vec<String> {
+        self.editing()
+            .map(|(_, existing)| existing.iter().filter(|r| r.removing).map(|r| r.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Adding to a single-repo workspace while keeping its repo: main/ becomes main/<repo>.
+    fn converting(&self, cx: &App) -> bool {
+        self.editing().is_some_and(|(ws, _)| ws.single_repo)
+            && self.removing().is_empty()
+            && !self.filled(cx).is_empty()
+    }
+
     /// Why the form can not be sent as it is; `None` when it can. An empty string: nothing to say yet.
     fn problem(&self, cx: &App) -> Option<SharedString> {
-        let name = self.name_text(cx);
-        if name.is_empty() {
-            return Some("".into());
-        }
-        if !model::is_valid_name(&name) {
-            return Some("Name: use letters, digits, '-', '_' and '.', for example acme.".into());
-        }
-        if self.taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
-            return Some(format!("A workspace called {name} already exists.").into());
-        }
         let filled = self.filled(cx);
-        if filled.is_empty() {
-            return Some("Add a repo: a git URL to clone, or a folder with a clone.".into());
+        let removing = self.removing();
+        match &self.mode {
+            Mode::Create { taken, .. } => {
+                let name = self.name_text(cx);
+                if name.is_empty() {
+                    return Some("".into());
+                }
+                if !model::is_valid_name(&name) {
+                    return Some("Name: use letters, digits, '-', '_' and '.', for example acme.".into());
+                }
+                if taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+                    return Some(format!("A workspace called {name} already exists.").into());
+                }
+                if filled.is_empty() {
+                    return Some("Add a repo: a git URL to clone, or a folder with a clone.".into());
+                }
+            }
+            Mode::Edit { ws, existing } => {
+                if filled.is_empty() && removing.is_empty() {
+                    return Some("".into());
+                }
+                if self.converting(cx) {
+                    let checked_out: Vec<&str> =
+                        existing.iter().flat_map(|r| r.worktrees.iter().map(String::as_str)).collect();
+                    if !checked_out.is_empty() {
+                        return Some(
+                            format!(
+                                "{} has its one repo in main/ itself and tickets with a checkout of it ({}). Finish those before adding repos.",
+                                ws.name,
+                                checked_out.join(", ")
+                            )
+                            .into(),
+                        );
+                    }
+                }
+            }
         }
         for (n, (repo, source, parsed, refused)) in filled.iter().enumerate() {
             if repo.is_empty() {
@@ -235,6 +385,15 @@ impl NewWorkspaceDialog {
             if filled[..n].iter().any(|(other, _, _, _)| other.eq_ignore_ascii_case(repo)) {
                 return Some(format!("Two repos are called {repo}.").into());
             }
+            if let Some((_, existing)) = self.editing() {
+                if let Some(row) = existing.iter().find(|row| row.name.eq_ignore_ascii_case(repo)) {
+                    return Some(if row.removing {
+                        format!("{} is being removed; save that first, then add the new {repo}.", row.name).into()
+                    } else {
+                        format!("The workspace already has a repo called {}.", row.name).into()
+                    });
+                }
+            }
             if parsed.is_none() {
                 return Some(format!("{source} is not a folder, and does not look like a git URL.").into());
             }
@@ -245,7 +404,7 @@ impl NewWorkspaceDialog {
         None
     }
 
-    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.phase, Phase::Editing | Phase::Failed(_)) || self.problem(cx).is_some() {
             return;
         }
@@ -258,8 +417,12 @@ impl NewWorkspaceDialog {
                 RepoSource::Folder(path) => Some(NewRepo::Adopt { name: repo, path }),
             })
             .collect();
-        let projects_dir = self.projects_dir.clone();
-        self.phase = Phase::Creating("Creating the workspace…".into());
+        let removing = self.removing();
+        let job = match &self.mode {
+            Mode::Create { projects_dir, .. } => Err(projects_dir.clone()),
+            Mode::Edit { ws, .. } => Ok(ws.clone()),
+        };
+        self.phase = Phase::Creating(if job.is_ok() { "Saving…" } else { "Creating the workspace…" }.into());
         cx.notify();
 
         // Progress lines come from the background thread over a channel.
@@ -280,18 +443,29 @@ impl NewWorkspaceDialog {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    api::create_workspace_with_progress(&projects_dir, &name, &repos, &mut |step| {
+                    let mut progress = |step: &str| {
                         let _ = tx.send_blocking(step.to_string());
-                    })
+                    };
+                    match job {
+                        Err(projects_dir) => {
+                            api::create_workspace_with_progress(&projects_dir, &name, &repos, &mut progress)
+                                .map(|done| (NewWorkspaceEvent::Created(done.workspace), Vec::new(), done.warnings))
+                        }
+                        Ok(ws) => api::edit_workspace(&ws, &removing, &repos, &mut progress)
+                            .map(|done| (NewWorkspaceEvent::Edited, done.notes, done.warnings)),
+                    }
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(created) => {
-                        let warnings = created.warnings.clone();
-                        this.phase = Phase::Warnings(warnings.into_iter().map(Into::into).collect());
-                        cx.emit(NewWorkspaceEvent::Created(created.workspace));
-                        if created.warnings.is_empty() {
+                    Ok((event, notes, warnings)) => {
+                        let quiet = notes.is_empty() && warnings.is_empty();
+                        this.phase = Phase::Done {
+                            notes: notes.into_iter().map(Into::into).collect(),
+                            warnings: warnings.into_iter().map(Into::into).collect(),
+                        };
+                        cx.emit(event);
+                        if quiet {
                             window.close_dialog(cx);
                         }
                     }
@@ -320,6 +494,73 @@ impl NewWorkspaceDialog {
             .map(|b| if disabled { b.opacity(0.45) } else { b.cursor_pointer().active(|s| s.opacity(0.82)) })
             .child(ui::glyph(icon, px(14.), theme::text_soft()))
     }
+
+    /// The note under a repo row, indented to start under the source field.
+    fn note(text: String, colour: Hsla) -> Div {
+        div().pl(px(136.)).text_size(theme::FONT_TINY).text_color(colour).truncate().child(text)
+    }
+
+    /// The rows of the repos the edited workspace already has.
+    fn existing_rows(&self, busy: bool, converting: bool, cx: &mut Context<Self>) -> Vec<Div> {
+        let Some((ws, existing)) = self.editing() else {
+            return Vec::new();
+        };
+        existing
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| {
+                let note = if row.removing {
+                    let mut text = "Moves out of the workspace (not deleted)".to_string();
+                    if !row.worktrees.is_empty() {
+                        let what = if ws.single_repo { "finishes ticket" } else { "removes its worktree in" };
+                        text.push_str(&format!("; {what} {}", row.worktrees.join(", ")));
+                    }
+                    (text, theme::amber_text())
+                } else if ws.single_repo && converting {
+                    (format!("Moves from main/ to main/{}", row.name), theme::amber_text())
+                } else if ws.single_repo {
+                    ("In main/ itself".to_string(), theme::muted())
+                } else {
+                    (format!("In main/{}", row.name), theme::muted())
+                };
+                let (icon, tooltip_id) = if row.removing {
+                    (assets::ICON_ROLLBACK, "edit-ws-keep")
+                } else {
+                    (assets::ICON_CLOSE, "edit-ws-remove")
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(6.))
+                                    .when(row.removing, |d| d.opacity(0.5))
+                                    .child(div().w(px(130.)).flex_none().child(
+                                        Input::new(&row.name_input).id(ui::eid("edit-ws-repo-name", ix)).disabled(true),
+                                    ))
+                                    .child(div().flex_1().min_w_0().child(
+                                        Input::new(&row.source).id(ui::eid("edit-ws-source", ix)).disabled(true),
+                                    )),
+                            )
+                            // where the folder button is on a new row, so the buttons line up
+                            .child(div().flex_none().size(px(28.)))
+                            .child(Self::icon_button(ui::eid(tooltip_id, ix), icon, busy).when(!busy, |b| {
+                                b.on_click(cx.listener(move |this, _, _, cx| this.toggle_removing(ix, cx)))
+                            })),
+                    )
+                    .child(Self::note(note.0, note.1))
+            })
+            .collect()
+    }
 }
 
 impl Render for NewWorkspaceDialog {
@@ -328,49 +569,91 @@ impl Render for NewWorkspaceDialog {
         let mono = cx.theme().mono_font_family.clone();
         let name = self.name_text(cx);
         let busy = self.is_busy();
+        let editing = self.editing().is_some();
 
-        if let Phase::Warnings(warnings) = &self.phase {
+        if let Phase::Done { notes, warnings } = &self.phase {
+            let header = match (editing, warnings.is_empty()) {
+                (true, true) => format!("{name} was saved."),
+                (true, false) => format!("{name} was saved, with warnings:"),
+                (false, _) => format!("{name} was created, with warnings:"),
+            };
             return div()
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(format!("{name} was created, with warnings:"))
+                .child(header)
+                .when(!notes.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .id("new-ws-notes")
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .text_color(theme::text_soft())
+                            .children(notes.iter().map(|n| div().child(n.clone()))),
+                    )
+                })
+                .when(!warnings.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .id("new-ws-warnings")
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .max_h(px(220.))
+                            .overflow_y_scroll()
+                            .text_color(theme::amber_text())
+                            .children(warnings.iter().map(|w| div().child(w.clone()))),
+                    )
+                })
                 .child(
-                    div()
-                        .id("new-ws-warnings")
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .text_color(theme::amber_text())
-                        .children(warnings.iter().map(|w| div().child(w.clone()))),
+                    div().flex().justify_end().child(
+                        ui::button("new-ws-close", "Close", ui::ButtonKind::Primary(accent), false)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
                 )
-                .child(div().flex().justify_end().child(
-                    ui::button("new-ws-close", "Close", ui::ButtonKind::Primary(accent), false)
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                ))
                 .into_any_element();
         }
 
         let problem = self.problem(cx);
-        let where_to = self.projects_dir.join(if name.is_empty() { "<name>" } else { name.as_str() });
         let filled = self.filled(cx);
-        let single = filled.len() == 1;
-        let many_rows = self.rows.len() > 1;
+        let converting = self.converting(cx);
+        let (where_label, where_to) = match &self.mode {
+            Mode::Create { projects_dir, .. } => {
+                ("Creates", projects_dir.join(if name.is_empty() { "<name>" } else { name.as_str() }))
+            }
+            Mode::Edit { ws, .. } => ("Folder", ws.root.clone()),
+        };
+        // only a new workspace puts a lone repo in main/ itself
+        let single = !editing && filled.len() == 1;
+        let removable = self.rows.len() > 1 || editing;
+        let hint = match self.editing() {
+            None => "One repo goes in main/ itself. With more, each gets its own folder in main/.".to_string(),
+            Some((ws, existing)) if ws.single_repo && !existing.iter().any(|r| r.removing) => {
+                let key = existing.first().map(|r| r.name.as_str()).unwrap_or("<repo>");
+                format!("This workspace has its one repo in main/ itself. Adding a repo moves it to main/{key}.")
+            }
+            Some(_) => "Each repo has its own folder in main/. A removed repo's clone is moved out of the workspace, not deleted.".to_string(),
+        };
+        let existing_rows = self.existing_rows(busy, converting, cx);
 
         let repo_rows = self.rows.iter().enumerate().map(|(ix, row)| {
             let id = row.id;
             let repo = row.name.read(cx).value().trim().to_string();
             let source = row.source.read(cx).value().trim().to_string();
-            let target = if single { "main/".to_string() } else { format!("main/{}", if repo.is_empty() { "<name>" } else { repo.as_str() }) };
+            let target = if single {
+                "main/".to_string()
+            } else {
+                format!("main/{}", if repo.is_empty() { "<name>" } else { repo.as_str() })
+            };
             let note: Option<(String, Hsla)> = match (&row.parsed, &row.refused) {
                 _ if source.is_empty() => None,
                 (Some(RepoSource::Url(_)), _) => Some((format!("Clones into {target}"), theme::muted())),
                 (Some(RepoSource::Folder(_)), Some(refused)) => Some((refused.to_string(), theme::amber_text())),
-                (Some(RepoSource::Folder(path)), None) => {
-                    Some((format!("Moves {} into {target}; its worktrees keep working", path.display()), theme::muted()))
-                }
+                (Some(RepoSource::Folder(path)), None) => Some((
+                    format!("Moves {} into {target}; its worktrees keep working", path.display()),
+                    theme::muted(),
+                )),
                 (None, _) => Some(("Not a folder, and not a git URL".to_string(), theme::amber_text())),
             };
             div()
@@ -382,22 +665,34 @@ impl Render for NewWorkspaceDialog {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(div().w(px(130.)).flex_none().child(Input::new(&row.name).id(ui::eid("new-ws-repo-name", ix)).disabled(busy)))
-                        .child(div().flex_1().min_w_0().child(Input::new(&row.source).id(ui::eid("new-ws-source", ix)).disabled(busy)))
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .flex_none()
+                                .child(Input::new(&row.name).id(ui::eid("new-ws-repo-name", ix)).disabled(busy)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&row.source).id(ui::eid("new-ws-source", ix)).disabled(busy)),
+                        )
                         .child(
                             Self::icon_button(ui::eid("new-ws-browse", ix), assets::ICON_FOLDER, busy)
-                                .when(!busy, |b| b.on_click(cx.listener(move |this, _, window, cx| this.browse(id, window, cx)))),
+                                .when(!busy, |b| {
+                                    b.on_click(cx.listener(move |this, _, window, cx| this.browse(id, window, cx)))
+                                }),
                         )
-                        .when(many_rows, |line| {
+                        .when(removable, |line| {
                             line.child(
                                 Self::icon_button(ui::eid("new-ws-remove", ix), assets::ICON_CLOSE, busy)
-                                    .when(!busy, |b| b.on_click(cx.listener(move |this, _, _, cx| this.remove_row(id, cx)))),
+                                    .when(!busy, |b| {
+                                        b.on_click(cx.listener(move |this, _, _, cx| this.remove_row(id, cx)))
+                                    }),
                             )
                         }),
                 )
-                .when_some(note, |col, (text, colour)| {
-                    col.child(div().pl(px(136.)).text_size(theme::FONT_TINY).text_color(colour).truncate().child(text))
-                })
+                .when_some(note, |col, (text, colour)| col.child(Self::note(text, colour)))
         });
 
         div()
@@ -410,23 +705,18 @@ impl Render for NewWorkspaceDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(Self::label("Name"))
-                    .child(Input::new(&self.name).id("new-ws-name").disabled(busy))
+                    .child(Input::new(&self.name).id("new-ws-name").disabled(busy || editing))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(Self::label("Creates"))
-                            .child(
-                                div()
-                                    .id("new-ws-where")
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono)
-                                    .text_size(theme::FONT_SMALL)
-                                    .text_color(theme::text_soft())
-                                    .child(where_to.display().to_string()),
-                            ),
+                        div().flex().items_center().gap(px(8.)).child(Self::label(where_label)).child(
+                            div()
+                                .id("new-ws-where")
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono)
+                                .text_size(theme::FONT_SMALL)
+                                .text_color(theme::text_soft())
+                                .child(where_to.display().to_string()),
+                        ),
                     ),
             )
             .child(
@@ -435,6 +725,7 @@ impl Render for NewWorkspaceDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(Self::label("Repos: a git URL to clone, or a folder with a clone on this computer"))
+                    .children(existing_rows)
                     .children(repo_rows)
                     .child(
                         div().flex().items_center().gap(px(10.)).child(
@@ -449,26 +740,33 @@ impl Render for NewWorkspaceDialog {
                                 .text_size(theme::FONT_SMALL)
                                 .text_color(theme::text_soft())
                                 .map(|b| if busy { b.opacity(0.45) } else { b.cursor_pointer() })
-                                .child(ui::glyph(ICON_PLUS, px(13.), theme::text_soft()))
+                                .child(ui::glyph(assets::ICON_PLUS, px(13.), theme::text_soft()))
                                 .child("Add repo")
-                                .when(!busy, |b| b.on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx)))),
+                                .when(!busy, |b| {
+                                    b.on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx)))
+                                }),
                         ),
                     )
-                    .child(
-                        div()
-                            .text_size(theme::FONT_SMALL)
-                            .text_color(theme::muted())
-                            .child("One repo goes in main/ itself. With more, each gets its own folder in main/."),
-                    ),
+                    .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(hint)),
             )
             .child(match (&self.phase, &problem) {
-                (Phase::Creating(step), _) => {
-                    div().id("new-ws-progress").text_size(theme::FONT_SMALL).text_color(theme::text_soft()).child(step.clone())
-                }
-                (Phase::Failed(message), _) => {
-                    div().id("new-ws-error").text_size(theme::FONT_SMALL).text_color(theme::red_text()).child(message.clone())
-                }
-                (_, Some(problem)) => div().id("new-ws-problem").text_size(theme::FONT_SMALL).text_color(theme::amber_text()).child(problem.clone()),
+                (Phase::Creating(step), _) => div()
+                    .id("new-ws-progress")
+                    .text_size(theme::FONT_SMALL)
+                    .text_color(theme::text_soft())
+                    .child(step.clone()),
+                (Phase::Failed(message), _) => div()
+                    .id("new-ws-error")
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .text_size(theme::FONT_SMALL)
+                    .text_color(theme::red_text())
+                    .child(message.clone()),
+                (_, Some(problem)) => div()
+                    .id("new-ws-problem")
+                    .text_size(theme::FONT_SMALL)
+                    .text_color(theme::amber_text())
+                    .child(problem.clone()),
                 _ => div().id("new-ws-status"),
             })
             .child(
@@ -482,13 +780,14 @@ impl Render for NewWorkspaceDialog {
                     )
                     .child({
                         let disabled = busy || problem.is_some();
-                        ui::button(
-                            "new-ws-create",
-                            if busy { "Creating…" } else { "Create workspace" },
-                            ui::ButtonKind::Primary(accent),
-                            disabled,
-                        )
-                        .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.create(window, cx))))
+                        let label = match (editing, busy) {
+                            (true, true) => "Saving…",
+                            (true, false) => "Save",
+                            (false, true) => "Creating…",
+                            (false, false) => "Create workspace",
+                        };
+                        ui::button("new-ws-create", label, ui::ButtonKind::Primary(accent), disabled)
+                            .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
                     }),
             )
             .into_any_element()

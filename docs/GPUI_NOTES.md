@@ -896,7 +896,8 @@ under Xvfb unless a line says otherwise.
   `attention<TAB>ticket dir<TAB>session title<TAB>reason`). Without the variable the key is not
   bound.
 - New element ids: `rail-workspace-N` (rail position, newest first), `rail-dot-N`, `rail-card`,
-  `rail-close`, `all-ws-item-N`, `workspace-all`, `settings`, `settings-*`,
+  `rail-close`, `all-ws-item-N`, `workspace-all`, `settings`, `settings-*` (the
+  Settings dialog's sidebar rows are `settings-page-<name>`, the search field `settings-search`),
   `git-repo-N`, `git-commit|push|pull|fetch|new-branch|switch-branch|show-changes|pull-all|push-all`,
   `change-item-N`, `commit-file-N`, `commit-confirm|push|cancel|toggle-all`, `commit-error`,
   `branch-item-N`, `branch-create|cancel`, `branch-error`, `card-N`, `card-action-N`,
@@ -1214,13 +1215,6 @@ UI: `new_workspace_dialog.rs`, opened by `Shell::open_new_workspace` from the ra
 `new-ws-progress`, `new-ws-error`, `new-ws-problem`, `new-ws-warnings`, `new-ws-close`. While it
 clones the dialog can not be closed (`keyboard(false)`, no close button; the builder reads
 `is_busy()` on each render). On macOS the driver's own `screenshot <file>` works.
-
-### Other programs
-
-| Item | What it is |
-|---|---|
-| `open_in(ExternalApp, dir) -> Result<(), String>` | Starts Zed, PhpStorm or a terminal in `dir`; errors when the program is not found. |
-| `ExternalApp` | `Zed`, `PhpStorm`, `Terminal`. |
 
 ### Claude
 

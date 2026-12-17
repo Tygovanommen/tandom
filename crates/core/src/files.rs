@@ -114,6 +114,89 @@ pub fn save_recovered_in(base: &Path, label: &str, files: &[(PathBuf, String)]) 
     Ok(dir)
 }
 
+/// Where a new file or folder called `name` goes in `dir`. As in PhpStorm the name may hold
+/// folders ("Http/Kernel.php"), which are made as needed; it must stay inside `dir`.
+pub fn new_entry_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let name = name.trim().trim_end_matches('/');
+    if name.is_empty() {
+        return Err("Enter a name.".into());
+    }
+    let rel = Path::new(name);
+    let normal = rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !normal || name.contains('\0') {
+        return Err(format!("\"{name}\" is not a valid name."));
+    }
+    Ok(dir.join(rel))
+}
+
+/// Makes an empty file `name` in `dir` (see [`new_entry_path`]). Errors when it exists.
+pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = new_entry_path(dir, name)?;
+    if crate::copy::exists_no_follow(&path) {
+        return Err(format!("{} already exists.", name.trim()));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("Could not create {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Makes the folder `name` in `dir` (see [`new_entry_path`]). Errors when it exists.
+pub fn create_dir(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = new_entry_path(dir, name)?;
+    if crate::copy::exists_no_follow(&path) {
+        return Err(format!("{} already exists.", name.trim()));
+    }
+    std::fs::create_dir_all(&path).map_err(|e| format!("Could not create {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// The path a copy of `name` gets in `dir`: the name itself when that is free, else
+/// "name copy.ext", "name copy 2.ext", … as Finder does. Folders keep dots in their name.
+pub fn free_copy_name(dir: &Path, name: &str, is_dir: bool, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    let first = dir.join(name);
+    if !exists(&first) {
+        return first;
+    }
+    let as_path = Path::new(name);
+    let (stem, ext) = match (is_dir, as_path.file_stem(), as_path.extension()) {
+        (false, Some(stem), Some(ext)) => (stem.to_string_lossy().into_owned(), format!(".{}", ext.to_string_lossy())),
+        _ => (name.to_string(), String::new()),
+    };
+    (1..)
+        .map(|n| if n == 1 { format!("{stem} copy{ext}") } else { format!("{stem} copy {n}{ext}") })
+        .map(|candidate| dir.join(candidate))
+        .find(|path| !exists(path))
+        .expect("an endless range always has a free name")
+}
+
+/// Copies files and folders into `dir`, each under its own name or, when that is taken, a
+/// "copy" name ([`free_copy_name`]). Returns the new paths. Stops at the first failure.
+pub fn paste_into(dir: &Path, sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut made = Vec::new();
+    for src in sources {
+        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if name.is_empty() || !crate::copy::exists_no_follow(src) {
+            return Err(format!("{} no longer exists.", src.display()));
+        }
+        let is_dir = src.is_dir();
+        if is_dir && dir.starts_with(src) {
+            return Err(format!("{name} can not be pasted into itself."));
+        }
+        let target = free_copy_name(dir, &name, is_dir, crate::copy::exists_no_follow);
+        match crate::copy::copy(src, &target)? {
+            Some(_) => made.push(target),
+            None => return Err(format!("Could not copy {name}.")),
+        }
+    }
+    Ok(made)
+}
+
 /// The language id for syntax highlighting, by file extension; "text" when unknown.
 pub fn language_for(path: &Path) -> &'static str {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -137,6 +220,57 @@ pub fn language_for(path: &Path) -> &'static str {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn new_entries_stay_inside_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        assert_eq!(new_entry_path(base, " a.txt ").unwrap(), base.join("a.txt"));
+        assert_eq!(new_entry_path(base, "Http/Kernel.php").unwrap(), base.join("Http/Kernel.php"));
+        for bad in ["", "  ", "../x", "a/../../x", "/etc/passwd", "./x"] {
+            assert!(new_entry_path(base, bad).is_err(), "{bad:?}");
+        }
+
+        let file = create_file(base, "Http/Kernel.php").unwrap();
+        assert!(file.is_file());
+        assert_eq!(create_file(base, "Http/Kernel.php").unwrap_err(), "Http/Kernel.php already exists.");
+        let made = create_dir(base, "app/Models").unwrap();
+        assert!(made.is_dir());
+        assert!(create_dir(base, "app/Models").is_err());
+        assert!(create_dir(base, "Http/Kernel.php").is_err());
+    }
+
+    #[test]
+    fn copy_names_count_up() {
+        let taken = |names: &'static [&'static str]| move |p: &Path| names.iter().any(|n| p == Path::new("/d").join(n));
+        let name = |name: &str, is_dir: bool, names: &'static [&'static str]| {
+            free_copy_name(Path::new("/d"), name, is_dir, taken(names)).file_name().unwrap().to_string_lossy().into_owned()
+        };
+        assert_eq!(name("a.php", false, &[]), "a.php");
+        assert_eq!(name("a.php", false, &["a.php"]), "a copy.php");
+        assert_eq!(name("a.php", false, &["a.php", "a copy.php"]), "a copy 2.php");
+        assert_eq!(name(".env", false, &[".env"]), ".env copy");
+        assert_eq!(name("v1.2", true, &["v1.2"]), "v1.2 copy");
+    }
+
+    #[test]
+    fn paste_copies_next_to_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::create_dir_all(base.join("src/inner")).unwrap();
+        fs::write(base.join("src/inner/a.txt"), "hi").unwrap();
+        fs::write(base.join("b.txt"), "b").unwrap();
+
+        let made = paste_into(base, &[base.join("b.txt"), base.join("src")]).unwrap();
+        assert_eq!(made, [base.join("b copy.txt"), base.join("src copy")]);
+        assert_eq!(fs::read_to_string(base.join("src copy/inner/a.txt")).unwrap(), "hi");
+
+        let made = paste_into(&base.join("src/inner"), &[base.join("b.txt")]).unwrap();
+        assert_eq!(made, [base.join("src/inner/b.txt")]);
+
+        assert!(paste_into(&base.join("src/inner"), &[base.join("src")]).unwrap_err().contains("into itself"));
+        assert!(paste_into(base, &[base.join("gone.txt")]).unwrap_err().contains("no longer exists"));
+    }
 
     #[test]
     fn list_dir_sorts_and_hides() {

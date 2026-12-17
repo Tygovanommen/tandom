@@ -913,7 +913,24 @@ impl Render for BranchPopup {
         if let Some(frame) = self.disclosure.frame(window, cx) {
             rows = frame.reveal_rows(rows, |n, item| self.render_item(GHOST_ROWS + n, item, accent, cx));
         }
-        let list = div().id("branch-popup-list").flex().flex_col().max_h(px(480.)).overflow_y_scroll().track_scroll(&self.scroll).children(rows);
+        // The thin scrollbar shows that a long branch list scrolls (it only appears once the
+        // rows overflow the 480 px). It sits in the popup's right padding: the wrapper reaches
+        // the popup's edge and the rows stop 8 px before it, clear of the thumb (3-7 px in).
+        let list = div()
+            .relative()
+            .mr(px(-6.))
+            .child(
+                div()
+                    .id("branch-popup-list")
+                    .flex()
+                    .flex_col()
+                    .pr(px(8.))
+                    .max_h(px(480.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(rows),
+            )
+            .child(ui::scrollbar(&self.scroll, true));
         let fetching = self.fetching;
         let fetch = ui::clickable("branch-fetch")
             .flex()

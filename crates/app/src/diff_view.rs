@@ -36,12 +36,19 @@ pub struct DiffSource {
     pub left: Version,
     /// The new version: `Version::WorkTree` for local changes.
     pub right: Version,
+    /// The file's name in the old version when it was renamed since (Git History).
+    pub left_path: Option<String>,
 }
 
 impl DiffSource {
     /// Local changes of a file: HEAD against the file on disk.
     pub fn local(repo: RepoRoot, path: String) -> Self {
-        DiffSource { repo, path, left: Version::Rev("HEAD".into()), right: Version::WorkTree }
+        DiffSource { repo, path, left: Version::Rev("HEAD".into()), right: Version::WorkTree, left_path: None }
+    }
+
+    /// What commit `hash` changed in a file: its first parent against it.
+    pub fn commit(repo: RepoRoot, hash: &str, path: String, left_path: Option<String>) -> Self {
+        DiffSource { repo, path, left: Version::Rev(format!("{hash}^")), right: Version::Rev(hash.to_string()), left_path }
     }
 
     /// The editor-tab key: one tab per file and comparison.
@@ -49,7 +56,8 @@ impl DiffSource {
         let abs = self.abs_path();
         match (&self.left, &self.right) {
             (Version::Rev(rev), Version::WorkTree) if rev == "HEAD" => format!("diff:{}", abs.display()),
-            (Version::Rev(rev), _) => format!("compare:{rev}:{}", abs.display()),
+            (Version::Rev(rev), Version::WorkTree) => format!("compare:{rev}:{}", abs.display()),
+            (Version::Rev(rev), Version::Rev(right)) => format!("compare:{rev}:{right}:{}", abs.display()),
             (Version::WorkTree, _) => format!("diff-worktree:{}", abs.display()),
         }
     }
@@ -70,8 +78,44 @@ impl DiffSource {
     fn label(version: &Version) -> String {
         match version {
             Version::Rev(rev) if rev == "HEAD" => "HEAD (last commit)".to_string(),
-            Version::Rev(rev) => rev.clone(),
+            Version::Rev(rev) => match rev.strip_suffix('^') {
+                Some(child) if is_hash(child) => format!("{} (before {})", short_rev(rev), short_rev(child)),
+                _ => short_rev(rev),
+            },
             Version::WorkTree => "Your version".to_string(),
+        }
+    }
+
+    /// The old side's path (differs from `path` for a renamed file).
+    fn old_path(&self) -> &str {
+        self.left_path.as_deref().unwrap_or(&self.path)
+    }
+}
+
+/// A full commit hash.
+fn is_hash(rev: &str) -> bool {
+    rev.len() == 40 && rev.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A revision for people: hashes cut to 8 characters (`abc12345^` keeps its `^`).
+pub fn short_rev(rev: &str) -> String {
+    let (base, suffix) = match rev.strip_suffix('^') {
+        Some(base) => (base, "^"),
+        None => (rev, ""),
+    };
+    if is_hash(base) {
+        format!("{}{suffix}", &base[..8])
+    } else {
+        rev.to_string()
+    }
+}
+
+impl DiffSource {
+    /// The commit this diff shows the changes of (`hash^` against `hash`).
+    fn commit_hash(&self) -> Option<&str> {
+        match (&self.left, &self.right) {
+            (Version::Rev(left), Version::Rev(right)) if left.strip_suffix('^') == Some(right.as_str()) => Some(right),
+            _ => None,
         }
     }
 }
@@ -133,9 +177,26 @@ impl DiffView {
         self.focus.clone()
     }
 
+    /// Shows another comparison in this view (the Git Log's diff preview tab).
+    pub fn set_source(&mut self, source: DiffSource, cx: &mut Context<Self>) {
+        if self.source == source {
+            return;
+        }
+        self.source = source;
+        self.patch.clear();
+        self.changes.clear();
+        self.message = None;
+        self.loading = true;
+        self.reload(cx);
+        cx.notify();
+    }
+
     pub fn title(&self) -> SharedString {
+        if let Some(hash) = self.source.commit_hash() {
+            return format!("{} @ {}", self.source.file_name(), short_rev(hash)).into();
+        }
         match &self.source.left {
-            Version::Rev(rev) if rev != "HEAD" => format!("{} ↔ {rev}", self.source.file_name()).into(),
+            Version::Rev(rev) if rev != "HEAD" => format!("{} ↔ {}", self.source.file_name(), short_rev(rev)).into(),
             _ => self.source.file_name().into(),
         }
     }
@@ -144,8 +205,11 @@ impl DiffView {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let source = self.source.clone();
         cx.spawn(async move |this, cx| {
-            let result =
-                cx.background_spawn(async move { api::git_file_diff(&source.repo.dir, &source.path, &source.left, &source.right) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    api::git_file_diff_renamed(&source.repo.dir, source.old_path(), &source.path, &source.left, &source.right)
+                })
+                .await;
             this.update(cx, |this, cx| {
                 this.loading = false;
                 match result {

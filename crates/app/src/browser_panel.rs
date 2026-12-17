@@ -109,6 +109,20 @@ impl BrowserPanel {
         self.page_title.clone().or_else(|| self.host.clone()).unwrap_or_else(|| "Browser".into()).into()
     }
 
+    /// The address of the page shown, else the one typed; `None` before anything was opened.
+    pub fn url(&self, cx: &App) -> Option<String> {
+        // SAFETY: see `navigate`.
+        let shown = unsafe { self.webview.URL() }
+            .and_then(|url| url.absoluteString())
+            .map(|s| s.to_string());
+        let typed =
+            || Some(self.address.read(cx).value().trim().to_string()).filter(|t| !t.is_empty());
+        shown
+            .filter(|s| !s.is_empty())
+            .or_else(typed)
+            .filter(|_| self.loaded)
+    }
+
     /// Puts `url` in the address bar and loads it.
     pub fn open_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.address.update(cx, |input, cx| input.set_value(url.to_string(), window, cx));

@@ -57,17 +57,30 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   to step through changes, Rollback and Open in editor. Nothing is ever forced: merges and
   rebases do not start with uncommitted changes and are undone on a conflict, branch delete
   refuses unmerged branches, and Rollback asks first and names the files it deletes.
-- **Search.** `Cmd/Ctrl+Shift+O` finds files by name and text across all repos of the ticket.
-- **Terminal.** A real terminal under the files and the editor: your login shell, colours,
+  Right-click in the tree, under *Git*: *Show Git Log* (repo) or *Show Git History* (file or
+  folder) opens it in the Git panel (the branch button at the bottom left of the rail, under
+  Terminal). It sits at the bottom at the full width in the terminal's place; one of the two
+  shows at a time. It has the commit graph (lanes, merges, branch and tag labels), All branches / Current branch, and a
+  filter. A commit's changed files show as a folder tree ("crates/app · 6 files") over its
+  message and details; click a file for its diff in the editor's preview tab, double-click to
+  open it in a tab of its own. A commit's menu has
+  Copy Revision Number, Checkout Revision, New Branch from Here, Compare with Local,
+  Cherry-Pick, Revert Commit, Undo Commit (unpushed last commit), Reset Current Branch to
+  Here (soft, mixed, keep or hard, asked first) and, for a file, Get This Revision.
+- **Search.** Double `Shift` (or `Cmd/Ctrl+Shift+O`) finds files by name and text across all repos of the ticket.
+- **Terminal.** A real terminal along the bottom of the window: your login shell, colours,
   `vim`, `htop`, `npm run dev`, Ctrl+C. Several tabs per ticket; they keep running while you
   look at another ticket.
 - **Markdown preview with Run buttons.** A `.md` file opens as a preview (switch to Editor or
   Split at the top right). Code blocks tagged `bash`, `sh`, `zsh`, `shell` or `console` get a
   **Run** button that types them into a new terminal tab in the file's folder, so README
   install steps are one click.
-- **Claude panel.** Runs the Claude Code CLI you already have. Several sessions per ticket,
-  history, model, effort and permission pickers per session, attach or paste files and images,
-  stop, and settings for login or API key, defaults and sounds.
+- **Claude panel, with Claude or Codex.** Runs the Claude Code CLI or OpenAI's Codex CLI
+  (ChatGPT login) you already have. Each session picks its provider in the dropdown at the bottom left
+  (Claude or Codex logo), then its model and effort in the dropdown next to it; switching the
+  provider of a conversation that has begun opens a new session with your draft. Several sessions per ticket, history of both, model, effort
+  and permission (Codex: sandbox) pickers per session, attach or paste files and images, stop, and
+  settings for the default provider, login or API key, defaults per provider and sounds.
 - **Works with the PhpStorm plugin.** Same folders and the same `.workspace.json` as
   [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so you can use both
   on the same projects.
@@ -99,7 +112,9 @@ Pushing the tag makes CI build all three files and publish them as the GitHub re
 ## Build on macOS
 
 You need git, the Xcode command line tools, a current stable Rust, and for the Claude panel the
-[Claude Code CLI](https://code.claude.com), logged in once by running `claude` in a terminal.
+[Claude Code CLI](https://code.claude.com), logged in once by running `claude` in a terminal,
+and/or the [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`, or the
+copy inside the ChatGPT app, which Tandom finds by itself), logged in once with `codex login`.
 
 ```bash
 xcode-select --install                                           # skip if already installed
@@ -169,7 +184,7 @@ To use another projects folder, start the app with `WS_PROJECTS_DIR=/path/to/pro
 
 | Key | Action |
 |---|---|
-| `Cmd/Ctrl+Shift+O` | Search files and text |
+| Double `Shift`, `Cmd/Ctrl+Shift+O` | Search files and text |
 | `Cmd/Ctrl+S` | Save |
 | `Cmd/Ctrl+W` | Close editor tab |
 | `Ctrl+Tab` | Next editor tab |
@@ -185,7 +200,7 @@ To use another projects folder, start the app with `WS_PROJECTS_DIR=/path/to/pro
 ## Good to know
 
 - **Claude edits files without asking by default.** The permission setting starts on
-  "Accept edits". Change the default under the gear in the Claude panel, or per session with the
+  "Accept edits". Change the default in Settings (the gear at the bottom left), or per session with the
   shield button under the input (next to the model and effort). "Full access" runs every tool
   without asking, shell commands included; the button turns red while a session uses it. In a
   `main` tab Claude works in your real clones.

@@ -1,5 +1,5 @@
-//! The title bar: workspace switcher, ticket switcher and the centred "workspace · ticket · file",
-//! plus the two menus that hang under the switchers.
+//! The title bar: workspace switcher, ticket switcher and VCS widget, plus the menus that hang
+//! under the switchers.
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -31,9 +31,6 @@ impl Shell {
         // A plain folder has no tickets: no ticket switcher, and its name only once.
         let folder = self.active_workspace().is_some_and(|(_, ws)| ws.folder);
         let ticket = self.active_ticket().filter(|_| !folder).map(|t| t.name.clone());
-        let file = self.active_view().and_then(|view| view.editor.read(cx).active_file()).map(|file| file.name);
-        let centre: String =
-            [workspace.as_ref().map(|(name, _)| name.clone()), ticket.clone(), file].into_iter().flatten().collect::<Vec<_>>().join(" · ");
 
         let switcher = |id: &'static str, rest: Hsla, hover: Hsla| {
             ui::fade(id, rest, hover).flex().flex_none().items_center().h(px(28.)).rounded(theme::RADIUS).cursor_pointer()
@@ -60,20 +57,6 @@ impl Shell {
             // Windows and Linux: the bar is a caption area for the system (drag, and on Windows
             // the double click that maximises). On macOS the regions below do both themselves.
             .when(!cfg!(target_os = "macos"), |bar| bar.window_control_area(WindowControlArea::Drag))
-            .child(
-                // Centred on the whole bar, regardless of how wide the switchers on either side
-                // are: painted first, so they (opaque) cover it where the two overlap.
-                div().absolute().inset_0().flex().items_center().justify_center().child(
-                    div()
-                        .max_w(px(460.))
-                        .min_w_0()
-                        .truncate()
-                        .text_center()
-                        .text_size(theme::FONT_SMALL)
-                        .text_color(theme::muted())
-                        .child(centre),
-                ),
-            )
             .child(
                 div()
                     .absolute()
@@ -136,7 +119,7 @@ impl Shell {
                             // badge on the rail.
                             .when_some(self.vcs_branch_label(), |bar, label| bar.child(self.render_vcs_widget(label, cx))),
                     )
-                    // The empty stretch between the two groups (over the centred label): a double
+                    // The empty stretch between the two groups: a double
                     // click zooms the window, and on macOS it moves it.
                     .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::GAP).h_full())
                     .child({
@@ -308,6 +291,8 @@ impl Shell {
         });
         let total = self.workspaces.len();
         let any_open = !self.rail_workspaces().is_empty();
+        // a plain folder has no repos to manage
+        let editable = self.active_workspace().is_some_and(|(_, ws)| !ws.folder);
         anchor.child(
             deferred(ui::pop_in(
                 "workspace-menu",
@@ -316,6 +301,17 @@ impl Shell {
                         menu.child(ui::menu_title("Open workspaces"))
                             .child(div().id("workspace-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows))
                             .child(ui::menu_separator())
+                    })
+                    .when(editable, |menu| {
+                        menu.child(
+                            ui::menu_row("workspace-edit", false)
+                                .child(ui::glyph(assets::ICON_PENCIL, px(14.), theme::text_soft()))
+                                .child(div().flex_1().child("Edit workspace…"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_edit_workspace(window, cx)
+                                })),
+                        )
+                        .child(ui::menu_separator())
                     })
                     .child(
                         ui::menu_row("workspace-all", false)

@@ -11,17 +11,20 @@ mod browser_panel;
 #[allow(dead_code)]
 mod claude_contract;
 mod claude_panel;
+mod clone_dialog;
 mod collapse;
 mod commit_panel;
 mod diff_view;
 mod editor_pane;
 mod file_icons;
+mod file_menu;
 mod file_tree;
 mod files_panel;
 mod finish_dialog;
+mod git_log;
+mod git_panel;
 mod markdown_preview;
 mod new_ticket_dialog;
-mod clone_dialog;
 mod new_workspace_dialog;
 mod notifications;
 mod search_view;
@@ -34,6 +37,7 @@ mod ui;
 mod ui_state;
 mod updater;
 mod vcs_dialogs;
+mod window_state;
 
 use gpui_kit::*;
 
@@ -41,7 +45,26 @@ use shell::Shell;
 
 // Actions are unit structs. `gpui_kit::actions!` (not gpui's own macro) so that the app only
 // depends on gpui-kit.
-actions!(workspaces, [Save, CloseTab, ReopenClosedTab, NextTab, FocusSearch, Quit, GitCommit, GitPush, GitPull, OpenSettings, DebugInject, ToggleTerminal, OpenFolder, CloneRepository, CheckForUpdates]);
+actions!(
+    workspaces,
+    [
+        Save,
+        CloseTab,
+        ReopenClosedTab,
+        NextTab,
+        FocusSearch,
+        Quit,
+        GitCommit,
+        GitPush,
+        GitPull,
+        OpenSettings,
+        DebugInject,
+        ToggleTerminal,
+        OpenFolder,
+        CloneRepository,
+        CheckForUpdates
+    ]
+);
 
 /// The main window's view, for the app-wide key bindings.
 struct MainShell(WeakEntity<Shell>, AnyWindowHandle);
@@ -102,8 +125,32 @@ fn terminal_bindings(cx: &mut App) {
             KeyBinding::new("ctrl-shift-t", NewTerminalTab, CONTEXT),
         ]);
         cx.bind_keys(
-            ["ctrl-s", "ctrl-w", "ctrl-p", "ctrl-q", "ctrl-k", "ctrl-t", "ctrl-shift-k", "ctrl-,", "ctrl-a", "ctrl-e", "ctrl-c", "ctrl-v", "ctrl-z", "ctrl-y", "ctrl-x", "ctrl-d", "ctrl-u", "ctrl-l", "ctrl-r", "ctrl-f", "ctrl-b", "ctrl-n", "ctrl-h"]
-                .map(|key| KeyBinding::new(key, NoAction, CONTEXT)),
+            [
+                "ctrl-s",
+                "ctrl-w",
+                "ctrl-p",
+                "ctrl-q",
+                "ctrl-k",
+                "ctrl-t",
+                "ctrl-shift-k",
+                "ctrl-,",
+                "ctrl-a",
+                "ctrl-e",
+                "ctrl-c",
+                "ctrl-v",
+                "ctrl-z",
+                "ctrl-y",
+                "ctrl-x",
+                "ctrl-d",
+                "ctrl-u",
+                "ctrl-l",
+                "ctrl-r",
+                "ctrl-f",
+                "ctrl-b",
+                "ctrl-n",
+                "ctrl-h",
+            ]
+            .map(|key| KeyBinding::new(key, NoAction, CONTEXT)),
         );
     }
 }
@@ -126,8 +173,11 @@ fn main() {
             KeyBinding::new(key("s"), Save, None),
             KeyBinding::new(key("w"), CloseTab, None),
             KeyBinding::new(key("shift-t"), ReopenClosedTab, None),
-            // Search: Cmd+Shift+O as PhpStorm's "Go to file". Cmd+P is left free (the user has it
-            // bound elsewhere) and Cmd+Shift+F is the editor's Replace.
+            // Search: double Shift as PhpStorm's "Search Everywhere" (gpui turns a lone Shift
+            // press-and-release into a "shift" keystroke; the two must land within a second), plus
+            // Cmd+Shift+O as its "Go to file". Cmd+P is left free (the user has it bound elsewhere)
+            // and Cmd+Shift+F is the editor's Replace.
+            KeyBinding::new("shift shift", FocusSearch, None),
             KeyBinding::new(key("shift-o"), FocusSearch, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
             KeyBinding::new(key("q"), Quit, None),
@@ -201,7 +251,11 @@ fn main() {
             gpui_kit::Menu {
                 name: "Git".into(),
                 disabled: false,
-                items: vec![MenuItem::action("Commit…", GitCommit), MenuItem::action("Push…", GitPush), MenuItem::action("Update Project…", GitPull)],
+                items: vec![
+                    MenuItem::action("Commit…", GitCommit),
+                    MenuItem::action("Push…", GitPush),
+                    MenuItem::action("Update Project…", GitPull),
+                ],
             },
         ]);
         // Without this the process keeps running after the last window closes (macOS habit).
@@ -219,8 +273,11 @@ fn main() {
             appears_transparent: cfg!(target_os = "macos"),
             traffic_light_position: Some(point(px(14.), px(13.))),
         };
+        // Where the window was last time, when that display is still there and it fits.
+        let (display_id, window_bounds) = window_state::initial(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
+            window_bounds: Some(window_bounds),
+            display_id,
             window_min_size: Some(size(px(900.), px(560.))),
             titlebar: Some(titlebar),
             // macOS: our title bar moves and zooms the window itself (`Shell::title_region`), so
@@ -233,6 +290,7 @@ fn main() {
         // notifications and tooltips. Do not use cx.open_window directly.
         gpui_kit::open_window(options, cx, move |window, cx| {
             let shell = cx.new(|cx| Shell::new(window, cx));
+            shell.update(cx, |_, cx| window_state::remember(window, cx));
             cx.set_global(MainShell(shell.downgrade(), window.window_handle()));
             // The window's close button: the same question as Quit when files are unsaved.
             let closing = shell.downgrade();
@@ -250,7 +308,9 @@ fn main() {
             while let Ok(target) = clicks.recv().await {
                 cx.update(|cx| {
                     cx.activate(true);
-                    with_shell(cx, move |shell, window, cx| shell.show_claude_session(&target.dir, target.session, window, cx));
+                    with_shell(cx, move |shell, window, cx| {
+                        shell.show_claude_session(&target.dir, target.session, window, cx)
+                    });
                 });
             }
         })

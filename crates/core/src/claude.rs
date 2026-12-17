@@ -143,7 +143,7 @@
 //! told the call was denied and carries on.
 //!
 //! How the UI learns about it today: the denied call arrives as `ToolUse` followed by
-//! `ToolResult { ok: false }`, and Claude usually says in its answer that it was not allowed.
+//! `ToolResult { ok: false, .. }`, and Claude usually says in its answer that it was not allowed.
 //! The docs also say the final result message lists the denials in `permission_denials`, and that
 //! `permission_denied` system messages appear in the stream (stated for
 //! `--permission-prompts none`). Neither is parsed yet; a permission UI would add a
@@ -162,7 +162,7 @@ use wait_timeout::ChildExt;
 
 use base64::Engine;
 
-use crate::api::{Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions};
+use crate::api::{Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions, RateWindow};
 
 /// The error when the `claude` program is not on the PATH.
 pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `claude` once to log in";
@@ -171,7 +171,7 @@ pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `clau
 pub const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
 /// How long a process gets to exit after SIGTERM before it is killed.
-const TERM_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const TERM_GRACE: Duration = Duration::from_secs(2);
 
 /// Largest image that can be attached, in bytes (before base64).
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -183,7 +183,7 @@ pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif",
 const SUMMARY_CHARS: usize = 80;
 
 /// At most this much of stderr is kept for the error message.
-const STDERR_BYTES: usize = 8 * 1024;
+pub(crate) const STDERR_BYTES: usize = 8 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Parsing
@@ -211,6 +211,7 @@ pub fn parse_line(line: &str) -> Vec<ClaudeEvent> {
         "assistant" => parse_assistant(&value, from_subagent),
         "user" => parse_user(&value),
         "result" => parse_result(&value),
+        "rate_limit_event" => parse_rate_limits(&value),
         "error" => vec![ClaudeEvent::Error(error_message(&value))],
         _ => Vec::new(),
     }
@@ -266,7 +267,59 @@ fn parse_assistant(value: &Value, from_subagent: bool) -> Vec<ClaudeEvent> {
             _ => {}
         }
     }
+    if !from_subagent {
+        if let Some(tokens) = context_tokens(value.get("message").and_then(|m| m.get("usage"))) {
+            let model = value.get("message").and_then(|m| str_field(m, "model")).map(str::trim).filter(|m| !m.is_empty());
+            events.push(ClaudeEvent::ContextUsed { model: model.map(String::from), tokens });
+        }
+    }
     events
+}
+
+/// The tokens a message's `usage` puts in the context: its input (new, written to the cache,
+/// read from the cache) plus its output. `None` when there is no usage or it adds up to 0.
+fn context_tokens(usage: Option<&Value>) -> Option<u64> {
+    let usage = usage?;
+    let field = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let total = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"]
+        .into_iter()
+        .map(field)
+        .fold(0u64, u64::saturating_add);
+    (total > 0).then_some(total)
+}
+
+/// The windows of a `rate_limit_event`. Checked against the CLI (v2.1.332, 2026-12-17):
+/// `rate_limit_info` holds `unifiedWindows` (`five_hour`, `seven_day`, each with `utilization`
+/// 0..1, `resetsAt` in Unix seconds, `status`), and also the window it is about at the top level
+/// (`rateLimitType`, `utilization`, `resetsAt`, `status`). The top-level one is used only when
+/// `unifiedWindows` is missing. A line without any window (`{"status":"allowed"}`) gives nothing.
+fn parse_rate_limits(value: &Value) -> Vec<ClaudeEvent> {
+    let Some(info) = value.get("rate_limit_info") else {
+        return Vec::new();
+    };
+    let window = |kind: &str, fields: &Value| RateWindow {
+        kind: kind.to_string(),
+        utilization: fields.get("utilization").and_then(Value::as_f64).filter(|u| u.is_finite()).map(|u| u.clamp(0., 1.)),
+        resets_at: fields.get("resetsAt").and_then(Value::as_u64),
+        status: str_field(fields, "status").map(String::from),
+    };
+    let mut windows: Vec<RateWindow> = match info.get("unifiedWindows").and_then(Value::as_object) {
+        Some(map) => map.iter().filter(|(_, fields)| fields.is_object()).map(|(kind, fields)| window(kind, fields)).collect(),
+        None => str_field(info, "rateLimitType").map(|kind| vec![window(kind, info)]).unwrap_or_default(),
+    };
+    // a window that says nothing is no window
+    windows.retain(|w| w.utilization.is_some() || w.resets_at.is_some());
+    // shortest first: five hours, then the week, then whatever else
+    let rank = |kind: &str| match kind {
+        "five_hour" => 0,
+        "seven_day" => 1,
+        _ => 2,
+    };
+    windows.sort_by(|a, b| rank(&a.kind).cmp(&rank(&b.kind)).then_with(|| a.kind.cmp(&b.kind)));
+    if windows.is_empty() {
+        return Vec::new();
+    }
+    vec![ClaudeEvent::RateLimits(windows)]
 }
 
 fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
@@ -275,9 +328,21 @@ fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
         .filter(|block| str_field(block, "type") == Some("tool_result"))
         .map(|block| {
             let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-            ClaudeEvent::ToolResult { ok: !is_error }
+            let server_url = crate::dev_server::announced_url(&tool_result_text(block));
+            ClaudeEvent::ToolResult { ok: !is_error, server_url }
         })
         .collect()
+}
+
+/// The text of a `tool_result` block: its `content` string, or its `text` blocks joined.
+fn tool_result_text(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => {
+            parts.iter().filter_map(|part| str_field(part, "text")).collect::<Vec<_>>().join("\n")
+        }
+        _ => String::new(),
+    }
 }
 
 fn parse_result(value: &Value) -> Vec<ClaudeEvent> {
@@ -292,6 +357,15 @@ fn parse_result(value: &Value) -> Vec<ClaudeEvent> {
     if is_error {
         // Done has no room for the reason, so it goes ahead as an Error.
         events.push(ClaudeEvent::Error(result_error_text(value, subtype)));
+    }
+    // `modelUsage` maps each model the turn used to its usage, `contextWindow` among it
+    // (checked against the CLI, v2.1.332, 2026-12-17).
+    if let Some(models) = value.get("modelUsage").and_then(Value::as_object) {
+        for (model, usage) in models {
+            if let Some(tokens) = usage.get("contextWindow").and_then(Value::as_u64).filter(|t| *t > 0) {
+                events.push(ClaudeEvent::ContextWindow { model: model.clone(), tokens });
+            }
+        }
     }
     events.push(ClaudeEvent::Done { ok: !is_error, cost_usd, denied_tools: denied_tools(value) });
     events
@@ -1175,7 +1249,7 @@ fn read_stdout(
 }
 
 /// Keeps the last [`STDERR_BYTES`] of stderr.
-fn collect_stderr(mut stderr: ChildStderr, buffer: &Mutex<Vec<u8>>) {
+pub(crate) fn collect_stderr(mut stderr: ChildStderr, buffer: &Mutex<Vec<u8>>) {
     let mut chunk = [0u8; 4096];
     loop {
         match stderr.read(&mut chunk) {
@@ -1201,7 +1275,7 @@ fn write_line(stdin: &Mutex<ChildStdin>, line: &str) -> std::io::Result<()> {
 
 /// Stops a process: politely first (the CLI then also stops the commands it started), then by
 /// force. Always reaps it.
-fn terminate(mut child: Child) {
+pub(crate) fn terminate(mut child: Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
@@ -1236,7 +1310,7 @@ fn terminate(mut child: Child) {
 
 /// Joins a thread if it ends within `limit`; otherwise lets it finish on its own. Never joins
 /// the current thread.
-fn join_within(handle: JoinHandle<()>, limit: Duration) {
+pub(crate) fn join_within(handle: JoinHandle<()>, limit: Duration) {
     if handle.thread().id() == std::thread::current().id() {
         return;
     }
@@ -1251,7 +1325,7 @@ fn join_within(handle: JoinHandle<()>, limit: Duration) {
 }
 
 /// Locks a mutex; a panic in another thread (for example in the callback) does not spread.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -1271,7 +1345,7 @@ mod tests {
 
     fn assistant(content_json: &str, parent: &str) -> String {
         format!(
-            r#"{{"type":"assistant","message":{{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":{content_json},"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":4,"output_tokens":12}}}},"parent_tool_use_id":{parent},"session_id":"s1","uuid":"u2"}}"#
+            r#"{{"type":"assistant","message":{{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":{content_json},"stop_reason":null,"stop_sequence":null}},"parent_tool_use_id":{parent},"session_id":"s1","uuid":"u2"}}"#
         )
     }
 
@@ -1471,20 +1545,34 @@ mod tests {
     #[test]
     fn tool_result_gives_tool_result() {
         let ok = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":"{\n  \"name\": \"acme/backend\"\n}"}]"#);
-        assert_eq!(parse_line(&ok), vec![ClaudeEvent::ToolResult { ok: true }]);
+        assert_eq!(parse_line(&ok), vec![ClaudeEvent::ToolResult { ok: true, server_url: None }]);
 
         let explicit = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":[{"type":"text","text":"done"}],"is_error":false}]"#);
-        assert_eq!(parse_line(&explicit), vec![ClaudeEvent::ToolResult { ok: true }]);
+        assert_eq!(parse_line(&explicit), vec![ClaudeEvent::ToolResult { ok: true, server_url: None }]);
 
         let denied = user(
             r#"[{"type":"tool_result","content":"Claude requested permissions to use Bash, but you haven't granted it yet.","is_error":true,"tool_use_id":"toolu_02"}]"#,
         );
-        assert_eq!(parse_line(&denied), vec![ClaudeEvent::ToolResult { ok: false }]);
+        assert_eq!(parse_line(&denied), vec![ClaudeEvent::ToolResult { ok: false, server_url: None }]);
 
         let two = user(
             r#"[{"type":"tool_result","tool_use_id":"a","content":"x"},{"type":"text","text":"note"},{"type":"tool_result","tool_use_id":"b","content":"y","is_error":true}]"#,
         );
-        assert_eq!(parse_line(&two), vec![ClaudeEvent::ToolResult { ok: true }, ClaudeEvent::ToolResult { ok: false }]);
+        assert_eq!(parse_line(&two), vec![ClaudeEvent::ToolResult { ok: true, server_url: None }, ClaudeEvent::ToolResult { ok: false, server_url: None }]);
+    }
+
+    #[test]
+    fn tool_result_names_the_server_its_output_announces() {
+        let vite = user(
+            r#"[{"tool_use_id":"t","type":"tool_result","content":"  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/\n"}]"#,
+        );
+        let url = Some("http://localhost:5173/".to_string());
+        assert_eq!(parse_line(&vite), vec![ClaudeEvent::ToolResult { ok: true, server_url: url.clone() }]);
+
+        let in_parts = user(
+            r#"[{"tool_use_id":"t","type":"tool_result","content":[{"type":"text","text":"<stdout>\n  ➜  Local:   http://localhost:5173/\n</stdout>"}]}]"#,
+        );
+        assert_eq!(parse_line(&in_parts), vec![ClaudeEvent::ToolResult { ok: true, server_url: url }]);
     }
 
     #[test]
@@ -1507,7 +1595,7 @@ mod tests {
         assert_eq!(parse_line(streamed), vec![]);
 
         let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"3 files"}]},"parent_tool_use_id":"toolu_parent","session_id":"s1"}"#;
-        assert_eq!(parse_line(result), vec![ClaudeEvent::ToolResult { ok: true }]);
+        assert_eq!(parse_line(result), vec![ClaudeEvent::ToolResult { ok: true, server_url: None }]);
     }
 
     #[test]
@@ -1627,6 +1715,76 @@ mod tests {
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
             r#"{"type":"something_new","text":"hello"}"#,
             r#"{"type":""}"#,
+        ] {
+            assert_eq!(parse_line(line), vec![], "{line}");
+        }
+    }
+
+    #[test]
+    fn assistant_usage_gives_context_used() {
+        // as the CLI (v2.1.332) prints it: cache reads and writes count, subagents do not
+        let usage = r#""usage":{"input_tokens":2,"cache_creation_input_tokens":7114,"cache_read_input_tokens":15493,"output_tokens":4,"service_tier":"standard"}"#;
+        let main = format!(
+            r#"{{"type":"assistant","message":{{"model":"claude-haiku-5-5","role":"assistant","content":[{{"type":"text","text":"Hi"}}],{usage}}},"parent_tool_use_id":null}}"#
+        );
+        assert_eq!(
+            parse_line(&main),
+            vec![
+                ClaudeEvent::Text("Hi".into()),
+                ClaudeEvent::ContextUsed { model: Some("claude-haiku-5-5".into()), tokens: 22_613 },
+            ]
+        );
+        let sub = main.replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"toolu_1""#);
+        assert_eq!(parse_line(&sub), vec![]);
+        // no usage, an empty one, or one of the wrong type: nothing
+        for usage in [r#""usage":{}"#, r#""usage":{"input_tokens":0}"#, r#""usage":{"input_tokens":"many"}"#, r#""usage":null"#] {
+            let line = format!(r#"{{"type":"assistant","message":{{"content":[],{usage}}},"parent_tool_use_id":null}}"#);
+            assert_eq!(parse_line(&line), vec![], "{usage}");
+        }
+        let no_model = r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":10}},"parent_tool_use_id":null}"#;
+        assert_eq!(parse_line(no_model), vec![ClaudeEvent::ContextUsed { model: None, tokens: 10 }]);
+    }
+
+    #[test]
+    fn result_model_usage_gives_context_windows() {
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0017,"modelUsage":{"claude-haiku-5-5":{"inputTokens":1174,"contextWindow":1000000,"maxOutputTokens":128000},"claude-opus-5-5":{"contextWindow":0},"odd":{"contextWindow":"big"},"none":7}}"#;
+        assert_eq!(
+            parse_line(line),
+            vec![
+                ClaudeEvent::ContextWindow { model: "claude-haiku-5-5".into(), tokens: 1_000_000 },
+                ClaudeEvent::Done { ok: true, cost_usd: Some(0.0017), denied_tools: Vec::new() },
+            ]
+        );
+    }
+
+    #[test]
+    fn rate_limit_event_gives_windows() {
+        // as the CLI (v2.1.332) prints it
+        let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1797542400,"rateLimitType":"five_hour","utilization":0.9,"overageStatus":"rejected","isUsingOverage":false,"surpassedThreshold":0.9,"unifiedWindows":{"seven_day":{"utilization":0.7,"resetsAt":1797868800,"status":"allowed"},"five_hour":{"utilization":0.9,"resetsAt":1797542400,"status":"allowed_warning","surpassedThreshold":0.9}},"overageEnabled":false},"session_id":"s1"}"#;
+        assert_eq!(
+            parse_line(line),
+            vec![ClaudeEvent::RateLimits(vec![
+                RateWindow { kind: "five_hour".into(), utilization: Some(0.9), resets_at: Some(1_797_542_400), status: Some("allowed_warning".into()) },
+                RateWindow { kind: "seven_day".into(), utilization: Some(0.7), resets_at: Some(1_797_868_800), status: Some("allowed".into()) },
+            ])]
+        );
+        // without unifiedWindows: the window at the top level
+        let single = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day_opus","utilization":1.4,"resetsAt":1797868800}}"#;
+        assert_eq!(
+            parse_line(single),
+            vec![ClaudeEvent::RateLimits(vec![RateWindow {
+                kind: "seven_day_opus".into(),
+                utilization: Some(1.0),
+                resets_at: Some(1_797_868_800),
+                status: Some("rejected".into()),
+            }])]
+        );
+        // nothing to show
+        for line in [
+            r#"{"type":"rate_limit_event"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"status":"allowed"},"x":3}}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":"lots"}}"#,
         ] {
             assert_eq!(parse_line(line), vec![], "{line}");
         }
@@ -2071,7 +2229,7 @@ done
                 ClaudeEvent::TextDelta("at the code.".into()),
                 ClaudeEvent::Text("Let me look at the code.".into()),
                 ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into() },
-                ClaudeEvent::ToolResult { ok: true },
+                ClaudeEvent::ToolResult { ok: true, server_url: None },
                 ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123), denied_tools: Vec::new() },
             ]
         }

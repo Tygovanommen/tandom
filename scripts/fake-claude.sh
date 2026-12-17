@@ -10,6 +10,8 @@
 #   ...deny...    a Bash call that is denied (permission_denials in the result)
 #   ...fail...    a tool call whose result is an error
 #   ...slow...    like the default, but waits 4 s first (a turn long enough to count seconds)
+#   ...devserver... a Bash call that starts Vite (its output announces http://localhost:5173/),
+#                 then an answer with a link to https://vite.dev
 #   ...subagent... two subagents (Task and Agent calls) that run for FAKE_CLAUDE_AGENT_SECONDS (default 6),
 #                 for the background tasks dropdown in the status bar
 #   anything else text, three tool calls, text, result
@@ -42,6 +44,16 @@ done
 step="${FAKE_CLAUDE_DELAY:-0.12}"
 
 init() { printf '{"type":"system","subtype":"init","session_id":"%s","tools":["Read"],"model":"%s"}\n' "$sid" "$model"; }
+# The usage limits as the real CLI (v2.1.332) reports them before a request: FAKE_CLAUDE_LIMITS is
+# "<five-hour fraction> <weekly fraction>", default "0.42 0.18".
+limits() {
+  set -- ${FAKE_CLAUDE_LIMITS:-0.42 0.18}
+  now=$(date +%s)
+  printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":%s,"resetsAt":%s,"status":"allowed"},"seven_day":{"utilization":%s,"resetsAt":%s,"status":"allowed"}}},"session_id":"%s"}\n' \
+    "$1" $((now + 8100)) "$2" $((now + 280000)) "$sid"
+}
+# usage <context tokens>: a message's usage, as the real CLI puts it on assistant lines
+usage() { printf '{"type":"assistant","message":{"model":"%s","role":"assistant","content":[],"usage":{"input_tokens":3,"cache_read_input_tokens":%s,"output_tokens":120}},"parent_tool_use_id":null}\n' "${model%%\[*}" "$1"; }
 # delta <json-escaped text>
 delta() { printf '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"%s"}},"session_id":"%s","parent_tool_use_id":null}\n' "$1" "$sid"; sleep "$step"; }
 # text <json-escaped text>: the complete block that follows its deltas
@@ -50,7 +62,7 @@ text() { printf '{"type":"assistant","message":{"role":"assistant","content":[{"
 tool() { printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"%s","name":"%s","input":%s}]},"parent_tool_use_id":null}\n' "$1" "$2" "$3"; sleep "$step"; }
 # tool_result <id> [is_error]
 tool_result() { printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"%s","is_error":%s,"content":"x"}]},"parent_tool_use_id":null}\n' "$1" "${2:-false}"; sleep "$step"; }
-ok() { echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.0123}'; }
+ok() { printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.0123,"modelUsage":{"%s":{"contextWindow":%s}}}\n' "${model%%\[*}" "${FAKE_CLAUDE_WINDOW:-1000000}"; }
 aborted() {
   echo '{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{"still_queued":[]}}}'
   echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Request was aborted."],"total_cost_usd":0.001}'
@@ -97,6 +109,16 @@ while IFS= read -r line; do
       delta "That file does not exist."
       text "That file does not exist."
       ok ;;
+    *devserver*)
+      init
+      delta "I'll start the dev server."
+      text "I'll start the dev server."
+      tool t1 Bash '{"command":"cd frontend && npm run dev","run_in_background":true}'
+      printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"\\n  VITE v5.4.0  ready in 312 ms\\n\\n  ➜  Local:   http://localhost:5173/\\n  ➜  Network: use --host to expose\\n"}]},"parent_tool_use_id":null}\n'
+      sleep "$step"
+      delta "The dev server runs at http://localhost:5173. See the [Vite docs](https://vite.dev/guide/) for options."
+      text "The dev server runs at http://localhost:5173. See the [Vite docs](https://vite.dev/guide/) for options."
+      ok ;;
     *subagent*)
       init
       delta "I'll let two subagents look at this."
@@ -112,6 +134,7 @@ while IFS= read -r line; do
     *)
       case "$line" in *slow*) sleep 4 ;; esac
       init
+      limits
       echo 'this line is not json'
       delta "I'll add the controller and route in "
       delta "**backend**, then the page in "
@@ -123,6 +146,7 @@ while IFS= read -r line; do
       tool_result t2
       tool t3 Write "{\"file_path\":\"$PWD/frontend/pages/login.vue\"}"
       tool_result t3
+      usage "${FAKE_CLAUDE_CONTEXT:-184000}"
       delta "Done (model: $model). The endpoint is "
       delta "\`POST /api/login\`; the page posts to it "
       delta "and stores the token.\\n\\n"

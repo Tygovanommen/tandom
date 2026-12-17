@@ -896,7 +896,7 @@ under Xvfb unless a line says otherwise.
   `attention<TAB>ticket dir<TAB>session title<TAB>reason`). Without the variable the key is not
   bound.
 - New element ids: `rail-workspace-N` (rail position, newest first), `rail-dot-N`, `rail-card`,
-  `rail-close`, `all-workspaces`, `all-ws-item-N`, `workspace-all`, `settings`, `settings-*`,
+  `rail-close`, `all-ws-item-N`, `workspace-all`, `settings`, `settings-*`,
   `git-repo-N`, `git-commit|push|pull|fetch|new-branch|switch-branch|show-changes|pull-all|push-all`,
   `change-item-N`, `commit-file-N`, `commit-confirm|push|cancel|toggle-all`, `commit-error`,
   `branch-item-N`, `branch-create|cancel`, `branch-error`, `card-N`, `card-action-N`,

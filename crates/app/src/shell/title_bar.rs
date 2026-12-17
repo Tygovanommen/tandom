@@ -89,21 +89,31 @@ impl Shell {
                             .flex_none()
                             .items_center()
                             .gap(theme::GAP)
-                            .when_some(workspace, |bar, (name, accent)| {
-                                bar.child(
-                                    div().relative().flex_none().child(
+                            // Always there, also with no workspace open: its menu is the way to
+                            // All workspaces, New workspace, Open folder and Clone repository.
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_none()
+                                    .child(
                                         switcher("workspace-switcher", theme::switcher_bg(), theme::raised())
                                             .gap(px(8.))
                                             .pl(px(4.))
                                             .pr(px(8.))
-                                            .child(badge(&name, accent, px(20.), px(5.), px(10.)))
-                                            .child(div().max_w(px(220.)).truncate().font_weight(FontWeight::SEMIBOLD).child(name))
+                                            .map(|s| match workspace {
+                                                Some((name, accent)) => s
+                                                    .child(badge(&name, accent, px(20.), px(5.), px(10.)))
+                                                    .child(div().max_w(px(220.)).truncate().font_weight(FontWeight::SEMIBOLD).child(name)),
+                                                None => s
+                                                    .pl(px(8.))
+                                                    .child(ui::glyph(assets::ICON_GRID, px(14.), theme::text_soft()))
+                                                    .child(div().text_color(theme::text_soft()).child("Open workspace")),
+                                            })
                                             .child(chevron())
                                             .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Workspaces, window, cx))),
                                     )
                                     .when(self.menu == Some(Menu::Workspaces), |anchor| anchor.child(self.render_workspace_menu(cx))),
-                                )
-                            })
+                            )
                             .when_some(ticket, |bar, name| {
                                 bar.child(
                                     div().relative().flex_none().child(
@@ -297,15 +307,19 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, window, cx| this.switch_workspace(ix, window, cx)))
         });
         let total = self.workspaces.len();
+        let any_open = !self.rail_workspaces().is_empty();
         anchor.child(
             deferred(ui::pop_in(
                 "workspace-menu",
                 surface
-                    .child(ui::menu_title("Open workspaces"))
-                    .child(div().id("workspace-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows))
-                    .child(ui::menu_separator())
+                    .when(any_open, |menu| {
+                        menu.child(ui::menu_title("Open workspaces"))
+                            .child(div().id("workspace-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows))
+                            .child(ui::menu_separator())
+                    })
                     .child(
                         ui::menu_row("workspace-all", false)
+                            .child(ui::glyph(assets::ICON_GRID, px(14.), theme::text_soft()))
                             .child(div().flex_1().child("All workspaces…"))
                             .child(ui::menu_hint(total.to_string()))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -315,16 +329,19 @@ impl Shell {
                     )
                     .child(
                         ui::menu_row("workspace-new", false)
+                            .child(ui::glyph(assets::ICON_PLUS, px(14.), theme::text_soft()))
                             .child(div().flex_1().child("New workspace…"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
                     )
                     .child(
                         ui::menu_row("workspace-open-folder", false)
+                            .child(ui::glyph(assets::ICON_FOLDER_OPEN, px(14.), theme::text_soft()))
                             .child(div().flex_1().child("Open folder…"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
                     )
                     .child(
                         ui::menu_row("workspace-clone-repo", false)
+                            .child(ui::glyph(assets::ICON_GIT, px(14.), theme::text_soft()))
                             .child(div().flex_1().child("Clone repository…"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
                     ),

@@ -184,16 +184,16 @@ impl Shell {
             )
             .child(
                 ui::menu_row("all-ws-clone-repo", false)
-                    .child(ui::glyph(assets::ICON_FETCH, px(14.), theme::text_soft()))
+                    .child(ui::glyph(assets::ICON_GIT, px(14.), theme::text_soft()))
                     .child(div().flex_1().child("Clone repository…"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
             );
-        // Hangs to the right of the rail, bottom aligned with the button.
+        // Opened from the workspace switcher's menu: hangs below the switcher, where that menu was.
         deferred(
             div()
                 .absolute()
-                .left(theme::GAP + theme::RAIL_WIDTH + px(4.))
-                .bottom(theme::STATUS_BAR_HEIGHT + px(6.))
+                .left(theme::TITLE_BAR_LEFT)
+                .top(theme::TITLE_BAR_HEIGHT)
                 .child(ui::pop_in("all-workspaces-menu", surface)),
         )
         .with_priority(1)

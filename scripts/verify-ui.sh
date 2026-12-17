@@ -107,7 +107,7 @@ check "unsaved edit is not on disk yet" bash -c "! grep -q 'kept across the swit
 # (round 2: the rail only has the workspaces that were opened, so chat comes from All workspaces)
 check "the fixture has at least 12 workspaces" test "$(ls -d "$projects"/*/.workspace.json | wc -l)" -ge 12
 check "the rail shows only the opened workspace" bash -c "$(declare -f has); sock=$sock; has id:rail-workspace-0 && ! has id:rail-workspace-1"
-d 'click id:all-workspaces' 'wait 700' "shot $shots/r2-all-workspaces.png" 'type chat' 'wait 500' "shot $shots/r2-all-workspaces-search.png" 'key enter' 'wait 1500'
+d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 700' "shot $shots/r2-all-workspaces.png" 'type chat' 'wait 500' "shot $shots/r2-all-workspaces-search.png" 'key enter' 'wait 1500'
 d 'click id:tree-row-3' 'wait 800' "shot $shots/workspace-chat.png"
 check "All workspaces opened chat by search and put it on top of the rail" state_is "s['rail'] == ['$projects/chat', '$projects/acme']"
 check "second workspace opened (chat/main is the active tab)" bash -c "grep -A1 '\"activeTab\"' '$state' >/dev/null && tail -c 2000 '$state' | grep -q '\"activeTab\": 2' && grep -q '$projects/chat/main' '$state'"
@@ -181,7 +181,7 @@ rev() { git -C "$1" rev-parse "${2:-HEAD}"; }
 
 # ---- rail: only opened workspaces, All workspaces, title bar double click ---------------------
 check "after the restart the rail still has exactly chat and acme" bash -c "$(declare -f has); sock=$sock; has id:rail-workspace-1 && ! has id:rail-workspace-2"
-d 'click id:all-workspaces' 'wait 600' 'type kas' 'wait 500' 'key enter' 'wait 1500'
+d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 600' 'type kas' 'wait 500' 'key enter' 'wait 1500'
 check "All workspaces: typing 'kas' and Enter opens kassa and adds it to the rail" state_is "s['rail'][0] == '$projects/kassa' and s['openTabs'][s['activeTab']] == '$projects/kassa/main'"
 d 'click id:ticket-switcher' 'wait 500' 'click id:ticket-item-1' 'wait 1200' # kassa/PAY-7 was shown once
 d 'click id:rail-workspace-2' 'wait 1500'
@@ -262,7 +262,7 @@ d 'click id:settings-dir' 'wait 200' 'key ctrl-a' "type $work/nope" 'key enter' 
 check "a projects folder that does not exist is not saved" state_is "s['projectsDir'] != '$work/nope'"
 d 'key ctrl-a' "type $work/projects2" 'key enter' 'wait 2500' "shot $shots/r2-settings-projects.png" 'click id:settings-close' 'wait 600'
 check "another projects folder is saved" state_is "s['projectsDir'] == '$work/projects2'"
-d 'click id:all-workspaces' 'wait 700'
+d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 700'
 check "and its workspaces are found again (one, not the fourteen of before)" bash -c "$(declare -f has); sock=$sock; has id:all-ws-item-0 && ! has id:all-ws-item-1"
 d 'key enter' 'wait 1500'
 check "the workspace of the new folder opens" state_is "s['openTabs'][s['activeTab']] == '$work/projects2/solo/main'"
@@ -316,11 +316,11 @@ d 'drag 325 500 to 205 500' 'wait 700' "shot $shots/r2-tree-narrow.png" 'drag 23
 
 # ---- a full rail scrolls, with a fade at the bottom and, once scrolled, at the top -------------
 for name in crm dienst eind fact groot help intra kas leden maga plan ware; do
-  d 'click id:all-workspaces' 'wait 400' "type $name" 'wait 300' 'key enter' 'wait 1000'
+  d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 400' "type $name" 'wait 300' 'key enter' 'wait 1000'
 done
 check "every workspace that was opened is on the rail (14)" state_is "len([r for r in s['rail'] if r.startswith('$projects/')]) == 14"
 d 'resize 1440 600' 'wait 900' "shot $shots/r2-rail-fade.png" 'scroll 26 300 0 -90' 'wait 600' "shot $shots/r2-rail-fade-scrolled.png" 'move 700 300' 'resize 1440 900' 'wait 900'
-d 'click id:all-workspaces' 'wait 400' 'type acme' 'wait 300' 'key enter' 'wait 1500'
+d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 400' 'type acme' 'wait 300' 'key enter' 'wait 1500'
 check "back in acme / LOGIN-42 for the last checks" state_is "s['openTabs'][s['activeTab']] == '$t'"
 
 # ==== Mac changes: centred title bar, collapsible panels, background tasks ========================

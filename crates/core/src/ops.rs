@@ -1,6 +1,6 @@
 //! Creating and finishing tickets: git worktrees, copied files, links, `.workspace.json`.
 //! Ported from the plugin's WorkspaceOps (createTicket, addWorktree, checkBeforeFinish,
-//! finishTicket). Preparing `.idea`, undoing a workspace and clone/adopt are not ported.
+//! finishTicket). Preparing `.idea` and undoing a workspace are not ported; creating a workspace (clone/adopt) is in `workspace_ops.rs`.
 //!
 //! Finishing deletes folders, so it is guarded several times over:
 //! - `main`, the workspace root, and anything that is not a real folder directly inside a folder

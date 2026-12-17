@@ -97,3 +97,11 @@ pub const ICON_ARROW_RIGHT: &str = "icons/arrow-right.svg";
 pub const ICON_REFRESH: &str = "icons/refresh-cw.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_GLOBE: &str = "icons/globe.svg";
+// Terminal panel and Markdown preview (bundled with gpui-kit's default Lucide set).
+pub const ICON_TERMINAL: &str = "icons/square-terminal.svg";
+pub const ICON_PLAY: &str = "icons/play.svg";
+pub const ICON_EYE: &str = "icons/eye.svg";
+pub const ICON_PLUS: &str = "icons/plus.svg";
+pub const ICON_MINUS: &str = "icons/minus.svg";
+pub const ICON_FILE_TEXT: &str = "icons/file-text.svg";
+pub const ICON_COPY: &str = "icons/copy.svg";

@@ -1,0 +1,230 @@
+//! The Markdown preview of an editor tab: the library's rich text view over the editor's text,
+//! with a Run button on shell code blocks, links that open in the browser (or, for other files
+//! of the repo, in a tab), and images found next to the file.
+//!
+//! The preview's callbacks must be `Send + Sync`, so they do not touch the pane: they put a
+//! [`PreviewAction`] on a channel that the pane reads.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::base::text::CodeBlock;
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ws_core::markdown::{self, FencedBlock};
+
+use crate::{assets, theme, ui};
+
+/// How long typing must pause before the preview is parsed again.
+pub const PREVIEW_DELAY: Duration = Duration::from_millis(150);
+
+/// How a Markdown tab is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MdMode {
+    Editor,
+    Split,
+    Preview,
+}
+
+impl MdMode {
+    pub const ALL: [MdMode; 3] = [MdMode::Editor, MdMode::Split, MdMode::Preview];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MdMode::Editor => "Editor",
+            MdMode::Split => "Split",
+            MdMode::Preview => "Preview",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            MdMode::Editor => "md-mode-editor",
+            MdMode::Split => "md-mode-split",
+            MdMode::Preview => "md-mode-preview",
+        }
+    }
+
+    pub fn shows_editor(self) -> bool {
+        self != MdMode::Preview
+    }
+
+    pub fn shows_preview(self) -> bool {
+        self != MdMode::Editor
+    }
+}
+
+/// What a click in a preview asks the pane to do.
+pub enum PreviewAction {
+    /// Run commands in a new terminal tab in the folder of `file`.
+    Run { file: PathBuf, title: String, commands: String },
+    /// Open another file of the repo in a tab.
+    Open(PathBuf),
+}
+
+/// The preview side of a Markdown tab.
+pub struct MarkdownDoc {
+    pub state: Entity<TextViewState>,
+    pub mode: MdMode,
+    /// The fenced blocks of the text as last parsed, for headings and Run all.
+    pub blocks: Arc<Vec<FencedBlock>>,
+    /// The pending re-parse after an edit.
+    pub update: Option<Task<()>>,
+}
+
+impl MarkdownDoc {
+    pub fn new(mode: MdMode, cx: &mut App) -> Self {
+        MarkdownDoc {
+            state: cx.new(|cx| TextViewState::markdown("", cx).scrollable(true)),
+            mode,
+            blocks: Arc::default(),
+            update: None,
+        }
+    }
+
+    /// Shows `text` in the preview.
+    pub fn set_text(&mut self, text: &str, cx: &mut App) {
+        self.blocks = Arc::new(markdown::fenced_blocks(text));
+        self.state.update(cx, |state, cx| state.set_text(text, cx));
+    }
+
+    /// The blocks with a Run button.
+    pub fn runnable(&self) -> Vec<&FencedBlock> {
+        self.blocks.iter().filter(|block| block.is_runnable()).collect()
+    }
+}
+
+/// The tab title of a run: the file, and the heading the block is under.
+pub fn run_title(file: &Path, heading: Option<&str>) -> String {
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match heading {
+        Some(heading) => format!("{name} · {heading}"),
+        None => name,
+    }
+}
+
+/// The parsed block a rendered code block came from: the one whose source holds the rendered
+/// block's start, else the first with the same code.
+fn source_block<'a>(blocks: &'a [FencedBlock], block: &CodeBlock) -> Option<(usize, &'a FencedBlock)> {
+    let code = block.code();
+    block
+        .span
+        .and_then(|span| blocks.iter().enumerate().find(|(_, b)| b.start <= span.start && span.start < b.end.max(b.start + 1)))
+        .or_else(|| blocks.iter().enumerate().find(|(_, b)| b.code.trim_end() == code.trim_end()))
+}
+
+/// The preview element of a Markdown file.
+pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<PreviewAction>) -> impl IntoElement {
+    let base = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    let blocks = doc.blocks.clone();
+    let run_file = file.to_path_buf();
+    let run_actions = actions.clone();
+    let link_base = base.clone();
+    let image_base = base;
+    // Room above the code for the language, Copy and Run, which otherwise cover the end of the
+    // first line in a narrow preview.
+    let style = TextViewStyle { code_block: StyleRefinement::default().pt(px(34.)), ..TextViewStyle::default() };
+    TextView::new(&doc.state)
+        .style(style)
+        .selectable(true)
+        .code_block_actions(move |block, _window, _cx| {
+            let lang = block.lang().map(|l| l.to_string()).unwrap_or_default();
+            let found = source_block(&blocks, block);
+            let ix = found.map(|(ix, _)| ix).unwrap_or(0);
+            let heading = found.and_then(|(_, b)| b.heading.clone());
+            let code = block.code().to_string();
+            let runnable = markdown::is_runnable(&lang);
+            let copy_code = code.clone();
+            let action_button = |id: ElementId| {
+                ui::clickable(id)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(22.))
+                    .px(px(6.))
+                    .rounded(theme::RADIUS_ROW)
+                    .cursor_pointer()
+                    .text_size(theme::FONT_TINY)
+                    .text_color(theme::text_soft())
+                    .hover(|s| s.bg(theme::border_input()).text_color(theme::text()))
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .when(!lang.is_empty(), |row| row.child(div().px(px(4.)).text_size(theme::FONT_TINY).text_color(theme::muted()).child(lang.clone())))
+                .child(
+                    action_button(ui::eid("md-copy", ix))
+                        .child(ui::glyph(assets::ICON_COPY, px(12.), theme::muted()))
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()))),
+                )
+                .when(runnable, |row| {
+                    let actions = run_actions.clone();
+                    let file = run_file.clone();
+                    let title = run_title(&file, heading.as_deref());
+                    let commands = markdown::commands(&lang, &code);
+                    row.child(
+                        action_button(ui::eid("md-run", ix))
+                            .text_color(theme::green_text())
+                            .child(ui::glyph(assets::ICON_PLAY, px(12.), theme::green_text()))
+                            .child("Run")
+                            .on_click(move |_, _, _| {
+                                let _ = actions.try_send(PreviewAction::Run {
+                                    file: file.clone(),
+                                    title: title.clone(),
+                                    commands: commands.clone(),
+                                });
+                            }),
+                    )
+                })
+        })
+        .on_link_click(move |url, _event, _window, cx| {
+            let url = url.to_string();
+            if url.starts_with('#') {
+                return; // an anchor in the same file: not handled
+            }
+            if url.contains("://") || url.starts_with("mailto:") {
+                cx.open_url(&url);
+                return;
+            }
+            let path = url.split(['#', '?']).next().unwrap_or("").to_string();
+            if path.is_empty() {
+                return;
+            }
+            let target = link_base.join(percent_decode(&path));
+            let _ = actions.try_send(PreviewAction::Open(target));
+        })
+        .image_source(move |uri| {
+            let text = uri.to_string();
+            if text.contains("://") || text.starts_with("data:") {
+                ImageSource::from(uri.clone())
+            } else {
+                let path = text.split(['#', '?']).next().unwrap_or("").to_string();
+                ImageSource::from(image_base.join(percent_decode(&path)))
+            }
+        })
+        .size_full()
+}
+
+/// `%20`-style escapes in a relative link.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut ix = 0;
+    while ix < bytes.len() {
+        if bytes[ix] == b'%' && ix + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(high), Some(low)) = (hex(bytes[ix + 1]), hex(bytes[ix + 2])) {
+                out.push((high * 16 + low) as u8);
+                ix += 3;
+                continue;
+            }
+        }
+        out.push(bytes[ix]);
+        ix += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}

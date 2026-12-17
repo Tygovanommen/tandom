@@ -13,6 +13,7 @@ dirs = "6"
 regex = "1"
 wait-timeout = "0.2"
 base64 = "0.22"
+alacritty_terminal = { version = "0.26", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

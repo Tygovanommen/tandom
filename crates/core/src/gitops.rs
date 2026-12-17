@@ -4,12 +4,22 @@
 //! - nothing here passes `--force`, resets, cleans, stashes or checks out over local changes;
 //! - `pull` only fast-forwards; rebasing is a separate, explicit call, and a rebase that stops
 //!   on a conflict is aborted so the checkout is as it was;
-//! - `switch_branch` lets git refuse when local changes are in the way and reports that.
+//! - `switch_branch` lets git refuse when local changes are in the way and reports that;
+//! - merging and rebasing (Update Project, "Merge into current", "Rebase onto") refuse to start
+//!   with uncommitted changes, and when they stop on a conflict they are aborted, so the
+//!   checkout is exactly as it was;
+//! - deleting a branch uses `git branch -d` (never `-D`) and never touches the current branch.
+//!
+//! The one exception is [`rollback`], which throws away local changes of the given files on
+//! purpose (PhpStorm's "Rollback"). The UI must only call it after the user confirmed, with the
+//! file names in front of them.
 //!
 //! All functions block (network, disk): call them from a background thread.
 
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use crate::git::{self, GitResult, FETCH_TIMEOUT};
 
@@ -268,11 +278,45 @@ pub fn push(repo: &Path) -> GitDone {
 ///
 /// Paths are taken literally (no glob patterns).
 pub fn commit(repo: &Path, paths: &[String], message: &str) -> GitDone {
+    commit_inner(repo, paths, message, false)
+}
+
+/// Like [`commit`], but replaces the last commit (`git commit --amend`): the ticked paths are
+/// added to it and its message becomes `message`. With no paths only the message changes.
+///
+/// Refused ([`GitErrorKind::Invalid`]) when the last commit is already on a remote: amending it
+/// would make the next push be rejected, and this app never forces a push.
+pub fn amend(repo: &Path, paths: &[String], message: &str) -> GitDone {
+    if !git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok() {
+        return Err(GitError::new(GitErrorKind::Invalid, "There is no commit to amend yet."));
+    }
+    if head_is_pushed(repo) {
+        return Err(GitError::new(
+            GitErrorKind::Invalid,
+            "The last commit is already pushed. Amending it would rewrite pushed history, so make a new commit instead.",
+        ));
+    }
+    commit_inner(repo, paths, message, true)
+}
+
+/// True when the commit HEAD points to is on a remote branch.
+pub fn head_is_pushed(repo: &Path) -> bool {
+    let result = git::run(repo, &["branch", "-r", "--contains", "HEAD"]);
+    result.ok() && !result.out().is_empty()
+}
+
+/// The full message of the last commit, for "Amend".
+pub fn last_commit_message(repo: &Path) -> Option<String> {
+    let result = git::run(repo, &["log", "-1", "--format=%B"]);
+    Some(result.out()).filter(|m| result.ok() && !m.is_empty())
+}
+
+fn commit_inner(repo: &Path, paths: &[String], message: &str, amend: bool) -> GitDone {
     let message = message.trim();
     if message.is_empty() {
         return Err(GitError::new(GitErrorKind::Invalid, "Write a commit message first."));
     }
-    if paths.is_empty() {
+    if paths.is_empty() && !amend {
         return Err(GitError::new(GitErrorKind::Invalid, "Tick at least one file to commit."));
     }
     let mut all: Vec<String> = paths.to_vec();
@@ -301,7 +345,11 @@ pub fn commit(repo: &Path, paths: &[String], message: &str) -> GitDone {
             return Err(failure(&added, "add", repo));
         }
     }
-    let mut args = vec!["--literal-pathspecs", "commit", "--only", "-m", message, "--"];
+    let mut args = vec!["--literal-pathspecs", "commit", "--only"];
+    if amend {
+        args.push("--amend");
+    }
+    args.extend(["-m", message, "--"]);
     args.extend(all.iter().map(String::as_str));
     let result = git::run_timeout(repo, COMMIT_TIMEOUT, &args);
     if !result.ok() {
@@ -319,6 +367,9 @@ pub fn commit(repo: &Path, paths: &[String], message: &str) -> GitDone {
     }
     let short = git::run(repo, &["rev-parse", "--short", "HEAD"]).out();
     let subject = message.lines().next().unwrap_or_default();
+    if amend {
+        return Ok(format!("Amended the last commit ({short}): {subject}"));
+    }
     Ok(format!("Committed {} ({short}): {subject}", plural(paths.len() as u32, "file")))
 }
 
@@ -408,6 +459,545 @@ pub fn switch_branch(repo: &Path, name: &str) -> GitDone {
         return Err(error);
     }
     Ok(format!("Switched to {name}."))
+}
+
+// ----- branches popup ------------------------------------------------------------------------
+
+/// A local branch and how it relates to its upstream (as last fetched).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalBranch {
+    pub name: String,
+    /// `origin/feature/x`; `None` when the branch tracks nothing.
+    pub upstream: Option<String>,
+    /// Commits to push and to pull.
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// Every branch of a repository, for the branches popup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchOverview {
+    /// `None` on a detached HEAD.
+    pub current: Option<String>,
+    /// Sorted by name, ignoring case.
+    pub local: Vec<LocalBranch>,
+    /// Remote branches with the remote's name (`origin/main`), sorted; `origin/HEAD` left out.
+    pub remote: Vec<String>,
+}
+
+pub fn branch_overview(repo: &Path) -> Result<BranchOverview, GitError> {
+    let result = git::run(
+        repo,
+        &["for-each-ref", "--format=%(refname)%00%(refname:short)%00%(upstream:short)%00%(upstream:track,nobracket)", "refs/heads", "refs/remotes"],
+    );
+    if !result.ok() {
+        return Err(failure(&result, "for-each-ref", repo));
+    }
+    let mut overview = BranchOverview { current: current_branch(repo), ..Default::default() };
+    for line in result.stdout.lines() {
+        let fields: Vec<&str> = line.split('\0').collect();
+        let [full, short, upstream, track] = fields[..] else { continue };
+        if full.starts_with("refs/heads/") {
+            let mut branch = LocalBranch {
+                name: short.to_string(),
+                upstream: Some(upstream.to_string()).filter(|u| !u.is_empty()),
+                ..Default::default()
+            };
+            for part in track.split(',').map(str::trim) {
+                if let Some(n) = part.strip_prefix("ahead ") {
+                    branch.ahead = n.parse().unwrap_or(0);
+                } else if let Some(n) = part.strip_prefix("behind ") {
+                    branch.behind = n.parse().unwrap_or(0);
+                }
+            }
+            overview.local.push(branch);
+        } else if full.starts_with("refs/remotes/") && !full.ends_with("/HEAD") {
+            overview.remote.push(short.to_string());
+        }
+    }
+    overview.local.sort_by_key(|b| b.name.to_lowercase());
+    overview.remote.sort_by_key(|b| b.to_lowercase());
+    Ok(overview)
+}
+
+/// A name that git takes as an existing commit (a branch, `origin/x`, a hash), never an option.
+fn existing_ref(repo: &Path, name: &str) -> Result<(), GitError> {
+    if name.is_empty() || name.starts_with('-') {
+        return Err(GitError::new(GitErrorKind::Invalid, "Choose a branch."));
+    }
+    if !git::run(repo, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]).ok() {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("There is no branch {name}.")));
+    }
+    Ok(())
+}
+
+/// Creates branch `name` starting at `start` (a local or remote branch) and switches to it, as
+/// PhpStorm's "New Branch from…". A remote start becomes the new branch's upstream. Local
+/// changes come along; when they are in the way git refuses and nothing changes.
+pub fn create_branch_from(repo: &Path, name: &str, start: &str) -> GitDone {
+    let name = name.trim();
+    valid_branch_name(repo, name)?;
+    existing_ref(repo, start)?;
+    let result = git::run(repo, &["switch", "-c", name, start]);
+    if !result.ok() {
+        let mut error = failure(&result, "switch -c", repo);
+        if error.kind == GitErrorKind::LocalChanges {
+            error.message = format!("Could not create {name}: your local changes would be overwritten. Commit them first (nothing was changed).");
+        }
+        return Err(error);
+    }
+    Ok(format!("Created branch {name} from {start} and switched to it."))
+}
+
+/// Deletes local branch `name` with `git branch -d`, which refuses a branch whose commits are
+/// not merged anywhere ([`GitErrorKind::Invalid`], nothing deleted). The current branch and a
+/// branch checked out in another worktree are refused too.
+pub fn delete_branch(repo: &Path, name: &str) -> GitDone {
+    let name = name.trim();
+    valid_branch_name(repo, name)?;
+    if current_branch(repo).as_deref() == Some(name) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{name} is the current branch; switch to another branch first.")));
+    }
+    if !git::ref_exists(repo, &format!("refs/heads/{name}")) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("There is no local branch {name}.")));
+    }
+    let result = git::run(repo, &["branch", "-d", name]);
+    if !result.ok() {
+        let text = result.message();
+        if text.contains("not fully merged") {
+            return Err(GitError::new(
+                GitErrorKind::Invalid,
+                format!("{name} has commits that are not merged into another branch, so it was not deleted."),
+            ));
+        }
+        return Err(failure(&result, "branch -d", repo));
+    }
+    Ok(format!("Deleted branch {name}."))
+}
+
+/// Tracked files with changes (staged or not). Untracked files do not count.
+fn has_tracked_changes(repo: &Path) -> bool {
+    let result = git::run(repo, &["status", "--porcelain", "--untracked-files=no"]);
+    !result.ok() || !result.out().is_empty()
+}
+
+fn merge_in_progress(repo: &Path) -> bool {
+    git::run(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok()
+}
+
+fn refuse_local_changes(repo: &Path, what: &str) -> Result<(), GitError> {
+    if has_tracked_changes(repo) {
+        return Err(GitError::new(
+            GitErrorKind::LocalChanges,
+            format!("You have uncommitted changes. Commit them first, then {what} (nothing was changed)."),
+        ));
+    }
+    if merge_in_progress(repo) || rebase_in_progress(repo) {
+        return Err(GitError::new(GitErrorKind::Invalid, "A merge or rebase is already in progress here. Finish it in a terminal first."));
+    }
+    Ok(())
+}
+
+/// `git merge` of `target` into the current branch. On a conflict the merge is aborted
+/// (`git merge --abort`; safe, as the work tree had no changes) and the result is
+/// [`GitErrorKind::Conflict`].
+fn run_merge(repo: &Path, target: &str, shown: &str) -> GitDone {
+    let before = git::run(repo, &["rev-parse", "HEAD"]).out();
+    let result = git::run_timeout(repo, COMMIT_TIMEOUT, &["merge", "--no-edit", target]);
+    if !result.ok() {
+        if merge_in_progress(repo) {
+            let aborted = git::run(repo, &["merge", "--abort"]);
+            return Err(if aborted.ok() {
+                GitError::new(
+                    GitErrorKind::Conflict,
+                    format!("Merging {shown} ran into conflicts and was undone; your branch is as it was. Merge and solve the conflicts in a terminal or your IDE."),
+                )
+            } else {
+                GitError::new(
+                    GitErrorKind::Conflict,
+                    format!("Merging {shown} ran into conflicts and could not be undone ({}). Finish it in a terminal: `git merge --abort`.", aborted.message()),
+                )
+            });
+        }
+        return Err(failure(&result, "merge", repo));
+    }
+    let after = git::run(repo, &["rev-parse", "HEAD"]).out();
+    if before == after {
+        return Ok("Already up to date.".to_string());
+    }
+    Ok(format!("Merged {shown}."))
+}
+
+/// `git rebase <target>`. A conflict aborts the rebase ([`GitErrorKind::Conflict`]).
+fn run_rebase(repo: &Path, target: &str, shown: &str) -> GitDone {
+    let before = git::run(repo, &["rev-parse", "HEAD"]).out();
+    let result = git::run_timeout(repo, COMMIT_TIMEOUT, &["rebase", target]);
+    if !result.ok() {
+        if rebase_in_progress(repo) {
+            let aborted = git::run(repo, &["rebase", "--abort"]);
+            return Err(if aborted.ok() {
+                GitError::new(
+                    GitErrorKind::Conflict,
+                    format!("Rebasing onto {shown} ran into conflicts and was undone; your branch is as it was. Rebase and solve the conflicts in a terminal or your IDE."),
+                )
+            } else {
+                GitError::new(
+                    GitErrorKind::Conflict,
+                    format!("Rebasing onto {shown} ran into conflicts and could not be undone ({}). Finish it in a terminal: `git rebase --abort`.", aborted.message()),
+                )
+            });
+        }
+        return Err(failure(&result, "rebase", repo));
+    }
+    let after = git::run(repo, &["rev-parse", "HEAD"]).out();
+    if before == after {
+        return Ok("Already up to date.".to_string());
+    }
+    Ok(format!("Rebased onto {shown}."))
+}
+
+/// "Merge 'x' into 'current'": refuses with uncommitted changes, aborts on a conflict.
+pub fn merge_branch(repo: &Path, branch: &str) -> GitDone {
+    existing_ref(repo, branch)?;
+    let Some(current) = current_branch(repo) else {
+        return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached), so there is nothing to merge into."));
+    };
+    if current == branch {
+        return Err(GitError::new(GitErrorKind::Invalid, "A branch can not be merged into itself."));
+    }
+    refuse_local_changes(repo, "merge")?;
+    run_merge(repo, branch, branch).map(|done| if done.starts_with("Merged") { format!("Merged {branch} into {current}.") } else { done })
+}
+
+/// "Rebase 'current' onto 'x'": refuses with uncommitted changes, aborts on a conflict.
+pub fn rebase_onto(repo: &Path, branch: &str) -> GitDone {
+    existing_ref(repo, branch)?;
+    let Some(current) = current_branch(repo) else {
+        return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached), so there is nothing to rebase."));
+    };
+    if current == branch {
+        return Err(GitError::new(GitErrorKind::Invalid, "A branch can not be rebased onto itself."));
+    }
+    refuse_local_changes(repo, "rebase")?;
+    run_rebase(repo, branch, branch).map(|done| if done.starts_with("Rebased") { format!("Rebased {current} onto {branch}.") } else { done })
+}
+
+/// How Update Project brings in commits when both sides have new ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMethod {
+    #[default]
+    Merge,
+    Rebase,
+}
+
+/// PhpStorm's "Update Project" for one repository: fetch, then bring the branch up to date with
+/// its upstream.
+///
+/// - nothing new: nothing happens;
+/// - only the remote has new commits: fast-forward (`git merge --ff-only`); uncommitted changes
+///   stay, and when they are in the way git refuses ([`GitErrorKind::LocalChanges`]);
+/// - both have new commits: merge or rebase as `method` says. That refuses to start with
+///   uncommitted changes, and a conflict is aborted ([`GitErrorKind::Conflict`]).
+pub fn update(repo: &Path, method: UpdateMethod) -> GitDone {
+    let Some(branch) = current_branch(repo) else {
+        return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached), so there is nothing to update."));
+    };
+    let Some(upstream) = upstream(repo) else {
+        return Err(GitError::new(
+            GitErrorKind::NoUpstream,
+            format!("{branch} has no upstream branch yet, so there is nothing to update from. Push it first."),
+        ));
+    };
+    let fetched = git::run_timeout(repo, FETCH_TIMEOUT, &["fetch", "--prune"]);
+    if !fetched.ok() {
+        return Err(failure(&fetched, "fetch", repo));
+    }
+    let behind = count(repo, "HEAD..@{upstream}").unwrap_or(0);
+    let ahead = count(repo, "@{upstream}..HEAD").unwrap_or(0);
+    if behind == 0 {
+        return Ok("Already up to date.".to_string());
+    }
+    if ahead == 0 {
+        let result = git::run(repo, &["merge", "--ff-only", "@{upstream}"]);
+        if !result.ok() {
+            let mut error = failure(&result, "merge --ff-only", repo);
+            if error.kind == GitErrorKind::LocalChanges {
+                error.message =
+                    format!("Could not update {branch}: your local changes would be overwritten by the new commits. Commit them first (nothing was changed).");
+            }
+            return Err(error);
+        }
+        return Ok(format!("Updated {branch} with {} (fast-forward).", plural(behind, "commit")));
+    }
+    let what = match method {
+        UpdateMethod::Merge => "update with merge",
+        UpdateMethod::Rebase => "update with rebase",
+    };
+    refuse_local_changes(repo, what)?;
+    match method {
+        UpdateMethod::Merge => run_merge(repo, "@{upstream}", &upstream).map(|_| format!("Merged {} from {upstream}.", plural(behind, "commit"))),
+        UpdateMethod::Rebase => {
+            run_rebase(repo, "@{upstream}", &upstream).map(|_| format!("Rebased {branch} onto {upstream} ({}).", plural(behind, "new commit")))
+        }
+    }
+}
+
+/// Where a push goes and what it sends, for the Push dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outgoing {
+    pub branch: String,
+    /// `origin/feature/x`.
+    pub target: String,
+    /// The branch does not exist on the remote yet.
+    pub new_branch: bool,
+    /// `abc1234 Subject`, newest first, at most 50.
+    pub commits: Vec<String>,
+}
+
+pub fn outgoing(repo: &Path) -> Result<Outgoing, GitError> {
+    let Some(branch) = current_branch(repo) else {
+        return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached), so there is nothing to push."));
+    };
+    let (target, new_branch, range): (String, bool, Vec<&str>) = match upstream(repo) {
+        Some(upstream) => (upstream, false, vec!["@{upstream}..HEAD"]),
+        None => {
+            let remotes = git::remotes(repo);
+            let Some(remote) = remotes.iter().find(|r| *r == "origin").or(remotes.first()).cloned() else {
+                return Err(GitError::new(GitErrorKind::NoUpstream, "This repository has no remote to push to."));
+            };
+            (format!("{remote}/{branch}"), true, vec!["HEAD", "--not", "--remotes"])
+        }
+    };
+    let mut args = vec!["log", "-50", "--format=%h %s"];
+    args.extend(range);
+    let log = git::run(repo, &args);
+    if !log.ok() {
+        return Err(failure(&log, "log", repo));
+    }
+    Ok(Outgoing { branch, target, new_branch, commits: log.stdout.lines().map(String::from).collect() })
+}
+
+/// Files that differ between `branch` and the current HEAD (for "Compare with current"), with
+/// the kind as seen from `branch`: "A" only in HEAD, "D" only in `branch`, "M" in both.
+pub fn compare_with(repo: &Path, branch: &str) -> Result<Vec<git::FileChange>, GitError> {
+    existing_ref(repo, branch)?;
+    let result = git::run(repo, &["diff", "--name-status", "--no-renames", "-z", branch, "HEAD", "--"]);
+    if !result.ok() {
+        return Err(failure(&result, "diff", repo));
+    }
+    let mut files = Vec::new();
+    let mut fields = result.stdout.split('\0').filter(|f| !f.is_empty());
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        let kind = match status.chars().next() {
+            Some('A') => "A",
+            Some('D') => "D",
+            _ => "M",
+        };
+        files.push(git::FileChange { path: path.to_string(), kind: kind.into(), staged: false });
+    }
+    Ok(files)
+}
+
+// ----- file contents for the diff viewer -----------------------------------------------------
+
+/// Larger files are not shown in the diff viewer.
+pub const MAX_DIFF_BYTES: u64 = 5 * 1024 * 1024;
+
+/// One side of a diff: a file as it is in a commit or branch, or on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Version {
+    /// `HEAD`, a branch name, `origin/main`.
+    Rev(String),
+    WorkTree,
+}
+
+/// A path inside the repository that can not leave it: relative, no `..`, not empty.
+fn inside(path: &str) -> bool {
+    let plain = path.trim_end_matches('/');
+    !plain.is_empty() && Path::new(plain).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn text_of(bytes: Vec<u8>, path: &str) -> Result<String, GitError> {
+    if bytes.contains(&0) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is a binary file.")));
+    }
+    String::from_utf8(bytes).map_err(|_| GitError::new(GitErrorKind::Invalid, format!("{path} is not UTF-8 text.")))
+}
+
+/// The text of `path` (relative to `repo`) in `version`; `Ok(None)` when it does not exist
+/// there (a new or deleted file). Binary and very large files are an error.
+pub fn file_text(repo: &Path, path: &str, version: &Version) -> Result<Option<String>, GitError> {
+    if !inside(path) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is not a path inside the repository.")));
+    }
+    match version {
+        Version::WorkTree => {
+            let full = repo.join(path);
+            match std::fs::symlink_metadata(&full) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(GitError::new(GitErrorKind::Other, format!("Could not read {path}: {e}"))),
+                Ok(meta) if meta.is_dir() => return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is a folder."))),
+                Ok(meta) if meta.len() > MAX_DIFF_BYTES => {
+                    return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is too large to compare here.")))
+                }
+                Ok(_) => {}
+            }
+            let bytes = std::fs::read(&full).map_err(|e| GitError::new(GitErrorKind::Other, format!("Could not read {path}: {e}")))?;
+            text_of(bytes, path).map(Some)
+        }
+        Version::Rev(rev) => {
+            if rev.is_empty() || rev.starts_with('-') {
+                return Err(GitError::new(GitErrorKind::Invalid, "No version to compare with."));
+            }
+            let object = format!("{rev}:{path}");
+            let size = git::run(repo, &["cat-file", "-s", &object]);
+            if !size.ok() {
+                // Not in that commit (or no commit yet).
+                return Ok(None);
+            }
+            if size.out().parse::<u64>().unwrap_or(0) > MAX_DIFF_BYTES {
+                return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is too large to compare here.")));
+            }
+            let mut cmd = crate::env::command(git::git_program());
+            cmd.current_dir(repo).args(["cat-file", "blob", &object]).env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+            let output = cmd.output().map_err(|e| GitError::new(GitErrorKind::Other, format!("could not run git: {e}")))?;
+            if !output.status.success() {
+                return Err(GitError::new(GitErrorKind::Other, String::from_utf8_lossy(&output.stderr).trim().to_string()));
+            }
+            text_of(output.stdout, path).map(Some)
+        }
+    }
+}
+
+/// Reads `path` in both versions and compares them (left = old, right = new). A file that is in
+/// neither version is an error.
+pub fn file_diff(repo: &Path, path: &str, left: &Version, right: &Version) -> Result<crate::diff::FileDiff, GitError> {
+    let old = file_text(repo, path, left)?;
+    let new = file_text(repo, path, right)?;
+    if old.is_none() && new.is_none() {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{path} exists in neither version.")));
+    }
+    Ok(crate::diff::diff_versions(path, old.as_deref(), new.as_deref()))
+}
+
+// ----- rollback --------------------------------------------------------------------------------
+
+/// PhpStorm's "Rollback": makes the given changed files (paths as [`crate::git::FileChange::path`]
+/// gives them) exactly as they are in HEAD again. **Destroys local changes**; only call it after
+/// the user confirmed with the file names shown.
+///
+/// - a modified or deleted file is restored from HEAD, in the index and on disk;
+/// - a file that is not in HEAD (untracked, or added) is unstaged and deleted from disk; an
+///   untracked folder (`dir/`) is deleted with what is in it (links are removed, never followed);
+/// - a staged rename gets its old name back and loses the new one.
+///
+/// Guards: every path must be relative and inside the repository, and still be listed as
+/// changed by `git status` now (a stale list from the UI does nothing for files that are clean
+/// again). Files with a merge conflict are refused, and so is the whole call when one of the
+/// paths is not a change: nothing is touched then.
+pub fn rollback(repo: &Path, paths: &[String]) -> GitDone {
+    if paths.is_empty() {
+        return Err(GitError::new(GitErrorKind::Invalid, "Choose the files to roll back."));
+    }
+    if let Some(bad) = paths.iter().find(|p| !inside(p)) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{bad} is not a path inside the repository; nothing was rolled back.")));
+    }
+    let status = git::RepoStatus::read(repo);
+    if let Some(error) = status.error {
+        return Err(GitError::new(GitErrorKind::Other, error));
+    }
+    let mut changes = Vec::new();
+    for path in paths {
+        let Some(change) = status.files.iter().find(|f| f.path == *path) else {
+            return Err(GitError::new(GitErrorKind::Invalid, format!("{path} has no changes to roll back; nothing was rolled back.")));
+        };
+        if change.kind == "U" {
+            return Err(GitError::new(GitErrorKind::Invalid, format!("{path} has a merge conflict. Solve it first; nothing was rolled back.")));
+        }
+        changes.push(change.clone());
+    }
+    let renames = staged_renames(repo);
+    let has_head = git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+    let in_head = |path: &str| has_head && git::run(repo, &["cat-file", "-e", &format!("HEAD:{path}")]).ok();
+    let restore = |path: &str| -> Result<(), GitError> {
+        let result = git::run(repo, &["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", path]);
+        if result.ok() {
+            Ok(())
+        } else {
+            Err(failure(&result, "restore", repo))
+        }
+    };
+    // Not in HEAD: out of the index (when it is there) and off the disk.
+    let remove_new = |path: &str| -> Result<(), GitError> {
+        let plain = path.trim_end_matches('/');
+        let indexed = git::run(repo, &["--literal-pathspecs", "ls-files", "--cached", "--", plain]);
+        if indexed.ok() && !indexed.out().is_empty() {
+            // Back to HEAD in the index, where it does not exist. In a repository without any
+            // commit there is no HEAD: drop the index entry (the file is deleted next anyway).
+            let result = if has_head {
+                git::run(repo, &["--literal-pathspecs", "restore", "--staged", "--", plain])
+            } else {
+                git::run(repo, &["--literal-pathspecs", "rm", "--cached", "-r", "-q", "-f", "--", plain])
+            };
+            if !result.ok() {
+                return Err(failure(&result, "restore --staged", repo));
+            }
+        }
+        crate::copy::delete_recursively(&repo.join(plain)).map_err(|message| GitError::new(GitErrorKind::Other, message))
+    };
+    for change in &changes {
+        let path = change.path.as_str();
+        if change.kind == "?" {
+            remove_new(path)?;
+        } else if change.kind == "R" {
+            if let Some((_, old)) = renames.iter().find(|(new, _)| new == path) {
+                restore(old)?;
+            }
+            if in_head(path) {
+                restore(path)?;
+            } else {
+                remove_new(path)?;
+            }
+        } else if in_head(path) {
+            restore(path)?;
+        } else {
+            remove_new(path)?;
+        }
+    }
+    Ok(match changes.len() {
+        1 => format!("Rolled back {}.", changes[0].path),
+        n => format!("Rolled back {n} files."),
+    })
+}
+
+// ----- remembered choices ----------------------------------------------------------------------
+
+/// Git choices the app remembers between runs, in `<config dir>/workspaces-app/git.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GitPrefs {
+    pub update_method: UpdateMethod,
+}
+
+fn prefs_file() -> std::path::PathBuf {
+    crate::state::default_file().with_file_name("git.json")
+}
+
+impl GitPrefs {
+    /// Never fails: a missing or broken file gives the defaults.
+    pub fn load() -> GitPrefs {
+        std::fs::read_to_string(prefs_file()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let path = prefs_file();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        crate::files::write_text(&path, &(text + "\n"))
+    }
 }
 
 #[cfg(test)]
@@ -674,6 +1264,267 @@ mod tests {
         assert_eq!(switch_branch(&work, "release/1").unwrap(), "Switched to release/1.");
         assert_eq!(upstream(&work).as_deref(), Some("origin/release/1"));
         assert_eq!(switch_branch(&work, "nope").unwrap_err().kind, GitErrorKind::Other);
+    }
+
+    fn local_commit(work: &Path, file: &str, text: &str) {
+        fs::write(work.join(file), text).unwrap();
+        git(work, &["add", "."]);
+        git(work, &["commit", "-q", "-m", &format!("local {file}")]);
+    }
+
+    #[test]
+    fn update_fast_forwards_and_keeps_local_changes() {
+        let (_tmp, _origin, work, other) = fixture();
+        assert_eq!(update(&work, UpdateMethod::Merge).unwrap(), "Already up to date.");
+        remote_commit(&other, "c.txt", "c\n");
+        fs::write(work.join("a.txt"), "local edit\n").unwrap();
+        assert_eq!(update(&work, UpdateMethod::Rebase).unwrap(), "Updated main with 1 commit (fast-forward).");
+        assert_eq!(head(&work), head(&other));
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "local edit\n");
+    }
+
+    #[test]
+    fn update_merges_or_rebases_diverged_branches() {
+        let (_tmp, _origin, work, other) = fixture();
+        remote_commit(&other, "c.txt", "c\n");
+        local_commit(&work, "local.txt", "mine\n");
+        assert_eq!(update(&work, UpdateMethod::Merge).unwrap(), "Merged 1 commit from origin/main.");
+        assert_eq!(git(&work, &["rev-list", "--merges", "--count", "HEAD"]), "1");
+        assert!(work.join("c.txt").exists() && work.join("local.txt").exists());
+
+        let (_tmp2, _origin2, work2, other2) = fixture();
+        remote_commit(&other2, "c.txt", "c\n");
+        local_commit(&work2, "local.txt", "mine\n");
+        assert_eq!(update(&work2, UpdateMethod::Rebase).unwrap(), "Rebased main onto origin/main (1 new commit).");
+        assert_eq!(git(&work2, &["rev-list", "--merges", "--count", "HEAD"]), "0");
+        assert_eq!(git(&work2, &["rev-parse", "HEAD~1"]), head(&other2));
+    }
+
+    #[test]
+    fn update_refuses_uncommitted_changes_when_it_has_to_merge() {
+        let (_tmp, _origin, work, other) = fixture();
+        remote_commit(&other, "c.txt", "c\n");
+        local_commit(&work, "local.txt", "mine\n");
+        fs::write(work.join("b.txt"), "dirty\n").unwrap();
+        let before = head(&work);
+        for method in [UpdateMethod::Merge, UpdateMethod::Rebase] {
+            let error = update(&work, method).unwrap_err();
+            assert_eq!(error.kind, GitErrorKind::LocalChanges, "{}", error.message);
+            assert_eq!(head(&work), before);
+            assert_eq!(fs::read_to_string(work.join("b.txt")).unwrap(), "dirty\n");
+        }
+    }
+
+    #[test]
+    fn update_with_conflicts_is_undone_for_both_methods() {
+        for method in [UpdateMethod::Merge, UpdateMethod::Rebase] {
+            let (_tmp, _origin, work, other) = fixture();
+            remote_commit(&other, "a.txt", "theirs\n");
+            local_commit(&work, "a.txt", "mine\n");
+            let before = head(&work);
+            let error = update(&work, method).unwrap_err();
+            assert_eq!(error.kind, GitErrorKind::Conflict, "{method:?}: {}", error.message);
+            assert_eq!(head(&work), before);
+            assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "mine\n");
+            assert!(!rebase_in_progress(&work) && !merge_in_progress(&work));
+            assert_eq!(git(&work, &["status", "--porcelain"]), "");
+        }
+    }
+
+    #[test]
+    fn update_without_upstream_is_reported() {
+        let (_tmp, _origin, work, _other) = fixture();
+        git(&work, &["switch", "-q", "-c", "feature/x"]);
+        assert_eq!(update(&work, UpdateMethod::Merge).unwrap_err().kind, GitErrorKind::NoUpstream);
+    }
+
+    #[test]
+    fn merge_and_rebase_branches_refuse_safely() {
+        let (_tmp, _origin, work, _other) = fixture();
+        git(&work, &["switch", "-q", "-c", "topic"]);
+        local_commit(&work, "topic.txt", "t\n");
+        git(&work, &["switch", "-q", "main"]);
+        local_commit(&work, "main.txt", "m\n");
+
+        assert_eq!(merge_branch(&work, "main").unwrap_err().kind, GitErrorKind::Invalid);
+        assert_eq!(merge_branch(&work, "--all").unwrap_err().kind, GitErrorKind::Invalid);
+        assert_eq!(merge_branch(&work, "nope").unwrap_err().kind, GitErrorKind::Invalid);
+        fs::write(work.join("a.txt"), "dirty\n").unwrap();
+        assert_eq!(merge_branch(&work, "topic").unwrap_err().kind, GitErrorKind::LocalChanges);
+        assert_eq!(rebase_onto(&work, "topic").unwrap_err().kind, GitErrorKind::LocalChanges);
+        git(&work, &["checkout", "-q", "--", "a.txt"]);
+
+        assert_eq!(merge_branch(&work, "topic").unwrap(), "Merged topic into main.");
+        assert!(work.join("topic.txt").exists());
+        assert_eq!(merge_branch(&work, "topic").unwrap(), "Already up to date.");
+
+        // Rebase topic onto main.
+        git(&work, &["switch", "-q", "-c", "topic2", "topic"]);
+        local_commit(&work, "t2.txt", "t2\n");
+        git(&work, &["switch", "-q", "main"]);
+        local_commit(&work, "m2.txt", "m2\n");
+        git(&work, &["switch", "-q", "topic2"]);
+        assert_eq!(rebase_onto(&work, "main").unwrap(), "Rebased topic2 onto main.");
+        assert_eq!(git(&work, &["rev-parse", "HEAD~1"]), git(&work, &["rev-parse", "main"]));
+    }
+
+    #[test]
+    fn merge_and_rebase_conflicts_are_aborted() {
+        let (_tmp, _origin, work, _other) = fixture();
+        git(&work, &["switch", "-q", "-c", "topic"]);
+        local_commit(&work, "a.txt", "topic\n");
+        git(&work, &["switch", "-q", "main"]);
+        local_commit(&work, "a.txt", "main\n");
+        let before = head(&work);
+        let merge = merge_branch(&work, "topic").unwrap_err();
+        assert_eq!(merge.kind, GitErrorKind::Conflict, "{}", merge.message);
+        assert_eq!(head(&work), before);
+        assert!(!merge_in_progress(&work));
+        let rebase = rebase_onto(&work, "topic").unwrap_err();
+        assert_eq!(rebase.kind, GitErrorKind::Conflict, "{}", rebase.message);
+        assert_eq!(head(&work), before);
+        assert!(!rebase_in_progress(&work));
+        assert_eq!(git(&work, &["status", "--porcelain"]), "");
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "main\n");
+    }
+
+    #[test]
+    fn delete_branch_is_safe() {
+        let (_tmp, _origin, work, _other) = fixture();
+        assert_eq!(delete_branch(&work, "main").unwrap_err().kind, GitErrorKind::Invalid); // current
+        assert_eq!(delete_branch(&work, "nope").unwrap_err().kind, GitErrorKind::Invalid);
+        assert_eq!(delete_branch(&work, "-D").unwrap_err().kind, GitErrorKind::Invalid);
+        git(&work, &["branch", "merged"]);
+        assert_eq!(delete_branch(&work, "merged").unwrap(), "Deleted branch merged.");
+        git(&work, &["switch", "-q", "-c", "unmerged"]);
+        local_commit(&work, "u.txt", "u\n");
+        git(&work, &["switch", "-q", "main"]);
+        let error = delete_branch(&work, "unmerged").unwrap_err();
+        assert_eq!(error.kind, GitErrorKind::Invalid, "{}", error.message);
+        assert!(git::ref_exists(&work, "refs/heads/unmerged"));
+    }
+
+    #[test]
+    fn overview_and_new_branch_from_remote() {
+        let (_tmp, _origin, work, other) = fixture();
+        git(&other, &["switch", "-q", "-c", "release/1"]);
+        local_commit(&other, "r.txt", "r\n");
+        git(&other, &["push", "-q", "-u", "origin", "release/1"]);
+        fetch(&work).unwrap();
+        local_commit(&work, "x.txt", "x\n");
+        let overview = branch_overview(&work).unwrap();
+        assert_eq!(overview.current.as_deref(), Some("main"));
+        assert_eq!(overview.local, vec![LocalBranch { name: "main".into(), upstream: Some("origin/main".into()), ahead: 1, behind: 0 }]);
+        assert_eq!(overview.remote, ["origin/main", "origin/release/1"]);
+
+        assert_eq!(create_branch_from(&work, "fix", "origin/release/1").unwrap(), "Created branch fix from origin/release/1 and switched to it.");
+        assert!(work.join("r.txt").exists());
+        assert_eq!(upstream(&work).as_deref(), Some("origin/release/1"));
+        assert_eq!(create_branch_from(&work, "fix2", "nope").unwrap_err().kind, GitErrorKind::Invalid);
+
+        let changed = compare_with(&work, "main").unwrap();
+        let kinds: Vec<(&str, &str)> = changed.iter().map(|f| (f.path.as_str(), f.kind.as_str())).collect();
+        assert_eq!(kinds, [("r.txt", "A"), ("x.txt", "D")]);
+    }
+
+    #[test]
+    fn amend_changes_the_last_commit_unless_it_is_pushed() {
+        let (_tmp, _origin, work, _other) = fixture();
+        let pushed = amend(&work, &[], "reworded").unwrap_err();
+        assert_eq!(pushed.kind, GitErrorKind::Invalid, "{}", pushed.message);
+        local_commit(&work, "x.txt", "x\n");
+        let count_before = git(&work, &["rev-list", "--count", "HEAD"]);
+        fs::write(work.join("y.txt"), "y\n").unwrap();
+        let done = amend(&work, &["y.txt".to_string()], "x and y").unwrap();
+        assert!(done.starts_with("Amended the last commit"), "{done}");
+        assert_eq!(git(&work, &["rev-list", "--count", "HEAD"]), count_before);
+        assert_eq!(last_commit_message(&work).as_deref(), Some("x and y"));
+        let files = git(&work, &["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(files, "x.txt\ny.txt");
+    }
+
+    #[test]
+    fn outgoing_lists_commits_to_push() {
+        let (_tmp, _origin, work, _other) = fixture();
+        assert!(outgoing(&work).unwrap().commits.is_empty());
+        local_commit(&work, "x.txt", "x\n");
+        let out = outgoing(&work).unwrap();
+        assert_eq!((out.branch.as_str(), out.target.as_str(), out.new_branch), ("main", "origin/main", false));
+        assert!(out.commits.len() == 1 && out.commits[0].ends_with(" local x.txt"), "{:?}", out.commits);
+        git(&work, &["switch", "-q", "-c", "feature/z"]);
+        let out = outgoing(&work).unwrap();
+        assert_eq!((out.target.as_str(), out.new_branch, out.commits.len()), ("origin/feature/z", true, 1));
+    }
+
+    #[test]
+    fn file_text_reads_both_versions() {
+        let (_tmp, _origin, work, _other) = fixture();
+        fs::write(work.join("a.txt"), "changed\n").unwrap();
+        fs::write(work.join("new.txt"), "new\n").unwrap();
+        fs::remove_file(work.join("b.txt")).unwrap();
+        let head = Version::Rev("HEAD".into());
+        assert_eq!(file_text(&work, "a.txt", &head).unwrap().as_deref(), Some("a\n"));
+        assert_eq!(file_text(&work, "a.txt", &Version::WorkTree).unwrap().as_deref(), Some("changed\n"));
+        assert_eq!(file_text(&work, "new.txt", &head).unwrap(), None);
+        assert_eq!(file_text(&work, "b.txt", &Version::WorkTree).unwrap(), None);
+        assert_eq!(file_text(&work, "b.txt", &head).unwrap().as_deref(), Some("b\n"));
+        assert_eq!(file_text(&work, "../x", &Version::WorkTree).unwrap_err().kind, GitErrorKind::Invalid);
+        assert_eq!(file_text(&work, "/etc/hosts", &Version::WorkTree).unwrap_err().kind, GitErrorKind::Invalid);
+        fs::write(work.join("bin.dat"), b"a\0b").unwrap();
+        assert_eq!(file_text(&work, "bin.dat", &Version::WorkTree).unwrap_err().kind, GitErrorKind::Invalid);
+    }
+
+    #[test]
+    fn rollback_restores_every_kind_of_change() {
+        let (_tmp, _origin, work, _other) = fixture();
+        fs::write(work.join("a.txt"), "changed\n").unwrap(); // modified
+        git(&work, &["add", "a.txt"]);
+        fs::write(work.join("a.txt"), "changed again\n").unwrap(); // and modified after staging
+        fs::remove_file(work.join("b.txt")).unwrap(); // deleted
+        fs::write(work.join("added.txt"), "added\n").unwrap(); // added to the index
+        git(&work, &["add", "added.txt"]);
+        fs::create_dir_all(work.join("newdir/sub")).unwrap(); // untracked folder
+        fs::write(work.join("newdir/sub/x.txt"), "x\n").unwrap();
+        fs::write(work.join("keep.txt"), "keep\n").unwrap(); // untracked, not rolled back
+
+        let paths: Vec<String> = ["a.txt", "b.txt", "added.txt", "newdir/"].iter().map(|p| p.to_string()).collect();
+        assert_eq!(rollback(&work, &paths).unwrap(), "Rolled back 4 files.");
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "a\n");
+        assert_eq!(fs::read_to_string(work.join("b.txt")).unwrap(), "b\n");
+        assert!(!work.join("added.txt").exists() && !work.join("newdir").exists());
+        assert_eq!(git(&work, &["status", "--porcelain"]), "?? keep.txt");
+    }
+
+    #[test]
+    fn rollback_of_a_rename_and_its_guards() {
+        let (_tmp, _origin, work, _other) = fixture();
+        git(&work, &["mv", "a.txt", "renamed.txt"]);
+        assert_eq!(rollback(&work, &["renamed.txt".to_string()]).unwrap(), "Rolled back renamed.txt.");
+        assert!(work.join("a.txt").exists() && !work.join("renamed.txt").exists());
+        assert_eq!(git(&work, &["status", "--porcelain"]), "");
+
+        // Guards: nothing is touched when one path is wrong.
+        fs::write(work.join("a.txt"), "edit\n").unwrap();
+        for bad in ["../outside", "/abs", "", "b.txt"] {
+            let error = rollback(&work, &["a.txt".to_string(), bad.to_string()]).unwrap_err();
+            assert_eq!(error.kind, GitErrorKind::Invalid, "{bad}: {}", error.message);
+            assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "edit\n");
+        }
+        assert_eq!(rollback(&work, &[]).unwrap_err().kind, GitErrorKind::Invalid);
+    }
+
+    #[test]
+    fn rollback_does_not_follow_links_out_of_the_repository() {
+        let (tmp, _origin, work, _other) = fixture();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), "keep me\n").unwrap();
+        fs::create_dir_all(work.join("linkdir")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, work.join("linkdir/to-outside")).unwrap();
+        rollback(&work, &["linkdir/".to_string()]).unwrap();
+        assert!(!work.join("linkdir").exists());
+        assert_eq!(fs::read_to_string(outside.join("precious.txt")).unwrap(), "keep me\n");
     }
 
     #[test]

@@ -4,13 +4,15 @@
 
 mod assets;
 mod branch_dialog;
+mod branch_popup;
 #[cfg(target_os = "macos")]
 mod browser_panel;
 // Parts of the contract are only used by the real Claude panel.
 #[allow(dead_code)]
 mod claude_contract;
 mod claude_panel;
-mod commit_dialog;
+mod commit_panel;
+mod diff_view;
 mod editor_pane;
 mod file_icons;
 mod file_tree;
@@ -27,6 +29,7 @@ mod terminal_view;
 mod theme;
 mod ui;
 mod ui_state;
+mod vcs_dialogs;
 
 use gpui_kit::*;
 
@@ -181,7 +184,7 @@ fn main() {
             gpui_kit::Menu {
                 name: "Git".into(),
                 disabled: false,
-                items: vec![MenuItem::action("Commit…", GitCommit), MenuItem::action("Push", GitPush), MenuItem::action("Pull", GitPull)],
+                items: vec![MenuItem::action("Commit…", GitCommit), MenuItem::action("Push…", GitPush), MenuItem::action("Update Project…", GitPull)],
             },
         ]);
         // Without this the process keeps running after the last window closes (macOS habit).

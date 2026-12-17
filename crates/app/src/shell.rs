@@ -8,6 +8,7 @@ mod git_menu;
 mod rail;
 mod status_bar;
 mod title_bar;
+mod vcs;
 
 pub(crate) use git_menu::change_word;
 
@@ -66,6 +67,8 @@ enum Menu {
     RailContext { rail: usize, at: Point<Pixels> },
     /// The background tasks dropdown in the status bar.
     Background,
+    /// The Git branches popup under the title bar's branch widget.
+    Branches,
 }
 
 /// A subagent still running, for the status bar's background tasks dropdown.
@@ -151,6 +154,8 @@ pub struct Shell {
     settings_dialog: Option<WeakEntity<SettingsDialog>>,
     /// macOS: a press on the empty part of the title bar that may become a window drag.
     title_drag: bool,
+    /// The git workflow: branches popup and its dialogs (`shell/vcs.rs`).
+    vcs: vcs::VcsState,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -227,6 +232,7 @@ impl Shell {
             git_running: None,
             settings_dialog: None,
             title_drag: false,
+            vcs: vcs::VcsState::default(),
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -764,6 +770,7 @@ impl Shell {
         };
         view.files.update(cx, |files, cx| files.refresh(cx));
         view.editor.update(cx, |editor, cx| editor.reload_unmodified(window, cx));
+        self.reload_diffs(dir, cx);
     }
 
     // ----- events from the panels ----------------------------------------------------------
@@ -776,6 +783,11 @@ impl Shell {
                 }
             }
             FilesEvent::TreeChanged => self.remember_ui(dir, cx),
+            // The Commit view (`shell/vcs.rs`).
+            FilesEvent::OpenDiff { repo, file } => self.open_change(repo.clone(), file.clone(), window, cx),
+            FilesEvent::Commit(request) => self.commit_from_panel(request.clone(), window, cx),
+            FilesEvent::Rollback(files) => self.request_rollback(files.clone(), window, cx),
+            FilesEvent::RefreshGit => self.refresh_git(window, cx),
         }
     }
 
@@ -789,7 +801,10 @@ impl Shell {
                 self.remember_ui(dir, cx);
                 cx.notify();
             }
-            EditorEvent::Saved => self.refresh_git(window, cx),
+            EditorEvent::Saved => {
+                self.refresh_git(window, cx);
+                self.reload_diffs(dir, cx);
+            }
             EditorEvent::RunInTerminal { cwd, title, commands } => {
                 self.run_in_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
             }

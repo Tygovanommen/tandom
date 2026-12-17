@@ -1,9 +1,11 @@
 //! The title bar: workspace switcher, ticket switcher and the centred "workspace · ticket · file",
 //! plus the two menus that hang under the switchers.
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::git_menu::shortcut;
 use super::{Menu, Shell};
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
@@ -119,6 +121,7 @@ impl Shell {
                                     .when(self.menu == Some(Menu::Tickets), |anchor| anchor.child(self.render_ticket_menu(cx))),
                                 )
                             })
+                            .when_some(self.vcs_branch_label(), |bar, label| bar.child(self.render_vcs_widget(label, cx)))
                             .child(
                                 toggle(
                                     "toggle-files-panel",
@@ -152,6 +155,111 @@ impl Shell {
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_claude_panel(window, cx))),
                         )
                     }),
+            )
+    }
+
+    /// PhpStorm's VCS widget: the branch (a click opens the branches popup), then Update
+    /// Project, Commit and Push as icons, with the number of commits to pull and to push.
+    fn render_vcs_widget(&self, label: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.menu == Some(Menu::Branches);
+        let (incoming, outgoing) = self.vcs_counts();
+        let busy = self.git_running.is_some();
+        let icon = |id: &'static str, path: &'static str, colour: Hsla, tip: String, count: u32, badge: Hsla| {
+            ui::clickable(id)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(theme::RADIUS)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::raised()))
+                .when(busy, |b| b.opacity(0.5))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(ui::glyph(path, px(16.), colour))
+                .when(count > 0, |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .top(px(-1.))
+                            .right(px(-3.))
+                            .min_w(px(13.))
+                            .h(px(13.))
+                            .px(px(3.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.))
+                            .bg(badge)
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::ground())
+                            .child(count.to_string()),
+                    )
+                })
+        };
+        let blue = theme::hsla(crate::branch_popup::PULL_BLUE);
+        let plural = |n: u32, what: &str| if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") };
+        let update_tip = match incoming {
+            0 => format!("Update Project…  {}", shortcut("T", false)),
+            n => format!("Update Project…  {}  ({} to pull)", shortcut("T", false), plural(n, "commit")),
+        };
+        let push_tip = match outgoing {
+            0 => format!("Push…  {}", shortcut("K", true)),
+            n => format!("Push…  {}  ({} to push)", shortcut("K", true), plural(n, "commit")),
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(
+                        ui::fade("vcs-branch", if open { theme::switcher_bg() } else { theme::switcher_bg().opacity(0.) }, theme::switcher_bg())
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(theme::RADIUS)
+                            .cursor_pointer()
+                            .child(ui::glyph(assets::ICON_GIT_BRANCH, px(14.), theme::muted()))
+                            .child(div().max_w(px(220.)).truncate().child(label))
+                            .child(ui::glyph(assets::ICON_CHEVRON_DOWN, theme::CHEVRON_SIZE, theme::muted()))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_branch_popup(window, cx))),
+                    )
+                    .when_some(self.vcs.branch_popup.clone().filter(|_| open), |anchor, popup| {
+                        anchor.child(
+                            div().absolute().top(px(30.)).left_0().child(
+                                deferred(
+                                    div()
+                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                            this.vcs.branch_popup = None;
+                                            this.close_menu(cx);
+                                        }))
+                                        .child(popup),
+                                )
+                                .with_priority(1),
+                            ),
+                        )
+                    }),
+            )
+            .child(
+                icon("vcs-update", assets::ICON_PULL, blue, update_tip, incoming, blue)
+                    .when(!busy, |b| b.on_click(cx.listener(|this, _, window, cx| this.open_update_project(window, cx)))),
+            )
+            .child(
+                icon("vcs-commit", assets::ICON_CHECK, theme::green_text(), format!("Commit…  {}", shortcut("K", false)), 0, theme::green_text())
+                    .on_click(cx.listener(|this, _, window, cx| this.show_commit_view(window, cx))),
+            )
+            .child(
+                icon("vcs-push", assets::ICON_PUSH, theme::green_text(), push_tip, outgoing, theme::green_text())
+                    .when(!busy, |b| b.on_click(cx.listener(|this, _, window, cx| this.open_push_dialog(window, cx)))),
             )
     }
 

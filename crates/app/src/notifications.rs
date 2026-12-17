@@ -96,7 +96,10 @@ pub fn show(notice: Notice, display: Option<DisplayId>, cx: &mut App) {
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             // A window without a title bar still gets the traffic lights on macOS.
+            #[cfg(target_os = "macos")]
             window.set_native_titlebar_visibility(false);
+            #[cfg(not(target_os = "macos"))]
+            let _ = window;
             cx.new(|_| Toast { notice, clicks, hovered: false })
         });
         cx.spawn(async move |cx| {

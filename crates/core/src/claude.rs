@@ -132,7 +132,7 @@ use wait_timeout::ChildExt;
 
 use base64::Engine;
 
-use crate::api::{Attachment, ClaudeEvent, ClaudeOptions};
+use crate::api::{Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions};
 
 /// The error when the `claude` program is not on the PATH.
 pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `claude` once to log in";
@@ -259,8 +259,21 @@ fn parse_result(value: &Value) -> Vec<ClaudeEvent> {
         // Done has no room for the reason, so it goes ahead as an Error.
         events.push(ClaudeEvent::Error(result_error_text(value, subtype)));
     }
-    events.push(ClaudeEvent::Done { ok: !is_error, cost_usd });
+    events.push(ClaudeEvent::Done { ok: !is_error, cost_usd, denied_tools: denied_tools(value) });
     events
+}
+
+/// The tool names in a result's `permission_denials` list, each once, in order.
+fn denied_tools(value: &Value) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let denials = value.get("permission_denials").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    for denial in denials {
+        let name = str_field(denial, "tool_name").unwrap_or("a tool").to_string();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn result_error_text(value: &Value, subtype: Option<&str>) -> String {
@@ -312,7 +325,7 @@ fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 /// One line describing a tool call, e.g. the file path or the command. Empty for tools we have
 /// no rule for.
-fn tool_summary(name: &str, input: &Value) -> String {
+pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
     let key = match name {
         "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
         "NotebookEdit" => "notebook_path",
@@ -353,8 +366,47 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
 // Command line and stdin lines
 // ---------------------------------------------------------------------------------------------
 
-/// The arguments for the CLI. `--add-dir` comes last because it takes a list.
+/// The values `--permission-mode` gets from this app, as `claude --help` (v2.1.351) spells them:
+/// edits without asking, plan only, ask for everything. In a `-p` run nobody can answer a
+/// question, so with `manual` every call that needs approval is denied.
+pub const PERMISSION_MODES: &[&str] = &["acceptEdits", "plan", "manual"];
+
+/// The mode used when none, or one this app does not offer, is given.
+pub const DEFAULT_PERMISSION_MODE: &str = "acceptEdits";
+
+/// `mode` when it is one of [`PERMISSION_MODES`] (surrounding blanks ignored; `default`, the
+/// older name of `manual`, is accepted), else [`DEFAULT_PERMISSION_MODE`].
+pub fn permission_mode_arg(mode: Option<&str>) -> &'static str {
+    let mode = mode.map(str::trim).unwrap_or_default();
+    let mode = if mode == "default" { "manual" } else { mode };
+    PERMISSION_MODES.iter().copied().find(|known| *known == mode).unwrap_or(DEFAULT_PERMISSION_MODE)
+}
+
+/// Environment variables that must not reach the CLI for `connection`.
+///
+/// With [`ClaudeConnection::Login`] the API key variables are taken away: when one is set, the
+/// CLI uses it (pay per use) instead of the Claude Code login. With
+/// [`ClaudeConnection::ApiKeyEnv`] nothing is removed, the CLI sees the app's environment.
+pub fn env_to_remove(connection: ClaudeConnection) -> &'static [&'static str] {
+    match connection {
+        ClaudeConnection::Login => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
+        ClaudeConnection::ApiKeyEnv => &[],
+    }
+}
+
+/// The arguments for the CLI with the default permission mode, see [`build_args_with`].
 pub fn build_args(model: Option<&str>, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
+    build_args_with(model, resume, None, add_dirs)
+}
+
+/// The arguments for the CLI. `permission_mode` goes through [`permission_mode_arg`].
+/// `--add-dir` comes last because it takes a list.
+pub fn build_args_with(
+    model: Option<&str>,
+    resume: Option<&str>,
+    permission_mode: Option<&str>,
+    add_dirs: &[PathBuf],
+) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-p",
         "--output-format",
@@ -364,7 +416,7 @@ pub fn build_args(model: Option<&str>, resume: Option<&str>, add_dirs: &[PathBuf
         "--verbose",
         "--include-partial-messages",
         "--permission-mode",
-        "acceptEdits",
+        permission_mode_arg(permission_mode),
     ]
     .iter()
     .map(OsString::from)
@@ -519,6 +571,8 @@ struct Shared {
     config: Config,
     cwd: PathBuf,
     add_dirs: Vec<PathBuf>,
+    permission_mode: Option<String>,
+    connection: ClaudeConnection,
     on_event: Callback,
     state: Mutex<State>,
     /// Signalled whenever `state` changes in a way a waiting thread cares about.
@@ -571,7 +625,10 @@ impl Session {
         options: &ClaudeOptions,
         on_event: impl Fn(ClaudeEvent) + Send + Sync + 'static,
     ) -> Result<Session, String> {
-        let program = crate::env::find("claude").ok_or_else(|| NOT_FOUND.to_string())?;
+        let program = match &options.program {
+            Some(program) => program.clone(),
+            None => crate::env::find("claude").ok_or_else(|| NOT_FOUND.to_string())?,
+        };
         Session::start_with_program(&program, cwd, options, on_event)
     }
 
@@ -602,6 +659,8 @@ impl Session {
             config,
             cwd: cwd.to_path_buf(),
             add_dirs: options.add_dirs.clone(),
+            permission_mode: options.permission_mode.clone(),
+            connection: options.connection,
             on_event,
             state: Mutex::new(State {
                 process: None,
@@ -723,6 +782,15 @@ impl Session {
         }
     }
 
+    /// True when the CLI process is gone and the next [`Session::send`] would fail: it exited or
+    /// crashed by itself. False while it runs, and also after `stop` or a model change took it
+    /// down on purpose (then `send` starts a new one). When an `Error` event is being handled
+    /// this already tells whether the process died (no `Done` follows) or only the turn failed.
+    pub fn has_exited(&self) -> bool {
+        let state = lock(&self.shared.state);
+        state.process.is_none() && !state.restart_on_send
+    }
+
     /// The session id for `resume` next time: the one given to `start`, else the first one the
     /// CLI reported. `None` until it is known: for a new conversation the id arrives later, as
     /// the `SessionStarted` event.
@@ -784,10 +852,10 @@ impl Shared {
                         let _ = self.first_id.set(session_id.clone());
                         out.push(ClaudeEvent::SessionStarted { session_id });
                     }
-                    ClaudeEvent::Done { ok, cost_usd } => {
+                    ClaudeEvent::Done { ok, cost_usd, denied_tools } => {
                         state.busy = false;
                         state.interrupted = false;
-                        out.push(ClaudeEvent::Done { ok: ok && !ends_interrupted_turn, cost_usd });
+                        out.push(ClaudeEvent::Done { ok: ok && !ends_interrupted_turn, cost_usd, denied_tools });
                     }
                     // The error text of a turn the user stopped is not news.
                     ClaudeEvent::Error(_) if ends_interrupted_turn => {}
@@ -889,7 +957,7 @@ impl Shared {
             self.changed.notify_all();
             state.process.take()
         };
-        (self.on_event)(ClaudeEvent::Done { ok: false, cost_usd: None });
+        (self.on_event)(ClaudeEvent::Done { ok: false, cost_usd: None, denied_tools: Vec::new() });
         drop(emit);
         if let Some(process) = process {
             process.shut_down();
@@ -903,11 +971,14 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     let mut command = crate::env::command(&config.program);
     command
         .args(&config.pre_args)
-        .args(build_args(state.model.as_deref(), resume, &shared.add_dirs))
+        .args(build_args_with(state.model.as_deref(), resume, shared.permission_mode.as_deref(), &shared.add_dirs))
         .current_dir(&shared.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for name in env_to_remove(shared.connection) {
+        command.env_remove(name);
+    }
     let mut child = command.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             NOT_FOUND.to_string()
@@ -1320,23 +1391,23 @@ mod tests {
     #[test]
     fn result_gives_done() {
         let ok = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":5321,"duration_api_ms":4870,"num_turns":3,"result":"The backend is on Laravel 11.","session_id":"s1","total_cost_usd":0.0123,"usage":{"input_tokens":12,"output_tokens":80},"permission_denials":[],"uuid":"u9"}"#;
-        assert_eq!(parse_line(ok), vec![ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123) }]);
+        assert_eq!(parse_line(ok), vec![ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123), denied_tools: Vec::new() }]);
 
         // an integer cost, no cost, a cost of the wrong type
         assert_eq!(
             parse_line(r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0}"#),
-            vec![ClaudeEvent::Done { ok: true, cost_usd: Some(0.0) }]
+            vec![ClaudeEvent::Done { ok: true, cost_usd: Some(0.0), denied_tools: Vec::new() }]
         );
         assert_eq!(
             parse_line(r#"{"type":"result","subtype":"success","is_error":false}"#),
-            vec![ClaudeEvent::Done { ok: true, cost_usd: None }]
+            vec![ClaudeEvent::Done { ok: true, cost_usd: None, denied_tools: Vec::new() }]
         );
         assert_eq!(
             parse_line(r#"{"type":"result","subtype":"success","total_cost_usd":"free"}"#),
-            vec![ClaudeEvent::Done { ok: true, cost_usd: None }]
+            vec![ClaudeEvent::Done { ok: true, cost_usd: None, denied_tools: Vec::new() }]
         );
         // nothing but the type: no sign of an error
-        assert_eq!(parse_line(r#"{"type":"result"}"#), vec![ClaudeEvent::Done { ok: true, cost_usd: None }]);
+        assert_eq!(parse_line(r#"{"type":"result"}"#), vec![ClaudeEvent::Done { ok: true, cost_usd: None, denied_tools: Vec::new() }]);
     }
 
     #[test]
@@ -1346,7 +1417,7 @@ mod tests {
             parse_line(login),
             vec![
                 ClaudeEvent::Error("Invalid API key · Please run /login".into()),
-                ClaudeEvent::Done { ok: false, cost_usd: Some(0.0) }
+                ClaudeEvent::Done { ok: false, cost_usd: Some(0.0), denied_tools: Vec::new() }
             ]
         );
 
@@ -1355,7 +1426,7 @@ mod tests {
             parse_line(errors),
             vec![
                 ClaudeEvent::Error("Request was aborted.\nsecond".into()),
-                ClaudeEvent::Done { ok: false, cost_usd: Some(0.004) }
+                ClaudeEvent::Done { ok: false, cost_usd: Some(0.004), denied_tools: Vec::new() }
             ]
         );
 
@@ -1365,19 +1436,19 @@ mod tests {
             parse_line(max_turns),
             vec![
                 ClaudeEvent::Error("Claude stopped: the turn limit was reached".into()),
-                ClaudeEvent::Done { ok: false, cost_usd: Some(1.5) }
+                ClaudeEvent::Done { ok: false, cost_usd: Some(1.5), denied_tools: Vec::new() }
             ]
         );
         assert_eq!(
             parse_line(r#"{"type":"result","subtype":"error_new_kind"}"#),
             vec![
                 ClaudeEvent::Error("Claude stopped with an error (error_new_kind)".into()),
-                ClaudeEvent::Done { ok: false, cost_usd: None }
+                ClaudeEvent::Done { ok: false, cost_usd: None, denied_tools: Vec::new() }
             ]
         );
         assert_eq!(
             parse_line(r#"{"type":"result","is_error":true,"result":"  "}"#),
-            vec![ClaudeEvent::Error("Claude stopped with an error".into()), ClaudeEvent::Done { ok: false, cost_usd: None }]
+            vec![ClaudeEvent::Error("Claude stopped with an error".into()), ClaudeEvent::Done { ok: false, cost_usd: None, denied_tools: Vec::new() }]
         );
     }
 
@@ -1479,6 +1550,44 @@ mod tests {
         "--permission-mode",
         "acceptEdits",
     ];
+
+    #[test]
+    fn permission_modes_are_checked() {
+        assert_eq!(permission_mode_arg(None), "acceptEdits");
+        assert_eq!(permission_mode_arg(Some("")), "acceptEdits");
+        assert_eq!(permission_mode_arg(Some("plan")), "plan");
+        assert_eq!(permission_mode_arg(Some(" manual ")), "manual");
+        assert_eq!(permission_mode_arg(Some("default")), "manual");
+        // not offered by this app: never passed on
+        assert_eq!(permission_mode_arg(Some("bypassPermissions")), "acceptEdits");
+        assert_eq!(permission_mode_arg(Some("--dangerously-skip-permissions")), "acceptEdits");
+        let args = strings(&build_args_with(Some("opus"), None, Some("plan"), &[]));
+        assert_eq!(args[7..], ["--permission-mode", "plan", "--model", "opus"]);
+        assert_eq!(strings(&build_args_with(None, None, Some("nonsense"), &[])), BASE_ARGS);
+    }
+
+    #[test]
+    fn login_takes_the_api_key_out_of_the_environment() {
+        assert_eq!(env_to_remove(ClaudeConnection::Login), ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]);
+        assert!(env_to_remove(ClaudeConnection::ApiKeyEnv).is_empty());
+        // the default options use the login
+        assert_eq!(ClaudeOptions::default().connection, ClaudeConnection::Login);
+    }
+
+    #[test]
+    fn result_lists_denied_tools() {
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.5,"permission_denials":[{"tool_name":"Bash","tool_use_id":"a","tool_input":{}},{"tool_name":"WebFetch"},{"tool_name":"Bash"},{}]}"#;
+        assert_eq!(
+            parse_line(line),
+            vec![ClaudeEvent::Done {
+                ok: true,
+                cost_usd: Some(0.5),
+                denied_tools: vec!["Bash".into(), "WebFetch".into(), "a tool".into()]
+            }]
+        );
+        let odd = r#"{"type":"result","permission_denials":"nope"}"#;
+        assert_eq!(parse_line(odd), vec![ClaudeEvent::Done { ok: true, cost_usd: None, denied_tools: Vec::new() }]);
+    }
 
     #[test]
     fn args_for_a_new_session() {
@@ -1707,7 +1816,11 @@ done
         impl Fake {
             fn start(resume: Option<&str>, add_dirs: &[PathBuf], interrupt_grace: Duration) -> Fake {
                 let options =
-                    ClaudeOptions { model: None, resume: resume.map(String::from), add_dirs: add_dirs.to_vec() };
+                    ClaudeOptions {
+                    resume: resume.map(String::from),
+                    add_dirs: add_dirs.to_vec(),
+                    ..Default::default()
+                };
                 Fake::start_with(options, interrupt_grace)
             }
 
@@ -1801,7 +1914,7 @@ done
                 ClaudeEvent::Text("Let me look at the code.".into()),
                 ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into() },
                 ClaudeEvent::ToolResult { ok: true },
-                ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123) },
+                ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123), denied_tools: Vec::new() },
             ]
         }
 
@@ -1893,7 +2006,7 @@ done
         #[test]
         fn a_model_given_at_start_is_passed() {
             let fake = Fake::start_with(
-                ClaudeOptions { model: Some("sonnet".into()), resume: Some("abc".into()), add_dirs: Vec::new() },
+                ClaudeOptions { model: Some("sonnet".into()), resume: Some("abc".into()), ..Default::default() },
                 INTERRUPT_GRACE,
             );
             assert_eq!(fake.session.model().as_deref(), Some("sonnet"));
@@ -1936,7 +2049,7 @@ done
             fake.session.stop();
             fake.session.stop(); // a second click changes nothing
             // the fake's result says is_error with an error text: neither is passed on as Error
-            assert_eq!(fake.next(), ClaudeEvent::Done { ok: false, cost_usd: Some(0.001) });
+            assert_eq!(fake.next(), ClaudeEvent::Done { ok: false, cost_usd: Some(0.001), denied_tools: Vec::new() });
             fake.assert_quiet();
 
             let stdin = fake.log("stdin.log");
@@ -1963,7 +2076,7 @@ done
             let first_pid = fake.pid();
 
             fake.session.stop();
-            assert_eq!(fake.next(), ClaudeEvent::Done { ok: false, cost_usd: None });
+            assert_eq!(fake.next(), ClaudeEvent::Done { ok: false, cost_usd: None, denied_tools: Vec::new() });
             wait_for(|| (!is_running(&first_pid)).then_some(()));
             fake.assert_quiet(); // the kill is not reported as a crash
 
@@ -1992,8 +2105,10 @@ done
         #[test]
         fn crash_reports_stderr_and_send_fails_afterwards() {
             let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            assert!(!fake.session.has_exited());
             fake.session.send("crash", &[]).unwrap();
             let events = fake.until(|e| matches!(e, ClaudeEvent::Error(_)));
+            assert!(fake.session.has_exited());
             assert_eq!(
                 events,
                 vec![

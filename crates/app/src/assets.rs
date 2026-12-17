@@ -118,3 +118,6 @@ pub const ICON_COMMIT: &str = "icons/git-commit-horizontal.svg";
 pub const ICON_ROLLBACK: &str = "icons/undo-2.svg";
 #[allow(dead_code)]
 pub const ICON_HISTORY: &str = "icons/clock.svg";
+pub const ICON_MINUS: &str = "icons/minus.svg";
+pub const ICON_FILE_TEXT: &str = "icons/file-text.svg";
+pub const ICON_COPY: &str = "icons/copy.svg";

@@ -17,4 +17,6 @@ pub mod workspace_ops;
 pub mod ops;
 pub mod state;
 pub mod sound;
+pub mod markdown;
+pub mod terminal;
 pub mod search;

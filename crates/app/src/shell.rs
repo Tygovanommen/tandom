@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizablePanelEvent, ResizableState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -32,6 +32,7 @@ use crate::finish_dialog::{FinishDialog, FinishEvent};
 use crate::new_ticket_dialog::{NewTicketDialog, NewTicketEvent};
 use crate::new_workspace_dialog::{NewWorkspaceDialog, NewWorkspaceEvent};
 use crate::settings_dialog::{SettingsDialog, SettingsEvent};
+use crate::terminal_panel::{TerminalPanel, TerminalPanelEvent};
 use crate::theme::{self, WorkspaceAccent};
 use crate::ui_state::{self, TicketUi, UiState};
 
@@ -46,6 +47,8 @@ struct TicketView {
     files: Entity<FilesPanel>,
     editor: Entity<EditorPane>,
     claude: Entity<ClaudePanel>,
+    /// The terminal tabs of the ticket; their shells run while other tickets are shown.
+    terminal: Entity<TerminalPanel>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -122,6 +125,10 @@ pub struct Shell {
     /// The menu a click outside just closed, so the click on its own button does not reopen it.
     menu_closed: Option<(Menu, Instant)>,
     columns: Entity<ResizableState>,
+    /// Files | editor, inside the left column.
+    work_columns: Entity<ResizableState>,
+    /// Files and editor above, the terminal below.
+    rows: Entity<ResizableState>,
     git_busy: bool,
     git_again: bool,
     state_save: Option<Task<()>>,
@@ -151,7 +158,10 @@ pub struct Shell {
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let all_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all workspaces"));
+        let rows = cx.new(|_| ResizableState::default());
         let subscriptions = vec![
+            // The terminal's height is remembered when the user drags it.
+            cx.subscribe(&rows, |this, rows, _: &ResizablePanelEvent, cx| this.terminal_resized(&rows, cx)),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() && this.loaded {
                     this.reload_workspaces(None, window, cx);
@@ -199,6 +209,8 @@ impl Shell {
             menu: None,
             menu_closed: None,
             columns: cx.new(|_| ResizableState::default()),
+            work_columns: cx.new(|_| ResizableState::default()),
+            rows,
             git_busy: false,
             git_again: false,
             state_save: None,
@@ -370,6 +382,10 @@ impl Shell {
 
         if let Some(view) = self.views.get(&dir) {
             view.editor.update(cx, |editor, cx| editor.focus_active(window, cx));
+            // The panel is open: this ticket gets a shell too.
+            if self.state.terminal_open {
+                view.terminal.update(cx, |terminal, cx| terminal.ensure_tab(cx));
+            }
         }
         self.update_title(window, cx);
         self.push_statuses(cx);
@@ -399,8 +415,19 @@ impl Shell {
                 cx,
             )
         });
+        let terminal = cx.new(|_| TerminalPanel::new(dir.clone()));
 
         let subscriptions = vec![
+            cx.subscribe_in(&terminal, window, {
+                let dir = dir.clone();
+                move |this, _, event: &TerminalPanelEvent, window, cx| match event {
+                    TerminalPanelEvent::Hide => {
+                        if this.active.as_deref() == Some(dir.as_path()) {
+                            this.hide_terminal(window, cx);
+                        }
+                    }
+                }
+            }),
             cx.subscribe_in(&files, window, {
                 let dir = dir.clone();
                 move |this, _, event: &FilesEvent, window, cx| this.on_files_event(&dir, event, window, cx)
@@ -424,7 +451,7 @@ impl Shell {
                 pane.activate_path(active, window, cx);
             }
         });
-        TicketView { ticket: ticket.clone(), files, editor, claude, _subscriptions: subscriptions }
+        TicketView { ticket: ticket.clone(), files, editor, claude, terminal, _subscriptions: subscriptions }
     }
 
     /// Rail, workspace menu and All workspaces: go to the ticket of the workspace in which
@@ -763,6 +790,9 @@ impl Shell {
                 cx.notify();
             }
             EditorEvent::Saved => self.refresh_git(window, cx),
+            EditorEvent::RunInTerminal { cwd, title, commands } => {
+                self.run_in_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
+            }
         }
     }
 
@@ -1139,6 +1169,107 @@ impl Shell {
         cx.notify();
     }
 
+    // ----- terminal ------------------------------------------------------------------------
+
+    /// Alt+F12 / Ctrl+`, as in PhpStorm: opens the terminal panel and focuses it; when it is
+    /// open but focus is elsewhere, focuses it; when it has focus, hides it.
+    pub fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.active_view().map(|view| view.terminal.clone()) else {
+            return;
+        };
+        if self.state.terminal_open && terminal.read(cx).is_focused(window, cx) {
+            self.hide_terminal(window, cx);
+        } else {
+            self.show_terminal(window, cx);
+        }
+    }
+
+    /// The title bar button: shows or hides the panel.
+    pub(super) fn toggle_terminal_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.terminal_open {
+            self.hide_terminal(window, cx);
+        } else {
+            self.show_terminal(window, cx);
+        }
+    }
+
+    /// Opens the panel (with a shell when it has none) and puts focus in it.
+    fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.active_view().map(|view| view.terminal.clone()) else {
+            return;
+        };
+        self.open_terminal_panel(window, cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.ensure_tab(cx);
+            terminal.focus_active(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Marks the panel open and gives it its remembered height. A panel that was hidden when
+    /// the split was first laid out comes back at the library's minimum size, so the height
+    /// is set again once a frame has shown it (the split ignores resizes of hidden panels).
+    fn open_terminal_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.terminal_open {
+            return;
+        }
+        self.state.terminal_open = true;
+        self.save_state(cx);
+        let rows = self.rows.downgrade();
+        let height = px(self.state.terminal_height()) + theme::GAP / 2.;
+        fn apply(rows: WeakEntity<ResizableState>, height: Pixels, tries: u32, window: &mut Window) {
+            window.on_next_frame(move |window, cx| {
+                let Some(state) = rows.upgrade() else { return };
+                let shown = state.read(cx).sizes().get(1).is_some_and(|size| *size > px(0.));
+                if shown {
+                    state.update(cx, |state, cx| state.resize_panel(1, height, window, cx));
+                } else if tries > 0 {
+                    apply(rows, height, tries - 1, window);
+                }
+            });
+        }
+        apply(rows, height, 4, window);
+    }
+
+    /// Hides the panel; its shells keep running. Focus goes back to the editor.
+    fn hide_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.terminal_open {
+            self.state.terminal_open = false;
+            self.save_state(cx);
+        }
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Runs commands in a new terminal tab of a ticket, opening the panel when it is hidden.
+    /// Used by the Run buttons of the Markdown preview.
+    pub fn run_in_terminal(&mut self, dir: &Path, cwd: &Path, title: String, commands: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.views.get(dir).map(|view| view.terminal.clone()) else {
+            return;
+        };
+        if self.active.as_deref() == Some(dir) {
+            self.open_terminal_panel(window, cx);
+        }
+        terminal.update(cx, |terminal, cx| terminal.run(cwd, title, commands, window, cx));
+        cx.notify();
+    }
+
+    /// Remembers the terminal's height after the user dragged the edge above it.
+    fn terminal_resized(&mut self, rows: &Entity<ResizableState>, cx: &mut Context<Self>) {
+        if !self.state.terminal_open {
+            return;
+        }
+        let Some(bottom) = rows.read(cx).sizes().get(1).copied() else {
+            return;
+        };
+        // The panel holds half a gap above the island.
+        let height = f32::from(bottom - theme::GAP / 2.);
+        if (height - self.state.terminal_height).abs() >= 1. {
+            self.state.terminal_height = height.round();
+            self.save_state(cx);
+        }
+    }
+
     /// Shows the active ticket's browser tab, next to its file tabs in the editor.
     #[cfg(target_os = "macos")]
     pub(super) fn toggle_browser_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1252,9 +1383,12 @@ impl Render for Shell {
                 // The panels sit 6 px apart; each half of a gap belongs to a panel so the
                 // (invisible) resize handle is in the middle of it.
                 let half = theme::GAP / 2.;
-                let columns = h_resizable("columns")
-                    .with_state(&self.columns)
-                    .with_handle_appearance(std::rc::Rc::new(|_, _, _| None))
+                let no_handle = || std::rc::Rc::new(|_: &_, _: &mut Window, _: &mut App| None);
+                // Files | editor, with the terminal under both (PhpStorm's layout); Claude keeps
+                // the full height on the right.
+                let work_columns = h_resizable("work-columns")
+                    .with_state(&self.work_columns)
+                    .with_handle_appearance(no_handle())
                     .child(
                         resizable_panel()
                             .visible(!self.state.files_collapsed)
@@ -1265,8 +1399,28 @@ impl Render for Shell {
                     .child(
                         resizable_panel()
                             .size_range(px(320.)..Pixels::MAX)
-                            .child(div().size_full().px(half).child(island().child(view.editor.clone()))),
+                            .child(div().size_full().pl(half).child(island().child(view.editor.clone()))),
+                    );
+                let terminal_open = self.state.terminal_open;
+                let rows = v_resizable("rows")
+                    .with_state(&self.rows)
+                    .with_handle_appearance(no_handle())
+                    .child(
+                        resizable_panel()
+                            .size_range(px(160.)..Pixels::MAX)
+                            .child(div().size_full().when(terminal_open, |top| top.pb(half)).child(work_columns)),
                     )
+                    .child(
+                        resizable_panel()
+                            .visible(terminal_open)
+                            .size(px(self.state.terminal_height()) + half)
+                            .size_range(px(AppState::MIN_TERMINAL_HEIGHT) + half..Pixels::MAX)
+                            .child(div().size_full().pt(half).child(island().child(view.terminal.clone()))),
+                    );
+                let columns = h_resizable("columns")
+                    .with_state(&self.columns)
+                    .with_handle_appearance(no_handle())
+                    .child(resizable_panel().size_range(px(520.)..Pixels::MAX).child(div().size_full().pr(half).child(rows)))
                     .child(
                         resizable_panel()
                             .visible(!self.state.claude_collapsed)

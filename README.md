@@ -33,6 +33,13 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 - **Git state at a glance.** Branch and changes per repo in the status bar and the ticket menu;
   changed files are coloured in the tree.
 - **Search.** `Cmd/Ctrl+Shift+O` finds files by name and text across all repos of the ticket.
+- **Terminal.** A real terminal under the files and the editor: your login shell, colours,
+  `vim`, `htop`, `npm run dev`, Ctrl+C. Several tabs per ticket; they keep running while you
+  look at another ticket.
+- **Markdown preview with Run buttons.** A `.md` file opens as a preview (switch to Editor or
+  Split at the top right). Code blocks tagged `bash`, `sh`, `zsh`, `shell` or `console` get a
+  **Run** button that types them into a new terminal tab in the file's folder, so README
+  install steps are one click.
 - **Claude panel.** Runs the Claude Code CLI you already have. Several sessions per ticket,
   history, model, effort and permission pickers per session, attach or paste files and images,
   stop, and settings for login or API key, defaults and sounds.
@@ -109,6 +116,9 @@ To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 | `Cmd/Ctrl+S` | Save |
 | `Cmd/Ctrl+W` | Close editor tab |
 | `Ctrl+Tab` | Next editor tab |
+| `Alt+F12` or `` Ctrl+` `` | Open, focus or hide the terminal |
+| `Cmd+C` / `Cmd+V` in the terminal | Copy the selection / paste (`Ctrl+Shift+C` / `Ctrl+Shift+V` on Windows and Linux) |
+| `Cmd+T` / `Cmd+W` in the terminal | New / close terminal tab (`Ctrl+Shift+T` / `Ctrl+Shift+W` on Windows and Linux) |
 | `Enter` / `Shift+Enter` | Send to Claude / new line |
 
 ## Good to know
@@ -126,7 +136,7 @@ To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 
 ## Not there yet
 
-Commit, diff and push from the app; adding a repo to an existing workspace; a terminal; code intelligence (go to
+Commit, diff and push from the app; adding a repo to an existing workspace; code intelligence (go to
 definition, completion); Vue syntax highlighting beyond HTML; keyboard navigation in the file tree.
 
 ## Develop

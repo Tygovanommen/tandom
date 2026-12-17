@@ -952,6 +952,78 @@ under Xvfb unless a line says otherwise.
   x-only scroll container. When the row overflows (`ScrollHandle::max_offset().x > 0`), a chevron
   at its end (`editor-tab-list`) lists every tab.
 
+## Terminal and Markdown round
+
+Found while building the terminal panel (`terminal_view.rs`, `terminal_panel.rs`,
+`ws_core::terminal`) and the Markdown preview (`markdown_preview.rs`, `ws_core::markdown`). Run
+on macOS with the driver.
+
+- **Terminal emulation lives in core.** `alacritty_terminal` 0.26 (no default features) has the
+  PTY (`tty::new`), the parser and the grid (`Term`), and no GUI code, so
+  `ws_core::terminal::Terminal` wraps it: `start(TerminalOptions, on_event)`, `key`, `paste`,
+  `run`, `resize`, `scroll`, `select_*`, `screen() -> Screen` (styled runs per visible line,
+  cursor, selection, colours already resolved against a `Palette`). Its event loop thread reads
+  the PTY and calls `on_event` (`Changed` once until `screen()` is read, `Title`, `Copy`,
+  `Exited`); the view forwards that over an `async_channel` like the Claude events. Dropping the
+  `Terminal` sends `Msg::Shutdown`; the loop thread then drops the PTY, which SIGHUPs the shell.
+  Answers to the program's queries (`PtyWrite`, colour and size requests) are written back from
+  the listener itself, through the `EventLoopSender` it gets right after the loop is made.
+- **Drawing a grid.** A `canvas(prepaint, paint)`: prepaint has the bounds, so it computes
+  columns and lines from the cell size (`text_system.advance(font_id, size, 'm')`,
+  line height `font_size * 1.3`), calls `terminal.resize` and reads the screen in the same
+  frame. Paint draws background quads per run (`window.paint_quad(fill(..))`), the cursor, then
+  each run's text with `text_system.shape_line(..).paint(origin, line_height, TextAlign::Left,
+  None, window, cx)` at `column * cell_width`, so a glyph that is a little wider never shifts
+  the rest of the line. Under a block cursor the character is repainted in the background
+  colour. The cell geometry goes into an `Rc<Cell<Layout>>` for mapping the mouse to cells.
+- **Key order in GPUI.** Bindings are matched *before* `on_key_down` listeners; a key with a
+  matching binding never reaches the listener. Bindings without a context rank like the deepest
+  context, and among equal ranks the one bound later wins. So the terminal's bindings (context
+  `"Terminal"`, set on the focused element) are bound after the app-wide ones in `main.rs`, and
+  keys the shell needs are bound to `NoAction` there: `tab`/`shift-tab` (the library's `Root`
+  moves focus with them), `escape`, `ctrl-tab`, and off macOS the Ctrl keys the app uses. A
+  `NoAction` suppresses every binding of equal or lower rank; the key then goes to the
+  listener. `cx.intercept_keystrokes` would also work but is app-global.
+- **Key → bytes** is pure (`ws_core::terminal::key_bytes`, unit tested): xterm sequences,
+  application cursor mode, `\e[1;<mod>X` for modified arrows, Ctrl+letter control bytes, Alt as
+  Meta for letters, macOS habits (Option+←/→ word jump, Cmd+←/→ line start/end,
+  Cmd+Backspace). Cmd combinations return `None` and stay with the app. No IME: text comes from
+  `KeyDownEvent::keystroke.key_char`, so dead keys and input methods do not compose yet.
+- **Running commands in a fresh shell** waits until the shell enables bracketed paste (zsh and
+  bash 5 do when the prompt is ready), or its output was quiet for 400 ms, or 5 s; then the
+  commands go in as one bracketed paste plus Enter, so a multi-line block runs as typed.
+- **A panel that starts hidden** (`resizable_panel().visible(false)`) has no size in the
+  `ResizableState`; when shown it gets the library's minimum, not `.size(..)`. The shell sets
+  the remembered height with `state.resize_panel(ix, size, window, cx)` from
+  `window.on_next_frame`, once a frame shows the panel (resizes of hidden panels are ignored).
+  `ResizablePanelEvent::Resized` (subscribe to the state entity) reports drags.
+- **Markdown preview** is the library's `TextView::new(&Entity<TextViewState>)` with
+  `TextViewState::markdown("", cx).scrollable(true)` and `set_text` after edits (debounced
+  150 ms). `code_block_actions(|block: &CodeBlock, window, cx| element)` puts our row (language,
+  Copy, Run) in each block's corner; it hides the library's language label, and needs
+  `TextViewStyle { code_block: StyleRefinement::default().pt(px(34.)), .. }` so the row does not
+  cover code. `CodeBlock::span` (byte range in the source) maps a rendered block to
+  `ws_core::markdown::fenced_blocks` (headings for tab titles). `on_link_click` and
+  `image_source` replace link opening and image loading (relative paths resolved next to the
+  file). All three callbacks must be `Send + Sync`: they post a `PreviewAction` on an
+  `async_channel` that the editor pane reads in a `spawn_in` task. Code block colours need the
+  grammar feature (`tree-sitter-bash` was added; `zsh`/`shell`/`console` blocks stay plain).
+- **Hidden editor, focus.** In Preview mode the code editor is not rendered, but it could still
+  hold focus and take typing. `EditorPane::focus_tab` focuses the preview's
+  `TextViewState::focus_handle()` instead.
+- New element ids: `toggle-terminal-panel`, `terminal-tab-N`, `close-terminal-tab-N`,
+  `terminal-new-tab`, `terminal-hide`, `terminal` (the focused terminal area),
+  `md-mode-editor|split|preview`, `md-run-all`, `md-run-N` / `md-copy-N` (N = index of the
+  fenced block in the file). The driver's own `screenshot <file>` works on macOS.
+
+| Core item | What it is |
+|---|---|
+| `terminal::Terminal::start(TerminalOptions { cwd, program, columns, lines, palette }, on_event)` | `program: None` = `$SHELL -l` (PowerShell on Windows). Env: `TERM=xterm-256color`, `COLORTERM`, `TERM_PROGRAM=Tandom`, PATH from `env::path()`, `LANG` when unset. |
+| `terminal::key_bytes`, `paste_bytes`, `run_bytes` | Pure input encoding (tested). |
+| `markdown::fenced_blocks(text) -> Vec<FencedBlock>` | `lang`, `code`, `start..end` bytes, `line`, `heading`. |
+| `markdown::is_runnable(lang)`, `markdown::commands(lang, code)` | Only `bash sh zsh shell console`; `console` keeps the `$ ` lines without the prompt. |
+| `AppState.terminal_open`, `AppState.terminal_height` / `terminal_height()` | Panel shown, its height (clamped 100..2000, default 260). |
+
 ## macOS and Windows (for CI; nothing here was run on either)
 
 - Use the current stable Rust toolchain (see "Rust toolchain"). If stable still lacks the two std

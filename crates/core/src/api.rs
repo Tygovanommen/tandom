@@ -510,6 +510,46 @@ pub struct AppState {
     /// May be missing or out of range: use [`AppState::active_session_for`].
     #[serde(deserialize_with = "crate::state::indexes_from_any")]
     pub active_session: BTreeMap<String, usize>,
+    /// Settings of the Claude panel.
+    pub claude: ClaudeSettings,
+}
+
+/// How the app talks to Claude, chosen in the Claude panel's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClaudeConnection {
+    /// The Claude Code CLI's own login (the user's Claude subscription).
+    #[default]
+    Login,
+    /// An API key from the `ANTHROPIC_API_KEY` environment variable (pay per use).
+    ApiKeyEnv,
+}
+
+/// Settings of the Claude panel, stored in [`AppState`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClaudeSettings {
+    pub connection: ClaudeConnection,
+    /// Model for new sessions; `None` = the CLI's default.
+    pub default_model: Option<String>,
+    /// Passed as `--permission-mode`.
+    pub permission_mode: String,
+    /// Play a sound when Claude finishes a turn.
+    pub sound_done: bool,
+    /// Play a sound when Claude needs an answer or a permission.
+    pub sound_question: bool,
+}
+
+impl Default for ClaudeSettings {
+    fn default() -> Self {
+        ClaudeSettings {
+            connection: ClaudeConnection::Login,
+            default_model: None,
+            permission_mode: "acceptEdits".into(),
+            sound_done: true,
+            sound_question: false,
+        }
+    }
 }
 
 impl Default for AppState {
@@ -520,6 +560,7 @@ impl Default for AppState {
             active_tab: None,
             sessions: BTreeMap::new(),
             active_session: BTreeMap::new(),
+            claude: ClaudeSettings::default(),
         }
     }
 }

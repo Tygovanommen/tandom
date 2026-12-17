@@ -71,7 +71,15 @@ fn main() {
         cx.on_action(|_: &CloseTab, cx| with_shell(cx, |shell, window, cx| shell.close_tab(window, cx)));
         cx.on_action(|_: &NextTab, cx| with_shell(cx, |shell, window, cx| shell.next_tab(window, cx)));
         cx.on_action(|_: &FocusSearch, cx| with_shell(cx, |shell, window, cx| shell.focus_search(window, cx)));
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // Quitting drops unsaved editor tabs, so the shell asks first. Without a window there is
+        // nothing to lose.
+        cx.on_action(|_: &Quit, cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            } else {
+                with_shell(cx, |shell, window, cx| shell.request_quit(window, cx));
+            }
+        });
         // The macOS menu bar (ignored on other systems).
         cx.set_menus(vec![
             gpui_kit::Menu {
@@ -117,6 +125,11 @@ fn main() {
         gpui_kit::open_window(options, cx, move |window, cx| {
             let shell = cx.new(|cx| Shell::new(window, cx));
             cx.set_global(MainShell(shell.downgrade(), window.window_handle()));
+            // The window's close button: the same question as Quit when files are unsaved.
+            let closing = shell.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                closing.update(cx, |shell, cx| shell.may_close(window, cx)).unwrap_or(true)
+            });
             shell
         })
         .detach_and_log_err(cx);

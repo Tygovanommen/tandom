@@ -355,6 +355,7 @@ impl Shell {
                 // Views of tickets that are gone go too (their Claude sessions stop).
                 let gone: Vec<PathBuf> = this.views.keys().filter(|dir| this.find_ticket(dir).is_none()).cloned().collect();
                 for dir in gone {
+                    this.rescue_unsaved(&dir, window, cx);
                     this.forget_ticket(&dir, cx);
                 }
                 let target = then
@@ -371,6 +372,36 @@ impl Shell {
                     }
                 }
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The unsaved editor texts of a ticket folder that is gone exist only in its tabs, which
+    /// are about to be dropped: writes them to a recovery folder and says where.
+    fn rescue_unsaved(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.views.get(dir) else {
+            return;
+        };
+        let unsaved = view.editor.read(cx).unsaved(cx);
+        if unsaved.is_empty() {
+            return;
+        }
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        cx.spawn_in(window, async move |this, cx| {
+            let label = name.clone();
+            let count = unsaved.len();
+            let result = cx.background_spawn(async move { api::save_recovered(&label, &unsaved) }).await;
+            this.update_in(cx, |_, window, cx| {
+                let note = match result {
+                    Ok(folder) => Notification::warning(format!(
+                        "{name} is gone from disk. Its {count} unsaved file(s) were saved to {}.",
+                        folder.display()
+                    )),
+                    Err(message) => Notification::error(format!("{name} is gone from disk and its unsaved files could not be saved: {message}")),
+                };
+                window.push_notification(note.autohide(false), cx);
             })
             .ok();
         })
@@ -606,6 +637,63 @@ impl Shell {
         if let Some(view) = self.active_view() {
             view.editor.update(cx, |editor, cx| editor.save_active(window, cx));
         }
+    }
+
+    /// Names of the open files with unsaved changes, over all open tickets.
+    fn unsaved_files(&self, cx: &App) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .views
+            .values()
+            .flat_map(|view| view.editor.read(cx).unsaved(cx))
+            .map(|(path, _)| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Quits the app; asks first when files have unsaved changes.
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_close(window, cx) {
+            cx.quit();
+        }
+    }
+
+    /// True when the window may close now. With unsaved files it may not: a dialog asks, and
+    /// its "Discard and quit" quits.
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let unsaved = self.unsaved_files(cx);
+        if unsaved.is_empty() {
+            return true;
+        }
+        let text = format!(
+            "{} file(s) have changes that are not saved: {}. Quitting discards them.",
+            unsaved.len(),
+            unsaved.join(", ")
+        );
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Unsaved changes").w(px(460.)).overlay_closable(false).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(div().text_color(theme::text_soft()).child(text.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                crate::ui::button("quit-cancel", "Cancel", crate::ui::ButtonKind::Secondary, false)
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                crate::ui::button("quit-discard", "Discard and quit", crate::ui::ButtonKind::Danger, false)
+                                    .on_click(|_, _, cx| cx.quit()),
+                            ),
+                    ),
+            )
+        });
+        false
     }
 
     pub fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {

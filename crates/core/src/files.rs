@@ -60,7 +60,12 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
     let name = target.file_name().ok_or_else(|| format!("Could not write {}: not a file path", path.display()))?;
     let tmp: PathBuf = target.with_file_name(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id()));
     let result = (|| {
-        std::fs::write(&tmp, text)?;
+        use std::io::Write;
+        // on disk before the rename: a power cut must not leave an empty file under the real name
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         #[cfg(unix)]
         if let Ok(meta) = std::fs::metadata(&target) {
             std::fs::set_permissions(&tmp, meta.permissions())?;
@@ -71,6 +76,42 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
     }
     result.map_err(err)
+}
+
+/// True when the file at `path` no longer holds `expected`, the text last read from or written to
+/// it: another program changed it, or it can no longer be read as text. A file that is gone has
+/// not changed (writing it again loses nothing).
+pub fn changed_on_disk(path: &Path, expected: &str) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => bytes != expected.as_bytes(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Saves texts that have no other place to go (the unsaved editor tabs of a ticket folder that is
+/// gone) as files in a new folder `<base>/<time>-<label>/`, named `<n>-<file name>` in the order
+/// given. Returns that folder. Never replaces anything.
+pub fn save_recovered_in(base: &Path, label: &str, files: &[(PathBuf, String)]) -> Result<PathBuf, String> {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let safe = |name: &str| -> String {
+        name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect()
+    };
+    std::fs::create_dir_all(base).map_err(|e| format!("Could not create {}: {e}", base.display()))?;
+    let mut dir = base.join(format!("{secs}-{}", safe(label)));
+    let mut attempt = 1;
+    // create_dir fails on a folder that exists: an earlier rescue is never written into
+    while let Err(e) = std::fs::create_dir(&dir) {
+        attempt += 1;
+        if e.kind() != std::io::ErrorKind::AlreadyExists || attempt > 100 {
+            return Err(format!("Could not create {}: {e}", dir.display()));
+        }
+        dir = base.join(format!("{secs}-{}-{attempt}", safe(label)));
+    }
+    for (n, (path, text)) in files.iter().enumerate() {
+        let name = path.file_name().map(|f| safe(&f.to_string_lossy())).unwrap_or_else(|| "file".into());
+        write_text(&dir.join(format!("{}-{name}", n + 1)), text)?;
+    }
+    Ok(dir)
 }
 
 /// The language id for syntax highlighting, by file extension; "text" when unknown.
@@ -185,6 +226,44 @@ mod tests {
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_to_string(&f).unwrap(), "via link");
         assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o750);
+    }
+
+    #[test]
+    fn changed_on_disk_sees_what_another_program_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.php");
+        write_text(&f, "<?php // mine\n").unwrap();
+        assert!(!changed_on_disk(&f, "<?php // mine\n"));
+        fs::write(&f, "<?php // theirs\n").unwrap();
+        assert!(changed_on_disk(&f, "<?php // mine\n"));
+        fs::write(&f, [0xff, 0x00]).unwrap();
+        assert!(changed_on_disk(&f, "<?php // mine\n"), "no longer text");
+        fs::remove_file(&f).unwrap();
+        assert!(!changed_on_disk(&f, "<?php // mine\n"), "gone: saving again loses nothing");
+        assert!(changed_on_disk(dir.path(), ""), "a folder now");
+    }
+
+    #[test]
+    fn recovered_texts_get_a_folder_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("recovered");
+        let files = [
+            (PathBuf::from("/p/acme/T-1/backend/routes/api.php"), "<?php // unsaved\n".to_string()),
+            (PathBuf::from("/p/acme/T-1/frontend/routes/api.php"), "other\n".to_string()),
+        ];
+        let first = save_recovered_in(&base, "T-1", &files).unwrap();
+        assert_eq!(first.parent(), Some(base.as_path()));
+        assert!(first.file_name().unwrap().to_string_lossy().ends_with("-T-1"));
+        assert_eq!(fs::read_to_string(first.join("1-api.php")).unwrap(), "<?php // unsaved\n");
+        assert_eq!(fs::read_to_string(first.join("2-api.php")).unwrap(), "other\n");
+        // a second rescue (same second, same ticket) never writes into the first
+        let second = save_recovered_in(&base, "T-1", &files[..1]).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read_dir(&first).unwrap().count(), 2);
+        // odd names stay inside the folder
+        let odd = save_recovered_in(&base, "../x y", &[(PathBuf::from(".."), "t".to_string())]).unwrap();
+        assert_eq!(odd.parent(), Some(base.as_path()));
+        assert_eq!(fs::read_to_string(odd.join("1-file")).unwrap(), "t");
     }
 
     #[test]

@@ -3,7 +3,9 @@
 //!
 //! - **Workspaces**: [`discover_workspaces`], [`load_workspace`], [`repo_status`], [`sync_links`];
 //!   types [`Workspace`], [`Ticket`], [`TicketRepo`], [`RepoKind`], [`RepoStatus`], [`FileChange`].
-//! - **Files**: [`list_dir`], [`read_text`], [`write_text`], [`language_for`]; [`FileEntry`].
+//! - **Files**: [`list_dir`], [`read_text`], [`write_text`], [`changed_on_disk`], [`save_recovered`],
+//!   [`language_for`];
+//!   [`FileEntry`].
 //! - **Tickets**: [`create_ticket`] ([`RepoChoice`], [`CreateResult`]), [`check_before_finish`]
 //!   ([`Problem`], [`ProblemKind`]), [`finish_ticket`] ([`FinishResult`]).
 //! - **Other programs**: [`open_in`] ([`ExternalApp`]).
@@ -140,6 +142,20 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
     crate::files::write_text(path, text)
 }
 
+/// True when the file no longer holds `expected` (the text last read from or written to it):
+/// another program changed it meanwhile. False when it is unchanged or gone. Check this before
+/// [`write_text`] replaces a file with an editor's text.
+pub fn changed_on_disk(path: &Path, expected: &str) -> bool {
+    crate::files::changed_on_disk(path, expected)
+}
+
+/// Saves the unsaved editor texts of a ticket folder that is gone from disk, so they are not lost
+/// with its tabs: one file per text in a new folder under `<OS config dir>/workspaces-app/recovered/`.
+/// `label` is the ticket's name, `files` the original path and text of each tab. Returns the folder.
+pub fn save_recovered(label: &str, files: &[(PathBuf, String)]) -> Result<PathBuf, String> {
+    crate::files::save_recovered_in(&AppState::file().with_file_name("recovered"), label, files)
+}
+
 /// The language id for syntax highlighting, by file name: "php", "javascript", "typescript",
 /// "tsx", "json", "markdown", "css", "html" (also Vue and Blade), else "text".
 pub fn language_for(path: &Path) -> &'static str {
@@ -226,6 +242,9 @@ pub enum ProblemKind {
 /// Only [`ProblemKind::Uncommitted`] and [`ProblemKind::Error`] on a repo make
 /// [`finish_ticket`] refuse without `force`. `Unpushed` commits stay on their branch in `main`,
 /// and `Leftover` files make the folder stay; both are worth a warning, not a refusal.
+/// Changes shelved in PhpStorm (`.idea/shelf`) count as `Uncommitted` in a worktree and as a
+/// `Leftover` in the ticket folder. Commits on a detached HEAD that are on no branch are an
+/// `Error`: they would be lost, so [`finish_ticket`] refuses them with `force` too.
 pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
     crate::ops::check_before_finish(ticket)
 }
@@ -253,7 +272,8 @@ pub struct FinishResult {
 ///
 /// - `Err`: refused, **nothing was removed**. Either the folder may never be finished (`main`,
 ///   a link, anything that is not a ticket folder of a workspace), or `force` is off and a
-///   worktree has uncommitted changes or could not be read. The message says which; show it.
+///   worktree has uncommitted changes or could not be read, or (also with `force`) a worktree
+///   has commits on a detached HEAD that are on no branch. The message says which; show it.
 /// - `Ok` with `removed` true: the ticket is gone. `kept` may still name a branch that was not
 ///   merged or a link that could not be removed.
 /// - `Ok` with `removed` false: partly done. Some worktrees may be gone; `kept` says what is

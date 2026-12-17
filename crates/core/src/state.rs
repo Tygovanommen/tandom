@@ -31,7 +31,8 @@ pub(crate) fn sessions_from_any<'de, D: Deserializer<'de>>(
     Ok(out)
 }
 
-/// One session: an object with `id`, `title` and `model` (each optional), or just the id.
+/// One session: an object with `id`, `title`, `model` and `resolvedModel` (each optional), or
+/// just the id.
 fn session_from(value: &Value) -> Option<SessionInfo> {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
     match value {
@@ -40,6 +41,7 @@ fn session_from(value: &Value) -> Option<SessionInfo> {
             id: text(fields.get("id")),
             title: text(fields.get("title")).unwrap_or_default(),
             model: text(fields.get("model")),
+            resolved_model: text(fields.get("resolvedModel")),
         }),
         _ => None,
     }
@@ -94,7 +96,12 @@ mod tests {
         state.sessions.insert(
             "/p/acme/main".into(),
             vec![
-                SessionInfo { id: Some("abc".into()), title: "Fix the login".into(), model: Some("opus".into()) },
+                SessionInfo {
+                    id: Some("abc".into()),
+                    title: "Fix the login".into(),
+                    model: Some("opus".into()),
+                    resolved_model: Some("claude-opus-5-5".into()),
+                },
                 SessionInfo::default(),
             ],
         );
@@ -145,7 +152,7 @@ mod tests {
         let state = load_from(&file);
         assert_eq!(state.projects_dir, PathBuf::from("/p"));
         assert_eq!((state.open_tabs.len(), state.active_tab), (2, Some(1)));
-        let one = |id: &str| vec![SessionInfo { id: Some(id.into()), title: String::new(), model: None }];
+        let one = |id: &str| vec![SessionInfo { id: Some(id.into()), ..SessionInfo::default() }];
         assert_eq!(state.sessions.len(), 2);
         assert_eq!(state.sessions["/p/acme/main"], one("abc-123"));
         assert_eq!(state.sessions_for(Path::new("/p/acme/LOGIN-42")), one("def-456"));
@@ -182,6 +189,7 @@ mod tests {
             id: id.map(String::from),
             title: title.into(),
             model: model.map(String::from),
+            resolved_model: None,
         };
         assert_eq!(state.sessions.keys().collect::<Vec<_>>(), ["/a", "/f"]);
         assert_eq!(

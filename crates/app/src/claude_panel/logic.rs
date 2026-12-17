@@ -51,6 +51,8 @@ pub struct ToolLine {
     pub detail: String,
     /// The repo the file is in; empty when it is in none or the tool has no file.
     pub repo: String,
+    /// `detail` is the path of a file (it gets a file-type icon).
+    pub is_file: bool,
 }
 
 /// Turns a tool name and its one-line summary into a row. `roots` are the folders paths are
@@ -68,7 +70,7 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
     };
     let has_path = matches!(name, "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit");
     let (detail, repo) = if has_path { relative_to_roots(summary, roots) } else { (summary.to_string(), String::new()) };
-    ToolLine { kind, verb: verb.to_string(), detail, repo }
+    ToolLine { kind, verb: verb.to_string(), detail, repo, is_file: has_path && !summary.trim().is_empty() }
 }
 
 /// `path` relative to the longest root that contains it, with that root's label.
@@ -149,6 +151,133 @@ pub fn model_label(id: Option<&str>) -> String {
         .unwrap_or_else(|| id.unwrap_or("Default").to_string())
 }
 
+/// A short name for the model id the CLI reports: `claude-opus-5-5` gives "Opus 5.5",
+/// `claude-sonnet-5` "Sonnet 5", `claude-3-5-sonnet-20241022` "Sonnet 3.5". Dates
+/// (`-20251101`, `@20251101`), `-latest`, a Bedrock version (`-v1:0`), a provider prefix
+/// (`us.anthropic.`, `anthropic/`) and bracketed tags (`[1m]`) are left out. An id that is not
+/// built like this is shown as it is (without tags and surrounding spaces).
+pub fn friendly_model(id: &str) -> String {
+    // without "[1m]" and the like
+    let mut plain = String::new();
+    let mut depth = 0usize;
+    for c in id.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let plain = plain.trim();
+    let lower = plain.to_ascii_lowercase();
+    let known = ["fable", "opus", "sonnet", "haiku"];
+    // "us.anthropic.claude-…", "anthropic/claude-…"
+    let core = match lower.find("claude-") {
+        Some(at) if at == 0 || lower[..at].ends_with(['.', '/']) => &lower[at + "claude-".len()..],
+        _ if known.contains(&lower.as_str()) => lower.as_str(),
+        _ => return plain.to_string(),
+    };
+    let core = core.split('@').next().unwrap_or(core);
+    let mut words: Vec<&str> = Vec::new();
+    let mut numbers: Vec<&str> = Vec::new();
+    for part in core.split('-') {
+        let digits = !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+        if digits && part.len() <= 2 {
+            numbers.push(part);
+        } else if (digits && part.len() == 8) || part == "latest" || is_version_suffix(part) {
+            // a date or a deployment version: not part of the name
+        } else if !part.is_empty() && part.chars().all(|c| c.is_ascii_alphabetic()) {
+            words.push(part);
+        } else {
+            return plain.to_string();
+        }
+    }
+    if words.is_empty() {
+        return plain.to_string();
+    }
+    let mut label = words
+        .iter()
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map(|first| first.to_ascii_uppercase().to_string() + chars.as_str()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !numbers.is_empty() {
+        label.push(' ');
+        label.push_str(&numbers.join("."));
+    }
+    label
+}
+
+/// "v1:0", "v2": the version Bedrock appends to a model id.
+fn is_version_suffix(part: &str) -> bool {
+    part.strip_prefix('v').is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == ':'))
+}
+
+/// What the model button of a session shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerLabel {
+    /// "Default", or the chosen model.
+    pub main: String,
+    /// With "Default": the model actually in use, once the CLI named it. Shown muted.
+    pub detail: Option<String>,
+    /// The tooltip.
+    pub hint: String,
+}
+
+/// The tooltip of the model button while nobody knows what "Default" stands for.
+pub const DEFAULT_MODEL_HINT: &str = "Set by Claude Code; shown after the first reply";
+
+/// The label of the model button: `chosen` is the session's model (`None` = Default),
+/// `resolved` the model id the CLI last reported while the session was on Default.
+pub fn picker_label(chosen: Option<&str>, resolved: Option<&str>) -> PickerLabel {
+    match chosen {
+        Some(id) => {
+            let listed = ws_core::api::claude_models().into_iter().find(|choice| choice.id.as_deref() == Some(id));
+            let main = listed.map(|choice| choice.label).unwrap_or_else(|| friendly_model(id));
+            PickerLabel { main, detail: None, hint: "Model for this session".to_string() }
+        }
+        None => {
+            let resolved = resolved.map(str::trim).filter(|id| !id.is_empty());
+            PickerLabel {
+                main: "Default".to_string(),
+                detail: resolved.map(friendly_model),
+                hint: match resolved {
+                    Some(id) => format!("Claude Code's default model, currently {id}"),
+                    None => DEFAULT_MODEL_HINT.to_string(),
+                },
+            }
+        }
+    }
+}
+
+/// What the shell is told when the CLI says it is not signed in.
+pub const LOGIN_REASON: &str = "Claude Code is not logged in. Run claude in a terminal and use /login.";
+
+/// Whether an error text of the CLI means that it is not signed in (or its key is refused), so
+/// that Claude cannot go on without the user.
+pub fn login_needed(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["not logged in", "/login", "invalid api key", "authentication_failed", "authentication_error", "oauth token"]
+        .iter()
+        .any(|sign| message.contains(sign))
+}
+
+/// The one line the shell is told when tools were denied: "Claude was not allowed to use Bash".
+pub fn denied_reason(tools: &[String]) -> String {
+    match tools {
+        [] => "Claude was not allowed to use a tool".to_string(),
+        [one] => format!("Claude was not allowed to use {one}"),
+        [first @ .., last] => format!("Claude was not allowed to use {} and {last}", first.join(", ")),
+    }
+}
+
+/// How long a turn took, in whole seconds (rounded), for `TurnFinished`.
+pub fn turn_seconds(took: Duration) -> u64 {
+    (took.as_millis() as u64 + 500) / 1000
+}
+
 /// The label of a permission mode; an unknown one is shown as it is.
 pub fn permission_label(id: &str) -> String {
     ws_core::api::claude_permission_modes()
@@ -165,7 +294,10 @@ mod tests {
 
     use ws_core::api::{ClaudeSettings, Sound};
 
-    use super::{ago, model_label, pasted_paths, permission_label, sound_for_turn, title_from_prompt, tool_line, ToolKind};
+    use super::{
+        ago, denied_reason, friendly_model, login_needed, model_label, pasted_paths, permission_label, picker_label,
+        sound_for_turn, title_from_prompt, tool_line, turn_seconds, ToolKind, DEFAULT_MODEL_HINT,
+    };
 
     #[test]
     fn titles() {
@@ -192,6 +324,7 @@ mod tests {
         let edit = tool_line("Edit", "/p/acme/T-1/backend/routes/api.php", &roots());
         assert_eq!((edit.kind, edit.verb.as_str()), (ToolKind::Edit, "Edit"));
         assert_eq!((edit.detail.as_str(), edit.repo.as_str()), ("routes/api.php", "backend"));
+        assert!(edit.is_file);
 
         let create = tool_line("Write", "/p/acme/main/frontend/pages/login.vue", &roots());
         assert_eq!((create.kind, create.verb.as_str()), (ToolKind::Create, "Create"));
@@ -204,6 +337,7 @@ mod tests {
 
         let bash = tool_line("Bash", "php artisan test /p/acme/T-1/backend", &roots());
         assert_eq!((bash.verb.as_str(), bash.detail.as_str(), bash.repo.as_str()), ("Run", "php artisan test /p/acme/T-1/backend", ""));
+        assert!(!bash.is_file && !tool_line("Read", " ", &roots()).is_file);
         assert_eq!(tool_line("Grep", "TODO", &roots()).verb, "Search");
         assert_eq!(tool_line("WebFetch", "", &roots()).verb, "WebFetch");
         assert_eq!(tool_line("", "", &roots()).verb, "Tool");
@@ -237,6 +371,75 @@ mod tests {
         // question sound off: a long turn with a denial still says it is done
         let done_only = ClaudeSettings { sound_done: true, sound_question: false, ..Default::default() };
         assert_eq!(sound_for_turn(&done_only, long, true, false), Some(Sound::Done));
+    }
+
+    #[test]
+    fn friendly_model_names() {
+        for (id, label) in [
+            ("claude-opus-5-5", "Opus 5.5"),
+            ("claude-sonnet-5", "Sonnet 5"),
+            ("claude-fable-5-2", "Fable 5.2"),
+            ("claude-opus-4-5-20251101", "Opus 4.5"),
+            ("claude-sonnet-5[1m]", "Sonnet 5"),
+            (" claude-opus-5-5-20261002[1m] ", "Opus 5.5"),
+            ("claude-haiku-4-5@20251001", "Haiku 4.5"),
+            ("claude-sonnet-4-latest", "Sonnet 4"),
+            ("claude-3-5-sonnet-20241022", "Sonnet 3.5"),
+            ("claude-3-opus", "Opus 3"),
+            ("us.anthropic.claude-opus-4-5-20251101-v1:0", "Opus 4.5"),
+            ("anthropic/claude-sonnet-5", "Sonnet 5"),
+            ("Claude-Opus-5-5", "Opus 5.5"),
+            ("claude-fake-1", "Fake 1"),
+            ("opus", "Opus"),
+            ("sonnet[1m]", "Sonnet"),
+            // not built like a Claude model id: shown as it is
+            ("gpt-x", "gpt-x"),
+            ("my-proxy/model_7", "my-proxy/model_7"),
+            ("claude-opus-5.5", "claude-opus-5.5"),
+            ("claude-5", "claude-5"),
+            ("claude-", "claude-"),
+            ("notclaude-opus-5", "notclaude-opus-5"),
+            ("custom[beta]", "custom"),
+            ("", ""),
+        ] {
+            assert_eq!(friendly_model(id), label, "{id}");
+        }
+    }
+
+    #[test]
+    fn model_button() {
+        let unknown = picker_label(None, None);
+        assert_eq!((unknown.main.as_str(), unknown.detail.as_deref(), unknown.hint.as_str()), ("Default", None, DEFAULT_MODEL_HINT));
+        assert_eq!(picker_label(None, Some("  ")), unknown);
+
+        let known = picker_label(None, Some("claude-opus-5-5[1m]"));
+        assert_eq!((known.main.as_str(), known.detail.as_deref()), ("Default", Some("Opus 5.5")));
+        assert!(known.hint.contains("claude-opus-5-5[1m]"), "{}", known.hint);
+
+        // a chosen model is shown alone, whatever the default was
+        let chosen = picker_label(Some("sonnet"), Some("claude-opus-5-5"));
+        assert_eq!((chosen.main.as_str(), chosen.detail.as_deref()), ("Sonnet", None));
+        assert_eq!(picker_label(Some("claude-fable-5-2"), None).main, "Fable 5.2");
+        assert_eq!(picker_label(Some("odd one"), None).main, "odd one");
+    }
+
+    #[test]
+    fn attention() {
+        assert!(login_needed("Not logged in · Please run /login"));
+        assert!(login_needed("Invalid API key · Please run /login"));
+        assert!(login_needed("API Error: 401 authentication_error"));
+        assert!(!login_needed("boom: the fake CLI crashed on purpose"));
+        assert!(!login_needed("Overloaded"));
+        assert_eq!(denied_reason(&["Bash".to_string()]), "Claude was not allowed to use Bash");
+        assert_eq!(
+            denied_reason(&["Bash".to_string(), "Write".to_string(), "WebFetch".to_string()]),
+            "Claude was not allowed to use Bash, Write and WebFetch"
+        );
+        assert_eq!(denied_reason(&[]), "Claude was not allowed to use a tool");
+        assert_eq!(turn_seconds(Duration::from_millis(0)), 0);
+        assert_eq!(turn_seconds(Duration::from_millis(1499)), 1);
+        assert_eq!(turn_seconds(Duration::from_millis(1500)), 2);
+        assert_eq!(turn_seconds(Duration::from_secs(75)), 75);
     }
 
     #[test]

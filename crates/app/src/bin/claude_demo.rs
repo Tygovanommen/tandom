@@ -10,6 +10,8 @@
 //!   and `frontend`, when they exist, are the repos.
 //! - `WS_CLAUDE_CLI`: read by the panel itself: the CLI to run instead of `claude`.
 //! - `WS_DEMO_RESTORE`: saved sessions as `id=title;id=title` (shown as restored tabs).
+//! - `WS_DEMO_RESOLVED`: the model id the restored sessions remember for "Default".
+//! - `WS_DEMO_REDUCE_MOTION=1`: sets the `ReduceMotion` global, as the shell would.
 //! - `WS_DEMO_ATTACH`: paths separated by `:` for the "attach" test button.
 //! - `WS_DEMO_ACCENT`: the accent colour as RRGGBB (default e2a53a).
 //! - `WS_DEMO_API_KEY_CONNECTION=1`: start with "API key from environment" chosen.
@@ -24,8 +26,14 @@ mod assets;
 mod claude_contract;
 #[path = "../claude_panel.rs"]
 mod claude_panel;
+#[path = "../file_icons.rs"]
+#[allow(dead_code)]
+mod file_icons;
 #[path = "../theme.rs"]
 mod theme;
+#[path = "../ui.rs"]
+#[allow(dead_code)]
+mod ui;
 
 use std::path::PathBuf;
 
@@ -57,7 +65,9 @@ impl Demo {
                 ClaudePanelEvent::SessionsChanged { sessions, active } => {
                     let list: Vec<String> = sessions
                         .iter()
-                        .map(|s| format!("[id={:?} title={:?} model={:?}]", s.id, s.title, s.model))
+                        .map(|s| {
+                            format!("[id={:?} title={:?} model={:?} resolved={:?}]", s.id, s.title, s.model, s.resolved_model)
+                        })
                         .collect();
                     format!("SessionsChanged active={active:?} {}", list.join(" "))
                 }
@@ -66,6 +76,12 @@ impl Demo {
                     format!("SettingsChanged {settings:?}")
                 }
                 ClaudePanelEvent::FilesTouched => "FilesTouched".to_string(),
+                ClaudePanelEvent::TurnFinished { session_title, ok, stopped, seconds } => {
+                    format!("TurnFinished ok={ok} stopped={stopped} seconds={seconds} title={session_title:?}")
+                }
+                ClaudePanelEvent::NeedsAttention { session_title, reason } => {
+                    format!("NeedsAttention reason={reason:?} title={session_title:?}")
+                }
             };
             eprintln!("EVENT {line}");
             this.last_event = line.chars().take(48).collect::<String>().into();
@@ -138,7 +154,13 @@ fn main() {
         .unwrap_or_default()
         .split(';')
         .filter_map(|entry| entry.split_once('='))
-        .map(|(id, title)| SessionInfo { id: Some(id.to_string()), title: title.to_string(), model: None })
+        .map(|(id, title)| SessionInfo {
+            id: Some(id.to_string()),
+            title: title.to_string(),
+            // what a session saved by an earlier run remembers about "Default"
+            resolved_model: std::env::var("WS_DEMO_RESOLVED").ok().filter(|model| !model.is_empty()),
+            ..Default::default()
+        })
         .collect();
     let accent = std::env::var("WS_DEMO_ACCENT").ok().and_then(|hex| u32::from_str_radix(&hex, 16).ok()).unwrap_or(0xe2a53a);
     let attach: Vec<PathBuf> =
@@ -160,6 +182,9 @@ fn main() {
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         theme::apply(cx);
+        if std::env::var_os("WS_DEMO_REDUCE_MOTION").is_some() {
+            cx.set_global(claude_panel::ReduceMotion(true));
+        }
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();

@@ -51,6 +51,15 @@
 //!   an assumption.
 //! - What follows an interrupt on stdout (the docs say the turn's result message follows the
 //!   interrupt receipt "on a clean interrupt", not what its `subtype` / `is_error` are).
+//! - The name of the field of `system`/`init` that holds the model. Read again on 2026-12-17:
+//!   the headless page ("Read session metadata") says "The `system/init` event reports session
+//!   metadata including the model, tools, MCP servers, and loaded plugins" and names the fields
+//!   `plugins`, `plugin_errors`, `mcp_servers`, `mcp_server_errors` and `capabilities`, but not
+//!   the model's. `model` (a string with the full model id) is the long-standing name and what
+//!   is parsed here; the `SDKSystemMessage` type on the TypeScript SDK page could not be read
+//!   (the page is cut off before it) and the CLI binary in the build container is compiled, so
+//!   its init object could not be read either. If the field is absent or not a string,
+//!   `SessionStarted` carries `model: None` and the picker just says "Default".
 //! - When `system`/`init` is printed with stream-json input: at process start, or only once the
 //!   first prompt arrives. If it is the latter, `SessionStarted` for a new conversation arrives
 //!   after the first [`Session::send`], not right after [`Session::start`].
@@ -191,7 +200,11 @@ fn parse_system(value: &Value) -> Vec<ClaudeEvent> {
         return Vec::new();
     }
     match str_field(value, "session_id") {
-        Some(id) if !id.is_empty() => vec![ClaudeEvent::SessionStarted { session_id: id.to_string() }],
+        Some(id) if !id.is_empty() => {
+            // `model` is the full id of the model the session runs on (see the module docs).
+            let model = str_field(value, "model").map(str::trim).filter(|m| !m.is_empty()).map(String::from);
+            vec![ClaudeEvent::SessionStarted { session_id: id.to_string(), model }]
+        }
         _ => Vec::new(),
     }
 }
@@ -597,6 +610,8 @@ struct State {
     /// The session was dropped.
     closed: bool,
     last_session_id: Option<String>,
+    /// The model id the CLI last reported in `init`; what `SessionStarted` was last emitted with.
+    reported_model: Option<String>,
     /// The model the user wants; `None` is the CLI's default.
     model: Option<String>,
     /// The model the live process was started with.
@@ -670,6 +685,7 @@ impl Session {
                 restart_on_send: false,
                 closed: false,
                 last_session_id: resume.clone(),
+                reported_model: None,
                 model,
                 process_model: None,
                 next_request: 0,
@@ -686,7 +702,7 @@ impl Session {
         if let Some(id) = resume {
             let _ = shared.first_id.set(id.clone());
             let _emit = lock(&shared.emit);
-            (shared.on_event)(ClaudeEvent::SessionStarted { session_id: id });
+            (shared.on_event)(ClaudeEvent::SessionStarted { session_id: id, model: None });
         }
         Ok(Session { shared })
     }
@@ -843,14 +859,20 @@ impl Shared {
                 state.interrupted && events.iter().any(|e| matches!(e, ClaudeEvent::Done { .. }));
             for event in events {
                 match event {
-                    ClaudeEvent::SessionStarted { session_id } => {
-                        // init can be printed again (every turn, or after a restart).
-                        if state.last_session_id.as_deref() == Some(session_id.as_str()) {
+                    ClaudeEvent::SessionStarted { session_id, model } => {
+                        // init can be printed again (every turn, or after a restart): only a
+                        // new id or a newly reported / changed model is news.
+                        let same_id = state.last_session_id.as_deref() == Some(session_id.as_str());
+                        let model_news = model.is_some() && model != state.reported_model;
+                        if same_id && !model_news {
                             continue;
+                        }
+                        if model.is_some() {
+                            state.reported_model = model.clone();
                         }
                         state.last_session_id = Some(session_id.clone());
                         let _ = self.first_id.set(session_id.clone());
-                        out.push(ClaudeEvent::SessionStarted { session_id });
+                        out.push(ClaudeEvent::SessionStarted { session_id, model });
                     }
                     ClaudeEvent::Done { ok, cost_usd, denied_tools } => {
                         state.busy = false;
@@ -1183,8 +1205,19 @@ mod tests {
     fn init_gives_session_started() {
         assert_eq!(
             parse_line(INIT),
-            vec![ClaudeEvent::SessionStarted { session_id: "0b1f3c1e-8f5a-4c59-9d0e-2f6a7c1d9e11".into() }]
+            vec![ClaudeEvent::SessionStarted {
+                session_id: "0b1f3c1e-8f5a-4c59-9d0e-2f6a7c1d9e11".into(),
+                model: Some("claude-sonnet-4-5".into())
+            }]
         );
+        // no model, an empty one or one that is not a string: the id is still reported
+        for line in [
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            r#"{"type":"system","subtype":"init","session_id":"s1","model":" "}"#,
+            r#"{"type":"system","subtype":"init","session_id":"s1","model":{"id":"x"}}"#,
+        ] {
+            assert_eq!(parse_line(line), vec![ClaudeEvent::SessionStarted { session_id: "s1".into(), model: None }], "{line}");
+        }
     }
 
     #[test]
@@ -1761,13 +1794,15 @@ dir=$(dirname "$0")
 printf '%s\n' "$*" >> "$dir/args.log"
 echo $$ > "$dir/pid"
 sid=fake-1
+model=claude-fake-1
 prev=
 for a in "$@"; do
   if [ "$prev" = "--resume" ]; then sid=$a; fi
+  if [ "$prev" = "--model" ]; then model=claude-$a-9; fi
   prev=$a
 done
 deaf=0
-init() { printf '{"type":"system","subtype":"init","session_id":"%s","tools":["Read"],"model":"fake"}\n' "$sid"; }
+init() { printf '{"type":"system","subtype":"init","session_id":"%s","tools":["Read"],"model":"%s"}\n' "$sid" "$model"; }
 delta() { printf '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"%s"}},"session_id":"%s","parent_tool_use_id":null}\n' "$1" "$sid"; }
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$dir/stdin.log"
@@ -1902,9 +1937,14 @@ done
         }
 
         fn answer(session_id: &str) -> Vec<ClaudeEvent> {
-            let mut events = vec![ClaudeEvent::SessionStarted { session_id: session_id.into() }];
+            let mut events = vec![started(session_id)];
             events.extend(answer_without_init());
             events
+        }
+
+        /// What the fake CLI's init gives when it was started without `--model`.
+        fn started(session_id: &str) -> ClaudeEvent {
+            ClaudeEvent::SessionStarted { session_id: session_id.into(), model: Some("claude-fake-1".into()) }
         }
 
         fn answer_without_init() -> Vec<ClaudeEvent> {
@@ -1979,7 +2019,14 @@ done
             assert!(is_running(&first_pid));
 
             fake.session.send("again", &[]).unwrap();
-            assert_eq!(fake.until_done(), answer_without_init());
+            // the same session id, reported again because the model changed
+            let with_model = |model: &str| {
+                let mut events =
+                    vec![ClaudeEvent::SessionStarted { session_id: "fake-1".into(), model: Some(model.into()) }];
+                events.extend(answer_without_init());
+                events
+            };
+            assert_eq!(fake.until_done(), with_model("claude-opus-9"));
             let args = fake.log("args.log");
             assert_eq!(args.len(), 2, "{args:?}");
             assert!(!args[0].contains("--model"));
@@ -1997,7 +2044,7 @@ done
             // back to the default
             fake.session.set_model(None);
             fake.session.send("fourth", &[]).unwrap();
-            assert_eq!(fake.until_done(), answer_without_init());
+            assert_eq!(fake.until_done(), with_model("claude-fake-1"));
             let args = fake.log("args.log");
             assert_eq!(args.len(), 3, "{args:?}");
             assert!(!args[2].contains("--model") && args[2].ends_with("--resume fake-1"), "{}", args[2]);
@@ -2030,9 +2077,12 @@ done
         #[test]
         fn resume_is_passed_and_reported_at_once() {
             let fake = Fake::start(Some("abc-123"), &[], INTERRUPT_GRACE);
-            assert_eq!(fake.next(), ClaudeEvent::SessionStarted { session_id: "abc-123".into() });
+            assert_eq!(fake.next(), ClaudeEvent::SessionStarted { session_id: "abc-123".into(), model: None });
             assert_eq!(fake.session.session_id().as_deref(), Some("abc-123"));
             fake.session.send("hi", &[]).unwrap();
+            // the same id again, now with the model the CLI reports: emitted once more
+            assert_eq!(fake.until_done(), answer("abc-123"));
+            fake.session.send("again", &[]).unwrap();
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 1);
@@ -2071,7 +2121,7 @@ done
             fake.session.send("deaf", &[]).unwrap();
             assert_eq!(
                 fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_))),
-                vec![ClaudeEvent::SessionStarted { session_id: "fake-1".into() }, ClaudeEvent::TextDelta("working ".into())]
+                vec![started("fake-1"), ClaudeEvent::TextDelta("working ".into())]
             );
             let first_pid = fake.pid();
 
@@ -2112,7 +2162,7 @@ done
             assert_eq!(
                 events,
                 vec![
-                    ClaudeEvent::SessionStarted { session_id: "fake-1".into() },
+                    started("fake-1"),
                     ClaudeEvent::Error("boom: something broke".into())
                 ]
             );

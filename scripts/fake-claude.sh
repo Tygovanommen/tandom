@@ -9,6 +9,7 @@
 #   ...long...    streams text for about a minute; stop it with the Stop button
 #   ...deny...    a Bash call that is denied (permission_denials in the result)
 #   ...fail...    a tool call whose result is an error
+#   ...slow...    like the default, but waits 4 s first (a turn long enough to count seconds)
 #   anything else text, three tool calls, text, result
 #
 # Everything it was started with is logged in $FAKE_CLAUDE_LOG (default /tmp/fake-claude):
@@ -19,11 +20,21 @@ printf '%s\n' "$*" >> "$log/args.log"
 printf 'ANTHROPIC_API_KEY=%s\n' "${ANTHROPIC_API_KEY:+set}" >> "$log/env.log"
 
 sid="fake-$$"
-model=default
+# The model id of the init event: what "Default" stands for (FAKE_CLAUDE_MODEL, with a context
+# tag as the real CLI can append one), or the full id of the alias given with --model.
+model="${FAKE_CLAUDE_MODEL:-claude-opus-5-5[1m]}"
 prev=
 for a in "$@"; do
   [ "$prev" = "--resume" ] && sid=$a
-  [ "$prev" = "--model" ] && model=$a
+  if [ "$prev" = "--model" ]; then
+    case "$a" in
+      fable) model=claude-fable-5-2 ;;
+      opus) model=claude-opus-5-5 ;;
+      sonnet) model=claude-sonnet-5 ;;
+      haiku) model=claude-haiku-4-5-20251001 ;;
+      *) model=$a ;;
+    esac
+  fi
   prev=$a
 done
 step="${FAKE_CLAUDE_DELAY:-0.12}"
@@ -85,6 +96,7 @@ while IFS= read -r line; do
       text "That file does not exist."
       ok ;;
     *)
+      case "$line" in *slow*) sleep 4 ;; esac
       init
       echo 'this line is not json'
       delta "I'll add the controller and route in "

@@ -399,9 +399,16 @@ pub fn notify_native(title: &str, body: &str) {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClaudeEvent {
     /// The CLI reported its session id; store it to resume later. Emitted at once when the
-    /// session was started with `resume`, else when the CLI reports it (possibly only after the
-    /// first `send`). Not repeated for later turns.
-    SessionStarted { session_id: String },
+    /// session was started with `resume` (then `model` is `None`: the CLI has not spoken yet),
+    /// else when the CLI reports it (possibly only after the first `send`).
+    ///
+    /// `model` is the full id of the model the session runs on, from the `model` field of the
+    /// CLI's `system`/`init` line (e.g. `claude-opus-5-5`, possibly with a date or a `[1m]`
+    /// tag); `None` when the CLI did not name one. The event is emitted again, with the same
+    /// id, when the CLI names a model for the first time or names another one (after
+    /// [`ClaudeSession::set_model`], or when the user's default changed). Otherwise it is not
+    /// repeated for later turns.
+    SessionStarted { session_id: String, model: Option<String> },
     /// A piece of the answer while it streams. Append to the current block.
     TextDelta(String),
     /// A complete assistant text block. Replaces the deltas received for it.
@@ -645,6 +652,10 @@ pub struct SessionInfo {
     pub title: String,
     /// The model chosen for it; `None` is the CLI's default.
     pub model: Option<String>,
+    /// Claude section: the model id the CLI last reported for this conversation
+    /// ([`ClaudeEvent::SessionStarted`]), so the picker can say "Default Opus 5.5" before the
+    /// first reply of a restored session. `None` until the CLI named one.
+    pub resolved_model: Option<String>,
 }
 
 /// What the app remembers between runs. Stored as JSON in the OS config folder. Unknown fields

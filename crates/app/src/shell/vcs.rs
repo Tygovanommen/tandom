@@ -1,0 +1,573 @@
+//! The PhpStorm-style git workflow of the window: the branches popup of the title bar and what
+//! its entries do, Update Project, Push, the Commit tool window's commit and rollback, and the
+//! diff tabs. Git runs on the background executor, one action at a time (`git_running`), and
+//! every action ends in a notification card and a fresh read of the git state.
+
+use std::path::Path;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ws_core::api::{self, FileChange, GitError, GitPrefs, UpdateMethod};
+
+use super::cards::Tone;
+use super::git_menu::{shortcut, GitOp};
+use super::{ahead_of, Menu, Shell};
+use crate::branch_dialog::BranchMode;
+use crate::branch_popup::{BranchPopup, BranchPopupEvent, VcsAction};
+use crate::commit_panel::CommitRequest;
+use crate::diff_view::{DiffSource, DiffView, DiffViewEvent};
+use crate::editor_pane::TabIcon;
+use crate::file_tree::RepoRoot;
+use crate::vcs_dialogs::{CompareDialog, CompareEvent, PushDialog, PushEvent, UpdateDialog, UpdateEvent};
+use crate::{assets, theme, ui};
+
+/// What the git workflow keeps in the shell.
+#[derive(Default)]
+pub(super) struct VcsState {
+    /// The branches popup while it is open.
+    pub branch_popup: Option<Entity<BranchPopup>>,
+    _popup_subscription: Option<Subscription>,
+    _dialog_subscription: Option<Subscription>,
+}
+
+/// One repo's answer to a git job.
+type JobResult = Vec<(RepoRoot, Result<String, GitError>)>;
+
+impl Shell {
+    // ----- title bar data --------------------------------------------------------------------
+
+    /// The branch of the ticket for the title bar: the branch when all repos agree, else
+    /// "N branches". `None` until git was read.
+    pub(super) fn vcs_branch_label(&self) -> Option<String> {
+        let mut branches: Vec<String> = Vec::new();
+        for repo in self.active_repos() {
+            let status = self.statuses.get(&repo.dir)?;
+            if status.error.is_some() {
+                continue;
+            }
+            let branch = status.branch.clone().unwrap_or_else(|| "detached".into());
+            if !branches.contains(&branch) {
+                branches.push(branch);
+            }
+        }
+        match branches.len() {
+            0 => None,
+            1 => branches.pop(),
+            n => Some(format!("{n} branches")),
+        }
+    }
+
+    /// Commits to pull and to push over the ticket's repos, as last fetched.
+    pub(super) fn vcs_counts(&self) -> (u32, u32) {
+        self.active_repos()
+            .iter()
+            .filter_map(|repo| self.statuses.get(&repo.dir))
+            .filter(|s| s.error.is_none())
+            .fold((0, 0), |(incoming, outgoing), s| (incoming + s.behind, outgoing + ahead_of(s)))
+    }
+
+    // ----- branches popup ----------------------------------------------------------------------
+
+    pub(super) fn toggle_branch_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_menu(Menu::Branches, window, cx);
+        if self.menu != Some(Menu::Branches) {
+            self.vcs.branch_popup = None;
+            return;
+        }
+        let repos = self.active_repos();
+        let shortcuts = [shortcut("T", false), shortcut("K", false), shortcut("K", true)];
+        let popup = cx.new(|cx| BranchPopup::new(repos, shortcuts, window, cx));
+        self.vcs._popup_subscription = Some(cx.subscribe_in(&popup, window, |this, _, event: &BranchPopupEvent, window, cx| {
+            this.close_branch_popup(window, cx);
+            if let BranchPopupEvent::Action(action) = event {
+                this.run_vcs_action(action.clone(), window, cx);
+            }
+        }));
+        popup.update(cx, |popup, cx| popup.focus(window, cx));
+        self.vcs.branch_popup = Some(popup);
+        self.refresh_git(window, cx);
+    }
+
+    fn close_branch_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu == Some(Menu::Branches) {
+            self.menu = None;
+        }
+        self.vcs.branch_popup = None;
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Runs what was chosen in the branches popup.
+    pub(super) fn run_vcs_action(&mut self, action: VcsAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            VcsAction::UpdateProject => self.open_update_project(window, cx),
+            VcsAction::Commit => self.show_commit_view(window, cx),
+            VcsAction::Push => self.open_push_dialog(window, cx),
+            VcsAction::Fetch => {
+                let repos = self.active_repos();
+                self.run_git(GitOp::Fetch, repos, window, cx);
+            }
+            VcsAction::NewBranch => {
+                let repos = self.active_repos();
+                self.open_branch_dialog_for(repos, BranchMode::New, None, window, cx);
+            }
+            VcsAction::NewBranchFrom { repo, start } => self.open_branch_dialog_for(vec![repo], BranchMode::New, Some(start), window, cx),
+            VcsAction::Checkout { repo, branch } => {
+                let job_repo = repo.clone();
+                self.run_git_job(format!("Checking out {branch}…"), "Checkout".into(), move || {
+                    let result = checkout(&job_repo.dir, &branch);
+                    vec![(job_repo, result)]
+                }, |_, _, _, _| {}, window, cx);
+            }
+            VcsAction::Merge { repo, branch } => {
+                let job_repo = repo.clone();
+                self.run_git_job(format!("Merging {branch}…"), "Merge".into(), move || {
+                    let result = api::git_merge(&job_repo.dir, &branch);
+                    vec![(job_repo, result)]
+                }, |_, _, _, _| {}, window, cx);
+            }
+            VcsAction::Rebase { repo, branch } => {
+                let job_repo = repo.clone();
+                self.run_git_job(format!("Rebasing onto {branch}…"), "Rebase".into(), move || {
+                    let result = api::git_rebase_onto(&job_repo.dir, &branch);
+                    vec![(job_repo, result)]
+                }, |_, _, _, _| {}, window, cx);
+            }
+            VcsAction::Compare { repo, branch } => self.open_compare(repo, branch, window, cx),
+            VcsAction::Delete { repo, branch } => self.confirm_delete_branch(repo, branch, window, cx),
+        }
+    }
+
+    // ----- jobs ----------------------------------------------------------------------------------
+
+    /// Runs `job` (git calls for one or more repos) in the background as the one git action of
+    /// the moment, then reports each repo's answer in a card, calls `then` and reads the git
+    /// state again. Returns false when another git action is still running.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_git_job(
+        &mut self,
+        doing: String,
+        title: String,
+        job: impl FnOnce() -> JobResult + Send + 'static,
+        then: impl FnOnce(&mut Shell, &JobResult, &mut Window, &mut Context<Shell>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.menu = None;
+        let Some(ticket_dir) = self.active.clone() else {
+            return false;
+        };
+        let badge = self.badge_for(&ticket_dir);
+        if let Some(running) = &self.git_running {
+            let text = format!("{running} Wait for it to finish.");
+            self.push_card(badge, "Git is busy", &text, Tone::Info, None, cx);
+            return false;
+        }
+        self.git_running = Some(doing.into());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let results = cx.background_spawn(async move { job() }).await;
+            this.update_in(cx, |this, window, cx| {
+                this.git_running = None;
+                let multi = results.len() > 1;
+                let mut done = Vec::new();
+                for (repo, result) in &results {
+                    match result {
+                        Ok(message) if multi => done.push(format!("{}: {message}", repo.name)),
+                        Ok(message) => done.push(message.clone()),
+                        Err(error) => {
+                            this.push_card(badge.clone(), format!("{title} failed · {}", repo.name), &error.message, Tone::Error, None, cx);
+                        }
+                    }
+                }
+                if !done.is_empty() {
+                    let heading = if multi { format!("{title} · all repos") } else { format!("{title} · {}", results[0].0.name) };
+                    this.push_card(badge.clone(), heading, &done.join("  ·  "), Tone::Info, None, cx);
+                }
+                then(this, &results, window, cx);
+                this.refresh_files_of(&ticket_dir, window, cx);
+                this.refresh_git(window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    // ----- Update Project, Push ------------------------------------------------------------------
+
+    /// PhpStorm's Update Project for every repo of the ticket: asks merge or rebase (the last
+    /// choice is preselected), then fetches and updates each repo.
+    pub(super) fn open_update_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let repos = self.active_repos();
+        if repos.is_empty() {
+            return;
+        }
+        let names: Vec<(String, String)> = repos
+            .iter()
+            .map(|r| (r.name.clone(), self.statuses.get(&r.dir).and_then(|s| s.branch.clone()).unwrap_or_default()))
+            .collect();
+        cx.spawn_in(window, async move |this, cx| {
+            let prefs = cx.background_spawn(async { GitPrefs::load() }).await;
+            this.update_in(cx, |this, window, cx| {
+                let dialog = cx.new(|_| UpdateDialog::new(names, prefs.update_method));
+                this.vcs._dialog_subscription = Some(cx.subscribe_in(&dialog, window, move |this, _, event: &UpdateEvent, window, cx| {
+                    let UpdateEvent::Run(method) = event;
+                    window.close_dialog(cx);
+                    this.update_project(repos.clone(), *method, window, cx);
+                }));
+                window.open_dialog(cx, move |d, _, _| {
+                    d.title("Update Project").w(px(460.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone())
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn update_project(&mut self, repos: Vec<RepoRoot>, method: UpdateMethod, window: &mut Window, cx: &mut Context<Self>) {
+        // Remember the choice for next time.
+        cx.background_spawn(async move {
+            let _ = GitPrefs { update_method: method }.save();
+        })
+        .detach();
+        let what = if repos.len() == 1 { repos[0].name.clone() } else { format!("{} repos", repos.len()) };
+        self.run_git_job(
+            format!("Updating {what}…"),
+            "Update Project".into(),
+            move || repos.into_iter().map(|repo| (api::git_update(&repo.dir, method), repo)).map(|(r, repo)| (repo, r)).collect(),
+            |_, _, _, _| {},
+            window,
+            cx,
+        );
+    }
+
+    /// The Push dialog: per repo what would be pushed where; Push pushes the repos that have
+    /// something to push.
+    pub(super) fn open_push_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let repos = self.active_repos();
+        if repos.is_empty() {
+            return;
+        }
+        let dialog = cx.new(|cx| PushDialog::new(repos, cx));
+        self.vcs._dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &PushEvent, window, cx| {
+            let PushEvent::Run(repos) = event;
+            window.close_dialog(cx);
+            this.run_git(GitOp::Push, repos.clone(), window, cx);
+        }));
+        window.open_dialog(cx, move |d, _, _| d.title("Push Commits").w(px(520.)).on_ok(|_, _, _| false).child(dialog.clone()));
+        cx.notify();
+    }
+
+    // ----- Commit tool window ----------------------------------------------------------------------
+
+    /// Cmd+K: the Commit view of the left panel, with the cursor in the message.
+    pub(super) fn show_commit_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if self.state.files_collapsed {
+            self.state.files_collapsed = false;
+            self.save_state(cx);
+        }
+        if let Some(view) = self.active_view() {
+            view.files.update(cx, |files, cx| files.show_commit(window, cx));
+        }
+        self.refresh_git(window, cx);
+        cx.notify();
+    }
+
+    /// Commit (and push) from the Commit view.
+    pub(super) fn commit_from_panel(&mut self, request: CommitRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ticket_dir) = self.active.clone() else {
+            return;
+        };
+        // The commit takes what is on disk: say so when editor tabs of these repos are not saved.
+        let unsaved = self
+            .active_view()
+            .map(|view| {
+                view.editor.read(cx).unsaved(cx).iter().filter(|(path, _)| request.repos.iter().any(|(r, _)| path.starts_with(&r.dir))).count()
+            })
+            .unwrap_or(0);
+        if unsaved > 0 {
+            let badge = self.badge_for(&ticket_dir);
+            let text = format!("{unsaved} open file(s) have unsaved changes; the commit takes the files as they are on disk.");
+            self.push_card(badge, "Unsaved files", &text, Tone::Info, None, cx);
+        }
+        let CommitRequest { repos, message, amend, push } = request;
+        let committed_dir = ticket_dir.clone();
+        let started = self.run_git_job(
+            if amend { "Amending…".into() } else { "Committing…".into() },
+            if amend { "Amend".into() } else { "Commit".into() },
+            move || {
+                repos
+                    .into_iter()
+                    .map(|(repo, paths)| {
+                        let result = if amend { api::git_amend(&repo.dir, &paths, &message) } else { api::git_commit(&repo.dir, &paths, &message) };
+                        (repo, result)
+                    })
+                    .collect()
+            },
+            move |this, results, window, cx| {
+                let failed: Vec<String> =
+                    results.iter().filter_map(|(repo, r)| r.as_ref().err().map(|e| format!("{}: {}", repo.name, e.message))).collect();
+                let result = if failed.is_empty() { Ok(()) } else { Err(failed.join("\n")) };
+                if let Some(view) = this.views.get(&committed_dir) {
+                    view.files.update(cx, |files, cx| files.commit_finished(result, window, cx));
+                }
+                let committed: Vec<RepoRoot> = results.iter().filter(|(_, r)| r.is_ok()).map(|(repo, _)| repo.clone()).collect();
+                if push && !committed.is_empty() {
+                    this.run_git(GitOp::Push, committed, window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+        if !started {
+            if let Some(view) = self.views.get(&ticket_dir) {
+                view.files.update(cx, |files, cx| files.commit_finished(Err("Another git action is running; try again when it is done.".into()), window, cx));
+            }
+        }
+    }
+
+    /// Rollback, after asking with the file names in front of the user. New files are deleted.
+    pub(super) fn request_rollback(&mut self, files: Vec<(RepoRoot, Vec<FileChange>)>, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let files: Vec<(RepoRoot, Vec<FileChange>)> = files.into_iter().filter(|(_, f)| !f.is_empty()).collect();
+        if files.is_empty() {
+            return;
+        }
+        let count: usize = files.iter().map(|(_, f)| f.len()).sum();
+        let multi = files.len() > 1;
+        let lines: Vec<(String, bool)> = files
+            .iter()
+            .flat_map(|(repo, list)| {
+                list.iter().map(move |f| {
+                    let new = f.kind == "?" || f.kind == "A";
+                    (if multi { format!("{}/{}", repo.name, f.path) } else { f.path.clone() }, new)
+                })
+            })
+            .collect();
+        let deletes = lines.iter().filter(|(_, new)| *new).count();
+        let view = cx.entity();
+        let title = if count == 1 { "Rollback Changes".to_string() } else { format!("Rollback {count} Files") };
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let files = files.clone();
+            let rows = lines.iter().map(|(path, new)| {
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .text_size(theme::FONT_SMALL)
+                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                    .when(*new, |row| row.child(div().flex_none().text_color(theme::red_text()).child("deleted from disk")))
+            });
+            let text = if deletes > 0 {
+                "Your changes to these files are lost: they go back to the last commit. New files are deleted. This can not be undone."
+            } else {
+                "Your changes to these files are lost: they go back to the last commit. This can not be undone."
+            };
+            dialog.title(SharedString::from(title.clone())).w(px(500.)).overlay_closable(false).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(div().text_color(theme::text_soft()).child(text))
+                    .child(
+                        div()
+                            .id("rollback-files")
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .max_h(px(220.))
+                            .overflow_y_scroll()
+                            .p(px(8.))
+                            .rounded(theme::RADIUS)
+                            .bg(theme::input_bg())
+                            .children(rows),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(ui::button("rollback-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
+                            .child(ui::button("rollback-confirm", "Rollback", ui::ButtonKind::Danger, false).on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let files = files.clone();
+                                view.update(cx, |this, cx| {
+                                    this.run_git_job(
+                                        "Rolling back…".into(),
+                                        "Rollback".into(),
+                                        move || {
+                                            files
+                                                .into_iter()
+                                                .map(|(repo, list)| {
+                                                    let paths: Vec<String> = list.into_iter().map(|f| f.path).collect();
+                                                    let result = api::git_rollback(&repo.dir, &paths);
+                                                    (repo, result)
+                                                })
+                                                .collect()
+                                        },
+                                        |_, _, _, _| {},
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })),
+                    ),
+            )
+        });
+        cx.notify();
+    }
+
+    // ----- diffs -------------------------------------------------------------------------------------
+
+    /// Opens (or shows) the diff tab of `source` in the active ticket's editor.
+    pub(super) fn open_diff(&mut self, source: DiffSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(editor) = self.active_view().map(|view| view.editor.clone()) else {
+            return;
+        };
+        let key = source.key();
+        if let Some(existing) = editor.read(cx).view::<DiffView>(&key) {
+            existing.update(cx, |diff, cx| diff.reload(cx));
+            editor.update(cx, |editor, cx| editor.activate_view(&key, window, cx));
+            cx.notify();
+            return;
+        }
+        let diff = cx.new(|cx| DiffView::new(source, cx));
+        cx.subscribe_in(&diff, window, |this, _, event: &DiffViewEvent, window, cx| match event {
+            DiffViewEvent::OpenFile(path) => {
+                if let Some(view) = this.active_view() {
+                    view.editor.update(cx, |editor, cx| editor.open(path.clone(), None, true, window, cx));
+                }
+            }
+            DiffViewEvent::Rollback(source) => {
+                let file = this.statuses.get(&source.repo.dir).and_then(|s| s.files.iter().find(|f| f.path == source.path).cloned());
+                match file {
+                    Some(file) => this.request_rollback(vec![(source.repo.clone(), vec![file])], window, cx),
+                    None => {
+                        let badge = this.active.clone().and_then(|dir| this.badge_for(&dir));
+                        this.push_card(badge, "Rollback", &format!("{} has no local changes.", source.path), Tone::Info, None, cx);
+                    }
+                }
+            }
+        })
+        .detach();
+        let focus = diff.read(cx).focus_handle();
+        editor.update(cx, |editor, cx| {
+            editor.open_view(key, TabIcon::Glyph(assets::ICON_DIFF), diff, |diff, _| diff.title(), Some(focus), window, cx)
+        });
+        cx.notify();
+    }
+
+    /// The local changes of a changed file (Commit view, Show changes).
+    pub(super) fn open_change(&mut self, repo: RepoRoot, file: FileChange, window: &mut Window, cx: &mut Context<Self>) {
+        if file.path.ends_with('/') {
+            // A new folder: its files are listed separately once git sees them one by one.
+            let badge = self.active.clone().and_then(|dir| self.badge_for(&dir));
+            let text = format!("{} is a new folder; open its files from the Project view.", file.path);
+            self.push_card(badge, "Diff", &text, Tone::Info, None, cx);
+            return;
+        }
+        self.open_diff(DiffSource::local(repo, file.path), window, cx);
+    }
+
+    /// Reads the diff tabs of a ticket again (after a save, a commit, a pull).
+    pub(super) fn reload_diffs(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let Some(editor) = self.views.get(dir).map(|view| view.editor.clone()) else {
+            return;
+        };
+        let diffs: Vec<Entity<DiffView>> = editor.read(cx).view_keys().iter().filter_map(|key| editor.read(cx).view::<DiffView>(key)).collect();
+        for diff in diffs {
+            diff.update(cx, |diff, cx| diff.reload(cx));
+        }
+    }
+
+    // ----- branches ------------------------------------------------------------------------------
+
+    fn open_compare(&mut self, repo: RepoRoot, branch: String, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.statuses.get(&repo.dir).and_then(|s| s.branch.clone()).unwrap_or_else(|| "HEAD".into());
+        let title = format!("{} · {branch} ↔ {current}", repo.name);
+        let dialog = cx.new(|cx| CompareDialog::new(repo.clone(), branch.clone(), cx));
+        self.vcs._dialog_subscription = Some(cx.subscribe_in(&dialog, window, move |this, _, event: &CompareEvent, window, cx| {
+            let CompareEvent::Open(file) = event;
+            window.close_dialog(cx);
+            let source = DiffSource {
+                repo: repo.clone(),
+                path: file.path.clone(),
+                left: api::Version::Rev(branch.clone()),
+                right: api::Version::Rev("HEAD".into()),
+            };
+            this.open_diff(source, window, cx);
+        }));
+        window.open_dialog(cx, move |d, _, _| d.title(SharedString::from(title.clone())).w(px(520.)).child(dialog.clone()));
+        cx.notify();
+    }
+
+    fn confirm_delete_branch(&mut self, repo: RepoRoot, branch: String, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity();
+        let text = format!(
+            "Delete the local branch {branch} in {}? A branch with commits that are not merged anywhere is not deleted.",
+            repo.name
+        );
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (view, repo, branch) = (view.clone(), repo.clone(), branch.clone());
+            dialog.title("Delete Branch").w(px(440.)).overlay_closable(false).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(div().text_color(theme::text_soft()).child(text.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(ui::button("delete-branch-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
+                            .child(ui::button("delete-branch-confirm", "Delete", ui::ButtonKind::Danger, false).on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let (repo, branch) = (repo.clone(), branch.clone());
+                                view.update(cx, |this, cx| {
+                                    this.run_git_job(
+                                        format!("Deleting {branch}…"),
+                                        "Delete branch".into(),
+                                        move || {
+                                            let result = api::git_delete_branch(&repo.dir, &branch);
+                                            vec![(repo, result)]
+                                        },
+                                        |_, _, _, _| {},
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })),
+                    ),
+            )
+        });
+        cx.notify();
+    }
+}
+
+/// "Checkout" of the branches popup: a local branch is switched to; a remote one (`origin/x`)
+/// becomes the local branch `x` that tracks it, or `x` itself when that exists already.
+fn checkout(dir: &Path, branch: &str) -> Result<String, GitError> {
+    let overview = api::git_branch_overview(dir)?;
+    if overview.local.iter().any(|b| b.name == branch) {
+        return api::git_switch_branch(dir, branch);
+    }
+    match branch.split_once('/') {
+        Some((remote, name)) if overview.remote.iter().any(|r| r == branch) && !remote.is_empty() => {
+            if overview.local.iter().any(|b| b.name == name) {
+                api::git_switch_branch(dir, name)
+            } else {
+                api::git_create_branch_from(dir, name, branch)
+            }
+        }
+        _ => api::git_switch_branch(dir, branch),
+    }
+}

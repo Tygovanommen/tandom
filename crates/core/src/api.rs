@@ -11,6 +11,11 @@
 //! - **Other programs**: [`open_in`] ([`ExternalApp`]).
 //! - **Git menu**: [`git_fetch`], [`git_pull`], [`git_push`], [`git_commit`], [`git_branches`],
 //!   [`git_create_branch`], [`git_switch_branch`] ([`GitError`], [`GitErrorKind`], [`BranchList`]).
+//! - **Git workflow** (branches popup, Update Project, diff, Commit tool window):
+//!   [`git_branch_overview`], [`git_create_branch_from`], [`git_delete_branch`], [`git_merge`],
+//!   [`git_rebase_onto`], [`git_update`] ([`UpdateMethod`], [`GitPrefs`]), [`git_outgoing`],
+//!   [`git_compare_with`], [`git_amend`], [`git_last_commit_message`], [`git_file_text`]
+//!   ([`Version`]), [`git_file_diff`], [`git_rollback`], [`diff_versions`] ([`FileDiff`]).
 //! - **Notifications**: [`notify_native`].
 //! - **Claude**: [`ClaudeSession`] (`start`, `send`, `stop`, `set_model`, `model`, `session_id`),
 //!   [`ClaudeOptions`], [`ClaudeEvent`], [`Attachment`], [`attachment_from_path`],
@@ -369,6 +374,79 @@ pub fn git_create_branch(repo_dir: &Path, name: &str) -> Result<String, GitError
 /// ([`GitErrorKind::LocalChanges`]) and nothing changes; nothing is ever discarded.
 pub fn git_switch_branch(repo_dir: &Path, name: &str) -> Result<String, GitError> {
     crate::gitops::switch_branch(repo_dir, name)
+}
+
+pub use crate::diff::{diff_versions, Change as DiffChange, ChangeKind, FileDiff};
+pub use crate::gitops::{BranchOverview, GitPrefs, LocalBranch, Outgoing, UpdateMethod, Version};
+
+/// Every local branch (with upstream and ahead/behind) and remote branch, for the branches popup.
+pub fn git_branch_overview(repo_dir: &Path) -> Result<BranchOverview, GitError> {
+    crate::gitops::branch_overview(repo_dir)
+}
+
+/// Creates a branch from `start` (local or `origin/x`) and switches to it.
+pub fn git_create_branch_from(repo_dir: &Path, name: &str, start: &str) -> Result<String, GitError> {
+    crate::gitops::create_branch_from(repo_dir, name, start)
+}
+
+/// `git branch -d`: refuses unmerged branches and the current branch; never forces.
+pub fn git_delete_branch(repo_dir: &Path, name: &str) -> Result<String, GitError> {
+    crate::gitops::delete_branch(repo_dir, name)
+}
+
+/// Merges `branch` into the current branch. Refuses with uncommitted changes; a conflict is
+/// aborted ([`GitErrorKind::Conflict`]) and the branch stays as it was.
+pub fn git_merge(repo_dir: &Path, branch: &str) -> Result<String, GitError> {
+    crate::gitops::merge_branch(repo_dir, branch)
+}
+
+/// Rebases the current branch onto `branch`; same guards as [`git_merge`].
+pub fn git_rebase_onto(repo_dir: &Path, branch: &str) -> Result<String, GitError> {
+    crate::gitops::rebase_onto(repo_dir, branch)
+}
+
+/// Update Project for one checkout: fetch, then fast-forward, or merge/rebase as `method` says.
+/// See [`crate::gitops::update`].
+pub fn git_update(repo_dir: &Path, method: UpdateMethod) -> Result<String, GitError> {
+    crate::gitops::update(repo_dir, method)
+}
+
+/// What a push of the current branch would send, for the Push dialog.
+pub fn git_outgoing(repo_dir: &Path) -> Result<Outgoing, GitError> {
+    crate::gitops::outgoing(repo_dir)
+}
+
+/// Files that differ between `branch` and HEAD ("Compare with current").
+pub fn git_compare_with(repo_dir: &Path, branch: &str) -> Result<Vec<FileChange>, GitError> {
+    crate::gitops::compare_with(repo_dir, branch)
+}
+
+/// Amends the last commit with `paths` and `message`; refused when it is already pushed.
+pub fn git_amend(repo_dir: &Path, paths: &[String], message: &str) -> Result<String, GitError> {
+    crate::gitops::amend(repo_dir, paths, message)
+}
+
+/// The message of the last commit (to prefill "Amend"); `None` without commits.
+pub fn git_last_commit_message(repo_dir: &Path) -> Option<String> {
+    crate::gitops::last_commit_message(repo_dir)
+}
+
+/// The text of a file in a version (`HEAD`, a branch, or the work tree); `Ok(None)` when it does
+/// not exist there. Binary and files over 5 MB are an error.
+pub fn git_file_text(repo_dir: &Path, path: &str, version: &Version) -> Result<Option<String>, GitError> {
+    crate::gitops::file_text(repo_dir, path, version)
+}
+
+/// Reads `path` in `left` (old) and `right` (new) and compares them: change blocks plus a
+/// full-context patch for the diff viewer.
+pub fn git_file_diff(repo_dir: &Path, path: &str, left: &Version, right: &Version) -> Result<FileDiff, GitError> {
+    crate::gitops::file_diff(repo_dir, path, left, right)
+}
+
+/// **Destroys local changes** of the given files (PhpStorm's Rollback): back to HEAD, new files
+/// deleted. Only after the user confirmed. See [`crate::gitops::rollback`] for the guards.
+pub fn git_rollback(repo_dir: &Path, paths: &[String]) -> Result<String, GitError> {
+    crate::gitops::rollback(repo_dir, paths)
 }
 
 // ---------------------------------------------------------------------------------------------

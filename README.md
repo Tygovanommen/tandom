@@ -32,6 +32,17 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   *Finish ticket* removes them again and refuses while there is uncommitted work.
 - **Git state at a glance.** Branch and changes per repo in the status bar and the ticket menu;
   changed files are coloured in the tree.
+- **Git like PhpStorm.** Next to the ticket in the title bar: the branch (or "2 branches"), and
+  Update Project (blue ↙), Commit (✓) and Push (↗) with counts of commits to pull and to push.
+  The branch opens the branches popup: search, the main actions, and per repo the local and
+  remote branches with Checkout, New Branch from, Compare with current, Merge into current,
+  Rebase onto and Delete. Update Project asks merge or rebase once and remembers it.
+  The left panel has a *Commit* view next to *Project*: changed files per repo with check boxes,
+  message, Amend, Commit and Commit and Push, Rollback. A changed file opens as a side-by-side
+  or unified diff with syntax colours (green added, red deleted, blue modified), F7 / Shift+F7
+  to step through changes, Rollback and Open in editor. Nothing is ever forced: merges and
+  rebases do not start with uncommitted changes and are undone on a conflict, branch delete
+  refuses unmerged branches, and Rollback asks first and names the files it deletes.
 - **Search.** `Cmd/Ctrl+Shift+O` finds files by name and text across all repos of the ticket.
 - **Claude panel.** Runs the Claude Code CLI you already have. Several sessions per ticket,
   history, model picker, attach or paste files and images, stop, and settings for login or API key,
@@ -98,6 +109,10 @@ To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 | `Cmd/Ctrl+W` | Close editor tab |
 | `Ctrl+Tab` | Next editor tab |
 | `Enter` / `Shift+Enter` | Send to Claude / new line |
+| `Cmd/Ctrl+K` | Commit view (changed files, message) |
+| `Cmd/Ctrl+Shift+K` | Push… (what goes where, per repo) |
+| `Cmd/Ctrl+T` | Update Project… (fetch, then merge or rebase) |
+| `F7` / `Shift+F7` | Next / previous change in a diff |
 
 ## Good to know
 
@@ -112,7 +127,7 @@ To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 
 ## Not there yet
 
-Commit, diff and push from the app; New Workspace; a terminal; code intelligence (go to
+Editing in the diff view, partial (line) commits, git log; New Workspace; a terminal; code intelligence (go to
 definition, completion); Vue syntax highlighting beyond HTML; keyboard navigation in the file tree.
 
 ## Develop

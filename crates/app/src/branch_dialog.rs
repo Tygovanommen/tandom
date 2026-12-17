@@ -1,6 +1,10 @@
 //! "New branch…" and "Switch branch…" of the git menu. Switching lists the local branches and
 //! the ones that only exist on the remote; git decides whether local changes allow the switch,
 //! and its refusal is shown as it is. Nothing is discarded.
+//!
+//! "New branch" can create the branch in several repos at once (the title bar's branches popup
+//! does that for every repo of the ticket, as PhpStorm does for its repositories) and can start
+//! from another branch ("New Branch from 'x'…").
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
@@ -23,7 +27,10 @@ pub enum BranchEvent {
 }
 
 pub struct BranchDialog {
-    repo: RepoRoot,
+    /// Switch uses the first; New creates the branch in each.
+    repos: Vec<RepoRoot>,
+    /// New: the branch to start from; `None` is the current commit.
+    start: Option<String>,
     mode: BranchMode,
     current: Option<String>,
     input: Entity<InputState>,
@@ -37,7 +44,14 @@ pub struct BranchDialog {
 impl EventEmitter<BranchEvent> for BranchDialog {}
 
 impl BranchDialog {
-    pub fn new(repo: RepoRoot, mode: BranchMode, current: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        repos: Vec<RepoRoot>,
+        mode: BranchMode,
+        current: Option<String>,
+        start: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let placeholder = match mode {
             BranchMode::New => "feature/my-branch",
             BranchMode::Switch => "Filter branches",
@@ -51,8 +65,10 @@ impl BranchDialog {
             InputEvent::PressEnter { .. } => this.confirm(window, cx),
             _ => {}
         })];
-        let this = BranchDialog { repo, mode, current, input, list: None, busy: false, error: None, _subscriptions: subscriptions };
-        this.load(window, cx);
+        let this = BranchDialog { repos, start, mode, current, input, list: None, busy: false, error: None, _subscriptions: subscriptions };
+        if mode == BranchMode::Switch {
+            this.load(window, cx);
+        }
         this
     }
 
@@ -61,7 +77,9 @@ impl BranchDialog {
     }
 
     fn load(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = self.repo.dir.clone();
+        let Some(dir) = self.repos.first().map(|r| r.dir.clone()) else {
+            return;
+        };
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move { api::git_branches(&dir) }).await;
             this.update(cx, |this, cx| {
@@ -115,25 +133,37 @@ impl BranchDialog {
         if self.busy || name.is_empty() {
             return;
         }
-        let dir = self.repo.dir.clone();
+        let repos = self.repos.clone();
+        let start = self.start.clone();
         let mode = self.mode;
         self.busy = true;
         self.error = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
+            let multi = repos.len() > 1;
+            let results = cx
                 .background_spawn(async move {
+                    let run = |dir: &std::path::Path| match (mode, &start) {
+                        (BranchMode::New, Some(start)) => api::git_create_branch_from(dir, &name, start),
+                        (BranchMode::New, None) => api::git_create_branch(dir, &name),
+                        (BranchMode::Switch, _) => api::git_switch_branch(dir, &name),
+                    };
                     match mode {
-                        BranchMode::New => api::git_create_branch(&dir, &name),
-                        BranchMode::Switch => api::git_switch_branch(&dir, &name),
+                        BranchMode::New => repos.iter().map(|r| (r.name.clone(), run(&r.dir))).collect::<Vec<_>>(),
+                        BranchMode::Switch => repos.first().map(|r| vec![(r.name.clone(), run(&r.dir))]).unwrap_or_default(),
                     }
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.busy = false;
-                match result {
-                    Ok(summary) => cx.emit(BranchEvent::Done(summary)),
-                    Err(error) => this.error = Some(error.message.into()),
+                let line = |repo: &str, text: &str| if multi { format!("{repo}: {text}") } else { text.to_string() };
+                let done: Vec<String> = results.iter().filter_map(|(repo, r)| r.as_ref().ok().map(|t| line(repo, t))).collect();
+                let failed: Vec<String> = results.iter().filter_map(|(repo, r)| r.as_ref().err().map(|e| line(repo, &e.message))).collect();
+                if done.is_empty() {
+                    this.error = Some(failed.join("\n").into());
+                } else {
+                    // Some repos did it: report everything in the card, the dialog closes.
+                    cx.emit(BranchEvent::Done(done.into_iter().chain(failed).collect::<Vec<_>>().join("  ·  ")));
                 }
                 cx.notify();
             })
@@ -190,11 +220,17 @@ impl Render for BranchDialog {
                 .children(rows)
         });
 
+        let names = self.repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(" and ");
         let note = match self.mode {
-            BranchMode::New => match &current {
-                Some(branch) => format!("Starts at the current commit of {branch}. Your local changes come along."),
-                None => "Starts at the current commit. Your local changes come along.".to_string(),
-            },
+            BranchMode::New => {
+                let starts = match (&self.start, &current) {
+                    (Some(start), _) => format!("Starts at {start} and is checked out."),
+                    (None, Some(branch)) if self.repos.len() == 1 => format!("Starts at the current commit of {branch}."),
+                    _ => "Starts at the current commit.".to_string(),
+                };
+                let where_ = if self.repos.len() > 1 { format!(" Created in {names}.") } else { String::new() };
+                format!("{starts}{where_} Your local changes come along.")
+            }
             BranchMode::Switch => "If local changes are in the way git refuses; nothing is discarded.".to_string(),
         };
 

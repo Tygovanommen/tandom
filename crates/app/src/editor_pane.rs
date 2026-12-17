@@ -477,6 +477,7 @@ impl EditorPane {
     /// Shows `view` in a tab after the files. When a tab with `key` is already open it is shown
     /// instead and `view` is dropped. `title` is read on every render, so it can follow the
     /// view's state (a page title); the tab row re-renders whenever the view notifies.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_view<V: Render>(
         &mut self,
         key: impl Into<SharedString>,

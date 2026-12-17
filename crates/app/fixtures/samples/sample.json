@@ -1,0 +1,10 @@
+{
+  "name": "acme",
+  "branchPattern": "feature/{ticket}",
+  "repos": {
+    "backend": { "baseBranch": "develop", "copy": [".env", "vendor"] },
+    "frontend": { "baseBranch": "main", "copy": [".env", "node_modules"] }
+  },
+  "count": 2,
+  "enabled": true
+}

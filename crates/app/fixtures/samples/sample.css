@@ -1,0 +1,9 @@
+:root {
+  --accent: #7aa7ff;
+}
+
+.sidebar > .item:hover {
+  background: rgba(43, 49, 64, 0.8);
+  color: var(--accent);
+  padding: 4px 8px;
+}

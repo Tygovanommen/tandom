@@ -1,0 +1,784 @@
+# GPUI notes (step 0 spike)
+
+For agents building the real UI. Everything below was compiled and run in the Linux container
+(screenshots: `docs/spike.png`, `docs/spike-dialog.png`). The code patterns are copied from
+`crates/app/src/` (`main.rs`, `spike.rs`, `theme.rs`, `assets.rs`); read those files for the full
+context. Do not guess GPUI APIs from memory: they change often. Look them up:
+
+- crate sources: `~/.cargo/registry/src/*/gpui-component-1.0.0/src/` (styled components),
+  `gpui-base-1.0.0/src/` (behaviour: `input/`, `tree.rs`, `resizable/`), `gpui-0.3.0/src/` (GPUI)
+- the library's own agent docs, cloned at `/tmp/ref/gpui-kit` in this container (tag `v1.0.0`;
+  re-clone with `git clone --depth 1 --branch v1.0.0 https://github.com/longbridge/gpui-kit`):
+  `skills/gpui-kit/SKILL.md` (component catalogue with import paths), `skills/gpui-kit/references/`
+  (`usage.md`, `gpui/async.md`, `gpui/action.md`, `gpui/layout-style.md`, ...), `examples/editor`,
+  `examples/dock`
+- per-component pages: `https://gpui-kit.com/component/<name>.md` (not reachable from this container)
+
+## Stack and versions
+
+| Crate | Version | Role |
+|---|---|---|
+| `gpui-kit` | `=1.0.0` (crates.io) | the only UI dependency; re-exports everything below |
+| `gpui` | 0.3.0 (official crates.io release, chosen by gpui-kit's default `gpui-pre` feature) | framework |
+| `gpui-component` / `gpui-base` | 1.0.0 | styled components / behaviour |
+| `gpui-kit-assets` | 1.0.0 | bundled Lucide icons |
+| `tree-sitter` | 0.27.3 | highlighting |
+
+The fallback (`gpui` + `gpui-component` by git rev) was not needed. `Cargo.lock` is committed-ready
+and pins all 864 packages; do not run `cargo update`.
+
+`crates/app/Cargo.toml`:
+
+```toml
+[dependencies]
+ws_core = { path = "../core" }
+gpui-kit = { version = "=1.0.0", features = [
+    "tree-sitter",              # editor highlighting; includes JSON
+    "tree-sitter-php",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-css",
+    "tree-sitter-html",
+] }
+async-channel = "2"
+
+[features]
+driver = ["gpui-kit/driver"]    # scripted clicks/typing in debug builds, see "Running"
+```
+
+Imports: `use gpui_kit::*;` is GPUI itself. Components are under `gpui_kit::component::...`.
+Never add `gpui` or `gpui-component` as direct dependencies.
+
+Languages: PHP, JavaScript, TypeScript, TSX, JSON, Markdown, CSS (also used for `.scss`), HTML all
+highlight (checked on screen with `crates/app/fixtures/samples/*`). **Vue has no grammar** in
+gpui-kit 1.0.0, and neither have Blade or SCSS. More grammars exist as features and are not enabled
+yet (`tree-sitter-yaml`, `-bash`, `-sql`, `-toml`, `-diff`, ...; each adds build time). The spike
+maps `.vue` to `"html"`: tags, attributes and the `<script>` body get colours, `{{ }}` and `lang="ts"`
+do not. A real Vue grammar could be added later with
+`LanguageRegistry::singleton().register(name, &LanguageConfig::new(...))`
+(`gpui_kit::component::highlighter`, see `examples/editor/src/main.rs` in the repo); not tried.
+
+## Rust toolchain: important
+
+gpui 0.3.0 uses std APIs that are not stable in Rust 1.97 (`str::trim_prefix`, `mem::DropGuard`).
+The container has Rust 1.97.0 and cannot update it (`static.rust-lang.org` is blocked). The spike
+builds here through a **container-only** workaround that lives outside the project:
+
+- `~/.cargo/config.toml` sets `[build] rustc-wrapper = "/root/.cargo/old-rust-wrapper.sh"`
+- that script adds `RUSTC_BOOTSTRAP=1 -Zcrate-attr=feature(trim_prefix_suffix,drop_guard)` for
+  packages whose name starts with `gpui`, and nothing for other crates
+
+So in this container plain `cargo build` works, as long as that config stays in place. If a later
+gpui-kit update fails with `E0658 use of unstable library feature X`, add `X` to the list in the
+script. On the Mac and in CI use the current stable Rust (gpui-kit's own CI builds on `stable`, so a
+late-2026 stable is expected to work without the wrapper; **not verified here**). Do not copy the
+wrapper into the repo.
+
+## Linux system packages
+
+Installed in the container (Ubuntu 24.04), known to work:
+
+```sh
+apt-get update
+apt-get install -y build-essential pkg-config cmake clang libssl-dev libfontconfig1-dev \
+  libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libwayland-dev \
+  libvulkan-dev libasound2-dev libzstd-dev libglib2.0-dev \
+  mesa-vulkan-drivers vulkan-tools xvfb imagemagick x11-utils fonts-dejavu-core fonts-liberation
+```
+
+The first line of packages is for compiling; the last line is for running headless (lavapipe software
+Vulkan, Xvfb, `import` for screenshots, fonts). This is a superset; the minimal set was not worked out.
+
+## Running and screenshots in the container
+
+```sh
+scripts/make-fixture.sh                      # git repo with sample files at /tmp/ws-fixture/backend
+scripts/run-xvfb.sh /tmp/ws-fixture/backend /tmp/ws-fixture/backend/app/Services/TicketFinder.php
+scripts/drive.py /tmp/ws.sock 'wait 1500' 'click label:composer.json' 'shot /tmp/shot.png'
+scripts/drive.py /tmp/ws.sock 'click label:"New ticket"' 'type TEST-1' 'shot /tmp/dialog.png' 'key escape'
+scripts/drive.py /tmp/ws.sock quit
+```
+
+By hand, without the scripts:
+
+```sh
+Xvfb :99 -screen 0 1400x900x24 &
+export DISPLAY=:99
+cargo build -p workspaces
+WS_SPIKE_DIR=/tmp/ws-fixture/backend target/debug/workspaces &
+sleep 5 && import -window Workspaces /tmp/shot.png      # or: import -window root ...
+```
+
+- `run-xvfb.sh` builds with `--features driver` and starts the app with
+  `GPUI_KIT_DRIVER=socket:/tmp/ws.sock`. The driver is part of gpui-kit: it accepts one command per
+  line (`click <selector|x y>`, `type <text>`, `key ctrl-s`/`key secondary-s`/`key enter`,
+  `find role:button`, `wait <ms>`, `quit`, ...) and answers one JSON line each. Selectors:
+  `label:Save`, `label:"New ticket"`, `id:close-tab-0`, `role:button`, `nth=N`. A failed lookup
+  lists the visible labels, which is a quick way to see what is on screen. Full protocol:
+  `/tmp/ref/gpui-kit/website/docs/driver.md`.
+- The driver's own `screenshot` command fails on Linux/X11 ("render_to_image not implemented for
+  this platform"), so `drive.py` has a `shot <file>` pseudo-command that calls ImageMagick `import`.
+- The driver's `appearance dark|light` command reloads the library theme and wipes our colour
+  overrides. Do not use it.
+- Rendering is wgpu on Vulkan via lavapipe (`vulkaninfo --summary` shows `llvmpipe`). The
+  `libEGL warning: DRI3 error` lines on stderr are harmless.
+- `WS_SPIKE_DIR` / `WS_SPIKE_FILE` are spike-only inputs; the real app replaces them.
+- Build times here (2 cores, `[profile.dev] debug = 0`): see the end of this file. `target/` is ~5 GB.
+  Building with and without `--features driver` keeps both sets of artefacts, switching is fast.
+
+## Patterns
+
+### App and window setup (`main.rs`)
+
+```rust
+use gpui_kit::*;
+
+actions!(workspaces, [Save, Quit]);     // gpui_kit::actions!, unit structs
+
+fn main() {
+    gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
+        gpui_kit::init(cx);             // must be first
+        theme::apply(cx);
+        // key bindings and cx.on_action: see "Actions and key bindings"
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx))),
+            window_min_size: Some(size(px(800.), px(500.))),
+            titlebar: Some(TitlebarOptions { title: Some("Workspaces".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| spike::Spike::new(root, initial_file, window, cx))
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
+```
+
+Use `gpui_kit::open_window`, not `cx.open_window`: it wraps the view in the library's `Root`, which
+draws dialogs, notifications and tooltips (and is what the driver hooks into).
+
+### A view: entity + Render
+
+A view is a struct with `impl Render`. It lives in an `Entity<T>` made by `cx.new(|cx| T::new(..))`.
+`render` runs again after `cx.notify()`. Build elements in `render`; keep state in the struct.
+
+```rust
+pub struct Spike {
+    tree: Entity<TreeState>,            // stateful components: keep their state entity
+    editor: Entity<EditorState>,
+    tabs: Vec<PathBuf>,
+    dirty: bool,
+    _claude_events: Option<Task<()>>,   // dropping a Task cancels it
+    _subscriptions: Vec<Subscription>,  // dropping a Subscription unsubscribes
+    // ...
+}
+
+impl Render for Spike {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("spike")
+            .size_full()
+            .bg(theme::background())
+            .text_color(theme::text())
+            .font_family(cx.theme().font_family.clone())
+            .text_size(theme::FONT_SIZE)
+            .key_context("Workspaces")
+            .on_action(cx.listener(Self::save))
+            .child(self.render_top_bar(cx))
+            .child(/* ... */)
+    }
+}
+```
+
+Sub-parts can be plain methods returning `impl IntoElement` (as in the spike) or their own
+entities (`Entity<Sidebar>` as a child: `.child(self.sidebar.clone())`). For the real app, make each
+panel its own entity so it re-renders alone.
+
+### State updates and notify
+
+Inside the view's own handlers: change fields, then `cx.notify()`.
+From outside: `entity.update(cx, |this, cx| { ...; cx.notify(); })`. Read with `entity.read(cx)`.
+
+```rust
+self.editor.update(cx, |editor, cx| editor.set_value("", window, cx));
+let text = self.editor.read(cx).value().to_string();
+```
+
+### Background work, then update the UI
+
+`ws_core` calls block; run them with `cx.background_spawn` inside a foreground task.
+`this` is a `WeakEntity<Self>`; `.update` returns `Err` if the view is gone, hence `.ok()`.
+
+```rust
+fn load_status(&mut self, cx: &mut Context<Self>) {
+    let root = self.root.clone();
+    cx.spawn(async move |this, cx| {
+        let status = cx.background_spawn(async move { api::repo_status(&root) }).await;
+        this.update(cx, |this, cx| {
+            this.status = Some(status);
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+}
+```
+
+When the follow-up needs the `Window` (setting input text, notifications), use `spawn_in` and
+`update_in`:
+
+```rust
+cx.spawn_in(window, async move |this, cx| {
+    let read_path = path.clone();
+    let result = cx.background_spawn(async move { api::read_text(&read_path) }).await;
+    this.update_in(cx, |this, window, cx| {
+        match result {
+            Ok(text) => {
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_highlighter(language_for(&path), cx);
+                    editor.set_value(text, window, cx);
+                });
+                this.dirty = false;
+            }
+            Err(message) => window.push_notification(Notification::error(message), cx),
+        }
+        cx.notify();
+    })
+    .ok();
+})
+.detach();
+```
+
+Only `Send` data can cross into `background_spawn`: plain structs, `PathBuf`, `String`. Build
+`TreeItem`s and other UI values after the `.await`, on the foreground.
+
+Callbacks from another thread (the Claude session) reach the UI through a channel read by a
+foreground task that the view keeps:
+
+```rust
+let (tx, rx) = async_channel::unbounded::<ClaudeEvent>();
+let started = ClaudeSession::start(&self.root, &[], None, move |event| {
+    let _ = tx.send_blocking(event);
+});
+// ...
+self._claude_events = Some(cx.spawn(async move |this, cx| {
+    while let Ok(event) = rx.recv().await {
+        let alive = this.update(cx, |this, cx| {
+            this.on_claude_event(event);
+            cx.notify();
+        });
+        if alive.is_err() {
+            break;
+        }
+    }
+}));
+```
+
+### Click handlers
+
+`cx.listener` turns a method-style closure into a handler with access to the view:
+
+```rust
+Button::new("new-ticket")
+    .small()
+    .icon(IconName::Plus)
+    .label("New ticket")
+    .on_click(cx.listener(|this, _, window, cx| this.open_new_ticket_dialog(window, cx)))
+```
+
+Any `div()` can be clickable, but it needs an id first: `div().id("row-1").on_click(...)`.
+Where no `Context<Self>` is at hand (inside tree/list row builders), capture `cx.entity()`:
+
+```rust
+let view = cx.entity();
+// ...
+.on_click(move |_, window, cx| {
+    if !is_folder {
+        view.update(cx, |this, cx| this.open_file(path.clone(), window, cx));
+    }
+})
+```
+
+`cx.stop_propagation()` inside a handler keeps the click from also reaching the parent (used for
+the close button inside a tab).
+
+### Actions and key bindings
+
+```rust
+#[cfg(target_os = "macos")]
+const MOD: &str = "cmd";
+#[cfg(not(target_os = "macos"))]
+const MOD: &str = "ctrl";
+let key = |k: &str| -> &'static str { Box::leak(format!("{MOD}-{k}").into_boxed_str()) };
+cx.bind_keys([
+    KeyBinding::new(key("s"), Save, Some("Workspaces")),
+    KeyBinding::new(key("q"), Quit, None),
+]);
+cx.on_action(|_: &Quit, cx| cx.quit());        // app-wide handler
+```
+
+View-level handler: `.key_context("Workspaces")` and `.on_action(cx.listener(Self::save))` on the
+view's root element, with
+
+```rust
+fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) { /* ... */ }
+```
+
+A view-level action only fires while keyboard focus is somewhere inside that element (editor,
+input, tree). Ctrl+S was checked with focus in the editor. A button can dispatch the same action:
+`.on_click(|_, window, cx| window.dispatch_action(Box::new(Save), cx))`.
+
+### Flex layout and theme colours
+
+`h_flex()` = row with centred items, `v_flex()` = column (`gpui_kit::component::{h_flex, v_flex}`).
+Tailwind-like methods: `.gap_2() .px_3() .py_1() .p_3() .size_full() .w(px(260.)) .h(px(40.))
+.flex_1() .flex_none() .min_h_0() .items_center() .justify_end() .border_b_1() .rounded(px(6.))
+.text_sm() .text_xs() .truncate()`.
+
+```rust
+h_flex()
+    .h(theme::BAR_HEIGHT)
+    .flex_none()
+    .px_3()
+    .gap_3()
+    .bg(theme::panel())
+    .border_b_1()
+    .border_color(theme::border())
+    .child(div().font_weight(FontWeight::SEMIBOLD).child("Workspaces"))
+    .child(div().flex_1())                       // spacer
+    .child(/* buttons */)
+```
+
+Conditional pieces: `use gpui_kit::prelude::FluentBuilder as _;` then `.when(cond, |el| ...)` and
+`.when_some(option, |el, value| ...)`. Two branches of different element types need
+`.into_any_element()` on both.
+
+Three resizable columns:
+
+```rust
+div().flex_1().min_h_0().child(
+    h_resizable("columns")
+        .child(resizable_panel().size(px(260.)).size_range(px(160.)..px(480.)).child(self.render_tree(cx)))
+        .child(resizable_panel().child(self.render_centre(cx)))
+        .child(resizable_panel().size(px(340.)).size_range(px(240.)..px(640.)).child(self.render_right(cx))),
+)
+```
+
+The spike uses `h_resizable` rather than the dock (`gpui_kit::component::dock`): our layout is
+fixed (files | editor | Claude), and the dock needs every panel to implement its `Panel` trait and
+brings draggable tabs we do not want. Dock was not tried.
+
+### Theming (`theme.rs`)
+
+Two layers:
+
+1. Our tokens: `theme::BACKGROUND` etc. (hex constants) and `theme::background()` etc. (`Hsla`), plus
+   `RADIUS`, `FONT_SIZE`, `MONO_FONT_SIZE`, `BAR_HEIGHT`. Use these on our own elements.
+2. The library theme (a GPUI global): `theme::apply(cx)` switches it to dark and overwrites its
+   colour slots with our tokens, so buttons, inputs, tabs, tree rows, dialogs, scrollbars and the
+   editor follow. Read it with `cx.theme()` (`use gpui_kit::component::ActiveTheme as _;`), e.g.
+   `cx.theme().mono_font_family`.
+
+```rust
+Theme::change(ThemeMode::Dark, None, cx);   // loads the default dark theme, replaces all colours
+Theme::update(cx, |t| {                     // so overrides go in a second step
+    t.radius = RADIUS;
+    t.background = background();
+    t.foreground = text();
+    t.muted_foreground = muted();
+    t.primary = accent();
+    t.button_primary = accent();
+    // ... see theme.rs for the full mapping
+    let mut highlight = (*t.highlight_theme).clone();       // editor colours live here
+    highlight.style.editor_background = Some(background());
+    t.highlight_theme = Arc::new(highlight);
+});
+```
+
+Naming traps: the library's `muted` and `accent` are **background** colours (subdued surface, hover
+surface). Our muted text colour is `muted_foreground`; our accent is `primary`. Buttons have their
+own slots (`button_primary`, `button_secondary`, `button`, each with `_hover`, `_active`,
+`_foreground`) and ignore `primary`. `t.list` is a settings struct; the list colour is
+`t.colors.list`. Syntax colours are in `highlight.style.syntax` (not changed by the spike: the
+default dark set is used).
+
+When the design tokens arrive, change the constants in `theme.rs`; add new slots in `apply`.
+
+### Text and fonts
+
+Strings are children: `.child("text")`, `.child(format!(...))`, `.child(shared_string.clone())`.
+Store display text as `SharedString` (cheap to clone each render). Style on the element or a
+parent: `.text_color(..) .text_size(px(14.)) .text_sm() .font_weight(FontWeight::SEMIBOLD)
+.font_family(..)`. Text style is inherited by children.
+
+UI font: `cx.theme().font_family`; code font: `cx.theme().mono_font_family` and
+`cx.theme().mono_font_size` (set in `theme::apply`). The defaults resolve to system fonts (the
+container has `fonts-dejavu-core` and `fonts-liberation` installed; running without any font
+package was not tried). `Label::new("Ticket key")` is the library's
+text element for form labels.
+
+### Scrolling
+
+Plain scrolling column: needs an **id**, a bounded height, and overflow. `ScrollHandle` lets code
+scroll it.
+
+```rust
+div()
+    .id("chat")
+    .flex_1()
+    .min_h_0()
+    .overflow_y_scroll()
+    .track_scroll(&self.chat_scroll)     // chat_scroll: ScrollHandle, created with ScrollHandle::new()
+    .px_3()
+    .child(v_flex().gap_2().pb_2().children(self.chat.iter().map(|line| /* element */)))
+// elsewhere: self.chat_scroll.scroll_to_bottom();
+```
+
+Long lists with equal-height rows (changed files, sidebar): `uniform_list` only builds visible rows.
+
+```rust
+uniform_list("changes", file_count, move |range, _window, _cx| {
+    range
+        .map(|ix| {
+            let file = &files[ix];
+            h_flex()
+                .h(px(24.))
+                .px_3()
+                .gap_2()
+                .text_sm()
+                .child(div().w(px(12.)).text_color(colour).child(file.kind.clone()))
+                .child(div().truncate().child(file.path.clone()))
+        })
+        .collect::<Vec<_>>()
+})
+.h(px(120.))
+.flex_none()
+```
+
+The closure is `'static`, so it owns its data (here a cloned `Vec`). Not used in the spike but in
+the library: `.overflow_y_scrollbar()` (`gpui_kit::component::scroll::ScrollableElement`, adds a
+visible scrollbar), `v_virtual_list` (rows of different heights), `List` with a `ListDelegate`
+(search + selection), and `message_scroller::MessageScroller` (auto-scrolling chat list; worth a
+look for the Claude panel).
+
+### Tree
+
+```rust
+use gpui_kit::component::tree::{tree, TreeItem, TreeState};
+use gpui_kit::component::list::ListItem;
+
+let tree = cx.new(|cx| TreeState::new(cx));
+
+// fill (after background loading); id = full path, label = file name
+let item = TreeItem::new(n.entry.path.to_string_lossy().into_owned(), n.entry.name);
+if n.entry.is_dir {
+    item.folder(true).expanded(depth == 0).children(to_tree_items(n.children, depth + 1))
+} else {
+    item
+}
+// ...
+tree.update(cx, |tree, cx| tree.set_items(to_tree_items(nodes, 0), cx));
+
+// render
+tree(&self.tree, move |ix, entry, selected, _window, _cx| {
+    let item = entry.item();
+    let is_folder = entry.is_folder();
+    let icon = if !is_folder {
+        IconName::File
+    } else if entry.is_expanded() {
+        IconName::FolderOpen
+    } else {
+        IconName::Folder
+    };
+    let path = PathBuf::from(item.id.as_str());
+    let view = view.clone();
+    ListItem::new(ix)
+        .selected(selected)
+        .py_0p5()
+        .pl(px(16.) * entry.depth() + px(8.))        // indentation is ours to draw
+        .child(h_flex().gap_2().child(Icon::new(icon).small()).child(item.label.clone()))
+        .on_click(move |_, window, cx| {
+            if !is_folder {
+                view.update(cx, |this, cx| this.open_file(path.clone(), window, cx));
+            }
+        })
+})
+.flex_1()
+.px_1()
+.text_sm()
+```
+
+The tree expands/collapses folders on click itself (our `on_click` is extra) and binds the arrow
+keys. It is
+virtualised. `set_items` replaces the whole tree (expanded state comes from the items you pass), so
+for lazy loading or refresh keep your own set of expanded paths and listen to
+`TreeEvent::Expanded(id)` / `Collapsed(id)` via `cx.subscribe(&tree, ...)`. The spike reads four
+levels eagerly; the real file tree should load folders on expand. Mark empty folders with
+`.folder(true)` or they render as files. `tree(..).context_menu(...)` exists for right-click menus
+(not tried).
+
+### Tabs
+
+```rust
+use gpui_kit::component::tab::{Tab, TabBar};
+
+let tabs = self.tabs.iter().enumerate().map(|(ix, path)| {
+    Tab::new().label(name).when(dirty, |tab| tab.prefix(div().ml_2().text_color(theme::orange()).child("●"))).suffix(
+        Button::new(("close-tab", ix))
+            .ghost()
+            .xsmall()
+            .icon(IconName::Close)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.close_tab(ix, window, cx);
+            })),
+    )
+});
+TabBar::new("tabs")
+    .children(tabs)
+    .when_some(self.active_tab, |bar, ix| bar.selected_index(ix))
+    .on_click(cx.listener(|this, ix: &usize, window, cx| { /* select tab *ix */ }))
+```
+
+`TabBar` only draws the bar; which content shows is our own `active_tab` state. `TabBar::on_click`
+replaces per-tab `on_click`. Variants: `.underline() .pill() .segmented() .outline()`;
+`.prefix()/.suffix()` put elements at the bar's ends; `.context_menu(...)` gives a per-tab
+right-click menu (not tried). Selecting and closing tabs were both checked by script.
+
+### Editor
+
+```rust
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+
+let editor = cx.new(|cx| {
+    EditorState::new(window, cx).language("text").line_number(true).soft_wrap(false).indent_guides(true)
+});
+
+// set text + language (does not emit Change)
+editor.update(cx, |editor, cx| {
+    editor.set_highlighter(language_for(&path), cx);    // "php", "typescript", "json", ... or "text"
+    editor.set_value(text, window, cx);
+});
+
+// get text
+let text = self.editor.read(cx).value().to_string();     // .text() gives the Rope without copying
+
+// change events (keep the Subscription in the view)
+cx.subscribe(&editor, |this, _editor, event: &InputEvent, cx| {
+    if matches!(event, InputEvent::Change) && !this.dirty {
+        this.dirty = true;
+        cx.notify();
+    }
+})
+
+// render
+Editor::new(&self.editor)
+    .bordered(false)
+    .p_0()
+    .h_full()
+    .font_family(cx.theme().mono_font_family.clone())
+    .text_size(cx.theme().mono_font_size)
+```
+
+Language names are those accepted by `Language::from_str` in
+`gpui-component-1.0.0/src/highlighter/languages.rs` (file extensions like `"ts"`, `"md"` also
+work); unknown names give plain text. `Editor::readonly(true)` exists. Undo/redo, selection,
+folding, indent guides and line numbers come built in. A find/replace panel exists but is off by
+default: `EditorState::new(..).searchable(true)` (not tried).
+
+The spike has **one** `EditorState` and reloads the file when you switch tabs, which drops unsaved
+edits and undo history. The real editor needs one `Entity<EditorState>` per open file (create it
+when the file is opened, keep it in the tab, render the active one).
+
+### Text input and textarea
+
+```rust
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState, InputEvent};
+
+let ticket_name = cx.new(|cx| InputState::new(window, cx).placeholder("LOGIN-42"));
+let prompt = cx.new(|cx| {
+    TextareaState::new(window, cx)
+        .placeholder("Ask Claude… (Enter sends, Shift+Enter adds a line)")
+        .auto_grow(3, 8)                // rows: min, max
+        .submit_on_enter(true)          // Enter emits PressEnter, Shift+Enter inserts a newline
+});
+
+// submit on Enter; subscribe_in also hands us the window
+cx.subscribe_in(&prompt, window, |this, _prompt, event: &InputEvent, window, cx| {
+    if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+        this.send_prompt(window, cx);
+    }
+})
+
+// read, clear, focus
+let text = self.prompt.read(cx).value().trim().to_string();
+self.prompt.update(cx, |prompt, cx| prompt.set_value("", window, cx));
+input.update(cx, |input, cx| input.focus(window, cx));
+
+// render
+Input::new(&self.ticket_name)
+Textarea::new(&self.prompt)
+```
+
+`InputState`, `TextareaState` and `EditorState` are three types (aliases of one generic) with the
+same core methods (`value`, `set_value`, `placeholder`, `focus`); mode-specific ones only exist on
+the right type (`auto_grow`/`submit_on_enter` on textarea, `line_number`/`language` on editor). A
+single-line `Input` emits `PressEnter` without any setting.
+
+### Buttons
+
+```rust
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Disableable as _, Sizable as _};
+
+Button::new("save").small().primary().label("Save").disabled(!self.dirty).on_click(...)
+Button::new("send").primary().small().label("Send").loading(self.busy).on_click(...)
+Button::new(("close-tab", ix)).ghost().xsmall().icon(IconName::Close).on_click(...)
+```
+
+The id must be unique among siblings; `("name", index)` makes ids for rows. Variants: default,
+`.primary() .ghost() .danger() .success() .warning() .link()`. Sizes: `.xsmall() .small()
+.large()`. The variant, size and `disabled` methods come from traits: without the imports above the
+compiler says "private field, not a method".
+
+### Modal dialogs
+
+```rust
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+
+fn open_new_ticket_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let input = self.ticket_name.clone();       // state created in new(), not in the builder
+    let view = cx.entity();
+    input.update(cx, |input, cx| {
+        input.set_value("", window, cx);
+        input.focus(window, cx);
+    });
+    window.open_dialog(cx, move |dialog, _window, _cx| {
+        let input = input.clone();
+        let view = view.clone();
+        dialog
+            .title("New ticket")
+            .w(px(420.))
+            .child(v_flex().gap_2().child(Label::new("Ticket key").text_color(theme::muted())).child(Input::new(&input)))
+            .footer(
+                DialogFooter::new()
+                    .gap_2()
+                    .child(DialogClose::new().child(Button::new("cancel").label("Cancel")))
+                    .child(Button::new("create").primary().label("Create").on_click(move |_, window, cx| {
+                        let key = input.read(cx).value();
+                        view.update(cx, |this, cx| { /* use key */ cx.notify(); });
+                        window.close_dialog(cx);
+                    })),
+            )
+    });
+}
+```
+
+The builder closure runs on every render of the dialog: create entities before, clone handles
+inside. Escape closes it (checked); so do the X and, by default,
+a click outside (`.overlay_closable(false)` turns that off). For "are you sure" questions (Finish Ticket)
+use `window.open_alert_dialog(cx, |alert, _, _| alert.title(..).description(..).show_cancel(true)
+.on_ok(|_, _, _| true))` (from the library docs; not tried in the spike). Toasts:
+`window.push_notification(Notification::success("Saved"), cx)` / `Notification::error(msg)`.
+
+In the spike the Cancel button stretches to fill the footer row (see `docs/spike-dialog.png`);
+cosmetic, to be fixed when the dialogs are built.
+
+### Icons
+
+Library icons (Lucide): `Icon::new(IconName::Folder).small().text_color(theme::accent())`, or pass
+`IconName::Plus` straight to `Button::icon`. `gpui_kit::assets::Assets` bundles only the ~100 icons
+in `~/.cargo/registry/src/*/gpui-kit-assets-1.0.0/default-icons.txt`; an `IconName` outside that
+list renders blank unless `gpui_kit::assets::AllAssets` (all ~1800, bigger binary) is used instead.
+
+Our own SVGs:
+
+1. put the file in `crates/app/assets/icons/` (stroke/fill `currentColor`; GPUI paints an SVG as a
+   single-colour mask in the text colour, multi-colour SVGs do not work as icons)
+2. add a line to `ICONS` in `crates/app/src/assets.rs`
+   (`("icons/git-branch.svg", include_bytes!("../assets/icons/git-branch.svg"))`)
+3. use it: `Icon::default().path(assets::ICON_GIT_BRANCH).small()`
+
+`AppAssets` serves our files and falls back to the library's `Assets`; it is passed to
+`application().with_assets(..)` in `main.rs`.
+
+## Pitfalls hit
+
+- **Old Rust**: gpui 0.3.0 does not compile on Rust 1.97 without the wrapper described above.
+- **`KeyBinding::new("secondary-s", ..)` panics at startup** (`InvalidKeystrokeError`). `secondary`
+  only works in the driver and `KeyBinding::load`. Use `cmd-`/`ctrl-` behind `cfg(target_os)`.
+- `Button::disabled`, `.primary()`, `.small()` need `Disableable`, `ButtonVariants`, `Sizable` in
+  scope.
+- `cx.on_window_closed` takes `|cx, window_id|` and returns a `Subscription` that must be
+  `.detach()`ed.
+- Buttons ignore `theme.primary`; set `button_primary*` (a white "Send" button was the symptom).
+- `theme.list` is settings, not a colour (`theme.colors.list`).
+- `Theme::change` and setting `theme.mode` reload the theme and drop colour overrides.
+- Subscriptions and tasks stop when dropped: store them in the view (`_subscriptions`, `_task`) or
+  `.detach()` tasks.
+- A scrolling `div` without `.id(..)` does not compile; without a bounded height (`flex_1()` +
+  `min_h_0()` inside a flex column) it does not scroll.
+- `uniform_list`, tree row and dialog builders are `'static` closures: clone what they need, use
+  `cx.entity()` + `view.update(..)` instead of `cx.listener`.
+- The driver's `screenshot` does not work on Linux; use `import`.
+- An empty folder in the tree looks like a file unless `.folder(true)` is set.
+- `gpui_kit::*` exports a `test` macro only with the `test-support`/`driver` feature; if a test
+  module in `crates/app` glob-imports `gpui_kit::*`, `#[test]` may resolve to GPUI's macro. Import
+  names explicitly in test modules.
+- The first frame takes a few seconds under lavapipe; wait ~1.5 s before the first screenshot.
+
+## macOS and Windows (for CI; nothing here was run on either)
+
+- Use the current stable Rust toolchain (see "Rust toolchain"). If stable still lacks the two std
+  features, the fallback is a nightly pinned by date, as gpui-kit does for its wasm job
+  (`nightly-2026-10-31`).
+- **macOS**: needs Xcode command line tools (clang for `bindgen`/`cbindgen` build scripts).
+  gpui-kit enables gpui's `runtime_shaders` feature, so the Metal shader compiler (full Xcode) is
+  not needed. Targets: `aarch64-apple-darwin` and `x86_64-apple-darwin`. A bare binary opens a
+  window but has no Dock icon/name; ship a `.app` bundle with an `Info.plist` (e.g. `cargo-bundle`
+  or a small script) in step 5. Bind `cmd-q`, and add an app menu with `cx.set_menus` (see
+  `skills/gpui-kit/references/gpui/action.md`, "Menu Bar Shortcuts") or Cmd+Q/Cmd+C have no menu items.
+- **Windows**: MSVC toolchain plus the Windows SDK: gpui's D3D11 renderer build script runs
+  `fxc.exe` to compile shaders (`GPUI_FXC_PATH` overrides the lookup). GitHub's `windows-latest`
+  image has both. `main.rs` already has `windows_subsystem = "windows"` for release builds (no
+  console window). The driver's screenshots do not work on Windows.
+- Both: the app must be launched from `ws_core::env` for PATH handling (already in core); long
+  paths and symlinks on Windows are core concerns, not GPUI ones.
+- Linux CI (if wanted for tests): the apt line above, then `cargo test -p ws_core`; UI tests can
+  use `#[gpui_kit::test]` with the `test-support` feature (headless, no display needed; not tried).
+
+## Core API for the UI
+
+`crates/core/src/api.rs` (`ws_core::api`) has the types and function signatures the UI codes
+against: `discover_workspaces`, `repo_status`, `list_dir`, `read_text`, `write_text`,
+`create_ticket`, `check_before_finish`, `finish_ticket`, `open_in`, `ClaudeSession`
+(`start`/`send`/`stop`), `ClaudeEvent`, `AppState::load/save`. Functions marked **STUB** in their
+doc comment return sample data. `list_dir`, `read_text`, `write_text` and `repo_status` are real.
+The stub `ClaudeSession` plays a short scripted answer with delays, enough to build the chat panel.
+
+## Build times in this container
+
+2 cores, debug profile with `debug = 0`, measured:
+
+| Build | Time |
+|---|---|
+| `cargo build` from an empty target dir (dependencies already downloaded) | 4 min 14 s |
+| rebuild after editing `crates/app` | 3 to 6 s |
+| first `cargo build --features driver` after a normal build | 1 min 25 s |
+| `cargo test -p ws_core` | under 20 s cold, about 1 s warm |
+
+The debug binary is about 200 MB. A release build was not tried.
+

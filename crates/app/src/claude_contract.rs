@@ -9,10 +9,21 @@
 //! - `pub fn set_settings(&mut self, settings: ClaudeSettings, cx: &mut Context<Self>)`
 //!   (the shell calls it on every other open panel when one panel changes the settings)
 //! - `pub fn is_running(&self) -> bool` (a turn is in progress; the shell may show it on the tab)
+//! - `pub fn running_agent_tasks(&self) -> Vec<AgentTask>` (subagents in progress, for the
+//!   shell's background tasks list)
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use ws_core::api::{ClaudeSettings, SessionInfo};
+
+/// A subagent (`Task`/`Agent` tool call) still running in a panel.
+#[derive(Debug, Clone)]
+pub struct AgentTask {
+    /// The subagent's own description, as given to the tool.
+    pub label: String,
+    pub started: Instant,
+}
 
 /// What a panel needs to know about its ticket.
 #[derive(Debug, Clone)]

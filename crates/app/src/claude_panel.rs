@@ -41,7 +41,7 @@ use ws_core::api::{
     TranscriptItem,
 };
 
-use crate::claude_contract::{ClaudePanelEvent, PanelContext};
+use crate::claude_contract::{AgentTask, ClaudePanelEvent, PanelContext};
 use crate::{file_icons, theme, ui};
 use logic::{ToolKind, ToolLine, NEW_SESSION_TITLE};
 use tokens::*;
@@ -73,6 +73,8 @@ struct ToolRow {
     ok: Option<bool>,
     /// It did not run because the permissions did not allow it.
     denied: bool,
+    /// When the call started; only meaningful while `ok` is `None`.
+    started: Instant,
 }
 
 /// An attachment waiting in the input box.
@@ -195,6 +197,21 @@ impl ClaudePanel {
     /// A turn is in progress in one of the sessions.
     pub fn is_running(&self) -> bool {
         self.sessions.iter().any(|session| session.running)
+    }
+
+    /// Subagents still running, over every session of this ticket.
+    pub fn running_agent_tasks(&self) -> Vec<AgentTask> {
+        self.sessions
+            .iter()
+            .flat_map(|session| session.items.iter())
+            .filter_map(|item| match item {
+                Item::Tools(rows) => Some(rows.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|row| row.ok.is_none() && row.line.verb == "Agent")
+            .map(|row| AgentTask { label: row.line.detail.clone(), started: row.started })
+            .collect()
     }
 
     /// Adds files (or folders) to the input of the session that is shown, as the Attach button
@@ -410,7 +427,7 @@ impl ClaudePanel {
                         }
                         TranscriptItem::Tool { name, summary, ok } => {
                             let line = logic::tool_line(&name, &summary, &roots);
-                            let row = ToolRow { name, line, ok: Some(ok), denied: false };
+                            let row = ToolRow { name, line, ok: Some(ok), denied: false, started: Instant::now() };
                             match earlier.last_mut() {
                                 Some(Item::Tools(rows)) => rows.push(row),
                                 _ => earlier.push(Item::Tools(vec![row])),
@@ -672,7 +689,7 @@ impl ClaudePanel {
                 session.streaming = None;
                 session.used_tools = true;
                 let line = logic::tool_line(&name, &summary, &roots);
-                let row = ToolRow { name, line, ok: None, denied: false };
+                let row = ToolRow { name, line, ok: None, denied: false, started: Instant::now() };
                 match session.items.last_mut() {
                     Some(Item::Tools(rows)) => rows.push(row),
                     _ => session.items.push(Item::Tools(vec![row])),

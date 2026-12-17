@@ -888,6 +888,11 @@ under Xvfb unless a line says otherwise.
   `change-item-N`, `commit-file-N`, `commit-confirm|push|cancel|toggle-all`, `commit-error`,
   `branch-item-N`, `branch-create|cancel`, `branch-error`, `card-N`, `card-action-N`,
   `card-close-N`, `close-ws-cancel|discard`, `title-bar-left|centre`, `git-running`.
+- Merged from the Mac branch: `toggle-files-panel`, `toggle-claude-panel`, `toggle-browser-panel`
+  (macOS only, like the browser tab `editor-tab-browser`), `background-tasks`, `background-task-N`.
+  The title bar is two layers: the centred label, and above it the switchers and toggles with
+  the `title-bar-left|centre` regions between them. `scripts/fake-claude.sh` has a `subagent`
+  scenario for the background tasks chip.
 
 ### Core API added in round 2
 

@@ -60,6 +60,16 @@ enum Menu {
     Changes(usize),
     /// The right-click menu of a rail badge.
     RailContext { rail: usize, at: Point<Pixels> },
+    /// The background tasks dropdown in the status bar.
+    Background,
+}
+
+/// A subagent still running, for the status bar's background tasks dropdown.
+struct BackgroundTask {
+    ticket_dir: PathBuf,
+    ticket_name: String,
+    label: String,
+    started: Instant,
 }
 
 /// Changed files and commits to push of a ticket, over its own checkouts.
@@ -165,6 +175,10 @@ impl Shell {
             let alive = this.update_in(cx, |this, window, cx| {
                 if window.is_window_active() && this.loaded {
                     this.refresh_git(window, cx);
+                }
+                // Keeps the background tasks dropdown's elapsed times ticking.
+                if !this.background_tasks(cx).is_empty() {
+                    cx.notify();
                 }
             });
             if alive.is_err() {
@@ -302,6 +316,26 @@ impl Shell {
             summary.ahead += ahead_of(status);
         }
         Some(summary)
+    }
+
+    /// Subagents still running, over every open ticket, oldest first.
+    fn background_tasks(&self, cx: &App) -> Vec<BackgroundTask> {
+        let mut tasks: Vec<BackgroundTask> = self
+            .views
+            .values()
+            .flat_map(|view| {
+                let ticket_dir = view.ticket.dir.clone();
+                let ticket_name = view.ticket.name.clone();
+                view.claude.read(cx).running_agent_tasks().into_iter().map(move |task| BackgroundTask {
+                    ticket_dir: ticket_dir.clone(),
+                    ticket_name: ticket_name.clone(),
+                    label: task.label,
+                    started: task.started,
+                })
+            })
+            .collect();
+        tasks.sort_by_key(|task| task.started);
+        tasks
     }
 
     // ----- switching -----------------------------------------------------------------------
@@ -1092,6 +1126,27 @@ impl Shell {
         }
     }
 
+    pub(super) fn toggle_files_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.files_collapsed = !self.state.files_collapsed;
+        self.save_state(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_claude_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.claude_collapsed = !self.state.claude_collapsed;
+        self.save_state(cx);
+        cx.notify();
+    }
+
+    /// Shows the active ticket's browser tab, next to its file tabs in the editor.
+    #[cfg(target_os = "macos")]
+    pub(super) fn toggle_browser_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_view().map(|view| view.editor.clone()) else {
+            return;
+        };
+        editor.update(cx, |editor, cx| editor.show_browser_tab(window, cx));
+    }
+
     fn open_new_ticket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         let Some((_, workspace)) = self.active_workspace() else {
@@ -1165,29 +1220,29 @@ impl Render for Shell {
                 // The panels sit 6 px apart; each half of a gap belongs to a panel so the
                 // (invisible) resize handle is in the middle of it.
                 let half = theme::GAP / 2.;
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
+                let columns = h_resizable("columns")
+                    .with_state(&self.columns)
+                    .with_handle_appearance(std::rc::Rc::new(|_, _, _| None))
                     .child(
-                        h_resizable("columns")
-                            .with_state(&self.columns)
-                            .with_handle_appearance(std::rc::Rc::new(|_, _, _| None))
-                            .child(
-                                resizable_panel()
-                                    .size(px(270.) + half)
-                                    .size_range(px(180.)..px(520.))
-                                    .child(div().size_full().pr(half).child(island().child(view.files.clone()))),
-                            )
-                            .child(resizable_panel().child(div().size_full().px(half).child(island().child(view.editor.clone()))))
-                            .child(
-                                resizable_panel()
-                                    .size(px(380.) + half)
-                                    .size_range(px(280.)..px(720.))
-                                    .child(div().size_full().pl(half).child(island().child(view.claude.clone()))),
-                            ),
+                        resizable_panel()
+                            .visible(!self.state.files_collapsed)
+                            .size(px(270.) + half)
+                            .size_range(px(180.)..Pixels::MAX)
+                            .child(div().size_full().pr(half).child(island().child(view.files.clone()))),
                     )
-                    .into_any_element()
+                    .child(
+                        resizable_panel()
+                            .size_range(px(320.)..Pixels::MAX)
+                            .child(div().size_full().px(half).child(island().child(view.editor.clone()))),
+                    )
+                    .child(
+                        resizable_panel()
+                            .visible(!self.state.claude_collapsed)
+                            .size(px(380.) + half)
+                            .size_range(px(280.)..Pixels::MAX)
+                            .child(div().size_full().pl(half).child(island().child(view.claude.clone()))),
+                    );
+                div().flex_1().min_w_0().h_full().child(columns).into_any_element()
             }
             None => div()
                 .flex_1()

@@ -4,6 +4,8 @@
 
 mod assets;
 mod branch_dialog;
+#[cfg(target_os = "macos")]
+mod browser_panel;
 // Parts of the contract are only used by the real Claude panel.
 #[allow(dead_code)]
 mod claude_contract;

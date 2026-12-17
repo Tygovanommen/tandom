@@ -1,0 +1,14 @@
+//! Logic for the Workspaces app. No GUI code in this crate.
+
+pub mod api;
+pub mod config;
+pub mod env;
+pub mod git;
+pub mod model;
+pub mod claude;
+pub mod copy;
+pub mod files;
+pub mod launch;
+pub mod links;
+pub mod ops;
+pub mod state;

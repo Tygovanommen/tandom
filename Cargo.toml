@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["The Tandom contributors"]
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

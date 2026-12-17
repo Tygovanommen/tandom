@@ -1,0 +1,17 @@
+[package]
+name = "ws_core"
+description = "Workspaces app logic: config, git, tickets, Claude. No GUI code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+dirs = "6"
+regex = "1"
+wait-timeout = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

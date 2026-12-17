@@ -1,0 +1,27 @@
+[package]
+name = "workspaces"
+description = "Multi-repo workspaces with git worktrees and a Claude panel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+ws_core = { path = "../core" }
+gpui-kit = { version = "=1.0.0", features = [
+    "tree-sitter",
+    "tree-sitter-php",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-css",
+    "tree-sitter-html",
+] }
+async-channel = "2"
+
+[features]
+# Lets a script click, type and take screenshots in the running app (debug builds only).
+# See docs/GPUI_NOTES.md.
+driver = ["gpui-kit/driver"]

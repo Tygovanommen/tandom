@@ -1,0 +1,248 @@
+//! `<workspace>/.workspace.json`, the same file the PhpStorm plugin (Worktree Workspaces) reads and writes.
+//!
+//! ```json
+//! {
+//!   "name": "klant-x",
+//!   "branchPattern": "feature/{ticket}",
+//!   "repos": {
+//!     "backend":  { "baseBranch": "develop", "copy": [".env", "auth.json", "vendor"] },
+//!     "frontend": { "baseBranch": "main",    "copy": [".env", "node_modules"] }
+//!   },
+//!   "tickets": { "LOGIN-42-login-form": { "branch": "feature/LOGIN-42/login-form" } }
+//! }
+//! ```
+//! Fields this app doesn't know are kept as they are when saving.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+pub const FILE_NAME: &str = ".workspace.json";
+pub const DEFAULT_BRANCH_PATTERN: &str = "feature/{ticket}";
+pub const DEFAULT_COPY: &[&str] = &[".env", ".env.local", "auth.json", "vendor", "node_modules"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_pattern")]
+    pub branch_pattern: String,
+    #[serde(default)]
+    pub repos: indexmap_like::OrderedMap<RepoConfig>,
+    #[serde(default, skip_serializing_if = "indexmap_like::OrderedMap::is_empty")]
+    pub tickets: indexmap_like::OrderedMap<Map<String, Value>>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+fn default_pattern() -> String {
+    DEFAULT_BRANCH_PATTERN.into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default = "default_copy")]
+    pub copy: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_from: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+fn default_copy() -> Vec<String> {
+    DEFAULT_COPY.iter().map(|s| s.to_string()).collect()
+}
+
+impl Default for RepoConfig {
+    fn default() -> Self {
+        RepoConfig { url: None, base_branch: None, copy: default_copy(), adopted_from: None, extra: Map::new() }
+    }
+}
+
+impl WorkspaceConfig {
+    pub fn load(file: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+        let mut cfg: WorkspaceConfig =
+            serde_json::from_str(&text).map_err(|e| format!("Invalid {}: {e}", file.display()))?;
+        if cfg.name.trim().is_empty() {
+            cfg.name = file
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "workspace".into());
+        }
+        if cfg.branch_pattern.trim().is_empty() {
+            cfg.branch_pattern = DEFAULT_BRANCH_PATTERN.into();
+        }
+        // names become folders: never "../x" or "a/b"
+        cfg.repos.retain(|k| crate::model::is_valid_name(k));
+        cfg.tickets.retain(|k| crate::model::is_valid_name(k));
+        Ok(cfg)
+    }
+
+    /// Writes next to the file and moves it over, so a crash never leaves a truncated config.
+    pub fn save(&self, file: &Path) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
+        let tmp = file.with_file_name(format!("{FILE_NAME}.tmp"));
+        std::fs::write(&tmp, text).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, file).map_err(|e| format!("Could not save {}: {e}", file.display()))
+    }
+
+    /// The branch for a new ticket; `key` may contain '/' (LOGIN-42/login-form).
+    pub fn branch_for(&self, key: &str) -> String {
+        self.branch_pattern.replace("{ticket}", key)
+    }
+
+    /// The branch ticket folder `ticket` was created on, else the one the pattern gives.
+    pub fn ticket_branch(&self, ticket: &str) -> String {
+        self.tickets
+            .get(ticket)
+            .and_then(|t| t.get("branch"))
+            .and_then(|b| b.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.branch_for(ticket))
+    }
+
+    pub fn set_ticket_branch(&mut self, ticket: &str, branch: &str) {
+        let entry = self.tickets.entry(ticket.to_string());
+        entry.insert("branch".into(), Value::String(branch.to_string()));
+    }
+}
+
+/// A tiny insertion-ordered string map, so repos keep their order (backend before frontend)
+/// without pulling in another crate. Serializes as a JSON object.
+pub mod indexmap_like {
+    use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+    use serde::ser::{Serialize, SerializeMap, Serializer};
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct OrderedMap<V>(pub Vec<(String, V)>);
+
+    impl<V> Default for OrderedMap<V> {
+        fn default() -> Self {
+            OrderedMap(Vec::new())
+        }
+    }
+
+    impl<V> OrderedMap<V> {
+        pub fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        pub fn get(&self, k: &str) -> Option<&V> {
+            self.0.iter().find(|(key, _)| key == k).map(|(_, v)| v)
+        }
+        pub fn keys(&self) -> impl Iterator<Item = &String> {
+            self.0.iter().map(|(k, _)| k)
+        }
+        pub fn iter(&self) -> impl Iterator<Item = (&String, &V)> {
+            self.0.iter().map(|(k, v)| (k, v))
+        }
+        pub fn insert(&mut self, k: String, v: V) {
+            if let Some(slot) = self.0.iter_mut().find(|(key, _)| *key == k) {
+                slot.1 = v;
+            } else {
+                self.0.push((k, v));
+            }
+        }
+        pub fn remove(&mut self, k: &str) {
+            self.0.retain(|(key, _)| key != k);
+        }
+        pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+            self.0.retain(|(k, _)| keep(k));
+        }
+        pub fn entry(&mut self, k: String) -> &mut V
+        where
+            V: Default,
+        {
+            if let Some(i) = self.0.iter().position(|(key, _)| *key == k) {
+                &mut self.0[i].1
+            } else {
+                self.0.push((k, V::default()));
+                &mut self.0.last_mut().unwrap().1
+            }
+        }
+    }
+
+    impl<V: Serialize> Serialize for OrderedMap<V> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let mut m = s.serialize_map(Some(self.0.len()))?;
+            for (k, v) in &self.0 {
+                m.serialize_entry(k, v)?;
+            }
+            m.end()
+        }
+    }
+
+    impl<'de, V: Deserialize<'de>> Deserialize<'de> for OrderedMap<V> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Vis<V>(std::marker::PhantomData<V>);
+            impl<'de, V: Deserialize<'de>> Visitor<'de> for Vis<V> {
+                type Value = OrderedMap<V>;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some((k, v)) = a.next_entry::<String, serde_json::Value>()? {
+                        // skip entries we can't read instead of rejecting the whole file
+                        if let Ok(v) = V::deserialize(v) {
+                            out.push((k, v));
+                        }
+                    }
+                    Ok(OrderedMap(out))
+                }
+            }
+            d.deserialize_map(Vis(std::marker::PhantomData))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_keeps_order_and_unknown_fields() {
+        let text = r#"{
+  "name": "klant-x",
+  "branchPattern": "feature/{ticket}",
+  "repos": {
+    "frontend": { "baseBranch": "main", "copy": [".env"], "future": 1 },
+    "backend": { "url": "git@x:y.git" }
+  },
+  "tickets": { "LOGIN-42": { "branch": "feature/LOGIN-42", "note": "x" } },
+  "newerField": { "a": true }
+}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join(FILE_NAME);
+        std::fs::write(&f, text).unwrap();
+        let cfg = WorkspaceConfig::load(&f).unwrap();
+        assert_eq!(cfg.repos.keys().cloned().collect::<Vec<_>>(), vec!["frontend", "backend"]);
+        assert_eq!(cfg.repos.get("backend").unwrap().copy, default_copy());
+        assert_eq!(cfg.ticket_branch("LOGIN-42"), "feature/LOGIN-42");
+        assert_eq!(cfg.ticket_branch("OTHER-1"), "feature/OTHER-1");
+        cfg.save(&f).unwrap();
+        let again: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(again["newerField"]["a"], true);
+        assert_eq!(again["repos"]["frontend"]["future"], 1);
+        assert_eq!(again["tickets"]["LOGIN-42"]["note"], "x");
+    }
+
+    #[test]
+    fn missing_name_falls_back_to_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("acme");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join(FILE_NAME), r#"{"repos":{"../evil":{},"api":{}}}"#).unwrap();
+        let cfg = WorkspaceConfig::load(&ws.join(FILE_NAME)).unwrap();
+        assert_eq!(cfg.name, "acme");
+        assert_eq!(cfg.repos.keys().cloned().collect::<Vec<_>>(), vec!["api"]);
+    }
+}

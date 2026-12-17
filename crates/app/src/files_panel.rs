@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -19,7 +20,12 @@ use ws_core::search;
 use crate::commit_panel::{CommitPanel, CommitPanelEvent, CommitRequest};
 use crate::file_tree::{self, Change, Changes, RepoRoot, Row, RowKind, TreeModel};
 use crate::search_view::{self, SearchResults, SearchRow, FILE_LIMIT, TEXT_LIMIT};
+use crate::collapse::{self, Disclosure};
 use crate::{assets, file_icons, theme, ui};
+
+/// Row numbers given to the rows of a closing folder while they fade, so their ids do not
+/// clash with the rows of the list.
+const GHOST_ROWS: usize = 1 << 20;
 
 /// How long typing must pause before a search starts.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(140);
@@ -37,6 +43,8 @@ pub enum FilesEvent {
     Rollback(Vec<(RepoRoot, Vec<FileChange>)>),
     /// From the Commit view: read git state again.
     RefreshGit,
+    /// The collapse button right of the switch: hide the panel.
+    Hide,
 }
 
 /// Which view the panel shows.
@@ -56,6 +64,10 @@ pub struct FilesPanel {
     changes: Rc<Changes>,
     active_file: Option<PathBuf>,
     tree_scroll: UniformListScrollHandle,
+    /// A folder opening or closing, played over the rows.
+    disclosure: Disclosure<Row>,
+    /// A folder that was opened before its contents were read: it slides open once they are.
+    opening: Option<PathBuf>,
     search_input: Entity<InputState>,
     /// `Some` while the search box holds a query.
     results: Option<Rc<SearchResults>>,
@@ -101,6 +113,8 @@ impl FilesPanel {
             changes: Rc::new(Changes::default()),
             active_file: None,
             tree_scroll: UniformListScrollHandle::new(),
+            disclosure: Disclosure::default(),
+            opening: None,
             search_input,
             results: None,
             results_scroll: UniformListScrollHandle::new(),
@@ -118,6 +132,15 @@ impl FilesPanel {
 
     fn rebuild_rows(&mut self) {
         self.rows = Rc::new(self.tree.rows());
+        // Rows that changed in another way (a reload, a reveal) are not animated.
+        self.disclosure.stop();
+    }
+
+    /// Plays folder `dir` opening or closing, from the rows as they were before.
+    fn disclose(&mut self, dir: &Path, before: &[Row]) {
+        if let Some(at) = self.rows.iter().position(|row| row.path == dir) {
+            self.disclosure.changed(at, before, &self.rows);
+        }
     }
 
     /// Reads the open folders that were not read yet, in the background.
@@ -144,11 +167,20 @@ impl FilesPanel {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                let before = this.rows.clone();
+                // Only a folder that was just clicked open, read on its own, slides open.
+                let opened = match (&this.opening, loaded.as_slice()) {
+                    (Some(opening), [(_, dir)]) if opening == dir => this.opening.take(),
+                    _ => None,
+                };
                 for (nodes, dir) in loaded {
                     this.loading.retain(|d| *d != dir);
                     this.tree.set_children(dir, nodes);
                 }
                 this.rebuild_rows();
+                if let Some(dir) = opened {
+                    this.disclose(&dir, &before);
+                }
                 this.scroll_to_active();
                 // Folders that became visible and are open (restored state, reveal) come next.
                 this.load_missing(cx);
@@ -160,8 +192,12 @@ impl FilesPanel {
     }
 
     fn toggle_dir(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let before = self.rows.clone();
         self.tree.toggle(dir);
         self.rebuild_rows();
+        self.disclose(dir, &before);
+        let missing = self.tree.missing();
+        self.opening = missing.iter().any(|d| d == dir).then(|| dir.to_path_buf());
         self.load_missing(cx);
         cx.emit(FilesEvent::TreeChanged);
         cx.notify();
@@ -246,7 +282,7 @@ impl FilesPanel {
         }
     }
 
-    /// "Project | Commit (n)" at the top of the panel.
+    /// "Project | Commit (n)" at the top of the panel, with the collapse button on the right.
     fn render_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.commit.read(cx).changed_count();
         let tab = |id: &'static str, label: &'static str, view: LeftView, cx: &mut Context<Self>| {
@@ -285,6 +321,21 @@ impl FilesPanel {
                         .child(count.to_string()),
                 )
             }))
+            .child(div().flex_1())
+            .child(
+                ui::clickable("files-hide")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(theme::RADIUS)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::hover()))
+                    .child(ui::glyph(assets::ICON_PANEL_LEFT_CLOSE, theme::ICON_SIZE, theme::muted()))
+                    .tooltip(|window, cx| Tooltip::new("Hide").build(window, cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(FilesEvent::Hide))),
+            )
     }
 
     // ----- search --------------------------------------------------------------------------
@@ -430,7 +481,7 @@ impl FilesPanel {
         )
     }
 
-    fn render_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tree(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.rows.clone();
         let changes = self.changes.clone();
         let active = self.active_file.clone();
@@ -446,6 +497,7 @@ impl FilesPanel {
         let mono = cx.theme().mono_font_family.clone();
         let view = cx.entity();
         let accent = theme::active_accent(cx).color();
+        let disclosure = self.disclosure.frame(window, cx);
 
         div()
             .relative()
@@ -453,9 +505,8 @@ impl FilesPanel {
             .min_h_0()
             .child(
                 uniform_list("file-tree", rows.len(), move |range, _window, _cx| {
-                    range
-                        .map(|ix| {
-                            let row = &rows[ix];
+                    // Draws a row; `ix` is its number, which ids and clicks use.
+                    let draw = |ix: usize, row: &Row| -> AnyElement {
                             let is_active = active.as_deref() == Some(row.path.as_path());
                             let name_colour = match row.kind {
                                 RowKind::File => match changes.of(&row.path) {
@@ -467,9 +518,9 @@ impl FilesPanel {
                             };
                             let chevron = match row.kind {
                                 RowKind::File => div().w(theme::CHEVRON_SIZE).flex_none().into_any_element(),
-                                _ => ui::glyph(
-                                    if row.expanded { assets::ICON_CHEVRON_DOWN } else { assets::ICON_CHEVRON_RIGHT },
-                                    theme::CHEVRON_SIZE,
+                                _ => collapse::chevron(
+                                    ElementId::Name(format!("tree-chevron:{}", row.path.display()).into()),
+                                    row.expanded,
                                     theme::muted(),
                                 )
                                 .into_any_element(),
@@ -609,7 +660,14 @@ impl FilesPanel {
                             };
                             // The list gives each row its full width; the 6 px at the sides
                             // are padding of this wrapper, not margin of the row.
-                            div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line)
+                            div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line).into_any_element()
+                    };
+                    range
+                        .map(|ix| match &disclosure {
+                            Some(frame) => frame.uniform_row(ix, draw(ix, &rows[ix]), theme::TREE_ROW_HEIGHT, theme::panel(), |n, row| {
+                                draw(GHOST_ROWS + n, row)
+                            }),
+                            None => draw(ix, &rows[ix]),
                         })
                         .collect::<Vec<_>>()
                 })
@@ -694,7 +752,7 @@ impl FilesPanel {
 }
 
 impl Render for FilesPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div().size_full().flex().flex_col().child(self.render_switch(cx));
         if self.view == LeftView::Commit {
             return panel.child(div().flex_1().min_h_0().child(self.commit.clone()));
@@ -703,7 +761,7 @@ impl Render for FilesPanel {
             .child(self.render_search_box(cx))
             .map(|panel| match self.results.clone() {
                 Some(results) => panel.child(self.render_results(&results, cx)),
-                None => panel.child(self.render_tree(cx)),
+                None => panel.child(self.render_tree(window, cx)),
             })
             .when_some(self.repo_menu, |panel, (repo, at)| panel.child(self.render_repo_menu(repo, at, cx)))
     }

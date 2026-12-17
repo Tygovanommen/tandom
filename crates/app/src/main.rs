@@ -11,6 +11,7 @@ mod browser_panel;
 #[allow(dead_code)]
 mod claude_contract;
 mod claude_panel;
+mod collapse;
 mod commit_panel;
 mod diff_view;
 mod editor_pane;
@@ -20,7 +21,9 @@ mod files_panel;
 mod finish_dialog;
 mod markdown_preview;
 mod new_ticket_dialog;
+mod clone_dialog;
 mod new_workspace_dialog;
+mod notifications;
 mod search_view;
 mod settings_dialog;
 mod shell;
@@ -37,7 +40,7 @@ use shell::Shell;
 
 // Actions are unit structs. `gpui_kit::actions!` (not gpui's own macro) so that the app only
 // depends on gpui-kit.
-actions!(workspaces, [Save, CloseTab, NextTab, FocusSearch, Quit, GitCommit, GitPush, GitPull, OpenSettings, DebugInject, ToggleTerminal]);
+actions!(workspaces, [Save, CloseTab, ReopenClosedTab, NextTab, FocusSearch, Quit, GitCommit, GitPush, GitPull, OpenSettings, DebugInject, ToggleTerminal, OpenFolder, CloneRepository]);
 
 /// The main window's view, for the app-wide key bindings.
 struct MainShell(WeakEntity<Shell>, AnyWindowHandle);
@@ -121,6 +124,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new(key("s"), Save, None),
             KeyBinding::new(key("w"), CloseTab, None),
+            KeyBinding::new(key("shift-t"), ReopenClosedTab, None),
             // Search: Cmd+Shift+O as PhpStorm's "Go to file". Cmd+P is left free (the user has it
             // bound elsewhere) and Cmd+Shift+F is the editor's Replace.
             KeyBinding::new(key("shift-o"), FocusSearch, None),
@@ -147,9 +151,12 @@ fn main() {
         cx.on_action(|_: &GitCommit, cx| with_shell(cx, |shell, window, cx| shell.commit_shortcut(window, cx)));
         cx.on_action(|_: &GitPush, cx| with_shell(cx, |shell, window, cx| shell.push_shortcut(window, cx)));
         cx.on_action(|_: &GitPull, cx| with_shell(cx, |shell, window, cx| shell.pull_shortcut(window, cx)));
+        cx.on_action(|_: &OpenFolder, cx| with_shell(cx, |shell, window, cx| shell.open_folder(window, cx)));
+        cx.on_action(|_: &CloneRepository, cx| with_shell(cx, |shell, window, cx| shell.open_clone_repo(window, cx)));
         cx.on_action(|_: &OpenSettings, cx| with_shell(cx, |shell, window, cx| shell.open_settings(window, cx)));
         cx.on_action(|_: &Save, cx| with_shell(cx, |shell, window, cx| shell.save_file(window, cx)));
         cx.on_action(|_: &CloseTab, cx| with_shell(cx, |shell, window, cx| shell.close_tab(window, cx)));
+        cx.on_action(|_: &ReopenClosedTab, cx| with_shell(cx, |shell, window, cx| shell.reopen_closed_tab(window, cx)));
         cx.on_action(|_: &NextTab, cx| with_shell(cx, |shell, window, cx| shell.next_tab(window, cx)));
         cx.on_action(|_: &FocusSearch, cx| with_shell(cx, |shell, window, cx| shell.focus_search(window, cx)));
         // Quitting drops unsaved editor tabs, so the shell asks first. Without a window there is
@@ -172,6 +179,9 @@ fn main() {
                 name: "File".into(),
                 disabled: false,
                 items: vec![
+                    MenuItem::action("Open Folder…", OpenFolder),
+                    MenuItem::action("Clone Repository…", CloneRepository),
+                    MenuItem::separator(),
                     MenuItem::action("Save", Save),
                     MenuItem::action("Close Tab", CloseTab),
                     MenuItem::separator(),
@@ -225,6 +235,17 @@ fn main() {
             shell
         })
         .detach_and_log_err(cx);
+        // A click on a notification about a Claude session shows that session.
+        let clicks = notifications::init(cx);
+        cx.spawn(async move |cx| {
+            while let Ok(target) = clicks.recv().await {
+                cx.update(|cx| {
+                    cx.activate(true);
+                    with_shell(cx, move |shell, window, cx| shell.show_claude_session(&target.dir, target.session, window, cx));
+                });
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }

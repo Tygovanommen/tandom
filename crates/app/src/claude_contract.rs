@@ -11,6 +11,9 @@
 //! - `pub fn is_running(&self) -> bool` (a turn is in progress; the shell may show it on the tab)
 //! - `pub fn running_agent_tasks(&self) -> Vec<AgentTask>` (subagents in progress, for the
 //!   shell's background tasks list)
+//! - `pub fn active_session_key(&self) -> Option<u64>` (the session whose tab is shown)
+//! - `pub fn show_session(&mut self, key: u64, window, cx)` (a notification was clicked)
+//! - `pub fn mark_seen(&mut self, cx)` (the shown session is in view: clear its tab's dot)
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -52,10 +55,14 @@ pub enum ClaudePanelEvent {
     /// Claude finished a turn that used tools: files and git state may have changed, refresh them.
     FilesTouched,
     /// A turn ended (answer complete, error, or stopped by the user). The shell uses it for the
-    /// notification card, the dot on the workspace badge and the native notification.
-    /// `seconds` is how long the turn took; `stopped` is true when the user pressed Stop.
-    TurnFinished { session_title: String, ok: bool, stopped: bool, seconds: u64 },
-    /// Claude cannot continue without the user (a tool was denied for lack of permission, or the
-    /// CLI needs a login). `reason` is one short line.
-    NeedsAttention { session_title: String, reason: String },
+    /// sound, the notification card, the dot on the workspace badge and the native notification.
+    /// `session` is the key of the session (see [`ClaudePanel::active_session_key`]); `seconds`
+    /// is how long the turn took; `stopped` is true when the user pressed Stop. `attention` says
+    /// why Claude cannot continue without the user (a tool was denied for lack of permission, or
+    /// the CLI needs a login), in one short line.
+    ///
+    /// [`ClaudePanel::active_session_key`]: crate::claude_panel::ClaudePanel::active_session_key
+    TurnFinished { session: u64, session_title: String, ok: bool, stopped: bool, seconds: u64, attention: Option<String> },
+    /// The hide button in the panel's header: collapse the panel (the title bar reopens it).
+    Hide,
 }

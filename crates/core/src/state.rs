@@ -209,26 +209,28 @@ mod tests {
             (13.0, true, true, false)
         );
         assert!(state.rail.is_empty());
+        assert!(state.folders.is_empty());
 
         // New fields round-trip, partly filled settings get defaults for the rest.
         let mut state = state;
         state.ui = UiSettings { editor_font_size: 15.0, notify_in_app: false, notify_native: true, reduce_motion: true };
         state.rail = vec!["/p/chat".into(), "/p/acme".into()];
+        state.folders = vec!["/elsewhere/notes".into()];
         save_to(&state, &file).unwrap();
         assert_eq!(load_from(&file), state);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("\"editorFontSize\": 15.0") && text.contains("\"reduceMotion\": true"), "{text}");
-        assert!(text.contains("\"rail\""), "{text}");
+        assert!(text.contains("\"rail\"") && text.contains("\"folders\""), "{text}");
         std::fs::write(&file, r#"{"openTabs": ["/x"], "ui": {"editorFontSize": 16}}"#).unwrap();
         let partial = load_from(&file);
         assert_eq!((partial.ui.editor_font_size, partial.ui.notify_in_app), (16.0, true));
 
         // Settings or a rail of the wrong shape do not take the rest of the file down.
-        std::fs::write(&file, r#"{"openTabs": ["/x"], "ui": "big", "rail": {"a": 1}}"#).unwrap();
+        std::fs::write(&file, r#"{"openTabs": ["/x"], "ui": "big", "rail": {"a": 1}, "folders": 3}"#).unwrap();
         let odd = load_from(&file);
         assert_eq!(odd.open_tabs, [PathBuf::from("/x")]);
         assert_eq!(odd.ui, UiSettings::default());
-        assert!(odd.rail.is_empty());
+        assert!(odd.rail.is_empty() && odd.folders.is_empty());
         std::fs::write(&file, r#"{"ui": {"editorFontSize": 900}}"#).unwrap();
         assert_eq!(load_from(&file).ui.font_size(), UiSettings::MAX_FONT_SIZE);
         std::fs::write(&file, r#"{"ui": {"editorFontSize": -3}}"#).unwrap();

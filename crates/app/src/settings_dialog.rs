@@ -222,8 +222,8 @@ impl Render for SettingsDialog {
             .child(switch(
                 "settings-notify-native",
                 self.settings.notify_native,
-                "System notifications",
-                "A notification of the operating system while the window is not in front.",
+                "Desktop notifications",
+                "A notification at the bottom right of the screen while the window is not in front.",
                 |s| s.notify_native = !s.notify_native,
                 cx,
             ))

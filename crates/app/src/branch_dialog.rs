@@ -5,6 +5,9 @@
 //! "New branch" can create the branch in several repos at once (the title bar's branches popup
 //! does that for every repo of the ticket, as PhpStorm does for its repositories) and can start
 //! from another branch ("New Branch from 'x'…").
+//!
+//! The branches popup also uses it for "Rename…" of a branch (`start` is the old name) and for
+//! "Checkout Tag or Revision…" (in every repo of the ticket).
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
@@ -19,6 +22,10 @@ use crate::{theme, ui};
 pub enum BranchMode {
     New,
     Switch,
+    /// Renames branch `start` (one repo).
+    Rename,
+    /// Checks out a branch, tag or commit in each repo.
+    Revision,
 }
 
 pub enum BranchEvent {
@@ -29,7 +36,7 @@ pub enum BranchEvent {
 pub struct BranchDialog {
     /// Switch uses the first; New creates the branch in each.
     repos: Vec<RepoRoot>,
-    /// New: the branch to start from; `None` is the current commit.
+    /// New: the branch to start from; `None` is the current commit. Rename: the old name.
     start: Option<String>,
     mode: BranchMode,
     current: Option<String>,
@@ -55,8 +62,13 @@ impl BranchDialog {
         let placeholder = match mode {
             BranchMode::New => "feature/my-branch",
             BranchMode::Switch => "Filter branches",
+            BranchMode::Rename => "New name",
+            BranchMode::Revision => "Branch, tag or commit hash",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        if let (BranchMode::Rename, Some(old)) = (mode, &start) {
+            input.update(cx, |input, cx| input.set_value(old.clone(), window, cx));
+        }
         let subscriptions = vec![cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
                 this.error = None;
@@ -116,7 +128,7 @@ impl BranchDialog {
     /// Enter: create the typed branch, or switch to the first branch of the filtered list.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.mode {
-            BranchMode::New => {
+            BranchMode::New | BranchMode::Rename | BranchMode::Revision => {
                 let name = self.input.read(cx).value().trim().to_string();
                 self.run(name, window, cx);
             }
@@ -147,10 +159,15 @@ impl BranchDialog {
                         (BranchMode::New, Some(start)) => api::git_create_branch_from(dir, &name, start),
                         (BranchMode::New, None) => api::git_create_branch(dir, &name),
                         (BranchMode::Switch, _) => api::git_switch_branch(dir, &name),
+                        (BranchMode::Rename, Some(old)) => api::git_rename_branch(dir, old, &name),
+                        (BranchMode::Rename, None) => api::git_rename_branch(dir, "", &name),
+                        (BranchMode::Revision, _) => api::git_checkout_revision(dir, &name),
                     };
                     match mode {
-                        BranchMode::New => repos.iter().map(|r| (r.name.clone(), run(&r.dir))).collect::<Vec<_>>(),
-                        BranchMode::Switch => repos.first().map(|r| vec![(r.name.clone(), run(&r.dir))]).unwrap_or_default(),
+                        BranchMode::New | BranchMode::Revision => repos.iter().map(|r| (r.name.clone(), run(&r.dir))).collect::<Vec<_>>(),
+                        BranchMode::Switch | BranchMode::Rename => {
+                            repos.first().map(|r| vec![(r.name.clone(), run(&r.dir))]).unwrap_or_default()
+                        }
                     }
                 })
                 .await;
@@ -232,6 +249,14 @@ impl Render for BranchDialog {
                 format!("{starts}{where_} Your local changes come along.")
             }
             BranchMode::Switch => "If local changes are in the way git refuses; nothing is discarded.".to_string(),
+            BranchMode::Rename => {
+                let old = self.start.clone().unwrap_or_default();
+                format!("Renames the local branch {old} in {names}. The branch on the remote keeps its name.")
+            }
+            BranchMode::Revision => {
+                let where_ = if self.repos.len() > 1 { format!(" in {names}") } else { String::new() };
+                format!("Enter reference (branch, tag) name or commit hash. Checked out{where_}; anything but a local branch as a detached HEAD. If local changes are in the way git refuses; nothing is discarded.")
+            }
         };
 
         let content = div()
@@ -254,10 +279,18 @@ impl Render for BranchDialog {
                         ui::button("branch-cancel", if self.mode == BranchMode::Switch { "Close" } else { "Cancel" }, ui::ButtonKind::Secondary, busy)
                             .when(!busy, |b| b.on_click(|_, window, cx| window.close_dialog(cx))),
                     )
-                    .when(self.mode == BranchMode::New, |row| {
+                    .when(self.mode != BranchMode::Switch, |row| {
                         let disabled = busy || !typed;
+                        let label = match (self.mode, busy) {
+                            (BranchMode::Rename, false) => "Rename",
+                            (BranchMode::Rename, true) => "Renaming…",
+                            (BranchMode::Revision, false) => "Checkout",
+                            (BranchMode::Revision, true) => "Checking out…",
+                            (_, false) => "Create branch",
+                            (_, true) => "Creating…",
+                        };
                         row.child(
-                            ui::button("branch-create", if busy { "Creating…" } else { "Create branch" }, ui::ButtonKind::Primary(accent), disabled)
+                            ui::button("branch-create", label, ui::ButtonKind::Primary(accent), disabled)
                                 .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))),
                         )
                     }),

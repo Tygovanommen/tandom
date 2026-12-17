@@ -18,7 +18,12 @@ use ws_core::api::{self, FileChange, RepoStatus};
 
 use crate::file_tree::RepoRoot;
 use crate::shell::change_word;
+use crate::collapse::{self, Disclosure};
 use crate::{assets, file_icons, theme, ui};
+
+/// Row numbers given to the rows of a closing repo while they fade, so their ids do not clash
+/// with the rows of the list.
+const GHOST_ROWS: usize = 1 << 20;
 
 /// What the Commit button asks the shell to do.
 #[derive(Debug, Clone)]
@@ -55,6 +60,8 @@ pub struct CommitPanel {
     /// Files seen before: a file that shows up for the first time gets the default tick once.
     seen: HashSet<(usize, String)>,
     collapsed: HashSet<usize>,
+    /// A repo's files sliding open or shut.
+    disclosure: Disclosure<Row>,
     selected: Option<usize>,
     message: Entity<TextareaState>,
     amend: bool,
@@ -86,6 +93,7 @@ impl CommitPanel {
             ticked: HashSet::new(),
             seen: HashSet::new(),
             collapsed: HashSet::new(),
+            disclosure: Disclosure::default(),
             selected: None,
             message,
             amend: false,
@@ -140,6 +148,7 @@ impl CommitPanel {
             }
         }
         self.rows = Rc::new(rows);
+        self.disclosure.stop();
     }
 
     fn files_of(&self, repo: usize) -> &[FileChange] {
@@ -175,11 +184,18 @@ impl CommitPanel {
         if !self.collapsed.remove(&repo) {
             self.collapsed.insert(repo);
         }
+        let before = self.rows.clone();
         self.rebuild_rows();
+        if let Some(at) = self.rows.iter().position(|row| *row == Row::Repo(repo)) {
+            self.disclosure.changed(at, &before, &self.rows);
+        }
         cx.notify();
     }
 
     fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.rows.len() {
+            return; // a row of a closing repo, while it fades
+        }
         self.selected = Some(ix);
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         self.focus.focus(window, cx);
@@ -304,7 +320,7 @@ impl CommitPanel {
         cx.notify();
     }
 
-    fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.rows.clone();
         let view = cx.entity();
         let accent = theme::active_accent(cx).color();
@@ -316,6 +332,7 @@ impl CommitPanel {
         let ticked = self.ticked.clone();
         let collapsed = self.collapsed.clone();
         let busy = self.busy;
+        let disclosure = self.disclosure.frame(window, cx);
         div()
             .id("commit-list-box")
             .relative()
@@ -325,9 +342,8 @@ impl CommitPanel {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_key(event, window, cx)))
             .child(
                 uniform_list("commit-list", rows.len(), move |range, _window, _cx| {
-                    range
-                        .map(|ix| {
-                            let row = &rows[ix];
+                    // Draws a row; `ix` is its number, which ids and clicks use.
+                    let draw = |ix: usize, row: &Row| -> AnyElement {
                             let is_selected = selected == Some(ix);
                             let line = if is_selected {
                                 let bg = if focused { theme::selected() } else { theme::raised() };
@@ -369,11 +385,7 @@ impl CommitPanel {
                                                 .items_center()
                                                 .justify_center()
                                                 .size(px(14.))
-                                                .child(ui::glyph(
-                                                    if open { assets::ICON_CHEVRON_DOWN } else { assets::ICON_CHEVRON_RIGHT },
-                                                    theme::CHEVRON_SIZE,
-                                                    theme::muted(),
-                                                ))
+                                                .child(collapse::chevron(ui::eid("commit-repo-chevron", repo), open, theme::muted()))
                                                 .on_click(move |_, _, cx| {
                                                     cx.stop_propagation();
                                                     chevron_view.update(cx, |this, cx| this.toggle_collapsed(repo, cx));
@@ -414,7 +426,14 @@ impl CommitPanel {
                                         .child(div().flex_none().text_size(theme::FONT_TINY).text_color(theme::muted()).child(word))
                                 }
                             };
-                            div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line)
+                            div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line).into_any_element()
+                    };
+                    range
+                        .map(|ix| match &disclosure {
+                            Some(frame) => frame.uniform_row(ix, draw(ix, &rows[ix]), theme::TREE_ROW_HEIGHT, theme::panel(), |n, row| {
+                                draw(GHOST_ROWS + n, row)
+                            }),
+                            None => draw(ix, &rows[ix]),
                         })
                         .collect::<Vec<_>>()
                 })

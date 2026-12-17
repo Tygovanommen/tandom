@@ -3,6 +3,7 @@
 pub mod api;
 pub mod config;
 pub mod env;
+pub mod forge;
 pub mod git;
 pub mod gitops;
 pub mod model;

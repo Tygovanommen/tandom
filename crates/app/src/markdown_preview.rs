@@ -20,6 +20,17 @@ use crate::{assets, theme, ui};
 /// How long typing must pause before the preview is parsed again.
 pub const PREVIEW_DELAY: Duration = Duration::from_millis(150);
 
+/// How long a code block's Copy button reads "Copied" after a click.
+const COPIED_FOR: Duration = Duration::from_millis(1500);
+
+/// The "Copied" feedback of one code block's Copy button.
+#[derive(Default)]
+struct CopyFeedback {
+    shown: bool,
+    /// Counts clicks, so the clear of an earlier click does not cut a later one short.
+    click: u64,
+}
+
 /// How a Markdown tab is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MdMode {
@@ -121,6 +132,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
     let blocks = doc.blocks.clone();
     let run_file = file.to_path_buf();
     let run_actions = actions.clone();
+    let copy_scope = file.to_string_lossy().into_owned();
     let link_base = base.clone();
     let image_base = base;
     // Room above the code for the language, Copy and Run, which otherwise cover the end of the
@@ -128,8 +140,9 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
     let style = TextViewStyle { code_block: StyleRefinement::default().pt(px(34.)), ..TextViewStyle::default() };
     TextView::new(&doc.state)
         .style(style)
+        .scrollable(true)
         .selectable(true)
-        .code_block_actions(move |block, _window, _cx| {
+        .code_block_actions(move |block, window, cx| {
             let lang = block.lang().map(|l| l.to_string()).unwrap_or_default();
             let found = source_block(&blocks, block);
             let ix = found.map(|(ix, _)| ix).unwrap_or(0);
@@ -156,11 +169,50 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                 .items_center()
                 .gap(px(2.))
                 .when(!lang.is_empty(), |row| row.child(div().px(px(4.)).text_size(theme::FONT_TINY).text_color(theme::muted()).child(lang.clone())))
-                .child(
-                    action_button(ui::eid("md-copy", ix))
-                        .child(ui::glyph(assets::ICON_COPY, px(12.), theme::muted()))
-                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()))),
-                )
+                .child({
+                    // Keyed by file and block, so blocks (and the same block in other tabs) each
+                    // keep their own; an unmatched block falls back to its place in the text.
+                    let key = match (found, block.span) {
+                        (Some((ix, _)), _) => format!("md-copied:{copy_scope}:{ix}"),
+                        (None, span) => format!("md-copied:{copy_scope}:@{}", span.map(|s| s.start).unwrap_or(0)),
+                    };
+                    let feedback = window.use_keyed_state(SharedString::from(key), cx, |_, _| CopyFeedback::default());
+                    let (copied, clicks) = (feedback.read(cx).shown, feedback.read(cx).click);
+                    let button = action_button(ui::eid("md-copy", ix)).on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
+                        feedback.update(cx, |state, cx| {
+                            state.shown = true;
+                            state.click += 1;
+                            let click = state.click;
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(COPIED_FOR).await;
+                                let _ = this.update(cx, |state, cx| {
+                                    if state.click == click {
+                                        state.shown = false;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        });
+                    });
+                    if copied {
+                        button.child(ui::pop_in(
+                            // A new id per click replays the animation on a repeat click.
+                            ui::eid("md-copied", clicks as usize),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_color(theme::green_text())
+                                .child(ui::glyph(assets::ICON_CHECK, px(12.), theme::green_text()))
+                                .child("Copied"),
+                        ))
+                    } else {
+                        button.child(ui::glyph(assets::ICON_COPY, px(12.), theme::muted()))
+                    }
+                })
                 .when(runnable, |row| {
                     let actions = run_actions.clone();
                     let file = run_file.clone();

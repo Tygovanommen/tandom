@@ -58,9 +58,30 @@ pub fn git_program() -> std::path::PathBuf {
 
 /// Runs git in `dir`. Never prompts for credentials (a prompt would hang forever without a terminal).
 pub fn run_timeout(dir: &Path, timeout: Duration, args: &[&str]) -> GitResult {
+    run_env(dir, timeout, args, &[])
+}
+
+/// [`run_timeout`] for commands that talk to a remote the user may never have connected to
+/// (`clone`, `ls-remote`): ssh is told not to ask anything (there is no terminal to answer in)
+/// and to trust the key of a host it has not seen before, as answering "yes" to ssh's first
+/// question would. A host whose key *changed* is still refused. Left alone when the user set
+/// their own ssh command (`GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand`).
+pub fn run_remote(dir: &Path, timeout: Duration, args: &[&str]) -> GitResult {
+    let own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+        || std::env::var_os("GIT_SSH").is_some()
+        || run(dir, &["config", "--get", "core.sshCommand"]).ok();
+    if own_ssh {
+        run_env(dir, timeout, args, &[])
+    } else {
+        run_env(dir, timeout, args, &[("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new")])
+    }
+}
+
+fn run_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) -> GitResult {
     let mut cmd = env::command(git_program());
     cmd.current_dir(dir)
         .args(args)
+        .envs(envs.iter().copied())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wraps the built binary in an unsigned Tandom.app.
+# Wraps the built binary in an ad-hoc signed Tandom.app (no Apple developer certificate needed).
 # Usage: scripts/bundle-macos.sh <binary> <out-dir>
 set -euo pipefail
 bin="$1"; out="$2"
@@ -27,4 +27,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# Ad-hoc signature over the whole bundle, Info.plist included: macOS's Notification Center only
+# lets a bundle with a sealed identity send notifications (see crates/app/src/notifications.rs).
+if command -v codesign >/dev/null; then
+  codesign --force --sign - "$app"
+fi
 echo "$app"

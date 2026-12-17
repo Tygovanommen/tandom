@@ -29,6 +29,23 @@ enum Tab {
     View(usize),
 }
 
+/// A tab by what it shows rather than by position, so it can be found again after other tabs
+/// were closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TabId {
+    File(PathBuf),
+    View(SharedString),
+}
+
+/// Which tabs a "Close ..." row of the tab menu closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseWhich {
+    Others,
+    Left,
+    Right,
+    All,
+}
+
 /// The icon of a view tab.
 #[derive(Clone)]
 #[allow(dead_code)] // `File` is for previews of a file
@@ -105,6 +122,10 @@ pub struct EditorPane {
     tab_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// The list of every tab, opened from the chevron at the end of an overflowing tab row.
     tab_list_open: bool,
+    /// The right-click menu of a tab, and where it was opened.
+    tab_menu: Option<(TabId, Point<Pixels>)>,
+    /// Files whose tabs were closed, most recent last, for "Reopen Closed Tab".
+    closed: Vec<PathBuf>,
     /// Numbers the browser tabs, so each gets its own key.
     #[cfg(target_os = "macos")]
     next_browser: u32,
@@ -114,6 +135,9 @@ pub struct EditorPane {
     preview_actions: Option<async_channel::Sender<PreviewAction>>,
     _preview_actions: Option<Task<()>>,
 }
+
+/// How many closed files "Reopen Closed Tab" remembers.
+const CLOSED_HISTORY: usize = 30;
 
 /// How long the active tab's underline takes to slide to another tab.
 const UNDERLINE_SLIDE: Duration = Duration::from_millis(180);
@@ -130,6 +154,8 @@ impl EditorPane {
             tab_scroll: ScrollHandle::new(),
             tab_bounds: Rc::default(),
             tab_list_open: false,
+            tab_menu: None,
+            closed: Vec::new(),
             #[cfg(target_os = "macos")]
             next_browser: 0,
             md_modes: HashMap::new(),
@@ -493,7 +519,8 @@ impl EditorPane {
         if ix >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(ix);
+        let closed = self.tabs.remove(ix);
+        self.remember_closed(closed.path);
         self.active = match self.active {
             Some(Tab::File(_)) if self.tabs.is_empty() => (!self.views.is_empty()).then_some(Tab::View(0)),
             Some(Tab::File(active)) if active > ix => Some(Tab::File(active - 1)),
@@ -628,6 +655,171 @@ impl EditorPane {
                 cx.notify();
             }
         }
+    }
+
+    // ----- closing several tabs, reopening ------------------------------------------------
+
+    fn tab_id(&self, tab: Tab) -> Option<TabId> {
+        match tab {
+            Tab::File(ix) => self.tabs.get(ix).map(|t| TabId::File(t.path.clone())),
+            Tab::View(ix) => self.views.get(ix).map(|v| TabId::View(v.key.clone())),
+        }
+    }
+
+    fn find_tab(&self, id: &TabId) -> Option<Tab> {
+        match id {
+            TabId::File(path) => self.tabs.iter().position(|t| &t.path == path).map(Tab::File),
+            TabId::View(key) => self.views.iter().position(|v| &v.key == key).map(Tab::View),
+        }
+    }
+
+    fn remember_closed(&mut self, path: PathBuf) {
+        self.closed.retain(|p| *p != path);
+        self.closed.push(path);
+        if self.closed.len() > CLOSED_HISTORY {
+            self.closed.remove(0);
+        }
+    }
+
+    /// The tabs a "Close ..." row closes, seen from the tab that was right-clicked.
+    fn tabs_to_close(&self, which: CloseWhich, anchor: Tab) -> Vec<Tab> {
+        let order = self.order();
+        let Some(pos) = order.iter().position(|t| *t == anchor) else {
+            return Vec::new();
+        };
+        match which {
+            CloseWhich::Others => order.into_iter().filter(|t| *t != anchor).collect(),
+            CloseWhich::Left => order[..pos].to_vec(),
+            CloseWhich::Right => order[pos + 1..].to_vec(),
+            CloseWhich::All => order,
+        }
+    }
+
+    /// Closes several tabs at once. Tabs without unsaved changes go right away; for the others
+    /// one dialog asks what to do with all of them. The right-clicked tab (`anchor`) takes over
+    /// when the active tab is among the closed ones.
+    fn close_tabs(&mut self, which: CloseWhich, anchor: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let anchor_id = self.tab_id(anchor);
+        let (mut modified, mut clean) = (Vec::new(), Vec::new());
+        for tab in self.tabs_to_close(which, anchor) {
+            match tab {
+                Tab::File(ix) if self.tabs[ix].modified => modified.push(self.tabs[ix].path.clone()),
+                _ => clean.extend(self.tab_id(tab)),
+            }
+        }
+        self.remove_tabs(&clean, anchor_id, window, cx);
+        match modified.as_slice() {
+            [] => {}
+            [path] => {
+                if let Some(ix) = self.tabs.iter().position(|t| t.path == *path) {
+                    self.activate(ix, false, window, cx);
+                    self.close(ix, window, cx);
+                }
+            }
+            _ => self.ask_close_modified(modified, window, cx),
+        }
+    }
+
+    /// Drops the given tabs without asking. The active tab stays when it is not among them;
+    /// otherwise `prefer` takes over, else the nearest remaining tab to the left.
+    fn remove_tabs(&mut self, ids: &[TabId], prefer: Option<TabId>, window: &mut Window, cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let order = self.order();
+        let active_id = self.active.and_then(|t| self.tab_id(t));
+        let active_pos = self.active.and_then(|a| order.iter().position(|t| *t == a)).unwrap_or(0);
+        // What remains, with its old position.
+        let remaining: Vec<(usize, TabId)> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, t)| self.tab_id(*t).map(|id| (pos, id)))
+            .filter(|(_, id)| !ids.contains(id))
+            .collect();
+        for id in ids {
+            if let TabId::File(path) = id {
+                self.remember_closed(path.clone());
+            }
+        }
+        self.tabs.retain(|t| !ids.contains(&TabId::File(t.path.clone())));
+        self.views.retain(|v| !ids.contains(&TabId::View(v.key.clone())));
+        let neighbour = remaining.iter().rev().find(|(pos, _)| *pos < active_pos).or(remaining.first()).map(|(_, id)| id.clone());
+        self.active = [active_id, prefer, neighbour].into_iter().flatten().find_map(|id| self.find_tab(&id));
+        self.focus_active(window, cx);
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
+    /// Several tabs that are about to close have unsaved changes: save them all, drop the
+    /// changes, or keep the tabs open.
+    fn ask_close_modified(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let names: Vec<String> = paths
+            .iter()
+            .filter_map(|path| self.tabs.iter().find(|t| t.path == *path).map(|t| t.name.to_string()))
+            .collect();
+        let pane = cx.entity();
+        let accent = theme::active_accent(cx).color();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let (discard_pane, save_pane) = (pane.clone(), pane.clone());
+            let (discard_paths, save_paths) = (paths.clone(), paths.clone());
+            dialog.title("Unsaved changes").w(px(440.)).overlay_closable(false).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(div().text_color(theme::text_soft()).child(format!(
+                        "{} files have changes that are not saved: {}.",
+                        names.len(),
+                        names.join(", ")
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                ui::button("close-many-cancel", "Keep open", ui::ButtonKind::Secondary, false)
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(ui::button("close-many-discard", "Discard changes", ui::ButtonKind::Danger, false).on_click(
+                                move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    discard_pane.update(cx, |pane, cx| {
+                                        let ids: Vec<TabId> = discard_paths.iter().cloned().map(TabId::File).collect();
+                                        pane.remove_tabs(&ids, None, window, cx);
+                                    });
+                                },
+                            ))
+                            .child(ui::button("close-many-save", "Save all and close", ui::ButtonKind::Primary(accent), false).on_click(
+                                move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    save_pane.update(cx, |pane, cx| {
+                                        for path in &save_paths {
+                                            if let Some(ix) = pane.tabs.iter().position(|t| t.path == *path) {
+                                                pane.save(ix, true, false, window, cx);
+                                            }
+                                        }
+                                    });
+                                },
+                            )),
+                    ),
+            )
+        });
+    }
+
+    /// Opens the most recently closed file that is not open again.
+    pub fn reopen_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(path) = self.closed.pop() {
+            if self.tabs.iter().any(|t| t.path == path) || !path.exists() {
+                continue;
+            }
+            self.open(path, None, true, window, cx);
+            return;
+        }
+    }
+
+    fn can_reopen(&self) -> bool {
+        self.closed.iter().any(|path| !self.tabs.iter().any(|t| t.path == *path))
     }
 
     // ----- browser tabs (macOS) -----------------------------------------------------------
@@ -1006,6 +1198,14 @@ impl EditorPane {
                         Tab::View(ix) => this.remove_view(ix, window, cx),
                     }),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.tab_menu = this.tab_id(tab).map(|id| (id, event.position));
+                        this.tab_list_open = false;
+                        cx.notify();
+                    }),
+                )
                 .when(active && !has_slide, |el| {
                     el.child(div().absolute().left(px(2.)).right(px(2.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent))
                 })
@@ -1093,6 +1293,82 @@ impl EditorPane {
             .border_color(theme::border())
             .child(row)
             .children(list_button)
+    }
+
+    /// The right-click menu of a tab, as PhpStorm's: the close variants, the file's path, and
+    /// new tabs.
+    fn render_tab_menu(&self, id: &TabId, at: Point<Pixels>, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let tab = self.find_tab(id)?;
+        let row = |id: &'static str, label: &'static str, hint: Option<SharedString>, enabled: bool| {
+            if enabled { ui::menu_row(id, false) } else { ui::menu_row_disabled(id) }
+                .child(div().flex_1().child(label))
+                .children(hint.map(ui::menu_hint))
+        };
+        let close = |id: &'static str, label: &'static str, which: Option<CloseWhich>, cx: &mut Context<Self>| {
+            let enabled = which.is_none_or(|which| !self.tabs_to_close(which, tab).is_empty());
+            let hint = which.is_none().then(|| ui::shortcut("W"));
+            row(id, label, hint, enabled).when(enabled, |row| {
+                row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.tab_menu = None;
+                    match which {
+                        Some(which) => this.close_tabs(which, tab, window, cx),
+                        None => match tab {
+                            Tab::File(ix) => this.close(ix, window, cx),
+                            Tab::View(ix) => this.remove_view(ix, window, cx),
+                        },
+                    }
+                }))
+            })
+        };
+        let file = match tab {
+            Tab::File(ix) => self.tabs.get(ix),
+            Tab::View(_) => None,
+        };
+        let copy = |id: &'static str, label: &'static str, text: String, cx: &mut Context<Self>| {
+            row(id, label, None, true).on_click(cx.listener(move |this, _, _, cx| {
+                this.tab_menu = None;
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                cx.notify();
+            }))
+        };
+        let can_reopen = self.can_reopen();
+        let menu = ui::popup()
+            .id("editor-tab-menu")
+            .w(px(240.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.tab_menu = None;
+                cx.notify();
+            }))
+            .child(close("tab-menu-close", "Close Tab", None, cx))
+            .child(close("tab-menu-close-others", "Close Other Tabs", Some(CloseWhich::Others), cx))
+            .child(close("tab-menu-close-left", "Close Tabs to the Left", Some(CloseWhich::Left), cx))
+            .child(close("tab-menu-close-right", "Close Tabs to the Right", Some(CloseWhich::Right), cx))
+            .child(close("tab-menu-close-all", "Close All Tabs", Some(CloseWhich::All), cx))
+            .when_some(file, |menu, file| {
+                let absolute = file.path.to_string_lossy().into_owned();
+                menu.child(ui::menu_separator())
+                    .child(copy("tab-menu-copy-path", "Copy Path", absolute, cx))
+                    .child(copy("tab-menu-copy-rel", "Copy Path From Repository Root", file.rel.clone(), cx))
+            })
+            .child(ui::menu_separator())
+            .when(cfg!(target_os = "macos"), |menu| {
+                menu.child(row("tab-menu-new-browser", "New Browser Tab", None, true).on_click(cx.listener(
+                    |this, _, _window, cx| {
+                        this.tab_menu = None;
+                        #[cfg(target_os = "macos")]
+                        this.new_browser_tab(None, _window, cx);
+                        cx.notify();
+                    },
+                )))
+            })
+            .child(row("tab-menu-reopen", "Reopen Closed Tab", Some(reopen_shortcut()), can_reopen).when(can_reopen, |row| {
+                row.on_click(cx.listener(|this, _, window, cx| {
+                    this.tab_menu = None;
+                    this.reopen_closed(window, cx);
+                    cx.notify();
+                }))
+            }));
+        Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1))
     }
 
     /// The dropdown with every open tab, for when the row does not show them all.
@@ -1204,6 +1480,23 @@ impl Render for EditorPane {
         };
         let show_tabs = !self.tabs.is_empty() || !self.views.is_empty();
 
-        div().size_full().min_w_0().flex().flex_col().when(show_tabs, |pane| pane.child(self.render_tabs(window, cx))).child(body)
+        let menu = self.tab_menu.clone().and_then(|(id, at)| self.render_tab_menu(&id, at, cx));
+        div()
+            .size_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .when(show_tabs, |pane| pane.child(self.render_tabs(window, cx)))
+            .child(body)
+            .children(menu)
+    }
+}
+
+/// The "Reopen Closed Tab" shortcut, as shown in the tab menu.
+fn reopen_shortcut() -> SharedString {
+    if cfg!(target_os = "macos") {
+        "⇧⌘T".into()
+    } else {
+        "Ctrl+Shift+T".into()
     }
 }

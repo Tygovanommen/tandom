@@ -1,6 +1,7 @@
 //! The "All workspaces" list: every workspace found in the projects folder with its full name,
-//! filtered by typing. Choosing one opens it and puts it on the rail. "New workspace…" at the
-//! bottom opens the New workspace dialog.
+//! filtered by typing, and the folders opened with "Open folder…". Choosing one opens it and puts
+//! it on the rail. "New workspace…" at the bottom opens the New workspace dialog, "Open folder…"
+//! the system's folder picker.
 
 use gpui_kit::component::input::{Escape, Input, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -82,6 +83,8 @@ impl Shell {
                     "open".to_string()
                 } else if on_rail.contains(&ws_ix) {
                     "on the rail".to_string()
+                } else if ws.folder {
+                    "folder".to_string()
                 } else {
                     match ws.tickets.len().saturating_sub(1) {
                         0 => String::new(),
@@ -172,6 +175,18 @@ impl Shell {
                     .child(ui::glyph("icons/plus.svg", px(14.), theme::text_soft()))
                     .child(div().flex_1().child("New workspace…"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
+            )
+            .child(
+                ui::menu_row("all-ws-open-folder", false)
+                    .child(ui::glyph(assets::ICON_FOLDER_OPEN, px(14.), theme::text_soft()))
+                    .child(div().flex_1().child("Open folder…"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
+            )
+            .child(
+                ui::menu_row("all-ws-clone-repo", false)
+                    .child(ui::glyph(assets::ICON_FETCH, px(14.), theme::text_soft()))
+                    .child(div().flex_1().child("Clone repository…"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
             );
         // Hangs to the right of the rail, bottom aligned with the button.
         deferred(

@@ -5,7 +5,6 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::git_menu::shortcut;
 use super::{Menu, Shell};
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
@@ -29,7 +28,9 @@ pub(super) fn badge(name: &str, accent: WorkspaceAccent, size: Pixels, radius: P
 impl Shell {
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.active_workspace().map(|(ix, ws)| (ws.name.clone(), WorkspaceAccent::for_index(ix)));
-        let ticket = self.active_ticket().map(|t| t.name.clone());
+        // A plain folder has no tickets: no ticket switcher, and its name only once.
+        let folder = self.active_workspace().is_some_and(|(_, ws)| ws.folder);
+        let ticket = self.active_ticket().filter(|_| !folder).map(|t| t.name.clone());
         let file = self.active_view().and_then(|view| view.editor.read(cx).active_file()).map(|file| file.name);
         let centre: String =
             [workspace.as_ref().map(|(name, _)| name.clone()), ticket.clone(), file].into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -121,24 +122,15 @@ impl Shell {
                                     .when(self.menu == Some(Menu::Tickets), |anchor| anchor.child(self.render_ticket_menu(cx))),
                                 )
                             })
-                            .when_some(self.vcs_branch_label(), |bar, label| bar.child(self.render_vcs_widget(label, cx)))
-                            .child(
-                                toggle(
-                                    "toggle-files-panel",
-                                    if self.state.files_collapsed { assets::ICON_PANEL_LEFT_OPEN } else { assets::ICON_PANEL_LEFT_CLOSE },
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| this.toggle_files_panel(window, cx))),
-                            ),
+                            // A collapsed Files panel comes back from the active workspace's
+                            // badge on the rail.
+                            .when_some(self.vcs_branch_label(), |bar, label| bar.child(self.render_vcs_widget(label, cx))),
                     )
                     // The empty stretch between the two groups (over the centred label): a double
                     // click zooms the window, and on macOS it moves it.
                     .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::GAP).h_full())
                     .child({
-                        let right = div().flex().flex_none().items_center().gap(theme::GAP).child(
-                            toggle("toggle-terminal-panel", assets::ICON_TERMINAL)
-                                .when(self.state.terminal_open, |b| b.bg(theme::switcher_bg()))
-                                .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal_panel(window, cx))),
-                        );
+                        let right = div().flex().flex_none().items_center().gap(theme::GAP);
                         #[cfg(target_os = "macos")]
                         let browser_open = self.active_view().is_some_and(|view| view.editor.read(cx).browser_tab_open());
                         #[cfg(target_os = "macos")]
@@ -147,67 +139,33 @@ impl Shell {
                                 .when(browser_open, |b| b.bg(theme::switcher_bg()))
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_browser_panel(window, cx))),
                         );
-                        right.child(
-                            toggle(
-                                "toggle-claude-panel",
-                                if self.state.claude_collapsed { assets::ICON_PANEL_RIGHT_OPEN } else { assets::ICON_PANEL_RIGHT_CLOSE },
+                        // An open Claude panel hides itself from its own header; collapsed, it
+                        // comes back from here.
+                        right.when(self.state.claude_collapsed, |right| {
+                            right.child(
+                                toggle("toggle-claude-panel", assets::ICON_PANEL_RIGHT_OPEN)
+                                    .tooltip(|window, cx| Tooltip::new("Show Claude").build(window, cx))
+                                    .on_click(cx.listener(|this, _, window, cx| this.toggle_claude_panel(window, cx))),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_claude_panel(window, cx))),
-                        )
+                        })
                     }),
             )
     }
 
-    /// PhpStorm's VCS widget: the branch (a click opens the branches popup), then Update
-    /// Project, Commit and Push as icons, with the number of commits to pull and to push.
+    /// PhpStorm's VCS widget: the branch with the incoming (blue) and outgoing (green) arrows
+    /// when there are commits to pull or to push. A click opens the branches popup, which has
+    /// Update Project, Commit and Push (the shortcuts work too).
     fn render_vcs_widget(&self, label: String, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.menu == Some(Menu::Branches);
         let (incoming, outgoing) = self.vcs_counts();
-        let busy = self.git_running.is_some();
-        let icon = |id: &'static str, path: &'static str, colour: Hsla, tip: String, count: u32, badge: Hsla| {
-            ui::clickable(id)
-                .relative()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(26.))
-                .rounded(theme::RADIUS)
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::raised()))
-                .when(busy, |b| b.opacity(0.5))
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .child(ui::glyph(path, px(16.), colour))
-                .when(count > 0, |b| {
-                    b.child(
-                        div()
-                            .absolute()
-                            .top(px(-1.))
-                            .right(px(-3.))
-                            .min_w(px(13.))
-                            .h(px(13.))
-                            .px(px(3.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(7.))
-                            .bg(badge)
-                            .text_size(px(9.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::ground())
-                            .child(count.to_string()),
-                    )
-                })
-        };
         let blue = theme::hsla(crate::branch_popup::PULL_BLUE);
         let plural = |n: u32, what: &str| if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") };
-        let update_tip = match incoming {
-            0 => format!("Update Project…  {}", shortcut("T", false)),
-            n => format!("Update Project…  {}  ({} to pull)", shortcut("T", false), plural(n, "commit")),
-        };
-        let push_tip = match outgoing {
-            0 => format!("Push…  {}", shortcut("K", true)),
-            n => format!("Push…  {}  ({} to push)", shortcut("K", true), plural(n, "commit")),
+        // PhpStorm's tooltip of the widget's arrows.
+        let branch_tip = match (incoming, outgoing) {
+            (0, 0) => None,
+            (i, 0) => Some(format!("There are incoming commits\n{}", plural(i, "incoming commit"))),
+            (0, o) => Some(format!("There are outgoing commits\n{}", plural(o, "outgoing commit"))),
+            (i, o) => Some(format!("There are incoming and outgoing commits\n{i} incoming and {o} outgoing commits")),
         };
         div()
             .flex()
@@ -228,8 +186,20 @@ impl Shell {
                             .px(px(8.))
                             .rounded(theme::RADIUS)
                             .cursor_pointer()
+                            .when_some(branch_tip, |b, tip| b.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
                             .child(ui::glyph(assets::ICON_GIT_BRANCH, px(14.), theme::muted()))
                             .child(div().max_w(px(220.)).truncate().child(label))
+                            .when(incoming > 0 || outgoing > 0, |b| {
+                                b.child(
+                                    div()
+                                        .id("vcs-in-out")
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .when(incoming > 0, |d| d.child(ui::glyph(assets::ICON_PULL, px(13.), blue)))
+                                        .when(outgoing > 0, |d| d.child(ui::glyph(assets::ICON_PUSH, px(13.), theme::green_text()))),
+                                )
+                            })
                             .child(ui::glyph(assets::ICON_CHEVRON_DOWN, theme::CHEVRON_SIZE, theme::muted()))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_branch_popup(window, cx))),
                     )
@@ -249,19 +219,8 @@ impl Shell {
                         )
                     }),
             )
-            .child(
-                icon("vcs-update", assets::ICON_PULL, blue, update_tip, incoming, blue)
-                    .when(!busy, |b| b.on_click(cx.listener(|this, _, window, cx| this.open_update_project(window, cx)))),
-            )
-            .child(
-                icon("vcs-commit", assets::ICON_CHECK, theme::green_text(), format!("Commit…  {}", shortcut("K", false)), 0, theme::green_text())
-                    .on_click(cx.listener(|this, _, window, cx| this.show_commit_view(window, cx))),
-            )
-            .child(
-                icon("vcs-push", assets::ICON_PUSH, theme::green_text(), push_tip, outgoing, theme::green_text())
-                    .when(!busy, |b| b.on_click(cx.listener(|this, _, window, cx| this.open_push_dialog(window, cx)))),
-            )
     }
+
 
     /// An empty stretch of the title bar. A double click zooms the window the way the system
     /// does it: on macOS whatever "double-click a window's title bar to" is set to (zoom by
@@ -325,6 +284,8 @@ impl Shell {
                         .text_color(if selected { theme::white() } else { theme::text_soft() })
                         .child(if self.workspace_unread(ws) {
                             "Claude finished".to_string()
+                        } else if ws.folder {
+                            "folder".to_string()
                         } else {
                             match ws.tickets.len().saturating_sub(1) {
                                 0 => "no tickets".to_string(),
@@ -356,6 +317,16 @@ impl Shell {
                         ui::menu_row("workspace-new", false)
                             .child(div().flex_1().child("New workspace…"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
+                    )
+                    .child(
+                        ui::menu_row("workspace-open-folder", false)
+                            .child(div().flex_1().child("Open folder…"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
+                    )
+                    .child(
+                        ui::menu_row("workspace-clone-repo", false)
+                            .child(div().flex_1().child("Clone repository…"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
                     ),
             ))
             .with_priority(1),

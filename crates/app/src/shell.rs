@@ -6,6 +6,7 @@ mod all_workspaces;
 mod cards;
 mod git_menu;
 mod rail;
+pub(crate) use rail::small_badge;
 mod status_bar;
 mod title_bar;
 mod vcs;
@@ -18,19 +19,21 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizablePanelEvent, ResizableState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizablePanel, ResizablePanelEvent, ResizableState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use ws_core::api::{self, AppState, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
 
 use crate::claude_contract::{ClaudePanelEvent, PanelContext};
+use crate::collapse::{PanelSlide, SidePanel};
 use crate::claude_panel::ClaudePanel;
 use crate::editor_pane::{EditorEvent, EditorPane};
 use crate::file_tree::RepoRoot;
 use crate::files_panel::{FilesEvent, FilesPanel};
 use crate::finish_dialog::{FinishDialog, FinishEvent};
 use crate::new_ticket_dialog::{NewTicketDialog, NewTicketEvent};
+use crate::clone_dialog::{CloneDialog, CloneEvent};
 use crate::new_workspace_dialog::{NewWorkspaceDialog, NewWorkspaceEvent};
 use crate::settings_dialog::{SettingsDialog, SettingsEvent};
 use crate::terminal_panel::{TerminalPanel, TerminalPanelEvent};
@@ -41,6 +44,16 @@ use crate::ui_state::{self, TicketUi, UiState};
 const GIT_POLL: Duration = Duration::from_secs(5);
 /// How long after a change the tab and folder state is written.
 const UI_SAVE_DELAY: Duration = Duration::from_millis(600);
+
+/// A Claude turn that ended, for [`Shell::claude_attention`].
+struct ClaudeTurn<'a> {
+    dir: &'a Path,
+    /// The session's key in the ticket's panel.
+    session: u64,
+    session_title: &'a str,
+    /// The user is looking at the session.
+    watched: bool,
+}
 
 /// Everything one open ticket keeps in memory, so switching back to it loses nothing.
 struct TicketView {
@@ -87,9 +100,10 @@ struct Summary {
 }
 
 impl Summary {
+    /// Empty when there is nothing to commit or push.
     fn label(&self) -> String {
         match (self.changed, self.ahead) {
-            (0, 0) => "clean".into(),
+            (0, 0) => String::new(),
             (0, ahead) => format!("↑{ahead}"),
             (changed, 0) => format!("{changed} changed"),
             (changed, ahead) => format!("{changed} changed ↑{ahead}"),
@@ -108,6 +122,22 @@ fn ahead_of(status: &RepoStatus) -> u32 {
     } else {
         status.unpushed
     }
+}
+
+/// The workspaces of the projects folder, then the folders opened with "Open folder…" that are
+/// not one of them (in the order they were opened, so the accents of the others stay put).
+/// Folders that are gone are left out (and kept in the state, in case they come back).
+fn find_workspaces(projects_dir: &Path, folders: &[PathBuf]) -> Vec<Workspace> {
+    let mut workspaces = api::discover_workspaces(projects_dir);
+    for dir in folders {
+        if workspaces.iter().any(|ws| ws.root == *dir) {
+            continue;
+        }
+        if let Some(ws) = api::load_folder(dir) {
+            workspaces.push(ws);
+        }
+    }
+    workspaces
 }
 
 pub struct Shell {
@@ -132,6 +162,10 @@ pub struct Shell {
     work_columns: Entity<ResizableState>,
     /// Files and editor above, the terminal below.
     rows: Entity<ResizableState>,
+    /// The Files, Claude and terminal panels sliding in and out.
+    files_slide: SidePanel,
+    claude_slide: SidePanel,
+    terminal_slide: SidePanel,
     git_busy: bool,
     git_again: bool,
     state_save: Option<Task<()>>,
@@ -168,6 +202,11 @@ impl Shell {
             // The terminal's height is remembered when the user drags it.
             cx.subscribe(&rows, |this, rows, _: &ResizablePanelEvent, cx| this.terminal_resized(&rows, cx)),
             cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.claude_session_seen(window, cx);
+                    // Back in Tandom: the desktop notification has done its job.
+                    crate::notifications::close(cx);
+                }
                 if window.is_window_active() && this.loaded {
                     this.reload_workspaces(None, window, cx);
                     this.refresh_git(window, cx);
@@ -216,6 +255,9 @@ impl Shell {
             columns: cx.new(|_| ResizableState::default()),
             work_columns: cx.new(|_| ResizableState::default()),
             rows,
+            files_slide: SidePanel::default(),
+            claude_slide: SidePanel::default(),
+            terminal_slide: SidePanel::default(),
             git_busy: false,
             git_again: false,
             state_save: None,
@@ -252,7 +294,7 @@ impl Shell {
                         .filter(|dir| !dir.is_empty())
                         .map(PathBuf::from)
                         .unwrap_or_else(|| state.projects_dir.clone());
-                    let workspaces = api::discover_workspaces(&projects_dir);
+                    let workspaces = find_workspaces(&projects_dir, &state.folders);
                     (state, ui_state::load(), projects_dir, workspaces)
                 })
                 .await;
@@ -376,8 +418,9 @@ impl Shell {
         self.menu = None;
         self.rail_hover = None;
         self.add_to_rail(&ws_root);
-        // Being shown is what clears the "Claude finished" dot.
+        // Being shown is what clears the "Claude finished" dot (and that of the session tab).
         self.unread.remove(&dir);
+        self.claude_session_seen(window, cx);
         self.last_ticket.insert(ws_root, dir.clone());
 
         // Most recently used last; the active one is the last.
@@ -555,6 +598,9 @@ impl Shell {
         self.state.rail.retain(|r| *r != root);
         self.state.open_tabs.retain(|tab| !dirs.contains(tab));
         self.last_ticket.remove(&root);
+        // A folder opened with "Open folder…" is forgotten; "Open folder…" brings it back.
+        let opened = self.state.folders.contains(&root);
+        self.state.folders.retain(|f| *f != root);
         if was_active {
             self.active = None;
             // The next workspace on the rail takes over; without one the window is empty.
@@ -571,11 +617,15 @@ impl Shell {
             self.state.active_tab = active.and_then(|active| self.state.open_tabs.iter().position(|tab| *tab == active));
         }
         self.save_state(cx);
+        if opened {
+            self.reload_workspaces(None, window, cx);
+        }
         cx.notify();
     }
 
     fn update_title(&self, window: &mut Window, _cx: &mut Context<Self>) {
         let title = match (self.active_workspace(), self.active_ticket()) {
+            (Some((_, ws)), Some(_)) if ws.folder => format!("{} — Workspaces", ws.name),
             (Some((_, ws)), Some(ticket)) => format!("{} · {} — Workspaces", ws.name, ticket.name),
             _ => "Workspaces".to_string(),
         };
@@ -588,8 +638,9 @@ impl Shell {
     /// then shows `then` when given.
     fn reload_workspaces(&mut self, then: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let projects_dir = self.projects_dir.clone();
+        let folders = self.state.folders.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let workspaces = cx.background_spawn(async move { api::discover_workspaces(&projects_dir) }).await;
+            let workspaces = cx.background_spawn(async move { find_workspaces(&projects_dir, &folders) }).await;
             this.update_in(cx, |this, window, cx| {
                 // Where the user is, in case the ticket on screen turns out to be gone.
                 let was_in = this.active_workspace().map(|(_, ws)| ws.root.clone());
@@ -788,6 +839,11 @@ impl Shell {
             FilesEvent::Commit(request) => self.commit_from_panel(request.clone(), window, cx),
             FilesEvent::Rollback(files) => self.request_rollback(files.clone(), window, cx),
             FilesEvent::RefreshGit => self.refresh_git(window, cx),
+            FilesEvent::Hide => {
+                if !self.state.files_collapsed {
+                    self.toggle_files_panel(window, cx);
+                }
+            }
         }
     }
 
@@ -841,42 +897,96 @@ impl Shell {
                     self.refresh_git(window, cx);
                 }
             }
-            ClaudePanelEvent::TurnFinished { session_title, ok, stopped, .. } => {
-                // The user pressed Stop: nothing to tell.
-                if !*stopped {
+            ClaudePanelEvent::TurnFinished { session, session_title, ok, stopped, seconds, attention } => {
+                let watched = self.session_watched(dir, *session, window, cx);
+                let took = Duration::from_secs(*seconds);
+                if let Some(sound) = crate::claude_panel::sound_for_turn(&self.state.claude, took, attention.is_some(), *stopped, watched) {
+                    api::play_sound(sound);
+                }
+                if watched {
+                    // In view: the tab needs no dot either.
+                    if let Some(view) = self.views.get(dir) {
+                        view.claude.update(cx, |panel, cx| panel.mark_seen(cx));
+                    }
+                }
+                let turn = ClaudeTurn { dir, session: *session, session_title, watched };
+                if let Some(reason) = attention {
+                    self.claude_attention(turn, "Claude needs you", Some(reason), true, window, cx);
+                } else if !*stopped {
+                    // (the user pressed Stop: nothing to tell)
                     let title = if *ok { "Claude finished" } else { "Claude stopped with an error" };
-                    self.claude_attention(dir, title, session_title, None, !*ok, window, cx);
+                    self.claude_attention(turn, title, None, !*ok, window, cx);
                 }
             }
-            ClaudePanelEvent::NeedsAttention { session_title, reason } => {
-                self.claude_attention(dir, "Claude needs you", session_title, Some(reason), true, window, cx);
+            ClaudePanelEvent::Hide => {
+                if !self.state.claude_collapsed {
+                    self.toggle_claude_panel(window, cx);
+                }
             }
         }
     }
 
-    /// Claude finished or is stuck in a ticket: a card, the dot on the workspace badge and, when
-    /// the window is not in front, a notification of the operating system. A ticket that is on
-    /// screen in the active window needs none of that.
-    #[allow(clippy::too_many_arguments)]
+    /// The Claude session is in front of the user: the window is active, its ticket is shown
+    /// with the Claude panel open, and its tab is the one shown.
+    fn session_watched(&self, dir: &Path, session: u64, window: &Window, cx: &App) -> bool {
+        window.is_window_active()
+            && self.active.as_deref() == Some(dir)
+            && !self.state.claude_collapsed
+            && self.views.get(dir).is_some_and(|view| view.claude.read(cx).active_session_key() == Some(session))
+    }
+
+    /// The shown Claude session came into view (ticket shown, panel opened, window activated):
+    /// its tab loses its dot.
+    fn claude_session_seen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() || self.state.claude_collapsed {
+            return;
+        }
+        if let Some(view) = self.active_view() {
+            view.claude.update(cx, |panel, cx| panel.mark_seen(cx));
+        }
+    }
+
+    /// A notification about a Claude session was clicked: show its ticket with the Claude panel
+    /// open, and the session's tab.
+    pub fn show_claude_session(&mut self, dir: &Path, session: u64, window: &mut Window, cx: &mut Context<Self>) {
+        window.activate_window();
+        if self.find_ticket(dir).is_none() {
+            return;
+        }
+        if self.active.as_deref() != Some(dir) {
+            self.activate(dir.to_path_buf(), window, cx);
+        }
+        if self.state.claude_collapsed {
+            self.toggle_claude_panel(window, cx);
+        }
+        if let Some(view) = self.views.get(dir) {
+            view.claude.update(cx, |panel, cx| panel.show_session(session, window, cx));
+        }
+        self.claude_session_seen(window, cx);
+        cx.notify();
+    }
+
+    /// Claude finished or is stuck in a session. When the user is not looking at that session:
+    /// a card (when the window is active), the dot on the workspace badge (another ticket), and
+    /// Tandom's desktop notification at the bottom right of the screen (when the window is not
+    /// active). Clicking the card or the notification shows the session.
     fn claude_attention(
         &mut self,
-        dir: &Path,
+        turn: ClaudeTurn,
         title: &str,
-        session_title: &str,
         reason: Option<&str>,
         sticky: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ClaudeTurn { dir, session, session_title, watched } = turn;
+        if watched {
+            return;
+        }
         let Some((ws_ix, ticket)) = self.find_ticket(dir) else {
             return;
         };
         let mut parts = vec![self.workspaces[ws_ix].name.clone(), ticket.name.clone()];
-        let window_active = window.is_window_active();
-        let on_screen = self.active.as_deref() == Some(dir);
-        if on_screen && window_active {
-            return;
-        }
         if !session_title.trim().is_empty() {
             parts.push(session_title.trim().to_string());
         }
@@ -884,21 +994,30 @@ impl Shell {
         if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
             body = format!("{body}: {reason}");
         }
-        if !on_screen {
+        if self.active.as_deref() != Some(dir) {
             self.unread.insert(dir.to_path_buf());
         }
-        if self.state.ui.notify_in_app {
+        let in_front = window.is_window_active();
+        if self.state.ui.notify_in_app && in_front {
             let badge = self.badge_for(dir);
-            let action = (!on_screen).then(|| cards::CardAction::Show(dir.to_path_buf()));
+            let action = Some(cards::CardAction::Show(dir.to_path_buf(), Some(session)));
             if sticky {
                 self.push_sticky_card(badge, title.to_string(), &body, action, cx);
             } else {
                 self.push_card(badge, title.to_string(), &body, cards::Tone::Info, action, cx);
             }
         }
-        if !window_active && self.state.ui.notify_native {
-            let (title, body) = (title.to_string(), body.clone());
-            cx.background_spawn(async move { api::notify_native(&title, &body) }).detach();
+        // The desktop notification while Tandom is in the background (or when cards are off).
+        if self.state.ui.notify_native && (!in_front || !self.state.ui.notify_in_app) {
+            let notice = crate::notifications::Notice {
+                badge: self.badge_for(dir),
+                title: title.to_string().into(),
+                body: body.into(),
+                target: crate::notifications::Target { dir: dir.to_path_buf(), session },
+                sticky,
+            };
+            let display = window.display(cx).map(|display| display.id());
+            crate::notifications::show(notice, display, cx);
         }
         cx.notify();
     }
@@ -917,16 +1036,26 @@ impl Shell {
             this.update_in(cx, |this, window, cx| {
                 for line in text.lines() {
                     let fields: Vec<&str> = line.split('\t').collect();
+                    // The session shown in that ticket's panel, if it is open (else 0).
+                    let dir = Path::new(fields.get(1).copied().unwrap_or_default());
+                    let session = this.views.get(dir).and_then(|view| view.claude.read(cx).active_session_key()).unwrap_or(0);
                     let event = match fields.as_slice() {
                         ["finished", _, title, outcome] => ClaudePanelEvent::TurnFinished {
+                            session,
                             session_title: title.to_string(),
                             ok: *outcome == "ok",
                             stopped: *outcome == "stopped",
                             seconds: 1,
+                            attention: None,
                         },
-                        ["attention", _, title, reason] => {
-                            ClaudePanelEvent::NeedsAttention { session_title: title.to_string(), reason: reason.to_string() }
-                        }
+                        ["attention", _, title, reason] => ClaudePanelEvent::TurnFinished {
+                            session,
+                            session_title: title.to_string(),
+                            ok: true,
+                            stopped: false,
+                            seconds: 1,
+                            attention: Some(reason.to_string()),
+                        },
                         _ => continue,
                     };
                     this.on_claude_event(Path::new(fields[1]), &event, window, cx);
@@ -1136,6 +1265,12 @@ impl Shell {
         }
     }
 
+    pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_view() {
+            view.editor.update(cx, |editor, cx| editor.reopen_closed(window, cx));
+        }
+    }
+
     pub fn next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.active_view() {
             view.editor.update(cx, |editor, cx| editor.next_tab(window, cx));
@@ -1178,8 +1313,9 @@ impl Shell {
         cx.notify();
     }
 
-    pub(super) fn toggle_claude_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_claude_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.claude_collapsed = !self.state.claude_collapsed;
+        self.claude_session_seen(window, cx);
         self.save_state(cx);
         cx.notify();
     }
@@ -1221,29 +1357,13 @@ impl Shell {
         cx.notify();
     }
 
-    /// Marks the panel open and gives it its remembered height. A panel that was hidden when
-    /// the split was first laid out comes back at the library's minimum size, so the height
-    /// is set again once a frame has shown it (the split ignores resizes of hidden panels).
-    fn open_terminal_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Marks the panel open. It slides in at its remembered height (`collapse::SidePanel`).
+    fn open_terminal_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.state.terminal_open {
             return;
         }
         self.state.terminal_open = true;
         self.save_state(cx);
-        let rows = self.rows.downgrade();
-        let height = px(self.state.terminal_height()) + theme::GAP / 2.;
-        fn apply(rows: WeakEntity<ResizableState>, height: Pixels, tries: u32, window: &mut Window) {
-            window.on_next_frame(move |window, cx| {
-                let Some(state) = rows.upgrade() else { return };
-                let shown = state.read(cx).sizes().get(1).is_some_and(|size| *size > px(0.));
-                if shown {
-                    state.update(cx, |state, cx| state.resize_panel(1, height, window, cx));
-                } else if tries > 0 {
-                    apply(rows, height, tries - 1, window);
-                }
-            });
-        }
-        apply(rows, height, 4, window);
     }
 
     /// Hides the panel; its shells keep running. Focus goes back to the editor.
@@ -1296,7 +1416,7 @@ impl Shell {
 
     fn open_new_ticket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        let Some((_, workspace)) = self.active_workspace() else {
+        let Some((_, workspace)) = self.active_workspace().filter(|(_, ws)| !ws.folder) else {
             return;
         };
         let workspace = workspace.clone();
@@ -1345,6 +1465,106 @@ impl Shell {
         cx.notify();
     }
 
+    /// The Clone repository dialog (rail, workspace menu, All workspaces, File menu): a URL, or
+    /// a repo of the GitHub or GitLab account, cloned into a new workspace or added to one.
+    /// When it is done the workspace's main folder opens.
+    pub fn open_clone_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.rail_hover = None;
+        let projects_dir = self.projects_dir.clone();
+        let workspaces = self.workspaces.clone();
+        let has_terminal = self.active.as_ref().is_some_and(|dir| self.views.contains_key(dir));
+        let dialog = cx.new(|cx| CloneDialog::new(projects_dir, workspaces, has_terminal, window, cx));
+        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &CloneEvent, window, cx| match event {
+            CloneEvent::Cloned(workspace) => {
+                // as discovery will name it, so the ticket is found
+                let main = this.projects_dir.join(workspace.root.file_name().unwrap_or_default()).join(ws_core::model::MAIN);
+                this.reload_workspaces(Some(main), window, cx);
+            }
+            CloneEvent::Login(command) => {
+                // The login asks questions: it runs in a terminal tab, without the dialog over it.
+                window.close_dialog(cx);
+                let Some(dir) = this.active.clone() else {
+                    return;
+                };
+                this.run_in_terminal(&dir, &dir.clone(), "Log in".to_string(), command.clone(), window, cx);
+                window.push_notification(Notification::info("Log in in the terminal, then open Clone repository again."), cx);
+            }
+        }));
+        let content = dialog.clone();
+        window.open_dialog(cx, move |d, _, cx| {
+            // Closing while it clones would leave the clone running unseen.
+            let busy = content.read(cx).is_busy();
+            d.title("Clone repository")
+                .w(px(760.))
+                .overlay_closable(false)
+                .keyboard(!busy)
+                .close_button(!busy)
+                // Enter is handled by the fields; the library would close the dialog on it.
+                .on_ok(|_, _, _| false)
+                .child(content.clone())
+        });
+        dialog.update(cx, |dialog, cx| dialog.focus_first(window, cx));
+        cx.notify();
+    }
+
+    /// "Open folder…" (workspace menu, All workspaces, rail, File menu): the system's folder
+    /// picker, then the folder opens on its own, without a workspace around it. A folder that
+    /// is a workspace or one of its tickets opens as that.
+    pub fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.rail_hover = None;
+        cx.notify();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let dir = match picked.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) | Err(_) => None,
+                Ok(Err(error)) => {
+                    let message = format!("The folder picker could not be opened: {error}");
+                    this.update_in(cx, |_, window, cx| window.push_notification(Notification::error(message), cx)).ok();
+                    None
+                }
+            };
+            let Some(dir) = dir else {
+                return;
+            };
+            let found = cx.background_spawn({
+                let dir = dir.clone();
+                async move { api::load_folder(&dir) }
+            });
+            let Some(ws) = found.await else {
+                let message = format!("{} is not a folder.", dir.display());
+                this.update_in(cx, |_, window, cx| window.push_notification(Notification::error(message), cx)).ok();
+                return;
+            };
+            this.update_in(cx, |this, window, cx| this.open_loaded_folder(dir, ws, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn open_loaded_folder(&mut self, dir: PathBuf, ws: Workspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_ticket(&dir).is_some() {
+            self.activate(dir, window, cx);
+            return;
+        }
+        if let Some(ix) = self.workspaces.iter().position(|known| known.root == ws.root) {
+            self.switch_workspace(ix, window, cx);
+            return;
+        }
+        if !self.state.folders.contains(&ws.root) {
+            self.state.folders.push(ws.root.clone());
+        }
+        let then = ws.tickets.first().map(|t| t.dir.clone());
+        self.save_state(cx);
+        self.reload_workspaces(then, window, cx);
+    }
+
     fn open_finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         let Some(ticket) = self.active_ticket().filter(|ticket| !ticket.is_main).cloned() else {
@@ -1390,60 +1610,121 @@ impl Shell {
     }
 }
 
+/// The side panels that slide in and out.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    Files,
+    Claude,
+    Terminal,
+}
+
+/// A side panel of a split as it slides: hidden once it is out, held at its full size while it
+/// moves, with the usual minimum (and no maximum) otherwise. The caller adds the margin on the
+/// panel's outer edge (`PanelSlide::margin`).
+fn slid(panel: ResizablePanel, slide: &PanelSlide, min: Pixels) -> ResizablePanel {
+    panel
+        .visible(slide.visible())
+        .size_range(if slide.hold { slide.full..slide.full } else { min..Pixels::MAX })
+}
+
+impl Shell {
+    fn side_panel(&mut self, side: Side) -> &mut SidePanel {
+        match side {
+            Side::Files => &mut self.files_slide,
+            Side::Claude => &mut self.claude_slide,
+            Side::Terminal => &mut self.terminal_slide,
+        }
+    }
+
+    /// Tells a split the size of a panel that has just slid fully open, on the next frame (when
+    /// it has been laid out at that size). See `collapse::SidePanel`.
+    fn settle_panel(&self, side: Side, size: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let (split, ix) = match side {
+            Side::Files => (self.work_columns.clone(), 0),
+            Side::Claude => (self.columns.clone(), 1),
+            Side::Terminal => (self.rows.clone(), 1),
+        };
+        let shell = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let Some(shell) = shell.upgrade() else { return };
+            // Closed again in the meantime.
+            if !shell.update(cx, |shell, _| shell.side_panel(side).settling()) {
+                return;
+            }
+            split.update(cx, |split, cx| split.resize_panel(ix, size, window, cx));
+            shell.update(cx, |shell, cx| {
+                shell.side_panel(side).settled();
+                cx.notify();
+            });
+        });
+    }
+}
+
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.active_view() {
-            Some(view) => {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The panels sit 6 px apart; each half of a gap belongs to a panel so the
+        // (invisible) resize handle is in the middle of it.
+        let half = theme::GAP / 2.;
+        // How far each side panel is open; they slide in and out (`collapse.rs`).
+        let slides = if self.active_view().is_some() {
+            let files = self.files_slide.frame("files-panel-slide", !self.state.files_collapsed, px(270.) + half, window, cx);
+            let claude = self.claude_slide.frame("claude-panel-slide", !self.state.claude_collapsed, px(380.) + half, window, cx);
+            let terminal_height = px(self.state.terminal_height()) + half;
+            let terminal = self.terminal_slide.frame("terminal-panel-slide", self.state.terminal_open, terminal_height, window, cx);
+            for (side, slide) in [(Side::Files, &files), (Side::Claude, &claude), (Side::Terminal, &terminal)] {
+                if slide.settle {
+                    self.settle_panel(side, slide.full, window, cx);
+                }
+            }
+            Some((files, claude, terminal))
+        } else {
+            None
+        };
+        let body = match self.active_view().zip(slides) {
+            Some((view, (files, claude, terminal))) => {
                 let island = || div().size_full().bg(theme::panel()).rounded(theme::RADIUS_PANEL).overflow_hidden();
-                // The panels sit 6 px apart; each half of a gap belongs to a panel so the
-                // (invisible) resize handle is in the middle of it.
-                let half = theme::GAP / 2.;
-                let no_handle = || std::rc::Rc::new(|_: &_, _: &mut Window, _: &mut App| None);
+                // The appearance paints an empty element: returning `None` would fall back to
+                // base's built-in hairline. The drag band itself stays.
+                let no_handle = || std::rc::Rc::new(|_: &_, _: &mut Window, _: &mut App| Some(div().into_any_element()));
                 // Files | editor, with the terminal under both (PhpStorm's layout); Claude keeps
                 // the full height on the right.
                 let work_columns = h_resizable("work-columns")
                     .with_state(&self.work_columns)
                     .with_handle_appearance(no_handle())
                     .child(
-                        resizable_panel()
-                            .visible(!self.state.files_collapsed)
-                            .size(px(270.) + half)
-                            .size_range(px(180.)..Pixels::MAX)
-                            .child(div().size_full().pr(half).child(island().child(view.files.clone()))),
+                        slid(resizable_panel().size(px(270.) + half), &files, px(180.))
+                            .ml(files.margin())
+                            .child(div().relative().size_full().pr(half).child(island().child(view.files.clone())).child(files.measure(false))),
                     )
                     .child(
                         resizable_panel()
                             .size_range(px(320.)..Pixels::MAX)
                             .child(div().size_full().pl(half).child(island().child(view.editor.clone()))),
                     );
-                let terminal_open = self.state.terminal_open;
+                // The containers of the splits clip: a sliding panel moves out over their edge.
                 let rows = v_resizable("rows")
                     .with_state(&self.rows)
                     .with_handle_appearance(no_handle())
                     .child(
                         resizable_panel()
                             .size_range(px(160.)..Pixels::MAX)
-                            .child(div().size_full().when(terminal_open, |top| top.pb(half)).child(work_columns)),
+                            .child(div().size_full().overflow_hidden().when(terminal.visible(), |top| top.pb(half)).child(work_columns)),
                     )
                     .child(
-                        resizable_panel()
-                            .visible(terminal_open)
-                            .size(px(self.state.terminal_height()) + half)
-                            .size_range(px(AppState::MIN_TERMINAL_HEIGHT) + half..Pixels::MAX)
-                            .child(div().size_full().pt(half).child(island().child(view.terminal.clone()))),
+                        slid(resizable_panel().size(px(self.state.terminal_height()) + half), &terminal, px(AppState::MIN_TERMINAL_HEIGHT) + half)
+                            .mb(terminal.margin())
+                            .child(div().relative().size_full().pt(half).child(island().child(view.terminal.clone())).child(terminal.measure(true))),
                     );
                 let columns = h_resizable("columns")
                     .with_state(&self.columns)
                     .with_handle_appearance(no_handle())
-                    .child(resizable_panel().size_range(px(520.)..Pixels::MAX).child(div().size_full().pr(half).child(rows)))
+                    .child(resizable_panel().size_range(px(520.)..Pixels::MAX).child(div().size_full().pr(half).overflow_hidden().child(rows)))
                     .child(
-                        resizable_panel()
-                            .visible(!self.state.claude_collapsed)
-                            .size(px(380.) + half)
-                            .size_range(px(280.)..Pixels::MAX)
-                            .child(div().size_full().pl(half).child(island().child(view.claude.clone()))),
+                        slid(resizable_panel().size(px(380.) + half), &claude, px(280.))
+                            .mr(claude.margin())
+                            .child(div().relative().size_full().pl(half).child(island().child(view.claude.clone())).child(claude.measure(false))),
                     );
-                div().flex_1().min_w_0().h_full().child(columns).into_any_element()
+                div().flex_1().min_w_0().h_full().overflow_hidden().child(columns).into_any_element()
             }
             None => div()
                 .flex_1()
@@ -1458,11 +1739,11 @@ impl Render for Shell {
                     "Loading workspaces…".to_string()
                 } else if self.workspaces.is_empty() {
                     format!(
-                        "No workspaces found in {}. The + at the bottom left makes one; the gear sets the projects folder.",
+                        "No workspaces found in {}. The + at the bottom left makes one, the folder next to it opens any folder; the gear sets the projects folder.",
                         self.projects_dir.display()
                     )
                 } else {
-                    "No workspace is open. Pick one with the All workspaces button at the bottom left.".to_string()
+                    "No workspace is open. Pick one with the All workspaces button at the bottom left, or open a folder with the folder button above it.".to_string()
                 })
                 .into_any_element(),
         };

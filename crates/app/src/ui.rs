@@ -397,7 +397,6 @@ pub fn search_shortcut() -> SharedString {
     }
 }
 
-#[allow(dead_code)]
 pub fn shortcut(key: &str) -> SharedString {
     if cfg!(target_os = "macos") {
         format!("⌘{key}").into()

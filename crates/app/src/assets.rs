@@ -33,7 +33,10 @@ const ICONS: &[(&str, &[u8])] = embed!(
 /// `assets/icons/` (Lucide, ISC licence) and embedded here.
 const GIT_ICONS: &[(&str, &[u8])] = embed!(
     "icons",
-    ["arrow-down-left", "arrow-up-right", "git-commit-horizontal", "file-diff", "columns-2", "rows-2", "git-merge", "trash", "fold-vertical"]
+    [
+        "arrow-down-left", "arrow-up-right", "git-commit-horizontal", "file-diff", "columns-2", "rows-2", "fold-vertical",
+        "tag", "arrow-down-to-line", "github", "gitlab", "lock", "link",
+    ]
 );
 
 /// The Symbols files that `file_icons.rs` maps to.
@@ -93,7 +96,6 @@ pub const ICON_GRID: &str = "icons/grid.svg";
 pub const ICON_MORE: &str = "icons/more.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";
 // Bundled with gpui-kit's default Lucide set, not embedded here: served by the fallback in `load`.
-pub const ICON_PANEL_LEFT_OPEN: &str = "icons/panel-left-open.svg";
 pub const ICON_PANEL_LEFT_CLOSE: &str = "icons/panel-left-close.svg";
 pub const ICON_PANEL_RIGHT_OPEN: &str = "icons/panel-right-open.svg";
 pub const ICON_PANEL_RIGHT_CLOSE: &str = "icons/panel-right-close.svg";
@@ -126,8 +128,18 @@ pub const ICON_ARROW_DOWN: &str = "icons/arrow-down.svg";
 pub const ICON_EXTERNAL: &str = "icons/external-link.svg";
 pub const ICON_SPLIT: &str = "icons/columns-2.svg";
 pub const ICON_UNIFIED: &str = "icons/rows-2.svg";
-pub const ICON_MERGE: &str = "icons/git-merge.svg";
-pub const ICON_TRASH: &str = "icons/trash.svg";
+/// The current branch in the branches popup (PhpStorm's tag-shaped icon).
+pub const ICON_TAG: &str = "icons/tag.svg";
+/// Fetch, next to the search field of the branches popup.
+pub const ICON_FETCH: &str = "icons/arrow-down-to-line.svg";
+/// The Clone repository dialog: its sources, and private repos.
+pub const ICON_GITHUB: &str = "icons/github.svg";
+pub const ICON_GITLAB: &str = "icons/gitlab.svg";
+pub const ICON_LINK: &str = "icons/link.svg";
+pub const ICON_LOCK: &str = "icons/lock.svg";
+/// Favourite branches (gpui-kit's bundled Lucide stars).
+pub const ICON_STAR: &str = "icons/star.svg";
+pub const ICON_STAR_FILL: &str = "icons/star-fill.svg";
 pub const ICON_FOLD: &str = "icons/fold-vertical.svg";
 pub const ICON_RELOAD: &str = "icons/refresh-cw.svg";
 #[allow(dead_code)]

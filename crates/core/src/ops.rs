@@ -937,7 +937,7 @@ mod tests {
 }
 "#,
         );
-        let ws = Workspace { name: "acme".into(), root: root.clone(), single_repo: false, tickets: Vec::new() };
+        let ws = Workspace { name: "acme".into(), root: root.clone(), single_repo: false, folder: false, tickets: Vec::new() };
         Fx { _tmp: tmp, parent, root, ws }
     }
 
@@ -950,7 +950,7 @@ mod tests {
         let remote = bare_repo(&base, "remote-solo", "main");
         clone(&remote, &root.join("main"));
         write(&root.join(FILE_NAME), r#"{"name":"solo","repos":{"solo":{"baseBranch":"main"}}}"#);
-        let ws = Workspace { name: "solo".into(), root: root.clone(), single_repo: true, tickets: Vec::new() };
+        let ws = Workspace { name: "solo".into(), root: root.clone(), single_repo: true, folder: false, tickets: Vec::new() };
         Fx { _tmp: tmp, parent, root, ws }
     }
 

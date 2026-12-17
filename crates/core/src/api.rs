@@ -1,7 +1,8 @@
 //! The API the UI codes against: `ws_core::api`. Everything here is real; the work is done in the
 //! other modules of this crate and this file holds the shared types and thin entry points.
 //!
-//! - **Workspaces**: [`discover_workspaces`], [`load_workspace`], [`repo_status`], [`sync_links`];
+//! - **Workspaces**: [`discover_workspaces`], [`load_workspace`], [`load_folder`], [`repo_status`],
+//!   [`sync_links`];
 //!   types [`Workspace`], [`Ticket`], [`TicketRepo`], [`RepoKind`], [`RepoStatus`], [`FileChange`].
 //! - **Files**: [`list_dir`], [`read_text`], [`write_text`], [`changed_on_disk`], [`save_recovered`],
 //!   [`language_for`];
@@ -11,6 +12,9 @@
 //! - **New workspace**: [`create_workspace`], [`create_workspace_with_progress`], [`add_repos`]
 //!   ([`NewRepo`], [`CreateWorkspaceResult`]), [`parse_repo_source`] ([`RepoSource`]),
 //!   [`check_adoptable`], [`suggest_names`] ([`SuggestedNames`]).
+//! - **Clone repository** (GitHub, GitLab, any URL): [`forge_account`] ([`Forge`], [`Account`],
+//!   [`Protocol`]), [`forge_repos`] ([`RemoteRepo`]), [`filter_remote_repos`], [`test_clone_url`]
+//!   ([`RemoteInfo`]).
 //! - **Other programs**: [`open_in`] ([`ExternalApp`]).
 //! - **Git menu**: [`git_fetch`], [`git_pull`], [`git_push`], [`git_commit`], [`git_branches`],
 //!   [`git_create_branch`], [`git_switch_branch`] ([`GitError`], [`GitErrorKind`], [`BranchList`]).
@@ -59,6 +63,10 @@ pub struct Workspace {
     pub root: PathBuf,
     /// True when `main/` is itself the clone (one repo, no sub-folders per repo).
     pub single_repo: bool,
+    /// A plain folder opened with "Open folder…" ([`load_folder`]): no `.workspace.json`, no
+    /// tickets. Its one ticket is the folder itself (`is_main`, named after the folder) with one
+    /// repo, the folder, which need not be a git checkout. Also `single_repo`.
+    pub folder: bool,
     /// `main` first, then ticket folders sorted by name.
     pub tickets: Vec<Ticket>,
 }
@@ -114,6 +122,13 @@ pub fn discover_workspaces(projects_dir: &Path) -> Vec<Workspace> {
 /// `.workspace.json`. Use it to refresh one workspace after creating or finishing a ticket.
 pub fn load_workspace(root: &Path) -> Option<Workspace> {
     crate::model::load_workspace(root)
+}
+
+/// A folder the user opened with "Open folder…": the workspace when it has a `.workspace.json`
+/// (also outside the projects folder), else a plain-folder workspace ([`Workspace::folder`]).
+/// `None` when `dir` is not a folder. Only looks at the file system.
+pub fn load_folder(dir: &Path) -> Option<Workspace> {
+    crate::model::load_folder(dir)
 }
 
 /// Branch, ahead/behind and changed files of one checkout. Runs git; takes tens of milliseconds.
@@ -223,6 +238,9 @@ pub fn create_ticket(
     branch: &str,
     choices: &[RepoChoice],
 ) -> Result<CreateResult, String> {
+    if ws.folder {
+        return Err(format!("{} is a folder, not a workspace: it has no tickets.", ws.name));
+    }
     let mut log = crate::ops::CollectLog::default();
     let ticket = crate::ops::create_ticket_logged(ws, key, branch, choices, &mut log)?;
     Ok(CreateResult { ticket, warnings: log.warnings })
@@ -309,6 +327,10 @@ pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool) -> Resul
 /// is in order. `ws` should be fresh from [`discover_workspaces`] or [`load_workspace`].
 pub fn sync_links(ws: &Workspace) -> Vec<String> {
     let mut warnings = Vec::new();
+    if ws.folder {
+        // A plain folder has no workspace around it to put links in.
+        return warnings;
+    }
     let scope = crate::links::LinkScope { root: &ws.root, name: &ws.name, single_repo: ws.single_repo };
     let mut warn = |text: String| warnings.push(text);
     for ticket in &ws.tickets {
@@ -376,6 +398,9 @@ pub fn create_workspace_with_progress(
 /// [`create_workspace`] does (same checks, all or nothing). Refused for a single-repo workspace
 /// (its one repo is `main/` itself) and for a name the workspace already has.
 pub fn add_repos(ws: &Workspace, repos: &[NewRepo], progress: &mut dyn FnMut(&str)) -> Result<CreateWorkspaceResult, String> {
+    if ws.folder {
+        return Err(format!("{} is a folder, not a workspace: it can not take repos.", ws.name));
+    }
     let mut log = ProgressLog { progress, warnings: Vec::new() };
     crate::workspace_ops::add_repos_logged(&ws.root, repos, &mut log)?;
     let workspace = load_workspace(&ws.root).ok_or_else(|| format!("{} can not be read", ws.root.display()))?;
@@ -398,6 +423,37 @@ pub fn check_adoptable(path: &Path) -> Result<(), String> {
 /// `billebly` and `api`; empty strings when nothing usable is in it.
 pub fn suggest_names(source: &str) -> SuggestedNames {
     crate::workspace_ops::suggest_names(source)
+}
+
+pub use crate::forge::{Account, Forge, Protocol, RemoteInfo, RemoteRepo};
+
+/// *blocking* (runs `gh` or `glab`, a second or two). Who is logged in to `host` (empty: the
+/// public host) in the host's CLI, and the protocol chosen there.
+pub fn forge_account(forge: Forge, host: &str) -> Account {
+    crate::forge::account(forge, host)
+}
+
+/// *blocking* (one request per 100 repos). The repos the account of `host` can clone, the most
+/// recently pushed first.
+pub fn forge_repos(forge: Forge, host: &str) -> Result<Vec<RemoteRepo>, String> {
+    crate::forge::list_repos(forge, host)
+}
+
+/// *instant*. The repos that match the search text, best first.
+pub fn filter_remote_repos<'a>(repos: &'a [RemoteRepo], query: &str) -> Vec<&'a RemoteRepo> {
+    crate::forge::filter_repos(repos, query)
+}
+
+/// *blocking* (up to 30 s). Checks that `url` can be cloned, as the clone will connect
+/// (ssh asks nothing; a host seen for the first time is trusted). `Err` says what to do.
+pub fn test_clone_url(url: &str) -> Result<RemoteInfo, String> {
+    crate::forge::test_url(url)
+}
+
+/// *instant*. The error of [`create_workspace`] or [`add_repos`] for a clone of `url`, with
+/// what to do when git's error is a common one (SSH key refused, unknown host, login needed).
+pub fn explain_clone_error(url: &str, message: &str) -> String {
+    crate::forge::explain_clone_error(url, message)
 }
 
 struct ProgressLog<'a> {
@@ -510,6 +566,12 @@ pub fn git_update(repo_dir: &Path, method: UpdateMethod) -> Result<String, GitEr
     crate::gitops::update(repo_dir, method)
 }
 
+/// Update Project without merge or rebase: fetch and fast-forward; `CannotFastForward` (nothing
+/// changed) when the branch and its upstream both have new commits.
+pub fn git_update_fast_forward(repo_dir: &Path) -> Result<String, GitError> {
+    crate::gitops::update_fast_forward(repo_dir)
+}
+
 /// What a push of the current branch would send, for the Push dialog.
 pub fn git_outgoing(repo_dir: &Path) -> Result<Outgoing, GitError> {
     crate::gitops::outgoing(repo_dir)
@@ -540,6 +602,46 @@ pub fn git_file_text(repo_dir: &Path, path: &str, version: &Version) -> Result<O
 /// full-context patch for the diff viewer.
 pub fn git_file_diff(repo_dir: &Path, path: &str, left: &Version, right: &Version) -> Result<FileDiff, GitError> {
     crate::gitops::file_diff(repo_dir, path, left, right)
+}
+
+/// What a push of local branch `branch` would send (the Push dialog of a branch's "Push…").
+pub fn git_outgoing_of(repo_dir: &Path, branch: &str) -> Result<Outgoing, GitError> {
+    crate::gitops::outgoing_of(repo_dir, Some(branch))
+}
+
+/// Files that differ between `branch` and the working tree ("Show Diff with Working Tree").
+pub fn git_diff_with_working_tree(repo_dir: &Path, branch: &str) -> Result<Vec<FileChange>, GitError> {
+    crate::gitops::diff_with_working_tree(repo_dir, branch)
+}
+
+/// "Checkout and Rebase onto Current"; see [`crate::gitops::checkout_and_rebase`].
+pub fn git_checkout_and_rebase(repo_dir: &Path, branch: &str) -> Result<String, GitError> {
+    crate::gitops::checkout_and_rebase(repo_dir, branch)
+}
+
+/// Fast-forwards a local branch that is not checked out from its upstream ("Update").
+pub fn git_update_branch(repo_dir: &Path, branch: &str) -> Result<String, GitError> {
+    crate::gitops::update_branch(repo_dir, branch)
+}
+
+/// Pushes one local branch (the current one like [`git_push`]). Never forces.
+pub fn git_push_branch(repo_dir: &Path, branch: &str) -> Result<String, GitError> {
+    crate::gitops::push_branch(repo_dir, branch)
+}
+
+/// `git branch -m`; refuses a name that exists.
+pub fn git_rename_branch(repo_dir: &Path, old: &str, new: &str) -> Result<String, GitError> {
+    crate::gitops::rename_branch(repo_dir, old, new)
+}
+
+/// "Pull into 'current' Using Merge/Rebase" of a remote branch.
+pub fn git_pull_into_current(repo_dir: &Path, branch: &str, rebase: bool) -> Result<String, GitError> {
+    crate::gitops::pull_into_current(repo_dir, branch, rebase)
+}
+
+/// "Checkout Tag or Revision…": a branch is switched to, anything else checked out detached.
+pub fn git_checkout_revision(repo_dir: &Path, rev: &str) -> Result<String, GitError> {
+    crate::gitops::checkout_revision(repo_dir, rev)
 }
 
 /// **Destroys local changes** of the given files (PhpStorm's Rollback): back to HEAD, new files
@@ -942,6 +1044,10 @@ pub struct AppState {
     /// the UI then derives it from `open_tabs`.
     #[serde(deserialize_with = "crate::state::lenient")]
     pub rail: Vec<PathBuf>,
+    /// Folders opened with "Open folder…" ([`load_folder`]), in the order they were opened.
+    /// They are listed with the workspaces of the projects folder until closed from the rail.
+    #[serde(deserialize_with = "crate::state::lenient")]
+    pub folders: Vec<PathBuf>,
     /// The terminal panel under the files and the editor is shown.
     #[serde(deserialize_with = "crate::state::lenient")]
     pub terminal_open: bool,
@@ -1039,6 +1145,7 @@ impl Default for AppState {
             claude: ClaudeSettings::default(),
             ui: UiSettings::default(),
             rail: Vec::new(),
+            folders: Vec::new(),
             files_collapsed: false,
             claude_collapsed: false,
             terminal_open: false,

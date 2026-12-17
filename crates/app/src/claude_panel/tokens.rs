@@ -20,6 +20,11 @@ pub const GREEN_TEXT: u32 = 0x73bd79; // theme::GREEN_TEXT (added)
 pub const ERROR_TEXT: u32 = 0xf08a8a; // close to theme::RED_TEXT (0xf08a80); not in the brief
 pub const ERROR_BG: u32 = 0x3a2224; // none yet: error row background
 pub const ERROR_BORDER: u32 = 0x6b3338; // none yet: error row border
+/// The status dots on the session tabs (PhpStorm's tool window tab dots).
+pub const STATUS_RUNNING: u32 = 0x3574f0; // none yet: PhpStorm's blue
+pub const STATUS_DONE: u32 = 0x57a55a; // theme::GREEN
+pub const STATUS_ATTENTION: u32 = 0xe2a53a; // theme::AMBER
+pub const STATUS_ERROR: u32 = 0xd9695f; // theme::RED
 
 pub const UI_SIZE: Pixels = px(13.); // theme::FONT_SIZE
 pub const SMALL_SIZE: Pixels = px(12.); // theme::FONT_SMALL

@@ -824,6 +824,19 @@ under Xvfb unless a line says otherwise.
     Fading from "no background" must go to the same colour with alpha 0 (`hover.opacity(0.)`),
     not to `transparent_black()`, or the colour passes through grey.
   - *Dialogs*: the library's `Dialog` already slides and fades in and out by itself.
+  - *Opening and closing* (`collapse.rs`, 180 ms). Side panels in a resizable split: while
+    one moves it stays `visible`, `size_range(full..full)` holds it at its full size (the caller's
+    range sets `min_w`/`max_w`, which win over the state's `flex_basis`), and a negative margin on
+    its outer edge (`ml`/`mr`/`mb`, plain `Styled` on `ResizablePanel`) pushes it out while the
+    neighbour flexes into the room; the split's container must `overflow_hidden()`. The
+    preferences in `ResizableState` are untouched. A panel hidden when the split was first laid
+    out is `resize_panel`ed once, on the frame after it is fully open. Tree folders in a
+    `uniform_list` can not change a row's height, so the rows below the folder are drawn offset
+    by `-delta * row_height * (1 - t)` with an opaque background, over children fading in (or
+    the closed folder's old rows, hung absolutely below it, fading out). In a plain list
+    (branch popup) `gpui_kit::base::MotionReveal::new(id, progress, child)` clips a block to
+    `progress` of its measured height. Chevrons are one right-pointing svg turned with
+    `with_transformation(Transformation::rotate(radians(..)))`.
 - **Hover as state.** `.hover(|s| ..)` is applied at paint time and can not be animated. For a
   fade, keep "is hovered" in element state: `window.use_keyed_state(id, cx, |_, _| false)` gives
   an `Entity<bool>` tied to the element id; set it from `.on_hover(..)` and `cx.notify()` on it,
@@ -888,7 +901,9 @@ under Xvfb unless a line says otherwise.
   `change-item-N`, `commit-file-N`, `commit-confirm|push|cancel|toggle-all`, `commit-error`,
   `branch-item-N`, `branch-create|cancel`, `branch-error`, `card-N`, `card-action-N`,
   `card-close-N`, `close-ws-cancel|discard`, `title-bar-left|centre`, `git-running`.
-- Merged from the Mac branch: `toggle-files-panel`, `toggle-claude-panel`, `toggle-browser-panel`
+- Merged from the Mac branch: `toggle-claude-panel` (title bar, only while the Claude panel is
+  collapsed; `claude-hide` hides it; the Files panel hides with `files-hide` and comes back from
+  the active `rail-workspace-N`), `toggle-browser-panel`
   (macOS only, like the browser tabs `editor-tab-browser-N`), `background-tasks`, `background-task-N`.
   The title bar is two layers: the centred label, and above it the switchers and toggles with
   the `title-bar-left|centre` regions between them. `scripts/fake-claude.sh` has a `subagent`
@@ -896,14 +911,14 @@ under Xvfb unless a line says otherwise.
 
 ### Claude panel: effort, permissions, scrolling tabs (round 3)
 
-- **Pickers under the input.** Model, effort (`claude-effort`, `claude-effort-choice-N`) and
-  permissions (`claude-permissions`, `claude-permissions-choice-N`) are library `Popover`s
+- **Pickers under the input.** Model (`claude-model`, with the effort under the models:
+  `claude-effort-choice-N`, which keep the popover open) and permissions (`claude-permissions`, `claude-permissions-choice-N`) are library `Popover`s
   with our own surface. Their trigger container is what the row lays out: pass
   `.trigger_style(StyleRefinement::default().min_w_0().flex_shrink(1.))` or the button never
   gets narrower than its text. How much they say depends on the width of the row in the last
   frame (a `canvas` stores it in an `Rc<Cell<Pixels>>` and `cx.notify(entity_id)`s when the
   tier changes): from 430 px everything, below that no "Attach" label and no model detail,
-  below 330 px only icons for effort and permissions. Labels truncate as a last resort.
+  below 330 px the effort only as an icon on the model button and permissions only as an icon. Labels truncate as a last resort.
 - **Session tabs that scroll.** Measured with the driver in the demo and in the app: the strip
   was laid out right (340 px wide in a 380 px panel, ~1500 px of tabs) and synthetic wheel
   events scrolled it. What did not work: (1) gpui 0.3's x-only scroll container moves by
@@ -998,9 +1013,10 @@ on macOS with the driver.
   `window.on_next_frame`, once a frame shows the panel (resizes of hidden panels are ignored).
   `ResizablePanelEvent::Resized` (subscribe to the state entity) reports drags.
 - **Markdown preview** is the library's `TextView::new(&Entity<TextViewState>)` with
-  `TextViewState::markdown("", cx).scrollable(true)` and `set_text` after edits (debounced
-  150 ms). `code_block_actions(|block: &CodeBlock, window, cx| element)` puts our row (language,
-  Copy, Run) in each block's corner; it hides the library's language label, and needs
+  `.scrollable(true)` on the **element** (the element writes its own flag, default `false`, into
+  the state every render, so `TextViewState::scrollable(true)` alone does not scroll) and
+  `set_text` after edits (debounced 150 ms). `code_block_actions(|block: &CodeBlock, window, cx|
+  element)` puts our row (language, Copy, Run) in each block's corner; it hides the library's language label, and needs
   `TextViewStyle { code_block: StyleRefinement::default().pt(px(34.)), .. }` so the row does not
   cover code. `CodeBlock::span` (byte range in the source) maps a rendered block to
   `ws_core::markdown::fenced_blocks` (headings for tab titles). `on_link_click` and
@@ -1043,7 +1059,8 @@ driver's own `screenshot <file>`, which works on macOS).
   Decorations are translucent overlays (`absolute().inset_0()` over the code).
 - **Default icon bundle.** `gpui_kit::assets::Assets` only serves the ~100 icons in
   `default-icons.txt`; `arrow-down-left`, `arrow-up-right`, `file-diff`, `columns-2`, `rows-2`,
-  `git-merge`, `trash`, `fold-vertical`, `git-commit-horizontal` are not in it and render blank.
+  `fold-vertical`, `git-commit-horizontal`, `tag`, `arrow-down-to-line` are not in it and render
+  blank (`star` and `star-fill` are).
   They are copied into `crates/app/assets/icons/` and embedded (`GIT_ICONS` in `assets.rs`).
 - **A flyout submenu that a click outside closes.** The popup and its submenu are siblings in one
   `flex().items_start()` row (the submenu moved down with `mt(..)`), inside the element that has
@@ -1061,9 +1078,12 @@ driver's own `screenshot <file>`, which works on macOS).
 - The tool's sandbox refuses shell commands that set `HOME` inline; run the app through a small
   launcher script (`/tmp/a-run.sh`) that exports `HOME`, `XDG_CONFIG_HOME`, `WS_PROJECTS_DIR` and
   `GPUI_KIT_DRIVER`.
-- New ids: `vcs-branch`, `vcs-update`, `vcs-commit`, `vcs-push`, `branch-popup`, `branch-search`,
-  `branch-action-update|commit|push|new-branch|fetch`, `branch-row-N`, `branch-submenu`,
-  `branch-sub-checkout|new-from|compare|merge|rebase|delete`, `left-view-project|commit`,
+- New ids: `vcs-branch` (the update/commit/push icons next to it were removed), `branch-popup`, `branch-search`,
+  `branch-action-update|commit|push|new-branch|checkout-revision`, `branch-fetch` (the Fetch
+  button next to the search), `branch-row-N`, `branch-group-N` (folders), `branch-star-N` (the
+  icon that stars a branch; sections Recent/Local/Remote are `branch-group-N` too), `branch-submenu`,
+  `branch-sub-checkout|new-from|checkout-rebase|compare|diff-worktree|rebase|merge|update|push|pull-rebase|pull-merge|rename|delete`,
+  `left-view-project|commit`,
   `commit-row-N`, `commit-tick-N`, `commit-repo-tick-N`, `commit-repo-fold-N`, `commit-show-diff`,
   `commit-rollback`, `commit-refresh`, `commit-amend`, `commit-panel-commit|push`,
   `commit-panel-error`, `diff-view`, `diff-prev|next|split|unified|fold|rollback|open|reload`,
@@ -1081,6 +1101,7 @@ driver's own `screenshot <file>`, which works on macOS).
 | `git_create_branch_from(repo, name, start)` | `git switch -c name start`; a remote start becomes the upstream. |
 | `git_delete_branch(repo, name)` | `git branch -d`; refuses the current branch and unmerged ones (`Invalid`). |
 | `git_merge(repo, branch)`, `git_rebase_onto(repo, branch)` | Refuse with uncommitted tracked changes (`LocalChanges`); a conflict is aborted (`Conflict`), the branch is as before. |
+| `git_update_fast_forward(repo)` | Update Project's first step: fetch and fast-forward; `CannotFastForward` (nothing changed) when diverged, and only then the UI asks merge or rebase. |
 | `git_update(repo, UpdateMethod)` | Update Project: fetch; behind only → `merge --ff-only` (local changes stay); diverged → merge or rebase with the guards above. `NoUpstream` without upstream. |
 | `GitPrefs { update_method }`, `GitPrefs::load()`, `.save()` | Remembered in `<config>/workspaces-app/git.json`. |
 | `git_outgoing(repo) -> Result<Outgoing, GitError>` | `branch`, `target`, `new_branch`, `commits` (`abc1234 Subject`) for the Push dialog. |
@@ -1088,6 +1109,13 @@ driver's own `screenshot <file>`, which works on macOS).
 | `git_amend(repo, paths, message)`, `git_last_commit_message(repo)` | Amend refuses when HEAD is on a remote (never rewrites pushed history). |
 | `git_file_text(repo, path, &Version)`, `git_file_diff(repo, path, &left, &right) -> FileDiff` | `Version::Rev("HEAD")`, a branch, or `Version::WorkTree`; `None` = not in that version. Binary, non-UTF-8 and > 5 MB are `Invalid`; paths must stay inside the repo. |
 | `diff_versions(path, old, new) -> FileDiff` | *instant*-ish pure function: `changes` (blocks: Added/Deleted/Modified with 1-based ranges), `added`, `deleted`, `patch` (full-context unified patch, empty when identical). |
+| `GitPrefs { favorite_branches }` | Starred branches by name; defaults to `main`, `master`. Save with load-modify-save so the other fields survive. |
+| `git_outgoing_of(repo, branch)`, `git_push_branch(repo, branch)` | Push dialog and push of a branch that is not checked out (`git push <remote> refs/heads/b:refs/heads/<upstream>`, `-u origin` without upstream). Never forces. |
+| `git_diff_with_working_tree(repo, branch)` | "Show Diff with Working Tree": `git diff --name-status <branch>`; untracked files left out. |
+| `git_checkout_and_rebase(repo, branch)` | `git rebase <current> <branch>`; a remote branch becomes its tracking local branch first. Refuses local changes; a conflict is aborted (the branch is then checked out, as it was). |
+| `git_update_branch(repo, branch)` | "Update" of a branch that is not checked out: `git fetch <remote> refs/heads/<up>:refs/heads/<branch>` (fast-forward only, `CannotFastForward` otherwise). |
+| `git_rename_branch(repo, old, new)`, `git_checkout_revision(repo, rev)` | `git branch -m` (refuses an existing name); a local branch is switched to, anything else `git switch --detach`. |
+| `git_pull_into_current(repo, origin/x, rebase)` | Fetches that one branch, then `git_merge` / `git_rebase_onto` with their guards. |
 | `git_rollback(repo, paths)` | **Destroys local changes** after the UI confirmed: tracked files back to HEAD (index and disk), files not in HEAD unstaged and deleted (links removed, never followed), staged renames undone. The whole call is refused when a path is outside the repo, not changed, or conflicted. |
 
 ## macOS and Windows (for CI; nothing here was run on either)

@@ -700,6 +700,18 @@ pub enum UpdateMethod {
 /// - both have new commits: merge or rebase as `method` says. That refuses to start with
 ///   uncommitted changes, and a conflict is aborted ([`GitErrorKind::Conflict`]).
 pub fn update(repo: &Path, method: UpdateMethod) -> GitDone {
+    update_with(repo, Some(method))
+}
+
+/// Update Project without a merge or rebase: fetch, then fast-forward when the branch has no
+/// commits of its own. When both sides have new commits nothing changes and the result is
+/// [`GitErrorKind::CannotFastForward`]; only then does the UI ask merge or rebase and call
+/// [`update`].
+pub fn update_fast_forward(repo: &Path) -> GitDone {
+    update_with(repo, None)
+}
+
+fn update_with(repo: &Path, method: Option<UpdateMethod>) -> GitDone {
     let Some(branch) = current_branch(repo) else {
         return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached), so there is nothing to update."));
     };
@@ -730,6 +742,12 @@ pub fn update(repo: &Path, method: UpdateMethod) -> GitDone {
         }
         return Ok(format!("Updated {branch} with {} (fast-forward).", plural(behind, "commit")));
     }
+    let Some(method) = method else {
+        return Err(GitError::new(
+            GitErrorKind::CannotFastForward,
+            format!("{branch} and {upstream} both have new commits ({} to pull, {} to push); merge or rebase to update.", behind, ahead),
+        ));
+    };
     let what = match method {
         UpdateMethod::Merge => "update with merge",
         UpdateMethod::Rebase => "update with rebase",
@@ -756,21 +774,33 @@ pub struct Outgoing {
 }
 
 pub fn outgoing(repo: &Path) -> Result<Outgoing, GitError> {
-    let Some(branch) = current_branch(repo) else {
-        return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached), so there is nothing to push."));
+    outgoing_of(repo, None)
+}
+
+/// What a push of local branch `branch` (the current one when `None`) would send.
+pub fn outgoing_of(repo: &Path, branch: Option<&str>) -> Result<Outgoing, GitError> {
+    let branch = match branch {
+        Some(name) => {
+            let name = name.trim();
+            valid_branch_name(repo, name)?;
+            if !git::ref_exists(repo, &format!("refs/heads/{name}")) {
+                return Err(GitError::new(GitErrorKind::Invalid, format!("There is no local branch {name}.")));
+            }
+            name.to_string()
+        }
+        None => current_branch(repo)
+            .ok_or_else(|| GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached), so there is nothing to push."))?,
     };
-    let (target, new_branch, range): (String, bool, Vec<&str>) = match upstream(repo) {
-        Some(upstream) => (upstream, false, vec!["@{upstream}..HEAD"]),
+    let head = format!("refs/heads/{branch}");
+    let (target, new_branch, range): (String, bool, Vec<String>) = match upstream_of(repo, &branch) {
+        Some((remote, name)) => (format!("{remote}/{name}"), false, vec![format!("{branch}@{{upstream}}..{head}")]),
         None => {
-            let remotes = git::remotes(repo);
-            let Some(remote) = remotes.iter().find(|r| *r == "origin").or(remotes.first()).cloned() else {
-                return Err(GitError::new(GitErrorKind::NoUpstream, "This repository has no remote to push to."));
-            };
-            (format!("{remote}/{branch}"), true, vec!["HEAD", "--not", "--remotes"])
+            let remote = push_remote(repo)?;
+            (format!("{remote}/{branch}"), true, vec![head, "--not".into(), "--remotes".into()])
         }
     };
     let mut args = vec!["log", "-50", "--format=%h %s"];
-    args.extend(range);
+    args.extend(range.iter().map(String::as_str));
     let log = git::run(repo, &args);
     if !log.ok() {
         return Err(failure(&log, "log", repo));
@@ -778,11 +808,51 @@ pub fn outgoing(repo: &Path) -> Result<Outgoing, GitError> {
     Ok(Outgoing { branch, target, new_branch, commits: log.stdout.lines().map(String::from).collect() })
 }
 
+/// `origin`, else the first remote.
+fn push_remote(repo: &Path) -> Result<String, GitError> {
+    let remotes = git::remotes(repo);
+    remotes
+        .iter()
+        .find(|r| *r == "origin")
+        .or(remotes.first())
+        .cloned()
+        .ok_or_else(|| GitError::new(GitErrorKind::NoUpstream, "This repository has no remote to push to."))
+}
+
+/// The upstream of local branch `branch` as (remote, branch on the remote), e.g.
+/// `("origin", "feature/x")`; `None` when it tracks nothing (or a local branch).
+fn upstream_of(repo: &Path, branch: &str) -> Option<(String, String)> {
+    let result = git::run(
+        repo,
+        &["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)", &format!("refs/heads/{branch}")],
+    );
+    let out = result.out();
+    let (remote, merge) = out.split_once('\0')?;
+    let name = merge.strip_prefix("refs/heads/")?;
+    (result.ok() && !remote.is_empty() && remote != "." && !name.is_empty()).then(|| (remote.to_string(), name.to_string()))
+}
+
 /// Files that differ between `branch` and the current HEAD (for "Compare with current"), with
 /// the kind as seen from `branch`: "A" only in HEAD, "D" only in `branch`, "M" in both.
 pub fn compare_with(repo: &Path, branch: &str) -> Result<Vec<git::FileChange>, GitError> {
     existing_ref(repo, branch)?;
-    let result = git::run(repo, &["diff", "--name-status", "--no-renames", "-z", branch, "HEAD", "--"]);
+    name_status(repo, &[branch, "HEAD"])
+}
+
+/// Files that differ between `branch` and the working tree (PhpStorm's "Show Diff with Working
+/// Tree"), with the kind as seen from `branch`: "A" only on disk, "D" only in `branch`. Files
+/// git does not track are left out.
+pub fn diff_with_working_tree(repo: &Path, branch: &str) -> Result<Vec<git::FileChange>, GitError> {
+    existing_ref(repo, branch)?;
+    name_status(repo, &[branch])
+}
+
+/// `git diff --name-status` of `revs` (one rev: against the working tree).
+fn name_status(repo: &Path, revs: &[&str]) -> Result<Vec<git::FileChange>, GitError> {
+    let mut args = vec!["diff", "--name-status", "--no-renames", "-z"];
+    args.extend_from_slice(revs);
+    args.push("--");
+    let result = git::run(repo, &args);
     if !result.ok() {
         return Err(failure(&result, "diff", repo));
     }
@@ -797,6 +867,217 @@ pub fn compare_with(repo: &Path, branch: &str) -> Result<Vec<git::FileChange>, G
         files.push(git::FileChange { path: path.to_string(), kind: kind.into(), staged: false });
     }
     Ok(files)
+}
+
+// ----- the rest of a branch's submenu in the branches popup ---------------------------------
+
+/// A remote branch (`origin/x`) as (remote, branch on the remote); `None` for anything else.
+fn remote_branch(repo: &Path, name: &str) -> Option<(String, String)> {
+    if !git::ref_exists(repo, &format!("refs/remotes/{name}")) {
+        return None;
+    }
+    let remotes = git::remotes(repo);
+    // The longest remote name that prefixes it, for remotes with a slash in their name.
+    let remote = remotes.iter().filter(|r| name.starts_with(&format!("{r}/"))).max_by_key(|r| r.len())?;
+    Some((remote.clone(), name[remote.len() + 1..].to_string()))
+}
+
+/// PhpStorm's "Checkout and Rebase onto Current": checks out `branch` and rebases it onto the
+/// branch that was current (`git rebase <current> <branch>`). A remote branch (`origin/x`) is
+/// taken as local `x`, created to track it when it does not exist. Refuses with uncommitted
+/// changes; a conflict aborts the rebase, which leaves `branch` as it was (and checked out).
+pub fn checkout_and_rebase(repo: &Path, branch: &str) -> GitDone {
+    let branch = branch.trim();
+    existing_ref(repo, branch)?;
+    let Some(current) = current_branch(repo) else {
+        return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached), so there is nothing to rebase onto."));
+    };
+    refuse_local_changes(repo, "rebase")?;
+    let local = if git::ref_exists(repo, &format!("refs/heads/{branch}")) {
+        branch.to_string()
+    } else if let Some((_, name)) = remote_branch(repo, branch) {
+        if !git::ref_exists(repo, &format!("refs/heads/{name}")) {
+            valid_branch_name(repo, &name)?;
+            let created = git::run(repo, &["branch", "--track", &name, branch]);
+            if !created.ok() {
+                return Err(failure(&created, "branch --track", repo));
+            }
+        }
+        name
+    } else {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{branch} is not a branch.")));
+    };
+    if local == current {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{local} is the current branch.")));
+    }
+    let before = git::run(repo, &["rev-parse", &format!("refs/heads/{local}")]).out();
+    let result = git::run_timeout(repo, COMMIT_TIMEOUT, &["rebase", &current, &local]);
+    if !result.ok() {
+        if rebase_in_progress(repo) {
+            let aborted = git::run(repo, &["rebase", "--abort"]);
+            return Err(if aborted.ok() {
+                GitError::new(
+                    GitErrorKind::Conflict,
+                    format!("Rebasing {local} onto {current} ran into conflicts and was undone; {local} is as it was and is checked out. Rebase and solve the conflicts in a terminal or your IDE."),
+                )
+            } else {
+                GitError::new(
+                    GitErrorKind::Conflict,
+                    format!("Rebasing {local} onto {current} ran into conflicts and could not be undone ({}). Finish it in a terminal: `git rebase --abort`.", aborted.message()),
+                )
+            });
+        }
+        return Err(failure(&result, "rebase", repo));
+    }
+    let after = git::run(repo, &["rev-parse", "HEAD"]).out();
+    Ok(if before == after {
+        format!("Checked out {local}; it was already based on {current}.")
+    } else {
+        format!("Checked out {local} and rebased it onto {current}.")
+    })
+}
+
+/// PhpStorm's "Update" of a local branch that is not checked out: fetches its upstream and
+/// fast-forwards the branch to it (`git fetch <remote> <branch>:<branch>`). git refuses when the
+/// branch has commits of its own ([`GitErrorKind::CannotFastForward`], nothing changed) or is
+/// checked out in another worktree. The current branch is updated with [`update`].
+pub fn update_branch(repo: &Path, branch: &str) -> GitDone {
+    let branch = branch.trim();
+    valid_branch_name(repo, branch)?;
+    let head = format!("refs/heads/{branch}");
+    if !git::ref_exists(repo, &head) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("There is no local branch {branch}.")));
+    }
+    if current_branch(repo).as_deref() == Some(branch) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{branch} is checked out; update it with Update Project.")));
+    }
+    let Some((remote, name)) = upstream_of(repo, branch) else {
+        return Err(GitError::new(GitErrorKind::NoUpstream, format!("{branch} does not track a remote branch, so there is nothing to update it from.")));
+    };
+    let before = git::run(repo, &["rev-parse", &head]).out();
+    let refspec = format!("refs/heads/{name}:{head}");
+    let result = git::run_timeout(repo, FETCH_TIMEOUT, &["fetch", &remote, &refspec]);
+    if !result.ok() {
+        let text = result.message();
+        if text.contains("non-fast-forward") || text.contains("[rejected]") {
+            return Err(GitError::new(
+                GitErrorKind::CannotFastForward,
+                format!("{branch} and {remote}/{name} both have new commits, so {branch} can not be fast-forwarded. Nothing was changed."),
+            ));
+        }
+        return Err(failure(&result, "fetch", repo));
+    }
+    let after = git::run(repo, &["rev-parse", &head]).out();
+    if before == after {
+        return Ok(format!("{branch} is up to date."));
+    }
+    let new = count(repo, &format!("{before}..{after}")).unwrap_or(0);
+    Ok(format!("Updated {branch} ({}).", plural(new, "new commit")))
+}
+
+/// "Push…" of a local branch in the branches popup: `git push <remote> <branch>:<its remote
+/// branch>`, or `git push -u origin <branch>` when it tracks nothing yet. The current branch goes
+/// through [`push`]. Never forces.
+pub fn push_branch(repo: &Path, branch: &str) -> GitDone {
+    let branch = branch.trim();
+    if current_branch(repo).as_deref() == Some(branch) {
+        return push(repo);
+    }
+    let out = outgoing_of(repo, Some(branch))?;
+    if out.commits.is_empty() && !out.new_branch {
+        return Ok(format!("Nothing to push for {branch}."));
+    }
+    let result = match upstream_of(repo, branch) {
+        Some((remote, name)) => {
+            let refspec = format!("refs/heads/{branch}:refs/heads/{name}");
+            let result = git::run_timeout(repo, FETCH_TIMEOUT, &["push", &remote, &refspec]);
+            if result.ok() {
+                return Ok(format!("Pushed {} of {branch}.", plural(out.commits.len() as u32, "commit")));
+            }
+            result
+        }
+        None => {
+            let remote = push_remote(repo)?;
+            let result = git::run_timeout(repo, FETCH_TIMEOUT, &["push", "-u", &remote, &format!("refs/heads/{branch}:refs/heads/{branch}")]);
+            if result.ok() {
+                return Ok(format!("Pushed {branch} to {remote} (new remote branch)."));
+            }
+            result
+        }
+    };
+    let mut error = failure(&result, "push", repo);
+    if error.kind == GitErrorKind::Rejected {
+        error.message = format!("{}\nThe remote has commits {branch} does not have. Update it first, then push again.", error.message);
+    }
+    Err(error)
+}
+
+/// "Rename…": `git branch -m <old> <new>` for a local branch (also the current one). Refuses a
+/// name that exists already. The branch on the remote keeps its name.
+pub fn rename_branch(repo: &Path, old: &str, new: &str) -> GitDone {
+    let (old, new) = (old.trim(), new.trim());
+    valid_branch_name(repo, old)?;
+    valid_branch_name(repo, new)?;
+    if !git::ref_exists(repo, &format!("refs/heads/{old}")) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("There is no local branch {old}.")));
+    }
+    if old == new {
+        return Err(GitError::new(GitErrorKind::Invalid, "Give the branch a different name."));
+    }
+    if git::ref_exists(repo, &format!("refs/heads/{new}")) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("A branch {new} exists already.")));
+    }
+    let result = git::run(repo, &["branch", "-m", old, new]);
+    if !result.ok() {
+        return Err(failure(&result, "branch -m", repo));
+    }
+    Ok(format!("Renamed {old} to {new}."))
+}
+
+/// PhpStorm's "Pull into 'current' Using Merge/Rebase" of a remote branch (`origin/x`): fetches
+/// that branch, then merges it into the current branch or rebases the current branch onto it,
+/// with the guards of [`merge_branch`] and [`rebase_onto`].
+pub fn pull_into_current(repo: &Path, branch: &str, rebase: bool) -> GitDone {
+    let branch = branch.trim();
+    let Some((remote, name)) = remote_branch(repo, branch) else {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{branch} is not a remote branch.")));
+    };
+    refuse_local_changes(repo, if rebase { "rebase" } else { "merge" })?;
+    let refspec = format!("refs/heads/{name}:refs/remotes/{remote}/{name}");
+    let fetched = git::run_timeout(repo, FETCH_TIMEOUT, &["fetch", &remote, &refspec]);
+    if !fetched.ok() {
+        return Err(failure(&fetched, "fetch", repo));
+    }
+    if rebase {
+        rebase_onto(repo, branch)
+    } else {
+        merge_branch(repo, branch)
+    }
+}
+
+/// PhpStorm's "Checkout Tag or Revision…": a local branch is switched to; anything else (a tag,
+/// a commit hash, `origin/x`) is checked out as a detached HEAD (`git switch --detach`). When
+/// local changes are in the way git refuses and nothing changes.
+pub fn checkout_revision(repo: &Path, rev: &str) -> GitDone {
+    let rev = rev.trim();
+    if git::ref_exists(repo, &format!("refs/heads/{rev}")) {
+        return switch_branch(repo, rev);
+    }
+    if rev.is_empty() || rev.starts_with('-') {
+        return Err(GitError::new(GitErrorKind::Invalid, "Enter a branch, tag or commit hash."));
+    }
+    if !git::run(repo, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).ok() {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("There is no branch, tag or commit {rev}.")));
+    }
+    let result = git::run(repo, &["switch", "--detach", rev]);
+    if !result.ok() {
+        let mut error = failure(&result, "switch --detach", repo);
+        if error.kind == GitErrorKind::LocalChanges {
+            error.message = format!("Could not check out {rev}: your local changes would be overwritten. Commit them first (nothing was changed).\n{}", error.message);
+        }
+        return Err(error);
+    }
+    Ok(format!("Checked out {rev} (detached HEAD)."))
 }
 
 // ----- file contents for the diff viewer -----------------------------------------------------
@@ -974,10 +1255,19 @@ pub fn rollback(repo: &Path, paths: &[String]) -> GitDone {
 // ----- remembered choices ----------------------------------------------------------------------
 
 /// Git choices the app remembers between runs, in `<config dir>/workspaces-app/git.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GitPrefs {
     pub update_method: UpdateMethod,
+    /// The branches starred in the branches popup (by name, in every repo). As in PhpStorm,
+    /// `main` and `master` are favourites until they are unstarred.
+    pub favorite_branches: Vec<String>,
+}
+
+impl Default for GitPrefs {
+    fn default() -> Self {
+        GitPrefs { update_method: UpdateMethod::default(), favorite_branches: vec!["main".into(), "master".into()] }
+    }
 }
 
 fn prefs_file() -> std::path::PathBuf {
@@ -1554,5 +1844,151 @@ mod tests {
         fs::write(work.join("a.txt"), "x\n").unwrap();
         git(&work, &["commit", "-q", "-am", "x"]);
         assert!(push(&work).is_err());
+    }
+
+    #[test]
+    fn checkout_and_rebase_onto_current() {
+        let (_tmp, _origin, work, _other) = fixture();
+        git(&work, &["switch", "-q", "-c", "topic"]);
+        local_commit(&work, "t.txt", "t\n");
+        git(&work, &["switch", "-q", "main"]);
+        local_commit(&work, "m.txt", "m\n");
+        let main = head(&work);
+        assert_eq!(checkout_and_rebase(&work, "topic").unwrap(), "Checked out topic and rebased it onto main.");
+        assert_eq!(current_branch(&work).as_deref(), Some("topic"));
+        assert_eq!(git(&work, &["rev-parse", "HEAD~1"]), main);
+        assert!(work.join("m.txt").exists() && work.join("t.txt").exists());
+        assert_eq!(checkout_and_rebase(&work, "topic").unwrap_err().kind, GitErrorKind::Invalid);
+        fs::write(work.join("a.txt"), "dirty\n").unwrap();
+        assert_eq!(checkout_and_rebase(&work, "main").unwrap_err().kind, GitErrorKind::LocalChanges);
+    }
+
+    #[test]
+    fn checkout_and_rebase_a_remote_branch_creates_the_local_one() {
+        let (_tmp, _origin, work, other) = fixture();
+        git(&other, &["switch", "-q", "-c", "remote-only"]);
+        local_commit(&other, "r.txt", "r\n");
+        git(&other, &["push", "-q", "-u", "origin", "remote-only"]);
+        fetch(&work).unwrap();
+        local_commit(&work, "m.txt", "m\n");
+        let done = checkout_and_rebase(&work, "origin/remote-only").unwrap();
+        assert_eq!(done, "Checked out remote-only and rebased it onto main.");
+        assert_eq!(upstream(&work).as_deref(), Some("origin/remote-only"));
+        assert!(work.join("m.txt").exists() && work.join("r.txt").exists());
+    }
+
+    #[test]
+    fn update_branch_fast_forwards_a_branch_that_is_not_checked_out() {
+        let (_tmp, _origin, work, other) = fixture();
+        git(&work, &["switch", "-q", "-c", "side"]);
+        assert_eq!(update_branch(&work, "main").unwrap(), "main is up to date.");
+        remote_commit(&other, "c.txt", "c\n");
+        assert_eq!(update_branch(&work, "main").unwrap(), "Updated main (1 new commit).");
+        assert_eq!(git(&work, &["rev-parse", "main"]), head(&other));
+        assert_eq!(current_branch(&work).as_deref(), Some("side"));
+        assert!(!work.join("c.txt").exists());
+        // Own commits on main: not a fast-forward, nothing changes.
+        git(&work, &["switch", "-q", "main"]);
+        local_commit(&work, "own.txt", "o\n");
+        let own = head(&work);
+        git(&work, &["switch", "-q", "side"]);
+        remote_commit(&other, "d.txt", "d\n");
+        assert_eq!(update_branch(&work, "main").unwrap_err().kind, GitErrorKind::CannotFastForward);
+        assert_eq!(git(&work, &["rev-parse", "main"]), own);
+        assert_eq!(update_branch(&work, "side").unwrap_err().kind, GitErrorKind::Invalid);
+    }
+
+    #[test]
+    fn push_branch_pushes_a_branch_that_is_not_checked_out() {
+        let (_tmp, origin, work, _other) = fixture();
+        git(&work, &["switch", "-q", "-c", "feature/p"]);
+        local_commit(&work, "p.txt", "p\n");
+        git(&work, &["switch", "-q", "main"]);
+        let out = outgoing_of(&work, Some("feature/p")).unwrap();
+        assert_eq!((out.target.as_str(), out.new_branch, out.commits.len()), ("origin/feature/p", true, 1));
+        assert_eq!(push_branch(&work, "feature/p").unwrap(), "Pushed feature/p to origin (new remote branch).");
+        assert_eq!(git(&origin, &["rev-parse", "feature/p"]), git(&work, &["rev-parse", "feature/p"]));
+        assert_eq!(upstream_of(&work, "feature/p"), Some(("origin".into(), "feature/p".into())));
+        assert_eq!(push_branch(&work, "feature/p").unwrap(), "Nothing to push for feature/p.");
+        git(&work, &["switch", "-q", "feature/p"]);
+        local_commit(&work, "q.txt", "q\n");
+        git(&work, &["switch", "-q", "main"]);
+        assert_eq!(push_branch(&work, "feature/p").unwrap(), "Pushed 1 commit of feature/p.");
+        assert_eq!(current_branch(&work).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn rename_branch_refuses_existing_names() {
+        let (_tmp, _origin, work, _other) = fixture();
+        git(&work, &["branch", "old"]);
+        git(&work, &["branch", "taken"]);
+        assert_eq!(rename_branch(&work, "old", "taken").unwrap_err().kind, GitErrorKind::Invalid);
+        assert_eq!(rename_branch(&work, "old", "new").unwrap(), "Renamed old to new.");
+        assert!(git::ref_exists(&work, "refs/heads/new") && !git::ref_exists(&work, "refs/heads/old"));
+        assert_eq!(rename_branch(&work, "main", "trunk").unwrap(), "Renamed main to trunk.");
+        assert_eq!(current_branch(&work).as_deref(), Some("trunk"));
+    }
+
+    #[test]
+    fn pull_into_current_fetches_the_remote_branch_first() {
+        let (_tmp, _origin, work, other) = fixture();
+        git(&other, &["switch", "-q", "-c", "shared"]);
+        local_commit(&other, "s.txt", "s\n");
+        git(&other, &["push", "-q", "-u", "origin", "shared"]);
+        fetch(&work).unwrap();
+        local_commit(&other, "s2.txt", "s2\n");
+        git(&other, &["push", "-q"]);
+        // work only knows the first commit of shared; the pull fetches the second.
+        assert_eq!(pull_into_current(&work, "origin/shared", false).unwrap(), "Merged origin/shared into main.");
+        assert!(work.join("s2.txt").exists());
+        assert_eq!(pull_into_current(&work, "shared", false).unwrap_err().kind, GitErrorKind::Invalid);
+    }
+
+    #[test]
+    fn checkout_revision_detaches_on_tags_and_hashes() {
+        let (_tmp, _origin, work, _other) = fixture();
+        let first = head(&work);
+        git(&work, &["tag", "v1"]);
+        local_commit(&work, "x.txt", "x\n");
+        assert_eq!(checkout_revision(&work, "v1").unwrap(), "Checked out v1 (detached HEAD).");
+        assert_eq!(head(&work), first);
+        assert_eq!(current_branch(&work), None);
+        assert_eq!(checkout_revision(&work, "main").unwrap(), "Switched to main.");
+        assert_eq!(checkout_revision(&work, "nope").unwrap_err().kind, GitErrorKind::Invalid);
+        assert_eq!(checkout_revision(&work, "--orphan").unwrap_err().kind, GitErrorKind::Invalid);
+    }
+
+    #[test]
+    fn diff_with_working_tree_sees_uncommitted_changes() {
+        let (_tmp, _origin, work, _other) = fixture();
+        git(&work, &["branch", "base"]);
+        local_commit(&work, "x.txt", "x\n");
+        fs::write(work.join("a.txt"), "changed\n").unwrap();
+        let files = diff_with_working_tree(&work, "base").unwrap();
+        let kinds: Vec<(&str, &str)> = files.iter().map(|f| (f.path.as_str(), f.kind.as_str())).collect();
+        assert_eq!(kinds, [("a.txt", "M"), ("x.txt", "A")]);
+    }
+
+    #[test]
+    fn prefs_default_to_main_and_master_as_favourites() {
+        let prefs: GitPrefs = serde_json::from_str(r#"{"updateMethod":"rebase"}"#).unwrap();
+        assert_eq!(prefs.update_method, UpdateMethod::Rebase);
+        assert_eq!(prefs.favorite_branches, ["main", "master"]);
+        let none: GitPrefs = serde_json::from_str(r#"{"favoriteBranches":[]}"#).unwrap();
+        assert!(none.favorite_branches.is_empty());
+    }
+
+    #[test]
+    fn update_fast_forward_only_asks_when_diverged() {
+        let (_tmp, _origin, work, other) = fixture();
+        assert_eq!(update_fast_forward(&work).unwrap(), "Already up to date.");
+        remote_commit(&other, "c.txt", "c\n");
+        assert_eq!(update_fast_forward(&work).unwrap(), "Updated main with 1 commit (fast-forward).");
+        remote_commit(&other, "d.txt", "d\n");
+        local_commit(&work, "own.txt", "o\n");
+        let own = head(&work);
+        assert_eq!(update_fast_forward(&work).unwrap_err().kind, GitErrorKind::CannotFastForward);
+        assert_eq!(head(&work), own);
+        assert!(update(&work, UpdateMethod::Rebase).unwrap().starts_with("Rebased main onto origin/main"));
     }
 }

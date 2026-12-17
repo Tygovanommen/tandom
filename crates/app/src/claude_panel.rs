@@ -10,23 +10,31 @@
 
 #[path = "claude_panel/logic.rs"]
 mod logic;
+#[path = "claude_panel/motion.rs"]
+mod motion;
+#[path = "claude_panel/tokens.rs"]
+mod tokens;
+
+#[allow(unused_imports)] // for the shell: `cx.set_global(claude_panel::ReduceMotion(true))`
+pub use motion::ReduceMotion;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
+    button::Button,
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
-    spinner::Spinner,
+    tooltip::Tooltip,
     switch::Switch,
     text::{TextView, TextViewState},
-    v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
+    v_flex, ActiveTheme as _, Icon, IconName, Selectable, Sizable as _, WindowExt as _,
 };
+use gpui_kit::base::SelectableText;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use ws_core::api::{
     self, ClaudeConnection, ClaudeEvent, ClaudeOptions, ClaudeSession, ClaudeSettings, PastSession, SessionInfo,
@@ -34,27 +42,9 @@ use ws_core::api::{
 };
 
 use crate::claude_contract::{ClaudePanelEvent, PanelContext};
-use crate::theme;
+use crate::{file_icons, theme, ui};
 use logic::{ToolKind, ToolLine, NEW_SESSION_TITLE};
-
-// Tokens from docs/UI_BRIEF.md that theme.rs does not offer yet: move to theme.rs.
-const INPUT_BG: u32 = 0x17181a; // move to theme.rs (input_bg)
-const INPUT_BORDER: u32 = 0x393b40; // move to theme.rs (border of inputs)
-const POPOVER_BORDER: u32 = 0x43454a; // move to theme.rs (border of popovers)
-const CONTROL_BG: u32 = 0x393b40; // move to theme.rs (buttons inside a popover)
-const HOVER: u32 = 0x26282c; // move to theme.rs (hover)
-const TEXT_SOFT: u32 = 0xb4b8bf; // move to theme.rs (text_soft)
-const ON_ACCENT: u32 = 0x1a1305; // move to theme.rs (on_accent)
-const AMBER_TEXT: u32 = 0xf0b95a; // move to theme.rs (dirty / modified text)
-const GREEN_TEXT: u32 = 0x73bd79; // move to theme.rs (added text)
-const ERROR_TEXT: u32 = 0xf08a8a; // move to theme.rs (not in the brief: error text)
-const ERROR_BG: u32 = 0x3a2224; // move to theme.rs (not in the brief: error row background)
-const ERROR_BORDER: u32 = 0x6b3338; // move to theme.rs (not in the brief: error row border)
-
-const UI_SIZE: Pixels = px(13.); // move to theme.rs (UI font size of the brief)
-const SMALL_SIZE: Pixels = px(12.);
-const ROW: Pixels = px(26.);
-const SESSION_TAB_MAX: Pixels = px(150.);
+use tokens::*;
 
 /// Shown above the input when Enter is pressed while a turn runs.
 const BUSY_NOTICE: &str = "Claude is still working. Wait for it or press Stop, then send.";
@@ -62,10 +52,6 @@ const BUSY_NOTICE: &str = "Claude is still working. Wait for it or press Stop, t
 /// The paperclip of the Attach button. Drawn as an image, so that the panel needs no entry in
 /// the shell's icon assets; the stroke colour is `TEXT_SOFT`.
 const PAPERCLIP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 16 16" fill="none" stroke="#b4b8bf" stroke-width="1.4" stroke-linecap="round"><path d="M13 7.5l-5 5a3 3 0 01-4.2-4.2l5.5-5.5a2 2 0 012.8 2.8L6.7 11a1 1 0 01-1.4-1.4l4.5-4.5"/></svg>"##;
-
-fn hex(value: u32) -> Hsla {
-    rgb(value).into()
-}
 
 /// One thing shown in a conversation.
 enum Item {
@@ -80,12 +66,17 @@ enum Item {
 }
 
 struct ToolRow {
+    /// The CLI's name of the tool ("Bash"), to match it with the tools a turn was denied.
+    name: String,
     line: ToolLine,
     /// `None` while it runs.
     ok: Option<bool>,
+    /// It did not run because the permissions did not allow it.
+    denied: bool,
 }
 
 /// An attachment waiting in the input box.
+#[derive(Clone)]
 struct Pending {
     name: SharedString,
     attachment: api::Attachment,
@@ -112,6 +103,16 @@ struct Session {
     /// Counts sends; tells a late answer of an earlier start apart.
     turn: u64,
     turn_started: Option<Instant>,
+    /// Where in `items` the running turn starts (its user message).
+    turn_first_item: usize,
+    /// The model the running turn was sent with; `None` is the CLI's default.
+    sent_model: Option<String>,
+    /// What the running turn was started with, until the CLI has taken it: put back into the
+    /// input when the CLI could not be started.
+    unsent: Option<(String, Vec<Pending>)>,
+    /// Why Claude cannot go on without the user (the CLI is not logged in); told to the shell
+    /// when the turn ends.
+    attention: Option<String>,
     used_tools: bool,
     stop_requested: bool,
     /// The text block that is being streamed.
@@ -139,6 +140,9 @@ pub struct ClaudePanel {
     history_loaded: bool,
     history_open: bool,
     settings_open: bool,
+    model_open: bool,
+    /// Counts popovers opened, so that each plays its enter animation.
+    opened: u64,
     /// A line above the input: why something was not attached, or that Claude is busy.
     notice: Option<SharedString>,
     pasted_images: usize,
@@ -160,6 +164,8 @@ impl ClaudePanel {
             history_loaded: false,
             history_open: false,
             settings_open: false,
+            model_open: false,
+            opened: 0,
             notice: None,
             pasted_images: 0,
             paperclip: Arc::new(Image::from_bytes(ImageFormat::Svg, PAPERCLIP_SVG.to_vec())),
@@ -264,6 +270,10 @@ impl ClaudePanel {
             running: false,
             turn: 0,
             turn_started: None,
+            turn_first_item: 0,
+            sent_model: None,
+            unsent: None,
+            attention: None,
             used_tools: false,
             stop_requested: false,
             streaming: None,
@@ -272,6 +282,15 @@ impl ClaudePanel {
             check_follow: false,
             _input_events: input_events,
         }
+    }
+
+    /// What a new conversation starts with: the default model of the settings and, for the
+    /// model button, what the CLI's own default was the last time a session of this ticket
+    /// heard of it (the session shown first, then any other).
+    fn new_info(&self) -> SessionInfo {
+        let known = |session: &Session| session.info.resolved_model.clone();
+        let resolved_model = self.sessions.get(self.active).and_then(known).or_else(|| self.sessions.iter().rev().find_map(known));
+        SessionInfo { model: self.settings.default_model.clone(), resolved_model, ..Default::default() }
     }
 
     fn session_mut(&mut self, key: u64) -> Option<&mut Session> {
@@ -286,7 +305,7 @@ impl ClaudePanel {
     }
 
     fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let info = SessionInfo { model: self.settings.default_model.clone(), ..Default::default() };
+        let info = self.new_info();
         let session = self.make_session(info, window, cx);
         self.sessions.push(session);
         self.select(self.sessions.len() - 1, window, cx);
@@ -313,7 +332,7 @@ impl ClaudePanel {
             return;
         }
         let title = logic::title_from_prompt(&past.title, None);
-        let info = SessionInfo { id: Some(past.id), title, model: self.settings.default_model.clone() };
+        let info = SessionInfo { id: Some(past.id), title, ..self.new_info() };
         let session = self.make_session(info, window, cx);
         self.sessions.push(session);
         self.select(self.sessions.len() - 1, window, cx);
@@ -351,7 +370,7 @@ impl ClaudePanel {
         // Stopping a process can take a moment: not on the UI thread.
         cx.background_spawn(async move { drop(closed.claude) }).detach();
         if self.sessions.is_empty() {
-            let info = SessionInfo { model: self.settings.default_model.clone(), ..Default::default() };
+            let info = SessionInfo { resolved_model: closed.info.resolved_model.clone(), ..self.new_info() };
             let session = self.make_session(info, window, cx);
             self.sessions.push(session);
         }
@@ -390,7 +409,8 @@ impl ClaudePanel {
                             earlier.push(Item::Assistant(cx.new(|cx| TextViewState::markdown(&text, cx))))
                         }
                         TranscriptItem::Tool { name, summary, ok } => {
-                            let row = ToolRow { line: logic::tool_line(&name, &summary, &roots), ok: Some(ok) };
+                            let line = logic::tool_line(&name, &summary, &roots);
+                            let row = ToolRow { name, line, ok: Some(ok), denied: false };
                             match earlier.last_mut() {
                                 Some(Item::Tools(rows)) => rows.push(row),
                                 _ => earlier.push(Item::Tools(vec![row])),
@@ -456,17 +476,21 @@ impl ClaudePanel {
         session.input.update(cx, |input, cx| input.set_value("", window, cx));
         let pending = std::mem::take(&mut session.attachments);
         let names: Vec<SharedString> = pending.iter().map(|p| p.name.clone()).collect();
-        let attachments: Vec<api::Attachment> = pending.into_iter().map(|p| p.attachment).collect();
+        let attachments: Vec<api::Attachment> = pending.iter().map(|p| p.attachment.clone()).collect();
 
         let mut titled = false;
         if session.info.title.is_empty() {
             session.info.title = logic::title_from_prompt(&text, names.first().map(|name| name.as_ref()));
             titled = true;
         }
+        session.turn_first_item = session.items.len();
         session.items.push(Item::User { text: text.clone().into(), attachments: names });
         session.running = true;
         session.turn += 1;
         session.turn_started = Some(Instant::now());
+        session.sent_model = session.info.model.clone();
+        session.unsent = Some((text.clone(), pending));
+        session.attention = None;
         session.used_tools = false;
         session.stop_requested = false;
         session.streaming = None;
@@ -476,12 +500,12 @@ impl ClaudePanel {
         // A live process whose options still hold: send at once.
         let live = session.claude.clone().filter(|claude| !session.stale && !claude.has_exited());
         if let Some(claude) = live {
-            if let Err(message) = claude.send(&text, &attachments) {
-                session.items.push(Item::Error(message.into()));
-                session.running = false;
+            match claude.send(&text, &attachments) {
+                Ok(()) => session.unsent = None,
+                Err(message) => self.not_sent(key, message, window, cx),
             }
         } else {
-            self.start_and_send(key, options, text, attachments, cx);
+            self.start_and_send(key, options, text, attachments, window, cx);
         }
         if titled {
             self.tabs_scroll.scroll_to_item(ix);
@@ -498,6 +522,7 @@ impl ClaudePanel {
         options: ClaudeOptions,
         prompt: String,
         attachments: Vec<api::Attachment>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let cwd = self.ctx.ticket_dir.clone();
@@ -516,7 +541,7 @@ impl ClaudePanel {
                 }
             }
         }));
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let started = cx
                 .background_spawn(async move {
                     drop(old);
@@ -527,21 +552,23 @@ impl ClaudePanel {
                     Ok::<_, String>(claude)
                 })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 let Some(session) = this.session_mut(key) else {
                     return; // closed meanwhile; dropping `started` stops the process
                 };
                 match started {
                     Ok(claude) => {
-                        if session.turn == turn && session.stop_requested {
-                            claude.stop();
+                        if session.turn == turn {
+                            session.unsent = None;
+                            if session.stop_requested {
+                                claude.stop();
+                            }
                         }
                         session.claude = Some(Arc::new(claude));
                     }
                     Err(message) => {
                         if session.turn == turn {
-                            session.items.push(Item::Error(message.into()));
-                            session.running = false;
+                            this.not_sent(key, message, window, cx);
                         }
                     }
                 }
@@ -550,6 +577,44 @@ impl ClaudePanel {
             .ok();
         })
         .detach();
+    }
+
+    /// The CLI could not be started, or did not take the prompt: the turn is over before it
+    /// began. The prompt and its attachments go back into the input (unless something else was
+    /// typed there meanwhile, then the message stays in the conversation), so nothing is lost.
+    fn not_sent(&mut self, key: u64, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.settings.clone();
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let input_is_empty = session.input.read(cx).value().trim().is_empty() && session.attachments.is_empty();
+        if let Some((text, pending)) = session.unsent.take().filter(|_| input_is_empty) {
+            session.input.update(cx, |input, cx| input.set_value(text, window, cx));
+            session.attachments = pending;
+            if matches!(session.items.last(), Some(Item::User { .. })) && session.items.len() == session.turn_first_item + 1 {
+                session.items.pop();
+            }
+        }
+        if logic::login_needed(&message) {
+            session.attention = Some(logic::LOGIN_REASON.to_string());
+        }
+        session.items.push(Item::Error(message.into()));
+        let end = end_turn(session, &settings, false, &[]);
+        self.emit_turn_end(end, cx);
+        cx.notify();
+    }
+
+    fn emit_turn_end(&mut self, end: TurnEnd, cx: &mut Context<Self>) {
+        if !self.is_running() && self.notice.as_ref().is_some_and(|notice| notice.as_ref() == BUSY_NOTICE) {
+            self.notice = None;
+        }
+        if end.files_touched {
+            cx.emit(ClaudePanelEvent::FilesTouched);
+        }
+        cx.emit(end.finished);
+        if let Some(attention) = end.attention {
+            cx.emit(attention);
+        }
     }
 
     fn stop(&mut self, key: u64, cx: &mut Context<Self>) {
@@ -573,11 +638,16 @@ impl ClaudePanel {
             return;
         };
         let mut sessions_changed = false;
-        let mut files_touched = false;
+        let mut ended: Option<TurnEnd> = None;
         match event {
-            ClaudeEvent::SessionStarted { session_id } => {
+            ClaudeEvent::SessionStarted { session_id, model } => {
                 if session.info.id.as_deref() != Some(session_id.as_str()) {
                     session.info.id = Some(session_id);
+                    sessions_changed = true;
+                }
+                // What "Default" stands for: only a turn sent without a chosen model tells.
+                if model.is_some() && session.sent_model.is_none() && session.info.resolved_model != model {
+                    session.info.resolved_model = model;
                     sessions_changed = true;
                 }
             }
@@ -601,7 +671,8 @@ impl ClaudePanel {
             ClaudeEvent::ToolUse { name, summary } => {
                 session.streaming = None;
                 session.used_tools = true;
-                let row = ToolRow { line: logic::tool_line(&name, &summary, &roots), ok: None };
+                let line = logic::tool_line(&name, &summary, &roots);
+                let row = ToolRow { name, line, ok: None, denied: false };
                 match session.items.last_mut() {
                     Some(Item::Tools(rows)) => rows.push(row),
                     _ => session.items.push(Item::Tools(vec![row])),
@@ -619,44 +690,27 @@ impl ClaudePanel {
             }
             ClaudeEvent::Error(message) => {
                 session.streaming = None;
+                if logic::login_needed(&message) {
+                    session.attention = Some(logic::LOGIN_REASON.to_string());
+                }
                 session.items.push(Item::Error(message.into()));
                 // No Done follows when the process died: unlock here, the next send starts a
                 // new process that resumes the conversation.
                 let died = session.claude.as_ref().is_some_and(|claude| claude.has_exited());
                 if died {
-                    session.running = false;
-                    files_touched = session.used_tools;
-                    finish_open_tools(session);
                     let dead = session.claude.take();
                     cx.background_spawn(async move { drop(dead) }).detach();
+                    if session.running {
+                        ended = Some(end_turn(session, &settings, false, &[]));
+                    }
                 }
             }
-            ClaudeEvent::Done { denied_tools, .. } => {
+            ClaudeEvent::Done { ok, denied_tools, .. } => {
                 session.streaming = None;
-                let was_running = session.running;
-                session.running = false;
-                finish_open_tools(session);
-                let stopped = session.stop_requested;
-                session.stop_requested = false;
-                if stopped {
-                    session.items.push(Item::Note("Stopped.".into()));
-                }
-                if !denied_tools.is_empty() {
-                    let mode = logic::permission_label(&settings.permission_mode);
-                    session.items.push(Item::Note(
-                        format!(
-                            "Claude was not allowed to use {}. Permissions are set to \"{mode}\"; change them in the settings (gear), or allow the tool in Claude Code's own settings.",
-                            denied_tools.join(", ")
-                        )
-                        .into(),
-                    ));
-                }
-                if was_running {
-                    files_touched = session.used_tools;
-                    let took = session.turn_started.take().map(|at| at.elapsed()).unwrap_or_default();
-                    if let Some(sound) = logic::sound_for_turn(&settings, took, !denied_tools.is_empty(), stopped) {
-                        api::play_sound(sound);
-                    }
+                if session.running {
+                    ended = Some(end_turn(session, &settings, ok, &denied_tools));
+                } else {
+                    finish_open_tools(session);
                 }
             }
         }
@@ -666,8 +720,8 @@ impl ClaudePanel {
         if sessions_changed {
             self.emit_sessions(cx);
         }
-        if files_touched {
-            cx.emit(ClaudePanelEvent::FilesTouched);
+        if let Some(end) = ended {
+            self.emit_turn_end(end, cx);
         }
         cx.notify();
     }
@@ -810,6 +864,7 @@ impl ClaudePanel {
 
     fn open_history(&mut self, open: bool, cx: &mut Context<Self>) {
         self.history_open = open;
+        self.opened += u64::from(open);
         if open {
             let cwd = self.ctx.ticket_dir.clone();
             cx.spawn(async move |this, cx| {
@@ -824,6 +879,64 @@ impl ClaudePanel {
             .detach();
         }
         cx.notify();
+    }
+}
+
+/// What the shell is told when a turn ends.
+struct TurnEnd {
+    files_touched: bool,
+    /// `ClaudePanelEvent::TurnFinished`.
+    finished: ClaudePanelEvent,
+    /// `ClaudePanelEvent::NeedsAttention`, when Claude cannot go on without the user.
+    attention: Option<ClaudePanelEvent>,
+}
+
+/// Ends the running turn of `session`: unlocks it, closes its tool rows, adds the notes about a
+/// stop and about denied tools, plays the sound the settings ask for and says what to tell the
+/// shell. `ok` is what the CLI said about the turn; `denied_tools` the tools it was refused.
+fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_tools: &[String]) -> TurnEnd {
+    session.running = false;
+    session.streaming = None;
+    session.unsent = None;
+    finish_open_tools(session);
+    let stopped = std::mem::take(&mut session.stop_requested);
+    if stopped {
+        session.items.push(Item::Note("Stopped.".into()));
+    }
+    let mut attention = session.attention.take();
+    if !denied_tools.is_empty() {
+        // The rows of this turn that failed because they were not allowed say so.
+        for item in session.items.iter_mut().skip(session.turn_first_item) {
+            if let Item::Tools(rows) = item {
+                for row in rows.iter_mut().filter(|row| row.ok == Some(false) && denied_tools.contains(&row.name)) {
+                    row.denied = true;
+                }
+            }
+        }
+        let mode = logic::permission_label(&settings.permission_mode);
+        let reason = logic::denied_reason(denied_tools);
+        session.items.push(Item::Note(
+            format!(
+                "{reason}. Permissions are set to \"{mode}\"; change them in the settings (gear), or allow the tool in Claude Code's own settings."
+            )
+            .into(),
+        ));
+        attention.get_or_insert(format!("{reason} (permissions: {mode})"));
+    }
+    let took = session.turn_started.take().map(|at| at.elapsed()).unwrap_or_default();
+    if let Some(sound) = logic::sound_for_turn(settings, took, attention.is_some(), stopped) {
+        api::play_sound(sound);
+    }
+    let session_title = tab_title(&session.info).to_string();
+    TurnEnd {
+        files_touched: session.used_tools,
+        finished: ClaudePanelEvent::TurnFinished {
+            session_title: session_title.clone(),
+            ok: ok && !stopped,
+            stopped,
+            seconds: logic::turn_seconds(took),
+        },
+        attention: attention.map(|reason| ClaudePanelEvent::NeedsAttention { session_title, reason }),
     }
 }
 
@@ -869,7 +982,7 @@ fn now_unix() -> u64 {
 // ---------------------------------------------------------------------------------------------
 
 impl Render for ClaudePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = hex(self.ctx.accent);
         if self.active >= self.sessions.len() {
             self.active = self.sessions.len().saturating_sub(1);
@@ -886,16 +999,93 @@ impl Render for ClaudePanel {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
-            .child(self.render_header(cx))
-            .child(self.render_tabs(accent, cx))
-            .child(self.render_conversation(cx))
-            .child(self.render_input(accent, cx))
+            .child(self.render_header(window, cx))
+            .child(self.render_tabs(accent, window, cx))
+            .child(self.render_conversation(accent, cx))
+            .child(self.render_input(accent, window, cx))
     }
 }
 
+/// An element of ours as the trigger of a library popover, which asks for a `Selectable`. The
+/// element already shows whether its popover is open: the panel knows that itself.
+struct Trigger(AnyElement);
+
+impl Selectable for Trigger {
+    fn selected(self, _: bool) -> Self {
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        false
+    }
+}
+
+impl IntoElement for Trigger {
+    type Element = AnyElement;
+
+    fn into_element(self) -> AnyElement {
+        self.0
+    }
+}
+
+/// A button without a surface of its own: the hover colour eases in. `open` holds it lit while
+/// its popover is open.
+fn ghost(id: &'static str, height: Pixels, open: bool, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    let hover = hex(HOVER);
+    let (rest, hover, pressed) =
+        if open { (theme::raised(), theme::raised(), theme::raised()) } else { (motion::clear(hover), hover, hex(PRESSED)) };
+    let button = h_flex().id(id).flex_none().h(height).px_2().gap(px(5.)).rounded(px(6.)).cursor_pointer();
+    motion::interactive(button, id, rest, hover, pressed, window, cx)
+}
+
+/// A row or small button on a raised surface (a popover, a chip): hovers to `CONTROL_BG`.
+fn on_raised(element: Stateful<Div>, key: &str, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    let hover = hex(CONTROL_BG);
+    motion::interactive(element, key, motion::clear(hover), hover, hex(CONTROL_PRESSED), window, cx)
+}
+
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+}
+
+/// The surface of one of the panel's popovers, fading and rising in.
+fn popover_surface(name: &'static str, opened: u64, content: impl IntoElement, cx: &App) -> AnyElement {
+    let surface = v_flex()
+        .p(px(6.))
+        .rounded(px(8.))
+        .bg(theme::raised())
+        .border_1()
+        .border_color(hex(POPOVER_BORDER))
+        .text_size(UI_SIZE)
+        .child(content);
+    motion::enter_popover(surface, (name, opened as usize), POPOVER_RISE, cx)
+}
+
 impl ClaudePanel {
-    fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        let history_button = ghost("claude-history", ROW, self.history_open, window, cx)
+            .text_color(hex(TEXT_SOFT))
+            .child("History")
+            .test_support()
+            .into_any_element();
+        let settings_button = ghost("claude-settings", ROW, self.settings_open, window, cx)
+            .w(ROW)
+            .px_0()
+            .justify_center()
+            .child(Icon::new(IconName::Settings).small())
+            .when(!self.settings_open, |button| button.tooltip(tip("Claude settings")))
+            .test_support()
+            .into_any_element();
+        let history = self.history_open.then(|| {
+            let content = self.render_history(window, cx);
+            popover_surface("claude-history-surface", self.opened, content, cx)
+        });
+        let settings = self.settings_open.then(|| {
+            let content = self.render_settings(view, cx);
+            popover_surface("claude-settings-surface", self.opened, content, cx)
+        });
         h_flex()
             .h(px(36.))
             .flex_none()
@@ -906,54 +1096,49 @@ impl ClaudePanel {
             .child(
                 Popover::new("claude-history-popover")
                     .anchor(Anchor::TopRight)
+                    .appearance(false)
                     .open(self.history_open)
                     .on_open_change(cx.listener(|this, open: &bool, _, cx| this.open_history(*open, cx)))
-                    .trigger(Button::new("claude-history").ghost().small().label("History").text_color(hex(TEXT_SOFT)))
-                    .p(px(6.))
-                    .bg(theme::raised())
-                    .border_color(hex(POPOVER_BORDER))
-                    .child(self.render_history(cx)),
+                    .trigger(Trigger(history_button))
+                    .children(history),
             )
             .child(
                 Popover::new("claude-settings-popover")
                     .anchor(Anchor::TopRight)
+                    .appearance(false)
                     .open(self.settings_open)
                     .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                         this.settings_open = *open;
+                        this.opened += u64::from(*open);
                         cx.notify();
                     }))
-                    .trigger(Button::new("claude-settings").ghost().small().icon(IconName::Settings).tooltip("Claude settings"))
-                    .p(px(6.))
-                    .bg(theme::raised())
-                    .border_color(hex(POPOVER_BORDER))
-                    .child(self.render_settings(view, cx)),
+                    .trigger(Trigger(settings_button))
+                    .children(settings),
             )
     }
 
-    fn render_history(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_history(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_unix();
-        let rows = self.history.iter().enumerate().map(|(ix, past)| {
+        let mut rows = Vec::with_capacity(self.history.len());
+        for (ix, past) in self.history.iter().enumerate() {
             let open = self.sessions.iter().any(|s| s.info.id.as_deref() == Some(past.id.as_str()));
             let chosen = past.clone();
-            h_flex()
-                .id(("claude-history-row", ix))
-                .h(px(30.))
-                .px_2()
-                .gap_3()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .hover(|style| style.bg(hex(CONTROL_BG)))
-                .child(div().flex_1().min_w_0().truncate().child(SharedString::from(past.title.clone())))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(SMALL_SIZE)
-                        .text_color(theme::muted())
-                        .child(if open { "open".to_string() } else { logic::ago(now, past.modified_unix) }),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| this.open_past(chosen.clone(), window, cx)))
-                .test_support()
-        });
+            let row = h_flex().id(("claude-history-row", ix)).h(px(30.)).px_2().gap_3().rounded(px(5.)).cursor_pointer();
+            rows.push(
+                on_raised(row, &format!("claude-history-row-{ix}"), window, cx)
+                    .child(div().flex_1().min_w_0().truncate().child(SharedString::from(past.title.clone())))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(SMALL_SIZE)
+                            .text_color(theme::muted())
+                            .child(if open { "open".to_string() } else { logic::ago(now, past.modified_unix) }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_past(chosen.clone(), window, cx)))
+                    .test_support()
+                    .into_any_element(),
+            );
+        }
         let empty = if !self.history_loaded {
             Some("Looking for earlier sessions…")
         } else if self.history.is_empty() {
@@ -1051,7 +1236,6 @@ impl ClaudePanel {
 
         v_flex()
             .w(px(300.))
-            .text_size(UI_SIZE)
             .child(popover_title("Claude settings"))
             .child(settings_row("Connect with", connection))
             .when(key_missing, |list| {
@@ -1064,16 +1248,19 @@ impl ClaudePanel {
             .child(settings_row("Sound on question", sound_question))
     }
 
-    fn render_tabs(&mut self, accent: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active;
-        let tabs = self.sessions.iter().enumerate().map(|(ix, session)| {
+        let mut tabs = Vec::with_capacity(self.sessions.len());
+        for (ix, session) in self.sessions.iter().enumerate() {
             let key = session.key;
             let selected = ix == active;
             let group = SharedString::from(format!("claude-tab-{key}"));
-            h_flex()
+            let raised = theme::raised();
+            let (rest, hover, pressed) =
+                if selected { (raised, raised, raised) } else { (motion::clear(hex(HOVER)), hex(HOVER), hex(PRESSED)) };
+            let tab = h_flex()
                 .id(("claude-tab", key as usize))
                 .group(group.clone())
-                .relative()
                 .flex_none()
                 .h(ROW)
                 .max_w(SESSION_TAB_MAX)
@@ -1083,31 +1270,80 @@ impl ClaudePanel {
                 .rounded(px(6.))
                 .overflow_hidden()
                 .cursor_pointer()
-                .when(selected, |tab| tab.bg(theme::raised()))
-                .when(!selected, |tab| tab.text_color(hex(TEXT_SOFT)).hover(|style| style.bg(hex(HOVER))))
-                .when(session.running, |tab| tab.child(div().flex_none().size(px(6.)).rounded_full().bg(accent)))
-                .child(div().min_w_0().truncate().child(tab_title(&session.info)))
-                .child(
-                    h_flex()
-                        .id(("claude-tab-close", key as usize))
-                        .flex_none()
-                        .size(px(16.))
-                        .justify_center()
-                        .rounded(px(4.))
-                        .text_color(theme::muted())
-                        .hover(|style| style.bg(hex(CONTROL_BG)).text_color(theme::text()))
-                        .when(!selected, |close| close.invisible().group_hover(group, |style| style.visible()))
-                        .child(Icon::new(IconName::Close).xsmall())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.request_close(key, window, cx);
-                        }))
-                        .test_support(),
-                )
-                .when(selected, |tab| tab.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(accent)))
-                .on_click(cx.listener(move |this, _, window, cx| this.select(ix, window, cx)))
-                .test_support()
+                .when(!selected, |tab| tab.text_color(hex(TEXT_SOFT)));
+            let close = h_flex()
+                .id(("claude-tab-close", key as usize))
+                .flex_none()
+                .size(px(16.))
+                .justify_center()
+                .rounded(px(4.))
+                .text_color(theme::muted())
+                .hover(|style| style.text_color(theme::text()))
+                .when(!selected, |close| close.invisible().group_hover(group, |style| style.visible()));
+            let close = on_raised(close, &format!("claude-tab-close-{key}"), window, cx)
+                .child(Icon::new(IconName::Close).xsmall())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.request_close(key, window, cx);
+                }))
+                .test_support();
+            let dot = session.running.then(|| {
+                let dot = div().flex_none().size(px(6.)).rounded_full().bg(accent);
+                motion::pulse(dot, ("claude-tab-dot", key as usize), 0., cx)
+            });
+            tabs.push(
+                motion::interactive(tab, &format!("claude-tab-{key}"), rest, hover, pressed, window, cx)
+                    .children(dot)
+                    .child(div().min_w_0().truncate().child(tab_title(&session.info)))
+                    .child(close)
+                    .on_click(cx.listener(move |this, _, window, cx| this.select(ix, window, cx)))
+                    .test_support()
+                    .into_any_element(),
+            );
+        }
+
+        // The underline of the active tab is drawn over the tab strip, so that it can slide from
+        // one tab to the next. Where the tabs are is known from the last frame; the check below
+        // asks for one more frame when that has changed (a new tab, a new title, scrolling).
+        let handle = self.tabs_scroll.clone();
+        let strip = handle.bounds();
+        let used = handle.bounds_for_item(active);
+        let scrolled = handle.offset().x;
+        let underline = used.map(|tab| {
+            // The tab's bounds are those of the layout, without the scroll offset: eased as they
+            // are, the underline keeps up with scrolling.
+            let left = motion::ease_length("claude-tab-underline", "x", tab.left() - strip.left(), window, cx);
+            let width = motion::ease_length("claude-tab-underline", "w", tab.size.width, window, cx);
+            div()
+                .absolute()
+                .left(left + scrolled)
+                .top(tab.bottom() - strip.top() - px(2.))
+                .w(width)
+                .h(px(2.))
+                .rounded(px(1.))
+                .bg(accent)
         });
+        let check = canvas(
+            move |_, window, _| {
+                let moved = match (handle.bounds_for_item(active), used) {
+                    (Some(now), Some(used)) => {
+                        (now.left() - used.left()).abs() > px(0.5)
+                            || (now.size.width - used.size.width).abs() > px(0.5)
+                            || (now.bottom() - used.bottom()).abs() > px(0.5)
+                    }
+                    (None, None) => false,
+                    _ => true,
+                };
+                // `scroll_to_item` is applied while the strip is laid out, after this render
+                if moved || (handle.offset().x - scrolled).abs() > px(0.5) {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
+
         h_flex()
             .h(px(34.))
             .flex_none()
@@ -1117,26 +1353,38 @@ impl ClaudePanel {
             .border_color(theme::border())
             .overflow_hidden()
             .child(
-                h_flex()
-                    .id("claude-tabs")
+                div()
+                    .relative()
                     .min_w_0()
                     .flex_shrink(1.)
-                    .gap(px(2.))
-                    .overflow_x_scroll()
-                    .track_scroll(&self.tabs_scroll)
-                    .children(tabs),
+                    .h_full()
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .id("claude-tabs")
+                            .h_full()
+                            .gap(px(2.))
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tabs_scroll)
+                            .children(tabs),
+                    )
+                    .children(underline)
+                    .child(check),
             )
             .child(
-                Button::new("claude-new-session")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Plus)
-                    .tooltip("New session")
-                    .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx))),
+                ghost("claude-new-session", ROW, false, window, cx)
+                    .w(ROW)
+                    .px_0()
+                    .justify_center()
+                    .text_color(hex(TEXT_SOFT))
+                    .child(Icon::new(IconName::Plus).small())
+                    .tooltip(tip("New session"))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx)))
+                    .test_support(),
             )
     }
 
-    fn render_conversation(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_conversation(&mut self, accent: Hsla, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let Some(session) = self.sessions.get_mut(self.active) else {
             return div().flex_1().into_any_element();
@@ -1168,14 +1416,21 @@ impl ClaudePanel {
                 )
                 .into_any_element();
         }
-        let items = session.items.iter().enumerate().map(|(ix, item)| render_item(key, ix, item, &mono));
+        let mut items = Vec::with_capacity(session.items.len());
+        for (ix, item) in session.items.iter().enumerate() {
+            items.push(render_item(key, ix, item, &mono, accent, cx));
+        }
         let running = session.running.then(|| {
             let label = if session.stop_requested { "Stopping…" } else { "Claude is working…" };
+            let dots = (0..3usize).map(|ix| {
+                let dot = div().flex_none().size(px(5.)).rounded_full().bg(accent);
+                motion::pulse(dot, ("claude-working-dot", ix), ix as f32 * 0.16, cx)
+            });
             h_flex()
                 .gap_2()
                 .text_color(theme::muted())
                 .text_size(SMALL_SIZE)
-                .child(Spinner::new().small().color(theme::muted()))
+                .child(h_flex().gap(px(3.)).children(dots.collect::<Vec<_>>()))
                 .child(label)
         });
         let view = cx.entity().downgrade();
@@ -1200,13 +1455,13 @@ impl ClaudePanel {
             .into_any_element()
     }
 
-    fn render_input(&mut self, accent: Hsla, cx: &mut Context<Self>) -> AnyElement {
-        let view = cx.entity();
+    fn render_input(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(session) = self.sessions.get(self.active) else {
             return div().into_any_element();
         };
         let key = session.key;
-        let chips = session.attachments.iter().enumerate().map(|(ix, pending)| {
+        let mut chips = Vec::with_capacity(session.attachments.len());
+        for (ix, pending) in session.attachments.iter().enumerate() {
             let picture = match &pending.thumbnail {
                 Some(image) => img(image.clone())
                     .size(px(18.))
@@ -1214,13 +1469,24 @@ impl ClaudePanel {
                     .object_fit(ObjectFit::Cover)
                     .flex_none()
                     .into_any_element(),
-                None => Icon::new(if pending.is_dir { IconName::Folder } else { IconName::File })
-                    .small()
-                    .text_color(theme::muted())
-                    .into_any_element(),
+                None if pending.is_dir => Icon::new(IconName::Folder).small().text_color(theme::muted()).into_any_element(),
+                None => ui::file_icon(file_icons::for_file(&pending.name)).into_any_element(),
             };
-            h_flex()
-                .h(px(24.))
+            let remove = h_flex()
+                .id(("claude-chip-remove", ix))
+                .flex_none()
+                .size(px(16.))
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_color(theme::muted())
+                .hover(|style| style.text_color(theme::text()));
+            let remove = on_raised(remove, &format!("claude-chip-remove-{key}-{ix}"), window, cx)
+                .child(Icon::new(IconName::Close).xsmall())
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_attachment(key, ix, cx)))
+                .test_support();
+            let chip = h_flex()
+                .h(CONTROL)
                 .max_w(px(220.))
                 .pl(if pending.thumbnail.is_some() { px(3.) } else { px(6.) })
                 .pr(px(4.))
@@ -1229,76 +1495,104 @@ impl ClaudePanel {
                 .bg(theme::raised())
                 .child(picture)
                 .child(div().min_w_0().truncate().child(pending.name.clone()))
-                .child(
-                    h_flex()
-                        .id(("claude-chip-remove", ix))
-                        .flex_none()
-                        .size(px(16.))
-                        .justify_center()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .text_color(theme::muted())
-                        .hover(|style| style.bg(hex(CONTROL_BG)).text_color(theme::text()))
-                        .child(Icon::new(IconName::Close).xsmall())
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_attachment(key, ix, cx)))
-                        .test_support(),
-                )
-        });
-        let has_chips = !session.attachments.is_empty();
+                .child(remove);
+            // keyed by name: removing one chip does not replay the others
+            chips.push(motion::enter(chip, SharedString::from(format!("claude-chip-{key}-{}", pending.name)), ITEM_RISE, cx));
+        }
+        let has_chips = !chips.is_empty();
 
-        let model = {
-            let view = view.clone();
-            let current = session.info.model.clone();
-            Button::new("claude-model")
-                .ghost()
-                .xsmall()
-                .label(logic::model_label(current.as_deref()))
-                .dropdown_caret(true)
-                .tooltip("Model for this session")
-                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, window, _| {
-                    api::claude_models().into_iter().fold(menu, |menu, choice| {
-                        let id = choice.id.clone();
-                        menu.item(PopupMenuItem::new(choice.label).checked(current == choice.id).on_click(window.listener_for(
-                            &view,
-                            move |this: &mut ClaudePanel, _, _, cx| this.set_session_model(key, id.clone(), cx),
-                        )))
-                    })
-                })
-        };
+        let current = session.info.model.clone();
+        let resolved = session.info.resolved_model.clone();
+        let label = logic::picker_label(current.as_deref(), resolved.as_deref());
+        let model_button = ghost("claude-model", CONTROL, self.model_open, window, cx)
+            .child(SharedString::from(label.main))
+            .children(label.detail.map(|detail| div().text_color(theme::muted()).child(SharedString::from(detail))))
+            .child(Icon::new(IconName::ChevronDown).xsmall())
+            .when(!self.model_open, |button| button.tooltip(tip(label.hint)))
+            .test_support()
+            .into_any_element();
+        let model_menu = self.model_open.then(|| {
+            let mut rows = Vec::new();
+            for (ix, choice) in api::claude_models().into_iter().enumerate() {
+                let chosen = choice.id == current;
+                let id = choice.id.clone();
+                // the Default row says what it stands for, when that is known
+                let detail = choice.id.is_none().then(|| resolved.as_deref().map(logic::friendly_model)).flatten();
+                let row = h_flex().id(("claude-model-choice", ix)).h(px(28.)).pl(px(6.)).pr_3().gap(px(6.)).rounded(px(5.)).cursor_pointer();
+                rows.push(
+                    on_raised(row, &format!("claude-model-choice-{ix}"), window, cx)
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .size(px(16.))
+                                .justify_center()
+                                .when(chosen, |mark| mark.child(Icon::new(IconName::Check).xsmall())),
+                        )
+                        .child(SharedString::from(choice.label))
+                        .children(detail.map(|detail| div().text_color(theme::muted()).child(SharedString::from(detail))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model_open = false;
+                            this.set_session_model(key, id.clone(), cx);
+                            cx.notify();
+                        }))
+                        .test_support()
+                        .into_any_element(),
+                );
+            }
+            let content = v_flex().min_w(px(170.)).child(popover_title("Model for this session")).children(rows);
+            popover_surface("claude-model-surface", self.opened, content, cx)
+        });
+        let model = Popover::new("claude-model-popover")
+            .anchor(Anchor::BottomLeft)
+            .appearance(false)
+            .open(self.model_open)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.model_open = *open;
+                this.opened += u64::from(*open);
+                cx.notify();
+            }))
+            .trigger(Trigger(model_button))
+            .children(model_menu);
+
         let action = if session.running {
-            h_flex()
+            let stop = h_flex()
                 .id("claude-stop")
-                .h(px(24.))
+                .h(CONTROL)
                 .px_3()
                 .gap(px(6.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .bg(hex(CONTROL_BG))
                 .text_color(theme::text())
-                .font_weight(FontWeight::SEMIBOLD)
-                .hover(|style| style.opacity(0.85))
+                .font_weight(FontWeight::SEMIBOLD);
+            motion::interactive(stop, "claude-stop", hex(CONTROL_BG), hex(CONTROL_PRESSED), hex(POPOVER_BORDER), window, cx)
                 .child(div().size(px(8.)).rounded(px(2.)).bg(hex(ERROR_TEXT)))
                 .child("Stop")
                 .on_click(cx.listener(move |this, _, _, cx| this.stop(key, cx)))
                 .test_support()
                 .into_any_element()
         } else {
-            h_flex()
+            let send = h_flex()
                 .id("claude-send")
-                .h(px(24.))
+                .h(CONTROL)
                 .px_3()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .bg(accent)
                 .text_color(hex(ON_ACCENT))
-                .font_weight(FontWeight::SEMIBOLD)
-                .hover(|style| style.opacity(0.9))
+                .font_weight(FontWeight::SEMIBOLD);
+            let lit = |by: f32| Hsla { l: (accent.l + by).clamp(0., 1.), ..accent };
+            motion::interactive(send, "claude-send", accent, lit(0.06), lit(-0.05), window, cx)
                 .child("Send")
                 .on_click(cx.listener(move |this, _, window, cx| this.send(key, window, cx)))
                 .test_support()
                 .into_any_element()
         };
-        let paste_view = view.downgrade();
+        let attach = ghost("claude-attach", CONTROL, false, window, cx)
+            .child(img(self.paperclip.clone()).size(px(13.)).flex_none())
+            .child("Attach")
+            .tooltip(tip("Attach files or images"))
+            .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
+            .test_support();
+        let paste_view = cx.entity().downgrade();
 
         v_flex()
             .flex_none()
@@ -1323,24 +1617,12 @@ impl ClaudePanel {
             )
             .child(
                 h_flex()
-                    .gap(px(6.))
-                    .px_2()
+                    .gap(px(2.))
+                    .px(px(6.))
                     .py(px(6.))
                     .text_size(SMALL_SIZE)
                     .text_color(hex(TEXT_SOFT))
-                    .child(
-                        Button::new("claude-attach")
-                            .ghost()
-                            .xsmall()
-                            .child(
-                                h_flex()
-                                    .gap(px(5.))
-                                    .child(img(self.paperclip.clone()).size(px(13.)).flex_none())
-                                    .child("Attach"),
-                            )
-                            .tooltip("Attach files or images")
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
-                    )
+                    .child(attach)
                     .child(model)
                     .child(div().flex_1())
                     .child(action),
@@ -1366,8 +1648,14 @@ fn picker_button(id: &'static str, label: impl Into<SharedString>) -> Button {
     Button::new(id).small().label(label).dropdown_caret(true).bg(hex(CONTROL_BG))
 }
 
-fn render_item(key: u64, ix: usize, item: &Item, mono: &SharedString) -> AnyElement {
-    match item {
+/// The last part of a path as the tool row shows it ("routes/api.php" gives "api.php").
+fn last_part(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn render_item(key: u64, ix: usize, item: &Item, mono: &SharedString, accent: Hsla, cx: &App) -> AnyElement {
+    let item_id = |part: &str| SharedString::from(format!("claude-item-{key}-{ix}{part}"));
+    let element = match item {
         Item::User { text, attachments } => v_flex()
             .max_w(relative(0.86))
             .self_end()
@@ -1376,62 +1664,72 @@ fn render_item(key: u64, ix: usize, item: &Item, mono: &SharedString) -> AnyElem
             .gap_1()
             .rounded(px(8.))
             .bg(theme::raised())
-            .when(!text.is_empty(), |bubble| bubble.child(div().child(text.clone())))
+            // selectable with the mouse and copyable, like the answers
+            .when(!text.is_empty(), |bubble| bubble.child(SelectableText::new(item_id("-text"), text.clone())))
             .when(!attachments.is_empty(), |bubble| {
                 bubble.child(
-                    h_flex().flex_wrap().gap_1().text_size(SMALL_SIZE).text_color(hex(TEXT_SOFT)).font_family(mono.clone()).children(
+                    h_flex().flex_wrap().gap_x_2().gap_y_1().text_size(SMALL_SIZE).text_color(hex(TEXT_SOFT)).font_family(mono.clone()).children(
                         attachments.iter().map(|name| {
-                            h_flex()
-                                .gap_1()
-                                .child(Icon::new(IconName::File).xsmall().text_color(theme::muted()))
-                                .child(name.clone())
+                            h_flex().gap(px(5.)).child(ui::file_icon(file_icons::for_file(name))).child(name.clone())
                         }),
                     ),
                 )
             })
             .into_any_element(),
-        Item::Assistant(block) => div().w_full().min_w_0().child(TextView::new(block)).into_any_element(),
-        Item::Tools(rows) => v_flex()
-            .border_1()
-            .border_color(theme::border())
-            .rounded(px(6.))
-            .text_size(SMALL_SIZE)
-            .children(rows.iter().enumerate().map(|(row_ix, row)| {
-                let failed = row.ok == Some(false);
-                let verb_colour = match row.line.kind {
-                    _ if failed => hex(ERROR_TEXT),
-                    ToolKind::Edit => hex(AMBER_TEXT),
-                    ToolKind::Create => hex(GREEN_TEXT),
-                    ToolKind::Other => hex(TEXT_SOFT),
-                };
-                let trailing = if failed {
-                    Some(div().flex_none().text_color(hex(ERROR_TEXT)).child("failed").into_any_element())
-                } else if row.ok.is_none() {
-                    Some(Spinner::new().xsmall().color(theme::muted()).into_any_element())
-                } else if !row.line.repo.is_empty() {
-                    Some(div().flex_none().text_color(theme::muted()).child(SharedString::from(row.line.repo.clone())).into_any_element())
-                } else {
-                    None
-                };
-                h_flex()
-                    .id(SharedString::from(format!("claude-tool-{key}-{ix}-{row_ix}")))
-                    .gap_2()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .when(row_ix > 0, |el| el.border_t_1().border_color(theme::border()))
-                    .child(div().flex_none().min_w(px(46.)).text_color(verb_colour).child(SharedString::from(row.line.verb.clone())))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .when(failed, |el| el.text_color(theme::muted()))
-                            .child(SharedString::from(row.line.detail.clone())),
-                    )
-                    .children(trailing)
-            }))
+        Item::Assistant(block) => div()
+            .w_full()
+            .min_w_0()
+            .child(TextView::new(block).selectable(true).stream_fade(!motion::reduced(cx)))
             .into_any_element(),
+        Item::Tools(rows) => {
+            return v_flex()
+                .border_1()
+                .border_color(theme::border())
+                .rounded(px(6.))
+                .text_size(SMALL_SIZE)
+                .children(rows.iter().enumerate().map(|(row_ix, row)| {
+                    let failed = row.ok == Some(false);
+                    let verb_colour = match row.line.kind {
+                        _ if row.denied => hex(AMBER_TEXT),
+                        _ if failed => hex(ERROR_TEXT),
+                        ToolKind::Edit => hex(AMBER_TEXT),
+                        ToolKind::Create => hex(GREEN_TEXT),
+                        ToolKind::Other => hex(TEXT_SOFT),
+                    };
+                    let trailing = if row.denied {
+                        Some(div().flex_none().text_color(hex(AMBER_TEXT)).child("denied").into_any_element())
+                    } else if failed {
+                        Some(div().flex_none().text_color(hex(ERROR_TEXT)).child("failed").into_any_element())
+                    } else if row.ok.is_none() {
+                        let dot = div().flex_none().size(px(6.)).rounded_full().bg(accent);
+                        Some(motion::pulse(dot, SharedString::from(format!("claude-tool-dot-{key}-{ix}-{row_ix}")), 0., cx))
+                    } else if !row.line.repo.is_empty() {
+                        Some(div().flex_none().text_color(theme::muted()).child(SharedString::from(row.line.repo.clone())).into_any_element())
+                    } else {
+                        None
+                    };
+                    let line = h_flex()
+                        .id(SharedString::from(format!("claude-tool-{key}-{ix}-{row_ix}")))
+                        .gap_2()
+                        .px(px(10.))
+                        .h(px(28.))
+                        .when(row_ix > 0, |el| el.border_t_1().border_color(theme::border()))
+                        .child(div().flex_none().w(px(46.)).text_color(verb_colour).child(SharedString::from(row.line.verb.clone())))
+                        .when(row.line.is_file, |el| el.child(ui::file_icon(file_icons::for_file(last_part(&row.line.detail)))))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .when(failed, |el| el.text_color(theme::muted()))
+                                .child(SharedString::from(row.line.detail.clone())),
+                        )
+                        .children(trailing);
+                    motion::enter(line, SharedString::from(format!("claude-tool-in-{key}-{ix}-{row_ix}")), ITEM_RISE, cx)
+                }))
+                .into_any_element();
+        }
         Item::Error(message) => h_flex()
             .items_start()
             .gap_2()
@@ -1446,5 +1744,8 @@ fn render_item(key: u64, ix: usize, item: &Item, mono: &SharedString) -> AnyElem
             .child(div().flex_1().min_w_0().child(message.clone()))
             .into_any_element(),
         Item::Note(text) => div().text_size(SMALL_SIZE).text_color(theme::muted()).child(text.clone()).into_any_element(),
-    }
+    };
+    // Each message fades in once, when it first appears. The rows of a tool list do that
+    // themselves (above), so that a call added to a list comes in on its own.
+    motion::enter(div().w_full().flex().flex_col().child(element), item_id(""), ITEM_RISE, cx)
 }

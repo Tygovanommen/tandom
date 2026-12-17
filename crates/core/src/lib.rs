@@ -8,6 +8,7 @@ pub mod model;
 pub mod claude;
 pub mod copy;
 pub mod files;
+pub mod history;
 pub mod launch;
 pub mod links;
 pub mod ops;

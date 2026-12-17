@@ -1,8 +1,60 @@
-//! The app state file: open tabs, Claude session ids and the projects folder.
+//! The app state file: open tabs, Claude sessions per ticket and the projects folder.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::api::AppState;
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+
+use crate::api::{AppState, SessionInfo};
+
+/// Reads `sessions` in any shape it ever had, and never fails on its contents: per ticket
+/// folder a list of sessions (now), or one session id as a string (before there were several
+/// sessions per ticket). Entries that are neither are left out.
+pub(crate) fn sessions_from_any<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Vec<SessionInfo>>, D::Error> {
+    let Value::Object(map) = Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (ticket, value) in map {
+        let sessions: Vec<SessionInfo> = match value {
+            Value::Array(items) => items.iter().filter_map(session_from).collect(),
+            Value::Null => Vec::new(),
+            one => session_from(&one).into_iter().collect(),
+        };
+        if !sessions.is_empty() {
+            out.insert(ticket, sessions);
+        }
+    }
+    Ok(out)
+}
+
+/// One session: an object with `id`, `title` and `model` (each optional), or just the id.
+fn session_from(value: &Value) -> Option<SessionInfo> {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+    match value {
+        Value::String(_) => text(Some(value)).map(|id| SessionInfo { id: Some(id), ..SessionInfo::default() }),
+        Value::Object(fields) => Some(SessionInfo {
+            id: text(fields.get("id")),
+            title: text(fields.get("title")).unwrap_or_default(),
+            model: text(fields.get("model")),
+        }),
+        _ => None,
+    }
+}
+
+/// Reads `activeSession`; entries that are not a whole number are left out.
+pub(crate) fn indexes_from_any<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, usize>, D::Error> {
+    let Value::Object(map) = Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(map
+        .into_iter()
+        .filter_map(|(ticket, value)| Some((ticket, usize::try_from(value.as_u64()?).ok()?)))
+        .collect())
+}
 
 /// `<OS config dir>/workspaces-app/state.json`.
 pub fn default_file() -> PathBuf {
@@ -39,11 +91,19 @@ mod tests {
             active_tab: Some(1),
             ..AppState::default()
         };
-        state.sessions.insert("/p/acme/main".into(), "abc".into());
+        state.sessions.insert(
+            "/p/acme/main".into(),
+            vec![
+                SessionInfo { id: Some("abc".into()), title: "Fix the login".into(), model: Some("opus".into()) },
+                SessionInfo::default(),
+            ],
+        );
+        state.active_session.insert("/p/acme/main".into(), 1);
         save_to(&state, &file).unwrap();
         assert_eq!(load_from(&file), state);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("\"openTabs\"") && text.contains("\"projectsDir\""), "{text}");
+        assert!(text.contains("\"activeSession\"") && text.contains("\"title\": \"Fix the login\""), "{text}");
 
         state.open_tabs.clear();
         state.active_tab = None;
@@ -69,6 +129,80 @@ mod tests {
         let state = load_from(&file);
         assert_eq!((state.active_tab, state.open_tabs.len()), (Some(0), 1));
         assert_eq!(state.projects_dir, AppState::default().projects_dir);
+    }
+
+    #[test]
+    fn old_state_with_one_session_id_per_ticket_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        let old = r#"{
+            "projectsDir": "/p",
+            "openTabs": ["/p/acme/main", "/p/acme/LOGIN-42"],
+            "activeTab": 1,
+            "sessions": { "/p/acme/main": "abc-123", "/p/acme/LOGIN-42": "def-456" }
+        }"#;
+        std::fs::write(&file, old).unwrap();
+        let state = load_from(&file);
+        assert_eq!(state.projects_dir, PathBuf::from("/p"));
+        assert_eq!((state.open_tabs.len(), state.active_tab), (2, Some(1)));
+        let one = |id: &str| vec![SessionInfo { id: Some(id.into()), title: String::new(), model: None }];
+        assert_eq!(state.sessions.len(), 2);
+        assert_eq!(state.sessions["/p/acme/main"], one("abc-123"));
+        assert_eq!(state.sessions_for(Path::new("/p/acme/LOGIN-42")), one("def-456"));
+        assert!(state.active_session.is_empty());
+        assert_eq!(state.active_session_for(Path::new("/p/acme/main")), Some(0));
+        assert_eq!(state.active_session_for(Path::new("/p/acme/other")), None);
+
+        // saved in the new shape, and read back the same
+        save_to(&state, &file).unwrap();
+        assert_eq!(load_from(&file), state);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"id\": \"abc-123\""));
+    }
+
+    #[test]
+    fn odd_sessions_never_fail_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        let odd = r#"{
+            "openTabs": ["/x"],
+            "sessions": {
+                "/a": ["plain-id", {"id": "s2", "title": " Two ", "model": "", "extra": 1}, 5, null, {"title": "new"}, {}],
+                "/b": 7,
+                "/c": "",
+                "/d": null,
+                "/e": [],
+                "/f": {"id": 9, "title": ["x"], "model": "sonnet"}
+            },
+            "activeSession": { "/a": 3, "/f": "x", "/g": -1, "/h": 1.5, "/i": 0 }
+        }"#;
+        std::fs::write(&file, odd).unwrap();
+        let state = load_from(&file);
+        assert_eq!(state.open_tabs, [PathBuf::from("/x")]); // the rest of the file is kept
+        let info = |id: Option<&str>, title: &str, model: Option<&str>| SessionInfo {
+            id: id.map(String::from),
+            title: title.into(),
+            model: model.map(String::from),
+        };
+        assert_eq!(state.sessions.keys().collect::<Vec<_>>(), ["/a", "/f"]);
+        assert_eq!(
+            state.sessions["/a"],
+            [info(Some("plain-id"), "", None), info(Some("s2"), "Two", None), info(None, "new", None), info(None, "", None)]
+        );
+        assert_eq!(state.sessions["/f"], [info(None, "", Some("sonnet"))]);
+        assert_eq!(state.active_session, BTreeMap::from([("/a".to_string(), 3), ("/i".to_string(), 0)]));
+        assert_eq!(state.active_session_for(Path::new("/a")), Some(3));
+
+        for (sessions, active) in [("[]", "[]"), ("\"x\"", "3"), ("null", "null"), ("{}", "{}")] {
+            let text = format!(r#"{{"activeTab": 2, "sessions": {sessions}, "activeSession": {active}}}"#);
+            std::fs::write(&file, text).unwrap();
+            let state = load_from(&file);
+            assert_eq!(state.active_tab, Some(2), "{sessions}");
+            assert!(state.sessions.is_empty() && state.active_session.is_empty(), "{sessions}");
+        }
+
+        // an index that is out of range falls back to the first session
+        std::fs::write(&file, r#"{"sessions": {"/a": ["one"]}, "activeSession": {"/a": 4}}"#).unwrap();
+        assert_eq!(load_from(&file).active_session_for(Path::new("/a")), Some(0));
     }
 
     #[test]

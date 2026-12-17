@@ -22,10 +22,7 @@ use crate::config::{self, WorkspaceConfig, DEFAULT_COPY, FILE_NAME};
 use crate::copy::{self, exists_no_follow};
 use crate::git::{self, RepoStatus};
 use crate::links::{self, normalize, LinkScope};
-use crate::model::is_valid_name;
-
-/// The folder holding the real clones.
-pub const MAIN: &str = "main";
+use crate::model::{is_valid_name, is_valid_ticket_key, ticket_folder_name, MAIN};
 
 // ---------------------------------------------------------------------------------------------
 // Progress
@@ -150,24 +147,13 @@ fn exists_ignore_case(parent: &Path, name: &str) -> bool {
     }
 }
 
-/// Ticket key as typed: valid names separated by '/', e.g. `LOGIN-42` or `LOGIN-42/login-form`.
-pub fn is_valid_ticket_key(key: &str) -> bool {
-    !key.is_empty() && key.split('/').all(is_valid_name)
-}
-
-/// The folder name of a ticket key: '/' becomes '-', so `LOGIN-42/login-form` is `LOGIN-42-login-form`.
-pub fn ticket_folder_name(key: &str) -> String {
-    key.replace('/', "-")
-}
-
 // ---------------------------------------------------------------------------------------------
 // Create
 // ---------------------------------------------------------------------------------------------
 
 /// Creates ticket folder `key` in `ws` with a worktree per chosen repo, on `branch`.
-/// Same signature as the stub in [`crate::api`]. Warnings (a repo that failed while another
-/// worked, a file that could not be copied, a link that could not be made) are dropped here; use
-/// [`create_ticket_logged`] to get them.
+/// Warnings (a repo that failed while another worked, a file that could not be copied, a link
+/// that could not be made) are dropped here; [`crate::api::create_ticket`] returns them.
 pub fn create_ticket(ws: &Workspace, key: &str, branch: &str, choices: &[RepoChoice]) -> Result<Ticket, String> {
     create_ticket_logged(ws, key, branch, choices, &mut NoLog)
 }
@@ -601,7 +587,7 @@ pub fn leftovers(ticket_dir: &Path, worktree_names: &[String]) -> Vec<String> {
 /// What finishing `ticket` would lose, per worktree: a git error, uncommitted changes, commits
 /// that exist on no remote. Plus, for the folder (`repo` empty): "has no worktrees", and files in
 /// a multi-repo ticket folder that belong to no worktree (the folder is then kept).
-/// Same signature as the stub in [`crate::api`]. `main` gives an empty list; it can't be finished.
+/// `main` gives an empty list; it can't be finished.
 pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
     if ticket.is_main || ticket.name.eq_ignore_ascii_case(MAIN) {
         return Vec::new();
@@ -679,7 +665,7 @@ impl FinishReport {
     }
 }
 
-/// Removes the ticket's worktrees and folder. Same signature as the stub in [`crate::api`].
+/// Removes the ticket's worktrees and folder. This is what [`crate::api::finish_ticket`] runs.
 ///
 /// `Err`: the ticket is protected (see [`protection`]), or `force` is off and a worktree has
 /// uncommitted changes; in both cases nothing was removed. `Ok` with `removed` false: something
@@ -690,7 +676,12 @@ pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool) -> Resul
     if report.refused {
         return Err(format!("Nothing was removed. Commit or discard these changes first:\n{}", report.messages.join("\n")));
     }
-    Ok(FinishResult { removed: report.removed, deleted_branches: report.deleted_branches, kept: report.kept })
+    Ok(FinishResult {
+        removed: report.removed,
+        deleted_branches: report.deleted_branches,
+        kept: report.kept,
+        messages: report.messages,
+    })
 }
 
 /// Removes the ticket's worktrees (`git worktree remove`), their links, and then its folder.

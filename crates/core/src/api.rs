@@ -1,16 +1,26 @@
-//! The API the UI codes against. Fixed in step 0 so UI and core agents can work in parallel.
+//! The API the UI codes against: `ws_core::api`. Everything here is real; the work is done in the
+//! other modules of this crate and this file holds the shared types and thin entry points.
 //!
-//! Every function marked **STUB** returns sample data or does nothing; the core agents replace the
-//! bodies (and may move the code into `model.rs`, `ops.rs`, `claude.rs`, `files.rs`, `state.rs`,
-//! re-exporting from here) without changing names, argument types or return types.
+//! - **Workspaces**: [`discover_workspaces`], [`load_workspace`], [`repo_status`], [`sync_links`];
+//!   types [`Workspace`], [`Ticket`], [`TicketRepo`], [`RepoKind`], [`RepoStatus`], [`FileChange`].
+//! - **Files**: [`list_dir`], [`read_text`], [`write_text`], [`language_for`]; [`FileEntry`].
+//! - **Tickets**: [`create_ticket`] ([`RepoChoice`], [`CreateResult`]), [`check_before_finish`]
+//!   ([`Problem`], [`ProblemKind`]), [`finish_ticket`] ([`FinishResult`]).
+//! - **Other programs**: [`open_in`] ([`ExternalApp`]).
+//! - **Claude**: [`ClaudeSession`] (`start`, `send`, `stop`, `set_model`, `model`, `session_id`),
+//!   [`ClaudeOptions`], [`ClaudeEvent`], [`Attachment`], [`attachment_from_path`],
+//!   [`claude_models`] ([`ModelChoice`]), [`list_past_sessions`] ([`PastSession`]).
+//! - **App state**: [`AppState`] (`file`, `load`, `save`), [`SessionInfo`].
 //!
-//! All functions are blocking. The UI must call them from GPUI's background executor, never from
-//! `render` or an event handler directly.
+//! All functions are blocking (git, disk, starting programs). The UI must call them from GPUI's
+//! background executor, never from `render` or an event handler directly. The exceptions, which
+//! return at once: [`ClaudeSession::send`], [`ClaudeSession::stop`], [`ClaudeSession::set_model`],
+//! [`ClaudeSession::model`], [`ClaudeSession::session_id`], [`claude_models`], [`language_for`].
+//!
+//! Errors are `String`s written for the user; show them as they are. Nothing here panics.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -63,55 +73,27 @@ pub enum RepoKind {
     Clone,
     /// A git worktree of the clone in `main` (`.git` is a file).
     Worktree,
-    /// A symlink to the checkout in `main`: the repo is visible in the ticket but not branched.
+    /// The ticket has no checkout of its own for this repo, so the clone in `main` is shown:
+    /// `TicketRepo::dir` is `main/<repo>`. Nothing exists on disk in the ticket folder for it
+    /// (a link `<ticket>/<repo>` that leads to `main/<repo>` is also reported like this).
+    /// It is not branched for the ticket, and finishing the ticket does not touch it.
     Attached,
-    /// In the config but not on disk in this ticket.
+    /// In the config, but there is no checkout in this ticket nor in `main`. Also a
+    /// `<ticket>/<repo>` that is a link to anything other than `main/<repo>`.
     Missing,
 }
 
-/// Finds every workspace directly under `projects_dir` (default `~/PhpstormProjects`).
-///
-/// **STUB**: returns two sample workspaces rooted at `projects_dir`; nothing is read from disk.
+/// Finds every workspace (a folder with a `.workspace.json`) directly under `projects_dir`,
+/// sorted by name ignoring case. Only looks at the file system, no git commands, so it is fast
+/// enough to run on every refresh. An unreadable folder gives an empty list.
 pub fn discover_workspaces(projects_dir: &Path) -> Vec<Workspace> {
-    fn ticket(ws: &Path, name: &str, repos: &[(&str, RepoKind)], single: bool) -> Ticket {
-        let dir = ws.join(name);
-        Ticket {
-            name: name.into(),
-            is_main: name == "main",
-            repos: repos
-                .iter()
-                .map(|(r, kind)| TicketRepo {
-                    name: r.to_string(),
-                    dir: if single { dir.clone() } else { dir.join(r) },
-                    kind: *kind,
-                })
-                .collect(),
-            dir,
-        }
-    }
-    let acme = projects_dir.join("acme");
-    let chat = projects_dir.join("chat");
-    vec![
-        Workspace {
-            name: "acme".into(),
-            single_repo: false,
-            tickets: vec![
-                ticket(&acme, "main", &[("backend", RepoKind::Clone), ("frontend", RepoKind::Clone)], false),
-                ticket(&acme, "LOGIN-42", &[("backend", RepoKind::Worktree), ("frontend", RepoKind::Worktree)], false),
-                ticket(&acme, "PAY-7", &[("backend", RepoKind::Worktree), ("frontend", RepoKind::Attached)], false),
-            ],
-            root: acme,
-        },
-        Workspace {
-            name: "chat".into(),
-            single_repo: true,
-            tickets: vec![
-                ticket(&chat, "main", &[("chat", RepoKind::Clone)], true),
-                ticket(&chat, "FIX-3", &[("chat", RepoKind::Worktree)], true),
-            ],
-            root: chat,
-        },
-    ]
+    crate::model::discover_workspaces(projects_dir)
+}
+
+/// The workspace in folder `root` as it is on disk now, or `None` when it has no
+/// `.workspace.json`. Use it to refresh one workspace after creating or finishing a ticket.
+pub fn load_workspace(root: &Path) -> Option<Workspace> {
+    crate::model::load_workspace(root)
 }
 
 /// Branch, ahead/behind and changed files of one checkout. Runs git; takes tens of milliseconds.
@@ -135,45 +117,31 @@ pub struct FileEntry {
 pub const HIDDEN_NAMES: &[&str] = &[".git", "node_modules", "vendor", ".DS_Store", ".idea"];
 
 /// The entries of one folder (not recursive): folders first, then files, each sorted by name
-/// ignoring case. [`HIDDEN_NAMES`] are left out. An unreadable folder gives an empty list.
-///
-/// Minimal version; the core-claude agent adds `.gitignore` handling in `files.rs`.
+/// ignoring case. [`HIDDEN_NAMES`] are left out; `.gitignore` is not looked at. A link to a
+/// folder counts as a folder. An unreadable folder gives an empty list.
 pub fn list_dir(path: &Path) -> Vec<FileEntry> {
-    let Ok(read) = std::fs::read_dir(path) else {
-        return Vec::new();
-    };
-    let mut out: Vec<FileEntry> = read
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if HIDDEN_NAMES.contains(&name.as_str()) {
-                return None;
-            }
-            let path = e.path();
-            // is_dir() follows symlinks, so a linked folder shows as a folder
-            Some(FileEntry { name, is_dir: path.is_dir(), path })
-        })
-        .collect();
-    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    out
+    crate::files::list_dir(path)
 }
 
 /// Files larger than this are not opened in the editor.
 pub const MAX_TEXT_BYTES: u64 = 5 * 1024 * 1024;
 
-/// Reads a UTF-8 text file. Errors (as a message for the user) on binary or too-large files.
+/// Reads a UTF-8 text file. Errors (as a message for the user) on folders, binary files and
+/// files over [`MAX_TEXT_BYTES`].
 pub fn read_text(path: &Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    if meta.len() > MAX_TEXT_BYTES {
-        return Err(format!("{} is too large to open ({} MB)", path.display(), meta.len() / 1024 / 1024));
-    }
-    let bytes = std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    String::from_utf8(bytes).map_err(|_| format!("{} is not a text file", path.display()))
+    crate::files::read_text(path)
 }
 
-/// Writes a text file, replacing its contents.
+/// Writes a text file, replacing its contents in one step (a crash never leaves half a file).
+/// Permissions are kept; a link keeps pointing at the rewritten file.
 pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
-    std::fs::write(path, text).map_err(|e| format!("Could not write {}: {e}", path.display()))
+    crate::files::write_text(path, text)
+}
+
+/// The language id for syntax highlighting, by file name: "php", "javascript", "typescript",
+/// "tsx", "json", "markdown", "css", "html" (also Vue and Blade), else "text".
+pub fn language_for(path: &Path) -> &'static str {
+    crate::files::language_for(path)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -185,36 +153,45 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
 pub struct RepoChoice {
     /// Repo name from the workspace config.
     pub repo: String,
-    /// True: create a worktree on the ticket branch. False: attach (symlink to `main`).
+    /// True: create a worktree on the ticket branch in `<ticket>/<repo>`. False: nothing is
+    /// created on disk for this repo; the ticket then shows the clone in `main`
+    /// ([`RepoKind::Attached`]). Leaving the repo out of the list does the same.
     pub worktree: bool,
-    /// Branch to start from; `None` uses the repo's configured or default branch.
+    /// Branch to start from: a plain name (the local branch, else origin's) or a full ref
+    /// (`refs/heads/develop`, `refs/remotes/origin/develop`). `None` uses the repo's configured
+    /// base branch, else its default branch.
     pub base_branch: Option<String>,
 }
 
-/// Creates ticket folder `key` in `ws` with a worktree (or attachment) per choice, on `branch`.
-/// `key` may contain '/', which becomes '-' in the folder name. Returns the new ticket.
+/// A ticket that was created, and what went wrong on the way.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateResult {
+    /// The new ticket as it is on disk.
+    pub ticket: Ticket,
+    /// One sentence each, to show to the user: a repo whose worktree could not be created while
+    /// another one worked, a fetch that failed (the local state was used), a file that could not
+    /// be copied from `main`, a link that could not be made. Empty when all went well.
+    pub warnings: Vec<String>,
+}
+
+/// Creates ticket folder `key` in `ws` with a worktree on `branch` for every choice that has
+/// `worktree` set, copies the configured files (`.env`, `vendor`, ...) from `main`, makes the
+/// Herd links and saves the branch in `.workspace.json`. `key` may contain '/', which becomes
+/// '-' in the folder name. Fetches from the remote, so it can take a while.
 ///
-/// **STUB**: creates nothing; returns the ticket as it would look.
-pub fn create_ticket(ws: &Workspace, key: &str, branch: &str, choices: &[RepoChoice]) -> Result<Ticket, String> {
-    let _ = branch;
-    let folder = key.replace('/', "-");
-    if !crate::model::is_valid_name(&folder) {
-        return Err(format!("\"{key}\" is not a valid ticket name"));
-    }
-    let dir = ws.root.join(&folder);
-    Ok(Ticket {
-        name: folder,
-        is_main: false,
-        repos: choices
-            .iter()
-            .map(|c| TicketRepo {
-                name: c.repo.clone(),
-                dir: if ws.single_repo { dir.clone() } else { dir.join(&c.repo) },
-                kind: if c.worktree { RepoKind::Worktree } else { RepoKind::Attached },
-            })
-            .collect(),
-        dir,
-    })
+/// - `Err`: nothing was created (invalid name or branch, the folder already exists, no repo
+///   chosen, or no worktree at all could be made). The message says why.
+/// - `Ok`: the ticket exists with at least one worktree. Check `warnings`: a repo that failed
+///   is reported there and shows as [`RepoKind::Attached`] in `ticket.repos`.
+pub fn create_ticket(
+    ws: &Workspace,
+    key: &str,
+    branch: &str,
+    choices: &[RepoChoice],
+) -> Result<CreateResult, String> {
+    let mut log = crate::ops::CollectLog::default();
+    let ticket = crate::ops::create_ticket_logged(ws, key, branch, choices, &mut log)?;
+    Ok(CreateResult { ticket, warnings: log.warnings })
 }
 
 /// Something that would be lost, or needs a decision, when a ticket is finished.
@@ -239,44 +216,73 @@ pub enum ProblemKind {
     Error,
 }
 
-/// What finishing `ticket` would lose. Empty means it is safe to finish without `force`.
+/// What finishing `ticket` would lose or leave behind, read from disk and git now. Empty means
+/// it can be finished without `force` and its folder will be removed. `main` gives an empty
+/// list (it can never be finished). A ticket that may not be finished at all gives one
+/// [`ProblemKind::Error`] saying why.
 ///
-/// **STUB**: returns one sample problem for tickets, none for `main`.
+/// Only [`ProblemKind::Uncommitted`] and [`ProblemKind::Error`] on a repo make
+/// [`finish_ticket`] refuse without `force`. `Unpushed` commits stay on their branch in `main`,
+/// and `Leftover` files make the folder stay; both are worth a warning, not a refusal.
 pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
-    if ticket.is_main {
-        return Vec::new();
-    }
-    vec![Problem {
-        repo: ticket.repos.first().map(|r| r.name.clone()).unwrap_or_default(),
-        kind: ProblemKind::Uncommitted,
-        message: "2 changed files are not committed".into(),
-    }]
+    crate::ops::check_before_finish(ticket)
 }
 
+/// What [`finish_ticket`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct FinishResult {
-    /// True when the ticket folder is gone.
+    /// True when the ticket folder is gone. False: the ticket is partly finished, see `kept`.
     pub removed: bool,
-    /// Local branches that were deleted because they were merged.
+    /// Branches that were deleted because they were fully merged, as "repo: branch".
     pub deleted_branches: Vec<String>,
-    /// Things that were kept on purpose, one sentence each (e.g. a folder with leftover files).
+    /// Things that are still there, one sentence each: a worktree git would not remove, a
+    /// branch that is not merged, the folder because it holds other files, a link or config
+    /// entry that could not be removed. Can be non-empty when `removed` is true (for example
+    /// "kept branch ... (not fully merged)").
     pub kept: Vec<String>,
+    /// Everything that was done or not done, in order, one line each (the lines of `kept` are
+    /// among them), e.g. "backend: worktree removed". For a details view.
+    pub messages: Vec<String>,
 }
 
-/// Removes the ticket's worktrees and folder. Refuses `main`. With `force` false it fails if
-/// [`check_before_finish`] reports problems. `delete_merged` also deletes the ticket branch in
-/// each repo where it is fully merged.
+/// Removes the ticket's worktrees (`git worktree remove`), their links and then its folder.
+/// With `force`, uncommitted work in the worktrees is discarded. `delete_merged` also deletes
+/// the ticket branch in each repo where it is fully merged.
 ///
-/// **STUB**: deletes nothing; reports success.
+/// - `Err`: refused, **nothing was removed**. Either the folder may never be finished (`main`,
+///   a link, anything that is not a ticket folder of a workspace), or `force` is off and a
+///   worktree has uncommitted changes or could not be read. The message says which; show it.
+/// - `Ok` with `removed` true: the ticket is gone. `kept` may still name a branch that was not
+///   merged or a link that could not be removed.
+/// - `Ok` with `removed` false: partly done. Some worktrees may be gone; `kept` says what is
+///   still there and why (a worktree git refused to remove, or the folder holds files that
+///   belong to no repo, which are never deleted). Reload the workspace and show `kept`.
+///
+/// Commits that are not pushed do not stop a finish: they stay on their branch in the clone in
+/// `main`. Ask the user first, based on [`check_before_finish`].
 pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool) -> Result<FinishResult, String> {
-    let _ = delete_merged;
-    if ticket.is_main {
-        return Err("main can not be finished".into());
+    crate::ops::finish_ticket(ticket, force, delete_merged)
+}
+
+/// Makes the missing Herd links next to the workspace (`acme-backend`, `acme-login-42-backend`)
+/// for the clones in `main` and for every ticket's own worktrees, and removes links of this
+/// workspace whose target is gone. Never replaces anything that is already there. Returns
+/// warnings for the user (a name that is taken, a link that could not be made); empty when all
+/// is in order. `ws` should be fresh from [`discover_workspaces`] or [`load_workspace`].
+pub fn sync_links(ws: &Workspace) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let scope = crate::links::LinkScope { root: &ws.root, name: &ws.name, single_repo: ws.single_repo };
+    let mut warn = |text: String| warnings.push(text);
+    for ticket in &ws.tickets {
+        for repo in &ticket.repos {
+            // Attached repos live in main and get their link there
+            if matches!(repo.kind, RepoKind::Clone | RepoKind::Worktree) {
+                crate::links::create(&scope, &ticket.name, &repo.name, &mut warn);
+            }
+        }
     }
-    if !force && !check_before_finish(ticket).is_empty() {
-        return Err("The ticket has work that would be lost".into());
-    }
-    Ok(FinishResult { removed: true, deleted_branches: Vec::new(), kept: Vec::new() })
+    crate::links::tidy(&scope, &mut warn);
+    warnings
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,12 +292,10 @@ pub enum ExternalApp {
     Terminal,
 }
 
-/// Opens `dir` in another program. Returns once the program is launched.
-///
-/// **STUB**: does nothing and reports success.
+/// Opens `dir` in another program. Returns once the program is started; it is not waited for.
+/// Errors when the folder is gone or the program is not installed.
 pub fn open_in(app: ExternalApp, dir: &Path) -> Result<(), String> {
-    let _ = (app, dir);
-    Ok(())
+    crate::launch::open_in(app, dir)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -299,100 +303,195 @@ pub fn open_in(app: ExternalApp, dir: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------------------------------------
 
 /// One step of a Claude turn, parsed from the CLI's stream-json output.
+///
+/// How to show text: keep one "streaming" buffer per answer block. Append every [`TextDelta`]
+/// to it; on [`Text`], replace the buffer with that text and close it (the next `TextDelta`
+/// starts a new block). `ToolUse` and `Done` also close it. A turn that fails gives
+/// `Error(reason)` and then `Done { ok: false, .. }`, in that order; a turn the user stopped
+/// gives only `Done { ok: false, .. }`. An `Error` without a `Done` after it means the process
+/// is gone (it crashed or could not be started): start a new session, with `resume`.
+///
+/// [`TextDelta`]: ClaudeEvent::TextDelta
+/// [`Text`]: ClaudeEvent::Text
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClaudeEvent {
-    /// The CLI reported its session id; store it to resume later.
+    /// The CLI reported its session id; store it to resume later. Emitted at once when the
+    /// session was started with `resume`, else when the CLI reports it (possibly only after the
+    /// first `send`). Not repeated for later turns.
     SessionStarted { session_id: String },
-    /// A piece of the answer while it streams. Append to the current message.
+    /// A piece of the answer while it streams. Append to the current block.
     TextDelta(String),
     /// A complete assistant text block. Replaces the deltas received for it.
     Text(String),
-    /// Claude calls a tool. `summary` is one line, e.g. the file path or the command.
+    /// Claude calls a tool. `summary` is one line, e.g. the file path or the command; empty for
+    /// tools without a rule.
     ToolUse { name: String, summary: String },
-    /// The latest tool call finished.
+    /// The latest tool call finished. `ok` false: it failed or was not allowed.
     ToolResult { ok: bool },
-    /// The turn ended. A new prompt can be sent.
+    /// The turn ended. A new prompt can be sent. `ok` false: it failed (an `Error` came just
+    /// before) or was stopped.
     Done { ok: bool, cost_usd: Option<f64> },
-    /// The CLI could not be started, crashed, or printed something unreadable.
+    /// The reason a turn failed (a `Done` follows), or the process crashed (no `Done` follows).
     Error(String),
 }
 
-/// A running Claude Code CLI process for one tab.
+/// How to start a [`ClaudeSession`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeOptions {
+    /// `--model`: an alias or full model name, see [`claude_models`]. `None` is the CLI's default.
+    pub model: Option<String>,
+    /// `--resume`: the id of the conversation to continue ([`SessionInfo::id`],
+    /// [`PastSession::id`]). `None` starts a new conversation.
+    pub resume: Option<String>,
+    /// `--add-dir` for each: folders outside `cwd` Claude may work in, e.g. the
+    /// [`TicketRepo::dir`] of repos that are [`RepoKind::Attached`] (they live in `main`).
+    pub add_dirs: Vec<PathBuf>,
+}
+
+/// Something sent along with a prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attachment {
+    /// A file Claude should look at. It is not inlined: its absolute path is appended to the
+    /// prompt under an "Attached files:" line and Claude reads it with its own tools.
+    File(PathBuf),
+    /// An image, sent inside the message as base64. `media_type` is one of `image/png`,
+    /// `image/jpeg`, `image/gif`, `image/webp`; `data` is the file's bytes, at most 5 MB;
+    /// `name` is only used in error messages.
+    Image { media_type: String, data: Vec<u8>, name: String },
+}
+
+/// The [`Attachment`] for a file the user picked or dropped: an `Image` for `.png`, `.jpg`,
+/// `.jpeg`, `.gif` and `.webp` (reads the bytes now), a `File` for anything else. Errors when the
+/// path is not a readable file or the image is over 5 MB.
+pub fn attachment_from_path(path: &Path) -> Result<Attachment, String> {
+    crate::claude::attachment_from_path(path)
+}
+
+/// One entry of the model picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// The value for [`ClaudeOptions::model`] / [`ClaudeSession::set_model`]; `None` is "Default".
+    pub id: Option<String>,
+    /// What to show.
+    pub label: String,
+}
+
+/// The models offered in the picker: "Default" (no `--model`, the CLI's own setting) and the
+/// aliases for the latest model of each family. `fable`, `opus` and `sonnet` are named by
+/// `claude --help` (v2.1.351); `haiku` is not in the help text but occurs as a model setting in
+/// that CLI's own messages. A full model name can be passed as well; it is not listed here.
+pub fn claude_models() -> Vec<ModelChoice> {
+    let alias = |id: &str, label: &str| ModelChoice { id: Some(id.to_string()), label: label.to_string() };
+    vec![
+        ModelChoice { id: None, label: "Default".to_string() },
+        alias("fable", "Fable"),
+        alias("opus", "Opus"),
+        alias("sonnet", "Sonnet"),
+        alias("haiku", "Haiku"),
+    ]
+}
+
+/// A running Claude Code CLI process for one conversation. Dropping it stops the process.
+/// For several conversations in a ticket, keep one `ClaudeSession` per conversation.
 ///
-/// `on_event` is called on a background thread, in order. To reach the UI, send the event over a
-/// channel and read it in a task spawned with `cx.spawn` (see docs/GPUI_NOTES.md).
+/// `on_event` is called on a background thread, one call at a time and in order. To reach the UI,
+/// send the event over a channel and read it in a task spawned with `cx.spawn` (see
+/// docs/GPUI_NOTES.md).
 pub struct ClaudeSession {
-    on_event: Arc<dyn Fn(ClaudeEvent) + Send + Sync>,
-    stopped: Arc<AtomicBool>,
-    session_id: String,
+    inner: crate::claude::Session,
 }
 
 impl ClaudeSession {
-    /// Starts the CLI in `cwd` (the ticket folder) with `--add-dir` for each of `add_dirs`,
-    /// and `--resume <id>` when `resume` is given. Emits `SessionStarted` soon after.
+    /// Starts the CLI in `cwd` (the ticket folder, [`Ticket::dir`]) with the given options.
+    /// Errors when the CLI is not installed or the folder is gone. No prompt is sent yet.
     ///
-    /// **STUB**: starts no process; emits `SessionStarted` with a sample id.
+    /// With `options.resume`, `SessionStarted` is emitted at once (before this returns). For a
+    /// new conversation it arrives when the CLI reports its id, possibly only after the first
+    /// [`ClaudeSession::send`].
     pub fn start(
         cwd: &Path,
-        add_dirs: &[PathBuf],
-        resume: Option<String>,
+        options: &ClaudeOptions,
         on_event: impl Fn(ClaudeEvent) + Send + Sync + 'static,
     ) -> Result<ClaudeSession, String> {
-        let _ = (cwd, add_dirs);
-        let session_id = resume.unwrap_or_else(|| "sample-session-0001".into());
-        on_event(ClaudeEvent::SessionStarted { session_id: session_id.clone() });
-        Ok(ClaudeSession { on_event: Arc::new(on_event), stopped: Arc::new(AtomicBool::new(false)), session_id })
+        crate::claude::Session::start(cwd, options, on_event).map(|inner| ClaudeSession { inner })
     }
 
-    /// Sends a user prompt. Returns at once; the answer arrives through `on_event`, ending with
-    /// `Done` or `Error`.
+    /// Sends a user prompt with its attachments. Returns at once; the answer arrives through
+    /// `on_event`, ending with `Done` (after an `Error` when the turn failed).
     ///
-    /// **STUB**: emits a short sample answer with one tool call, with small delays.
-    pub fn send(&self, prompt: &str) -> Result<(), String> {
-        self.stopped.store(false, Ordering::SeqCst);
-        let on_event = self.on_event.clone();
-        let stopped = self.stopped.clone();
-        let prompt = prompt.to_string();
-        std::thread::spawn(move || {
-            let pause = || std::thread::sleep(std::time::Duration::from_millis(120));
-            let answer = format!("You asked: \"{prompt}\". This is a sample answer from the stub.");
-            let script = [
-                ClaudeEvent::TextDelta("Let me look ".into()),
-                ClaudeEvent::TextDelta("at the code.".into()),
-                ClaudeEvent::Text("Let me look at the code.".into()),
-                ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into() },
-                ClaudeEvent::ToolResult { ok: true },
-                ClaudeEvent::Text(answer),
-            ];
-            for event in script {
-                if stopped.load(Ordering::SeqCst) {
-                    on_event(ClaudeEvent::Done { ok: false, cost_usd: None });
-                    return;
-                }
-                pause();
-                on_event(event);
-            }
-            on_event(ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123) });
-        });
-        Ok(())
+    /// `Err`: nothing was sent. An attachment was refused (image over 5 MB, unsupported image
+    /// type), there is neither text nor attachment, or the process has exited (start a new
+    /// session with `resume`). A prompt sent while a turn runs is queued by the CLI.
+    pub fn send(&self, prompt: &str, attachments: &[Attachment]) -> Result<(), String> {
+        self.inner.send(prompt, attachments)
     }
 
-    /// Interrupts the current turn (a `Done { ok: false, .. }` follows) or does nothing when idle.
+    /// Interrupts the current turn (a `Done { ok: false, .. }` follows, within about 5 seconds)
+    /// or does nothing when idle. Returns at once.
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        self.inner.stop()
     }
 
-    /// The session id reported by the CLI, for `resume` next time.
-    pub fn session_id(&self) -> &str {
-        &self.session_id
+    /// Chooses the model for the following turns; `None` is the CLI's default. Returns at once.
+    /// The switch happens on the next [`ClaudeSession::send`] made while no turn runs: the CLI is
+    /// restarted with `--resume` and the new `--model`, so the conversation continues. The session
+    /// id stays the same.
+    pub fn set_model(&self, model: Option<String>) {
+        self.inner.set_model(model)
     }
+
+    /// The model chosen with `start` or `set_model`; `None` is the CLI's default.
+    pub fn model(&self) -> Option<String> {
+        self.inner.model()
+    }
+
+    /// The session id, for [`ClaudeOptions::resume`] next time. `None` until it is known: for a
+    /// new conversation it arrives asynchronously (see [`ClaudeEvent::SessionStarted`]).
+    pub fn session_id(&self) -> Option<String> {
+        self.inner.session_id()
+    }
+}
+
+/// A conversation found in Claude Code's own history, see [`list_past_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PastSession {
+    /// The session id, for [`ClaudeOptions::resume`].
+    pub id: String,
+    /// The first prompt of the conversation, on one line, at most 60 characters.
+    pub title: String,
+    /// When the transcript was last written, in seconds since 1970 (UTC).
+    pub modified_unix: u64,
+}
+
+/// The conversations Claude Code has stored for the folder `cwd` (a ticket folder), newest
+/// first. This includes conversations held in a terminal in that folder. Empty when there are
+/// none or the history folder does not exist; files that can not be read are skipped.
+///
+/// This reads Claude Code's transcript files (`~/.claude/projects/<folder>/<session id>.jsonl`),
+/// an undocumented format that may change or break with any CLI update; treat the result as a
+/// convenience. See [`crate::history`] for what was and was not verified.
+pub fn list_past_sessions(cwd: &Path) -> Vec<PastSession> {
+    crate::history::list_past_sessions_in(&crate::history::projects_dir(), cwd)
 }
 
 // ---------------------------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------------------------
 
-/// What the app remembers between runs. Stored as JSON in the OS config folder.
+/// One Claude conversation of a ticket, as remembered between runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionInfo {
+    /// The CLI's session id; `None` for a conversation in which nothing was sent yet.
+    pub id: Option<String>,
+    /// What the session tab shows; empty until the UI names it (e.g. after the first prompt).
+    pub title: String,
+    /// The model chosen for it; `None` is the CLI's default.
+    pub model: Option<String>,
+}
+
+/// What the app remembers between runs. Stored as JSON in the OS config folder. Unknown fields
+/// in the file are ignored (and dropped on the next save).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppState {
@@ -402,8 +501,15 @@ pub struct AppState {
     pub open_tabs: Vec<PathBuf>,
     /// Index into `open_tabs`.
     pub active_tab: Option<usize>,
-    /// Claude session id per ticket folder (the path as a string).
-    pub sessions: BTreeMap<String, String>,
+    /// The Claude conversations per ticket folder; the key is [`AppState::key`] of
+    /// [`Ticket::dir`]. A state file from before there were several sessions per ticket (the
+    /// value was one session id) is read as a list of one.
+    #[serde(deserialize_with = "crate::state::sessions_from_any")]
+    pub sessions: BTreeMap<String, Vec<SessionInfo>>,
+    /// Index into the ticket's list in `sessions` of the conversation that is shown; same keys.
+    /// May be missing or out of range: use [`AppState::active_session_for`].
+    #[serde(deserialize_with = "crate::state::indexes_from_any")]
+    pub active_session: BTreeMap<String, usize>,
 }
 
 impl Default for AppState {
@@ -413,91 +519,263 @@ impl Default for AppState {
             open_tabs: Vec::new(),
             active_tab: None,
             sessions: BTreeMap::new(),
+            active_session: BTreeMap::new(),
         }
     }
 }
 
 impl AppState {
-    /// `<config dir>/workspaces-app/state.json`.
+    /// `<OS config dir>/workspaces-app/state.json`.
     pub fn file() -> PathBuf {
-        dirs::config_dir().unwrap_or_default().join("workspaces-app").join("state.json")
+        crate::state::default_file()
     }
 
-    /// Loads the state; a missing or unreadable file gives the default.
-    ///
-    /// **STUB**: always returns the default.
+    /// Loads the state from [`AppState::file`]. A missing, unreadable or invalid file gives the
+    /// default; fields missing from the file get their default value. Never fails.
     pub fn load() -> AppState {
-        AppState::default()
+        crate::state::load_from(&AppState::file())
     }
 
-    /// Saves the state.
-    ///
-    /// **STUB**: writes nothing.
+    /// Saves the state to [`AppState::file`], creating the folder when needed. The file is
+    /// replaced in one step.
     pub fn save(&self) -> Result<(), String> {
-        Ok(())
+        crate::state::save_to(self, &AppState::file())
+    }
+
+    /// The key of a ticket folder in `sessions` and `active_session`: the path as text.
+    pub fn key(ticket_dir: &Path) -> String {
+        ticket_dir.to_string_lossy().into_owned()
+    }
+
+    /// The remembered conversations of a ticket folder; empty when there are none.
+    pub fn sessions_for(&self, ticket_dir: &Path) -> &[SessionInfo] {
+        self.sessions.get(&AppState::key(ticket_dir)).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// The index of the conversation to show for a ticket folder: the stored one when it is in
+    /// range, else the first. `None` when the ticket has no conversations.
+    pub fn active_session_for(&self, ticket_dir: &Path) -> Option<usize> {
+        let count = self.sessions_for(ticket_dir).len();
+        let stored = self.active_session.get(&AppState::key(ticket_dir)).copied().unwrap_or(0);
+        (count > 0).then_some(if stored < count { stored } else { 0 })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let r = crate::git::run(dir, args);
+        assert!(r.ok(), "git {args:?}: {}", r.message());
+    }
+
+    /// A real repo with one commit on branch `main`.
+    fn repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.name", "t"]);
+        git(dir, &["config", "user.email", "t@t"]);
+        fs::write(dir.join("README.md"), "hi\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-q", "-m", "init"]);
+    }
+
+    /// `<tmp>/projects/acme` with clones `backend` and `frontend` in `main`.
+    fn fixture() -> (tempfile::TempDir, PathBuf, Workspace) {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = fs::canonicalize(tmp.path()).unwrap().join("projects");
+        let root = projects.join("acme");
+        repo(&root.join("main/backend"));
+        repo(&root.join("main/frontend"));
+        fs::write(root.join(".workspace.json"), r#"{"name":"acme","repos":{"backend":{},"frontend":{}}}"#).unwrap();
+        let ws = load_workspace(&root).unwrap();
+        (tmp, projects, ws)
+    }
+
+    fn worktree_choice(repo: &str) -> RepoChoice {
+        RepoChoice { repo: repo.into(), worktree: true, base_branch: None }
+    }
+
+    fn kinds(ticket: &Ticket) -> Vec<(&str, RepoKind)> {
+        ticket.repos.iter().map(|r| (r.name.as_str(), r.kind)).collect()
+    }
 
     #[test]
-    fn list_dir_sorts_and_hides() {
+    fn discovery_reads_the_disk() {
+        let (_tmp, projects, ws) = fixture();
+        assert_eq!(discover_workspaces(&projects), vec![ws.clone()]);
+        assert_eq!((ws.name.as_str(), ws.single_repo, ws.tickets.len()), ("acme", false, 1));
+        assert!(ws.tickets[0].is_main);
+        assert_eq!(kinds(&ws.tickets[0]), [("backend", RepoKind::Clone), ("frontend", RepoKind::Clone)]);
+        assert!(load_workspace(&projects).is_none());
+        assert!(discover_workspaces(&projects.join("nope")).is_empty());
+        assert_eq!(repo_status(&ws.tickets[0].repos[0].dir).branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn files_go_through_the_real_module() {
         let dir = tempfile::tempdir().unwrap();
-        for d in ["src", ".git", "node_modules", "Zed"] {
-            std::fs::create_dir(dir.path().join(d)).unwrap();
+        for d in ["src", ".git", "node_modules"] {
+            fs::create_dir(dir.path().join(d)).unwrap();
         }
-        for f in ["b.txt", "A.txt", ".env"] {
-            std::fs::write(dir.path().join(f), "x").unwrap();
-        }
+        let file = dir.path().join("a.php");
+        write_text(&file, "<?php // héllo\n").unwrap();
+        assert_eq!(read_text(&file).unwrap(), "<?php // héllo\n");
         let names: Vec<_> = list_dir(dir.path()).into_iter().map(|e| (e.name, e.is_dir)).collect();
-        let expected = [("src", true), ("Zed", true), (".env", false), ("A.txt", false), ("b.txt", false)];
-        assert_eq!(names, expected.map(|(n, d)| (n.to_string(), d)));
-        assert!(list_dir(&dir.path().join("nope")).is_empty());
+        assert_eq!(names, [("src".to_string(), true), ("a.php".to_string(), false)]);
+        assert_eq!(language_for(&file), "php");
+        fs::write(&file, b"a\0b").unwrap();
+        assert!(read_text(&file).unwrap_err().contains("binary"));
     }
 
     #[test]
-    fn text_round_trip_and_binary_refused() {
+    fn create_check_and_finish_a_ticket() {
+        let (_tmp, projects, ws) = fixture();
+        let root = ws.root.clone();
+
+        // refused: nothing is created
+        assert!(create_ticket(&ws, "../evil", "feature/x", &[worktree_choice("backend")]).is_err());
+        assert!(create_ticket(&ws, "main", "feature/x", &[worktree_choice("backend")]).is_err());
+        let none = [RepoChoice { repo: "backend".into(), worktree: false, base_branch: None }];
+        assert_eq!(create_ticket(&ws, "T-0", "feature/T-0", &none).unwrap_err(), "Pick at least one repo");
+        assert!(!root.join("T-0").exists());
+
+        // one worktree, one repo left in main, one that does not exist
+        let choices = [
+            worktree_choice("backend"),
+            RepoChoice { repo: "frontend".into(), worktree: false, base_branch: None },
+            worktree_choice("ghost"),
+        ];
+        let created = create_ticket(&ws, "LOGIN-9/form", "feature/LOGIN-9/form", &choices).unwrap();
+        let ticket = created.ticket.clone();
+        assert_eq!((ticket.name.as_str(), ticket.is_main), ("LOGIN-9-form", false));
+        assert_eq!(ticket.dir, root.join("LOGIN-9-form"));
+        assert_eq!(kinds(&ticket), [("backend", RepoKind::Worktree), ("frontend", RepoKind::Attached)]);
+        assert_eq!(ticket.repos[1].dir, root.join("main/frontend"));
+        assert!(!ticket.dir.join("frontend").exists()); // nothing on disk for an unchosen repo
+        assert_eq!(created.warnings.len(), 1, "{:?}", created.warnings);
+        assert!(created.warnings[0].starts_with("ghost: "), "{:?}", created.warnings);
+        assert_eq!(repo_status(&ticket.repos[0].dir).branch.as_deref(), Some("feature/LOGIN-9/form"));
+        assert!(projects.join("acme-login-9-form-backend").is_symlink());
+        // discovery sees the same ticket
+        assert_eq!(load_workspace(&root).unwrap().tickets[1], ticket);
+
+        // an uncommitted file (the fixture has no remote, so its commits count as not pushed)
+        let wt = &ticket.repos[0].dir;
+        fs::write(wt.join("new.txt"), "work\n").unwrap();
+        let problems = check_before_finish(&ticket);
+        assert_eq!(
+            problems.iter().map(|p| (p.repo.as_str(), p.kind)).collect::<Vec<_>>(),
+            [("backend", ProblemKind::Uncommitted), ("backend", ProblemKind::Unpushed)]
+        );
+
+        // Err = refused, nothing removed
+        let refused = finish_ticket(&ticket, false, true).unwrap_err();
+        assert!(refused.contains("Nothing was removed") && refused.contains("backend"), "{refused}");
+        assert!(wt.join("new.txt").is_file());
+        assert!(projects.join("acme-login-9-form-backend").is_symlink());
+        let main = load_workspace(&root).unwrap().tickets[0].clone();
+        assert!(finish_ticket(&main, true, true).is_err());
+        assert!(check_before_finish(&main).is_empty());
+        assert!(root.join("main/backend/README.md").is_file());
+
+        // Ok with removed = false: a file that belongs to no repo keeps the folder
+        git(wt, &["add", "."]);
+        git(wt, &["commit", "-q", "-m", "work"]);
+        fs::write(ticket.dir.join("NOTES.txt"), "mine\n").unwrap();
+        let kinds_now: Vec<_> = check_before_finish(&ticket).iter().map(|p| p.kind).collect();
+        assert_eq!(kinds_now, [ProblemKind::Unpushed, ProblemKind::Leftover]);
+        let partly = finish_ticket(&ticket, false, true).unwrap();
+        assert!(!partly.removed);
+        assert!(partly.deleted_branches.is_empty());
+        assert_eq!(partly.kept.len(), 2, "{:?}", partly.kept); // the unmerged branch and the folder
+        assert!(partly.kept[1].contains("NOTES.txt"), "{:?}", partly.kept);
+        assert_eq!(partly.messages[0], "backend: worktree removed");
+        assert!(partly.kept.iter().all(|k| partly.messages.contains(k)));
+        assert!(ticket.dir.join("NOTES.txt").is_file() && !wt.exists());
+        assert!(!projects.join("acme-login-9-form-backend").is_symlink());
+
+        // Ok with removed = true, once the leftover is gone
+        fs::remove_file(ticket.dir.join("NOTES.txt")).unwrap();
+        let done = finish_ticket(&ticket, false, true).unwrap();
+        assert!(done.removed && done.kept.is_empty(), "{done:?}");
+        assert!(!ticket.dir.exists());
+        assert_eq!(load_workspace(&root).unwrap().tickets.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_links_makes_missing_links_and_tidies_dangling_ones() {
+        let (_tmp, projects, ws) = fixture();
+        let choices = [worktree_choice("backend")];
+        create_ticket(&ws, "T-1", "feature/T-1", &choices).unwrap();
+        let link = |name: &str| projects.join(name);
+        // created with the ticket; main never got links
+        assert!(link("acme-t-1-backend").is_symlink());
+        assert!(!link("acme-backend").exists());
+        fs::remove_file(link("acme-t-1-backend")).unwrap();
+        // a link of ours whose target is gone, one of someone else, and a name that is taken
+        std::os::unix::fs::symlink("acme/OLD-1/backend", link("acme-old-1-backend")).unwrap();
+        std::os::unix::fs::symlink("elsewhere/gone", link("acme-other")).unwrap();
+        fs::create_dir(link("acme-frontend")).unwrap();
+
+        let ws = load_workspace(&ws.root).unwrap();
+        let warnings = sync_links(&ws);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("acme-frontend") && warnings[0].contains("already exists"), "{warnings:?}");
+        assert_eq!(fs::read_link(link("acme-backend")).unwrap(), Path::new("acme/main/backend"));
+        assert_eq!(fs::read_link(link("acme-t-1-backend")).unwrap(), Path::new("acme/T-1/backend"));
+        // frontend is not branched in T-1: no link for it there
+        assert!(!link("acme-t-1-frontend").exists());
+        assert!(!link("acme-old-1-backend").is_symlink());
+        assert!(link("acme-other").is_symlink() && link("acme-frontend").is_dir());
+
+        // a second run changes nothing and repeats only the warning
+        assert_eq!(sync_links(&ws), warnings);
+        assert!(link("acme-backend").is_symlink());
+    }
+
+    #[test]
+    fn open_in_refuses_a_missing_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("a.txt");
-        write_text(&f, "héllo\n").unwrap();
-        assert_eq!(read_text(&f).unwrap(), "héllo\n");
-        std::fs::write(&f, [0xff, 0xfe, 0x00]).unwrap();
-        assert!(read_text(&f).is_err());
+        let error = open_in(ExternalApp::Zed, &dir.path().join("gone")).unwrap_err();
+        assert!(error.ends_with("does not exist"), "{error}");
     }
 
     #[test]
-    fn stub_shapes() {
-        let ws = discover_workspaces(Path::new("/p"));
-        assert!(ws[0].tickets[0].is_main);
-        assert!(ws[1].single_repo && ws[1].tickets[1].repos[0].dir == ws[1].tickets[1].dir);
-        let choice = RepoChoice { repo: "backend".into(), worktree: true, base_branch: None };
-        let t = create_ticket(&ws[0], "LOGIN-9/form", "feature/LOGIN-9/form", &[choice]).unwrap();
-        assert_eq!(t.name, "LOGIN-9-form");
-        assert!(finish_ticket(&ws[0].tickets[0], true, false).is_err());
-        assert!(finish_ticket(&t, false, false).is_err());
-        assert!(finish_ticket(&t, true, false).unwrap().removed);
+    fn claude_surface() {
+        let models = claude_models();
+        assert_eq!(models[0], ModelChoice { id: None, label: "Default".into() });
+        let ids: Vec<_> = models.iter().filter_map(|m| m.id.as_deref()).collect();
+        assert_eq!(ids, ["fable", "opus", "sonnet", "haiku"]);
+        assert!(models.iter().all(|m| !m.label.is_empty()));
+
+        // fails before any process is started
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let started = ClaudeSession::start(&gone, &ClaudeOptions::default(), |_| {});
+        assert!(started.is_err());
+
+        let file = dir.path().join("notes.md");
+        fs::write(&file, "x").unwrap();
+        assert_eq!(attachment_from_path(&file), Ok(Attachment::File(file)));
+        assert!(list_past_sessions(&gone).is_empty());
     }
 
     #[test]
-    fn stub_claude_session_streams_to_done() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let s = ClaudeSession::start(Path::new("/p"), &[], None, move |e| {
-            let _ = tx.send(e);
-        })
-        .unwrap();
-        s.send("hi").unwrap();
-        let mut events = Vec::new();
-        loop {
-            let e = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-            let done = matches!(e, ClaudeEvent::Done { .. });
-            events.push(e);
-            if done {
-                break;
-            }
-        }
-        assert!(matches!(events[0], ClaudeEvent::SessionStarted { .. }));
-        assert_eq!(events.last(), Some(&ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123) }));
+    fn app_state_file_and_helpers() {
+        assert!(AppState::file().ends_with("workspaces-app/state.json"));
+        let mut state = AppState::default();
+        let dir = Path::new("/p/acme/T-1");
+        assert!(state.sessions_for(dir).is_empty());
+        assert_eq!(state.active_session_for(dir), None);
+        state.sessions.insert(AppState::key(dir), vec![SessionInfo::default(), SessionInfo::default()]);
+        assert_eq!(state.active_session_for(dir), Some(0));
+        state.active_session.insert(AppState::key(dir), 1);
+        assert_eq!(state.active_session_for(dir), Some(1));
+        state.active_session.insert(AppState::key(dir), 2);
+        assert_eq!(state.active_session_for(dir), Some(0));
     }
 }

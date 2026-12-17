@@ -6,7 +6,7 @@
 //! ```text
 //! claude -p --output-format stream-json --input-format stream-json --verbose
 //!        --include-partial-messages --permission-mode acceptEdits
-//!        [--resume <session_id>] [--add-dir <dir>]...
+//!        [--model <name>] [--resume <session_id>] [--add-dir <dir>]...
 //! ```
 //!
 //! with cwd = the ticket folder. Each prompt is one JSON line on stdin, each event one JSON line
@@ -81,6 +81,27 @@
 //! documented way to end a turn; it is not used because it needs a libc call on Unix and has no
 //! equivalent for a piped child on Windows.
 //!
+//! # Model
+//!
+//! `--model <name>` is passed when a model is chosen; without it the CLI uses the user's default.
+//! `claude --help` (v2.1.351) describes the value as "an alias for the latest model (e.g. 'fable',
+//! 'opus', or 'sonnet') or a model's full name". The model of a running process is not changed in
+//! place: [`Session::set_model`] only records the choice, and the next [`Session::send`] made
+//! while no turn runs stops the process and starts a new one with `--resume <last session id>`
+//! and the new `--model`. The help text of `--fork-session` ("create a new session ID instead of
+//! reusing the original") implies a plain `--resume` keeps the session id. Not run against a
+//! real CLI.
+//!
+//! # Attachments
+//!
+//! [`user_message_line`] builds the stdin line. Images are sent as `image` content blocks in the
+//! Messages API shape (`{"type":"image","source":{"type":"base64","media_type":..,"data":..}}`),
+//! before the text block. That the CLI accepts image blocks on stream-json input is NOT
+//! confirmed by a page that was read or by a run. Files are not inlined: their absolute paths
+//! are appended to the prompt under an "Attached files:" line, and Claude reads them with its
+//! Read tool. The `@path` mention form of the interactive prompt is not used, because nothing
+//! that was read says it is expanded for stream-json input in `-p` mode.
+//!
 //! # Permissions
 //!
 //! v0 passes `--permission-mode acceptEdits`: file edits and common filesystem commands (`mkdir`,
@@ -109,7 +130,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use wait_timeout::ChildExt;
 
-use crate::api::ClaudeEvent;
+use base64::Engine;
+
+use crate::api::{Attachment, ClaudeEvent, ClaudeOptions};
 
 /// The error when the `claude` program is not on the PATH.
 pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `claude` once to log in";
@@ -119,6 +142,12 @@ pub const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
 /// How long a process gets to exit after SIGTERM before it is killed.
 const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Largest image that can be attached, in bytes (before base64).
+pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// Image types the Messages API accepts.
+pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 /// Longest tool summary, in characters.
 const SUMMARY_CHARS: usize = 80;
@@ -296,7 +325,7 @@ fn tool_summary(name: &str, input: &Value) -> String {
 }
 
 /// Collapses whitespace (newlines included) and cuts to `max` characters, ending in "…" if cut.
-fn one_line(text: &str, max: usize) -> String {
+pub(crate) fn one_line(text: &str, max: usize) -> String {
     let mut out = String::new();
     let mut count = 0;
     for word in text.split_whitespace() {
@@ -325,7 +354,7 @@ fn one_line(text: &str, max: usize) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// The arguments for the CLI. `--add-dir` comes last because it takes a list.
-pub fn build_args(resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
+pub fn build_args(model: Option<&str>, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-p",
         "--output-format",
@@ -340,6 +369,10 @@ pub fn build_args(resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
     .iter()
     .map(OsString::from)
     .collect();
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        args.push("--model".into());
+        args.push(model.into());
+    }
     if let Some(id) = resume.filter(|id| !id.is_empty()) {
         args.push("--resume".into());
         args.push(id.into());
@@ -351,13 +384,104 @@ pub fn build_args(resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
     args
 }
 
-/// The stdin line (without the newline) that sends `prompt` as a user message.
-pub fn user_message_line(prompt: &str) -> String {
-    json!({
-        "type": "user",
-        "message": { "role": "user", "content": [{ "type": "text", "text": prompt }] }
-    })
-    .to_string()
+/// The stdin line (without the newline) that sends `prompt` with `attachments` as one user
+/// message.
+///
+/// Content blocks, in order: one `image` block per [`Attachment::Image`] (base64), then one
+/// `text` block with the prompt. The paths of [`Attachment::File`]s are appended to that text
+/// under an "Attached files:" line, one per line, absolute (a relative path is taken from `cwd`).
+///
+/// Errors, with a message for the user: an image over [`MAX_IMAGE_BYTES`], an empty image, an
+/// image type that is not in [`IMAGE_MEDIA_TYPES`], or nothing to send at all.
+pub fn user_message_line(prompt: &str, attachments: &[Attachment], cwd: &Path) -> Result<String, String> {
+    let mut content: Vec<Value> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    for attachment in attachments {
+        match attachment {
+            Attachment::File(path) => {
+                let path = if path.is_absolute() { path.clone() } else { cwd.join(path) };
+                files.push(path.display().to_string());
+            }
+            Attachment::Image { media_type, data, name } => {
+                let shown = if name.is_empty() { "The image" } else { name.as_str() };
+                if !IMAGE_MEDIA_TYPES.contains(&media_type.as_str()) {
+                    return Err(format!(
+                        "{shown} can not be attached: {media_type} is not supported (use PNG, JPEG, GIF or WebP)"
+                    ));
+                }
+                if data.is_empty() {
+                    return Err(format!("{shown} can not be attached: it is empty"));
+                }
+                if data.len() > MAX_IMAGE_BYTES {
+                    return Err(image_too_large(shown, data.len() as u64));
+                }
+                content.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": base64::engine::general_purpose::STANDARD.encode(data),
+                    }
+                }));
+            }
+        }
+    }
+    let mut text = prompt.to_string();
+    if !files.is_empty() {
+        if !text.trim().is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("Attached files:");
+        for file in &files {
+            text.push_str("\n- ");
+            text.push_str(file);
+        }
+    }
+    // the API refuses an empty text block
+    if !text.trim().is_empty() {
+        content.push(json!({ "type": "text", "text": text }));
+    }
+    if content.is_empty() {
+        return Err("There is nothing to send: type a message or attach a file".to_string());
+    }
+    Ok(json!({ "type": "user", "message": { "role": "user", "content": content } }).to_string())
+}
+
+fn image_too_large(shown: &str, bytes: u64) -> String {
+    format!(
+        "{shown} is too large to attach ({:.1} MB, the limit is {} MB per image)",
+        bytes as f64 / 1024.0 / 1024.0,
+        MAX_IMAGE_BYTES / 1024 / 1024
+    )
+}
+
+/// An [`Attachment`] for the file at `path`: [`Attachment::Image`] (the bytes are read now) for
+/// `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp`, by extension; [`Attachment::File`] for anything
+/// else. Errors when the path is not a file, can not be read, or is an image over
+/// [`MAX_IMAGE_BYTES`].
+pub fn attachment_from_path(path: &Path) -> Result<Attachment, String> {
+    let shown = path.display();
+    let meta = std::fs::metadata(path).map_err(|e| format!("Could not read {shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a file"));
+    }
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let media_type = match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return Ok(Attachment::File(path.to_path_buf())),
+    };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if meta.len() > MAX_IMAGE_BYTES as u64 {
+        return Err(image_too_large(&name, meta.len()));
+    }
+    let data = std::fs::read(path).map_err(|e| format!("Could not read {shown}: {e}"))?;
+    if data.len() > MAX_IMAGE_BYTES {
+        return Err(image_too_large(&name, data.len() as u64));
+    }
+    Ok(Attachment::Image { media_type: media_type.to_string(), data, name })
 }
 
 /// The stdin line (without the newline) that asks the CLI to end the current turn.
@@ -376,7 +500,7 @@ fn interrupt_line(request_id: &str) -> String {
 
 type Callback = Arc<dyn Fn(ClaudeEvent) + Send + Sync>;
 
-/// A running Claude Code CLI process for one tab. Same surface as the `api::ClaudeSession` stub.
+/// A running Claude Code CLI process for one conversation; [`crate::api::ClaudeSession`] wraps it.
 ///
 /// `on_event` is called on background threads, one call at a time and in order. It may call
 /// [`Session::send`] and [`Session::stop`]. Dropping the session stops the process.
@@ -419,6 +543,10 @@ struct State {
     /// The session was dropped.
     closed: bool,
     last_session_id: Option<String>,
+    /// The model the user wants; `None` is the CLI's default.
+    model: Option<String>,
+    /// The model the live process was started with.
+    process_model: Option<String>,
     next_request: u64,
     watchdogs: Vec<JoinHandle<()>>,
 }
@@ -432,49 +560,48 @@ struct Process {
 }
 
 impl Session {
-    /// Starts the CLI in `cwd` (the ticket folder) with `--add-dir` for each of `add_dirs`, and
-    /// `--resume <id>` when `resume` is given.
+    /// Starts the CLI in `cwd` (the ticket folder) with `--add-dir` for each of
+    /// `options.add_dirs`, `--model` when `options.model` is set and `--resume <id>` when
+    /// `options.resume` is set.
     ///
     /// With `resume`, `SessionStarted` is emitted at once. Without it, it is emitted when the
     /// CLI reports its id (possibly only after the first `send`, see the module docs).
     pub fn start(
         cwd: &Path,
-        add_dirs: &[PathBuf],
-        resume: Option<String>,
+        options: &ClaudeOptions,
         on_event: impl Fn(ClaudeEvent) + Send + Sync + 'static,
     ) -> Result<Session, String> {
         let program = crate::env::find("claude").ok_or_else(|| NOT_FOUND.to_string())?;
-        Session::start_with_program(&program, cwd, add_dirs, resume, on_event)
+        Session::start_with_program(&program, cwd, options, on_event)
     }
 
     /// Like [`Session::start`], with the CLI at `program` instead of the `claude` on the PATH.
     pub fn start_with_program(
         program: &Path,
         cwd: &Path,
-        add_dirs: &[PathBuf],
-        resume: Option<String>,
+        options: &ClaudeOptions,
         on_event: impl Fn(ClaudeEvent) + Send + Sync + 'static,
     ) -> Result<Session, String> {
         let config =
             Config { program: program.to_path_buf(), pre_args: Vec::new(), interrupt_grace: INTERRUPT_GRACE };
-        Session::start_with_config(config, cwd, add_dirs, resume, Arc::new(on_event))
+        Session::start_with_config(config, cwd, options, Arc::new(on_event))
     }
 
     fn start_with_config(
         config: Config,
         cwd: &Path,
-        add_dirs: &[PathBuf],
-        resume: Option<String>,
+        options: &ClaudeOptions,
         on_event: Callback,
     ) -> Result<Session, String> {
         if !cwd.is_dir() {
             return Err(format!("Folder not found: {}", cwd.display()));
         }
-        let resume = resume.filter(|id| !id.is_empty());
+        let resume = options.resume.clone().filter(|id| !id.is_empty());
+        let model = clean_model(options.model.as_deref());
         let shared = Arc::new(Shared {
             config,
             cwd: cwd.to_path_buf(),
-            add_dirs: add_dirs.to_vec(),
+            add_dirs: options.add_dirs.clone(),
             on_event,
             state: Mutex::new(State {
                 process: None,
@@ -484,6 +611,8 @@ impl Session {
                 restart_on_send: false,
                 closed: false,
                 last_session_id: resume.clone(),
+                model,
+                process_model: None,
                 next_request: 0,
                 watchdogs: Vec::new(),
             }),
@@ -503,21 +632,33 @@ impl Session {
         Ok(Session { shared })
     }
 
-    /// Sends a user prompt. Returns at once; the answer arrives through `on_event`, ending with
-    /// `Done` or `Error`.
+    /// Sends a user prompt with its attachments (see [`user_message_line`]). Returns at once;
+    /// the answer arrives through `on_event`, ending with `Done` or `Error`.
     ///
-    /// Fails when the process has exited by itself. After `stop` had to kill the process, this
-    /// starts a new one that resumes the conversation.
-    pub fn send(&self, prompt: &str) -> Result<(), String> {
-        let line = user_message_line(prompt);
+    /// Fails, sending nothing, when an attachment is refused or the process has exited by
+    /// itself. After `stop` had to kill the process, or when [`Session::set_model`] chose another
+    /// model and no turn is running, this first starts a new process that resumes the
+    /// conversation.
+    pub fn send(&self, prompt: &str, attachments: &[Attachment]) -> Result<(), String> {
+        let line = user_message_line(prompt, attachments, &self.shared.cwd)?;
+        let mut retired = None;
         let stdin = {
             let mut state = lock(&self.shared.state);
+            if state.process.is_some() && !state.busy && state.model != state.process_model {
+                // Another model was chosen: this process makes way for one with --resume.
+                retired = state.process.take();
+                state.restart_on_send = true;
+            }
             if state.process.is_none() {
                 if !state.restart_on_send {
                     return Err("Claude is not running (the process has exited)".to_string());
                 }
                 let resume = state.last_session_id.clone();
-                spawn_process(&self.shared, &mut state, resume.as_deref())?;
+                if let Err(e) = spawn_process(&self.shared, &mut state, resume.as_deref()) {
+                    drop(state);
+                    retire(retired);
+                    return Err(e);
+                }
                 state.restart_on_send = false;
             }
             state.busy = true;
@@ -526,11 +667,25 @@ impl Session {
                 None => return Err("Claude is not running".to_string()),
             }
         };
+        retire(retired);
         // Written without the state lock: a full pipe must not block the reader thread.
         write_line(&stdin, &line).map_err(|e| {
             lock(&self.shared.state).busy = false;
             format!("Could not send the prompt, Claude has exited: {e}")
         })
+    }
+
+    /// Chooses the model for the following turns; `None` (or an empty name) is the CLI's
+    /// default. Returns at once and starts nothing: the next [`Session::send`] that is made while
+    /// no turn runs restarts the CLI with `--resume` and the new `--model`. A prompt sent while
+    /// a turn is still running is queued in the running process and so still uses the old model.
+    pub fn set_model(&self, model: Option<String>) {
+        lock(&self.shared.state).model = clean_model(model.as_deref());
+    }
+
+    /// The model chosen with `start` or [`Session::set_model`]; `None` is the CLI's default.
+    pub fn model(&self) -> Option<String> {
+        lock(&self.shared.state).model.clone()
     }
 
     /// Interrupts the current turn (a `Done { ok: false, .. }` follows) or does nothing when idle.
@@ -569,9 +724,10 @@ impl Session {
     }
 
     /// The session id for `resume` next time: the one given to `start`, else the first one the
-    /// CLI reported. Empty until it is known.
-    pub fn session_id(&self) -> &str {
-        self.shared.first_id.get().map(String::as_str).unwrap_or_default()
+    /// CLI reported. `None` until it is known: for a new conversation the id arrives later, as
+    /// the `SessionStarted` event.
+    pub fn session_id(&self) -> Option<String> {
+        self.shared.first_id.get().cloned()
     }
 }
 
@@ -747,7 +903,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     let mut command = crate::env::command(&config.program);
     command
         .args(&config.pre_args)
-        .args(build_args(resume, &shared.add_dirs))
+        .args(build_args(state.model.as_deref(), resume, &shared.add_dirs))
         .current_dir(&shared.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -790,7 +946,24 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
 
     // The reader thread waits for the state lock our caller holds, so it sees this process.
     state.process = Some(Process { generation, child, stdin: Arc::new(Mutex::new(stdin)), reader });
+    state.process_model = state.model.clone();
     Ok(())
+}
+
+/// A model name as given by the UI: trimmed, and `None` when empty.
+fn clean_model(model: Option<&str>) -> Option<String> {
+    model.map(str::trim).filter(|m| !m.is_empty()).map(String::from)
+}
+
+/// Shuts down a process that was replaced, on its own thread so the caller does not wait for it.
+/// Its reader thread stays quiet: output of a process that is no longer the live one is dropped.
+fn retire(process: Option<Process>) {
+    let Some(process) = process else {
+        return;
+    };
+    // If no thread can be started the process is only dropped: its stdin closes and the CLI
+    // exits at end-of-input.
+    let _ = std::thread::Builder::new().name("claude-retire".into()).spawn(move || process.shut_down());
 }
 
 /// The reader thread: parses stdout lines until end-of-file, then reports how the process ended.
@@ -1309,28 +1482,28 @@ mod tests {
 
     #[test]
     fn args_for_a_new_session() {
-        assert_eq!(strings(&build_args(None, &[])), BASE_ARGS);
-        assert_eq!(strings(&build_args(Some(""), &[])), BASE_ARGS);
+        assert_eq!(strings(&build_args(None, None, &[])), BASE_ARGS);
+        assert_eq!(strings(&build_args(None, Some(""), &[])), BASE_ARGS);
     }
 
     #[test]
     fn args_with_resume_and_dirs() {
         let dirs = [PathBuf::from("/p/acme/LOGIN-42/backend"), PathBuf::from("/p/acme/LOGIN-42/front end")];
-        let args = strings(&build_args(Some("0b1f3c1e"), &dirs));
+        let args = strings(&build_args(None, Some("0b1f3c1e"), &dirs));
         assert_eq!(args[..9], BASE_ARGS);
         assert_eq!(
             args[9..],
             ["--resume", "0b1f3c1e", "--add-dir", "/p/acme/LOGIN-42/backend", "--add-dir", "/p/acme/LOGIN-42/front end"]
         );
 
-        let only_dirs = strings(&build_args(None, &dirs[..1]));
+        let only_dirs = strings(&build_args(None, None, &dirs[..1]));
         assert_eq!(only_dirs[9..], ["--add-dir", "/p/acme/LOGIN-42/backend"]);
     }
 
     #[test]
     fn user_message_is_one_json_line() {
         let prompt = "Regel 1\nregel \"2\" \\ 👍\r\n\ttab";
-        let line = user_message_line(prompt);
+        let line = user_message_line(prompt, &[], Path::new("/p")).unwrap();
         assert!(!line.contains('\n') && !line.contains('\r'));
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["type"], "user");
@@ -1338,6 +1511,99 @@ mod tests {
         assert_eq!(value["message"]["content"][0]["type"], "text");
         assert_eq!(value["message"]["content"][0]["text"], prompt);
         assert_eq!(value["message"]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn args_with_a_model() {
+        let dirs = [PathBuf::from("/p/backend")];
+        let args = strings(&build_args(Some("opus"), Some("abc"), &dirs));
+        assert_eq!(args[..9], BASE_ARGS);
+        assert_eq!(args[9..], ["--model", "opus", "--resume", "abc", "--add-dir", "/p/backend"]);
+        assert_eq!(strings(&build_args(Some("sonnet"), None, &[]))[9..], ["--model", "sonnet"]);
+        assert_eq!(strings(&build_args(Some("  "), None, &[])), BASE_ARGS);
+    }
+
+    fn png(bytes: &[u8]) -> Attachment {
+        Attachment::Image { media_type: "image/png".into(), data: bytes.to_vec(), name: "shot.png".into() }
+    }
+
+    #[test]
+    fn user_message_with_attachments() {
+        let attachments = [
+            Attachment::File(PathBuf::from("/p/acme/T-1/backend/app/User.php")),
+            png(b"\x89PNG\r\n\x1a\n"),
+            Attachment::File(PathBuf::from("notes/todo.md")),
+            Attachment::Image { media_type: "image/jpeg".into(), data: vec![0xff, 0xd8, 0xff], name: String::new() },
+        ];
+        let line = user_message_line("What is wrong here?", &attachments, Path::new("/p/acme/T-1")).unwrap();
+        assert!(!line.contains('\n'));
+        let value: Value = serde_json::from_str(&line).unwrap();
+        let expected = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "/9j/" } },
+                    {
+                        "type": "text",
+                        "text": "What is wrong here?\n\nAttached files:\n- /p/acme/T-1/backend/app/User.php\n- /p/acme/T-1/notes/todo.md"
+                    }
+                ]
+            }
+        });
+        assert_eq!(value, expected);
+    }
+
+    #[test]
+    fn user_message_without_text() {
+        // only an image: no empty text block
+        let value: Value = serde_json::from_str(&user_message_line("  ", &[png(b"x")], Path::new("/p")).unwrap()).unwrap();
+        let content = value["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "image");
+        // only a file: the list is the text
+        let file = [Attachment::File(PathBuf::from("/p/a.txt"))];
+        let value: Value = serde_json::from_str(&user_message_line("", &file, Path::new("/p")).unwrap()).unwrap();
+        assert_eq!(value["message"]["content"], json!([{ "type": "text", "text": "Attached files:\n- /p/a.txt" }]));
+        // nothing at all
+        assert!(user_message_line(" \n", &[], Path::new("/p")).unwrap_err().contains("nothing to send"));
+    }
+
+    #[test]
+    fn images_are_checked() {
+        let cwd = Path::new("/p");
+        let at_limit = png(&vec![0u8; MAX_IMAGE_BYTES]);
+        assert!(user_message_line("x", &[at_limit], cwd).is_ok());
+        let too_big = png(&vec![0u8; MAX_IMAGE_BYTES + 1]);
+        let error = user_message_line("x", &[too_big], cwd).unwrap_err();
+        assert_eq!(error, "shot.png is too large to attach (5.0 MB, the limit is 5 MB per image)");
+        assert!(user_message_line("x", &[png(b"")], cwd).unwrap_err().contains("empty"));
+        let bmp = Attachment::Image { media_type: "image/bmp".into(), data: vec![1], name: "a.bmp".into() };
+        assert!(user_message_line("x", &[bmp], cwd).unwrap_err().contains("image/bmp is not supported"));
+    }
+
+    #[test]
+    fn attachments_from_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for (file, media_type) in
+            [("a.png", "image/png"), ("b.JPG", "image/jpeg"), ("c.jpeg", "image/jpeg"), ("d.gif", "image/gif"), ("e.webp", "image/webp")]
+        {
+            std::fs::write(p.join(file), b"bytes").unwrap();
+            let expected =
+                Attachment::Image { media_type: media_type.into(), data: b"bytes".to_vec(), name: file.into() };
+            assert_eq!(attachment_from_path(&p.join(file)), Ok(expected), "{file}");
+        }
+        for file in ["notes.md", "Makefile", "photo.png.txt", "drawing.svg"] {
+            std::fs::write(p.join(file), b"text").unwrap();
+            assert_eq!(attachment_from_path(&p.join(file)), Ok(Attachment::File(p.join(file))), "{file}");
+        }
+        assert!(attachment_from_path(&p.join("nope.png")).unwrap_err().starts_with("Could not read"));
+        assert!(attachment_from_path(p).unwrap_err().ends_with("is not a file"));
+        let big = std::fs::File::create(p.join("big.png")).unwrap();
+        big.set_len(MAX_IMAGE_BYTES as u64 + 1).unwrap(); // sparse
+        assert!(attachment_from_path(&p.join("big.png")).unwrap_err().starts_with("big.png is too large to attach"));
     }
 
     #[test]
@@ -1360,7 +1626,7 @@ mod tests {
     #[test]
     fn missing_program_is_a_clear_error() {
         let dir = tempfile::tempdir().unwrap();
-        let result = Session::start_with_program(&dir.path().join("no-claude-here"), dir.path(), &[], None, |_| {});
+        let result = Session::start_with_program(&dir.path().join("no-claude-here"), dir.path(), &ClaudeOptions::default(), |_| {});
         assert_eq!(result.err().as_deref(), Some(NOT_FOUND));
     }
 
@@ -1368,7 +1634,7 @@ mod tests {
     fn missing_folder_is_a_clear_error() {
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("gone");
-        let result = Session::start_with_program(Path::new("/bin/sh"), &gone, &[], None, |_| {});
+        let result = Session::start_with_program(Path::new("/bin/sh"), &gone, &ClaudeOptions::default(), |_| {});
         assert_eq!(result.err(), Some(format!("Folder not found: {}", gone.display())));
     }
 
@@ -1440,6 +1706,12 @@ done
 
         impl Fake {
             fn start(resume: Option<&str>, add_dirs: &[PathBuf], interrupt_grace: Duration) -> Fake {
+                let options =
+                    ClaudeOptions { model: None, resume: resume.map(String::from), add_dirs: add_dirs.to_vec() };
+                Fake::start_with(options, interrupt_grace)
+            }
+
+            fn start_with(options: ClaudeOptions, interrupt_grace: Duration) -> Fake {
                 let dir = tempfile::tempdir().unwrap();
                 let script = dir.path().join("fake-claude.sh");
                 std::fs::write(&script, FAKE_CLI).unwrap();
@@ -1451,8 +1723,7 @@ done
                 let session = Session::start_with_config(
                     config,
                     dir.path(),
-                    add_dirs,
-                    resume.map(String::from),
+                    &options,
                     Arc::new(move |event| {
                         let _ = tx.send(event);
                     }),
@@ -1538,12 +1809,12 @@ done
         fn send_streams_events_in_order() {
             let dirs = [PathBuf::from("/p/backend"), PathBuf::from("/p/frontend")];
             let fake = Fake::start(None, &dirs, INTERRUPT_GRACE);
-            assert_eq!(fake.session.session_id(), "");
-            fake.session.send("What framework is \"this\"?\nSecond line").unwrap();
+            assert_eq!(fake.session.session_id(), None);
+            fake.session.send("What framework is \"this\"?\nSecond line", &[]).unwrap();
             assert_eq!(fake.until_done(), answer("fake-1"));
-            assert_eq!(fake.session.session_id(), "fake-1");
+            assert_eq!(fake.session.session_id().as_deref(), Some("fake-1"));
 
-            let expected_args = strings_of(&build_args(None, &dirs)).join(" ");
+            let expected_args = strings_of(&build_args(None, None, &dirs)).join(" ");
             assert_eq!(fake.log("args.log"), [expected_args]);
 
             // the prompt arrived as one JSON line
@@ -1558,11 +1829,85 @@ done
         }
 
         #[test]
+        fn attachments_reach_the_cli_and_a_refused_one_sends_nothing() {
+            let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            let too_big =
+                Attachment::Image { media_type: "image/png".into(), data: vec![0; MAX_IMAGE_BYTES + 1], name: "big.png".into() };
+            assert!(fake.session.send("look", &[too_big]).unwrap_err().contains("too large"));
+            fake.assert_quiet();
+
+            let attachments = [
+                Attachment::File(PathBuf::from("src/main.rs")),
+                Attachment::Image { media_type: "image/png".into(), data: b"png".to_vec(), name: "a.png".into() },
+            ];
+            fake.session.send("look", &attachments).unwrap();
+            assert_eq!(fake.until_done(), answer("fake-1"));
+            let stdin = fake.log("stdin.log");
+            assert_eq!(stdin.len(), 1);
+            let value: Value = serde_json::from_str(&stdin[0]).unwrap();
+            let content = &value["message"]["content"];
+            assert_eq!(content[0]["source"]["data"], "cG5n");
+            let file = fake.dir.path().join("src/main.rs");
+            assert_eq!(content[1]["text"], format!("look\n\nAttached files:\n- {}", file.display()));
+        }
+
+        #[test]
+        fn set_model_restarts_on_the_next_send_and_resumes() {
+            let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            assert_eq!(fake.session.model(), None);
+            fake.session.send("hi", &[]).unwrap();
+            assert_eq!(fake.until_done(), answer("fake-1"));
+            let first_pid = fake.pid();
+
+            fake.session.set_model(Some(" opus ".into()));
+            assert_eq!(fake.session.model().as_deref(), Some("opus"));
+            // nothing happens until the next prompt
+            assert_eq!(fake.log("args.log").len(), 1);
+            assert!(is_running(&first_pid));
+
+            fake.session.send("again", &[]).unwrap();
+            assert_eq!(fake.until_done(), answer_without_init());
+            let args = fake.log("args.log");
+            assert_eq!(args.len(), 2, "{args:?}");
+            assert!(!args[0].contains("--model"));
+            assert!(args[1].ends_with("--model opus --resume fake-1"), "{}", args[1]);
+            wait_for(|| (!is_running(&first_pid)).then_some(()));
+            fake.assert_quiet(); // replacing the process is not reported as a crash
+            assert_eq!(fake.session.session_id().as_deref(), Some("fake-1"));
+
+            // the same model again: the process stays
+            fake.session.set_model(Some("opus".into()));
+            fake.session.send("third", &[]).unwrap();
+            assert_eq!(fake.until_done(), answer_without_init());
+            assert_eq!(fake.log("args.log").len(), 2);
+
+            // back to the default
+            fake.session.set_model(None);
+            fake.session.send("fourth", &[]).unwrap();
+            assert_eq!(fake.until_done(), answer_without_init());
+            let args = fake.log("args.log");
+            assert_eq!(args.len(), 3, "{args:?}");
+            assert!(!args[2].contains("--model") && args[2].ends_with("--resume fake-1"), "{}", args[2]);
+        }
+
+        #[test]
+        fn a_model_given_at_start_is_passed() {
+            let fake = Fake::start_with(
+                ClaudeOptions { model: Some("sonnet".into()), resume: Some("abc".into()), add_dirs: Vec::new() },
+                INTERRUPT_GRACE,
+            );
+            assert_eq!(fake.session.model().as_deref(), Some("sonnet"));
+            let file = fake.dir.path().join("args.log");
+            let args = wait_for(|| std::fs::read_to_string(&file).ok().filter(|text| text.ends_with('\n')));
+            assert!(args.trim_end().ends_with("--model sonnet --resume abc"), "{args}");
+        }
+
+        #[test]
         fn second_prompt_uses_the_same_process() {
             let fake = Fake::start(None, &[], INTERRUPT_GRACE);
-            fake.session.send("one").unwrap();
+            fake.session.send("one", &[]).unwrap();
             assert_eq!(fake.until_done(), answer("fake-1"));
-            fake.session.send("two").unwrap();
+            fake.session.send("two", &[]).unwrap();
             // init is printed again by the fake; the same id is not reported twice
             assert_eq!(fake.until_done(), answer_without_init());
             assert_eq!(fake.log("args.log").len(), 1);
@@ -1573,8 +1918,8 @@ done
         fn resume_is_passed_and_reported_at_once() {
             let fake = Fake::start(Some("abc-123"), &[], INTERRUPT_GRACE);
             assert_eq!(fake.next(), ClaudeEvent::SessionStarted { session_id: "abc-123".into() });
-            assert_eq!(fake.session.session_id(), "abc-123");
-            fake.session.send("hi").unwrap();
+            assert_eq!(fake.session.session_id().as_deref(), Some("abc-123"));
+            fake.session.send("hi", &[]).unwrap();
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 1);
@@ -1584,7 +1929,7 @@ done
         #[test]
         fn stop_interrupts_the_turn_and_keeps_the_process() {
             let fake = Fake::start(None, &[], INTERRUPT_GRACE);
-            fake.session.send("hang").unwrap();
+            fake.session.send("hang", &[]).unwrap();
             fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_)));
             let pid = fake.pid();
 
@@ -1601,7 +1946,7 @@ done
             assert_eq!(request["request"]["subtype"], "interrupt");
 
             // same process answers the next prompt
-            fake.session.send("again").unwrap();
+            fake.session.send("again", &[]).unwrap();
             assert_eq!(fake.until_done(), answer_without_init());
             assert_eq!(fake.log("args.log").len(), 1);
             assert!(is_running(&pid));
@@ -1610,7 +1955,7 @@ done
         #[test]
         fn stop_kills_a_deaf_process_and_send_resumes() {
             let fake = Fake::start(None, &[], Duration::from_millis(200));
-            fake.session.send("deaf").unwrap();
+            fake.session.send("deaf", &[]).unwrap();
             assert_eq!(
                 fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_))),
                 vec![ClaudeEvent::SessionStarted { session_id: "fake-1".into() }, ClaudeEvent::TextDelta("working ".into())]
@@ -1622,21 +1967,21 @@ done
             wait_for(|| (!is_running(&first_pid)).then_some(()));
             fake.assert_quiet(); // the kill is not reported as a crash
 
-            fake.session.send("continue").unwrap();
+            fake.session.send("continue", &[]).unwrap();
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 2, "{args:?}");
             assert!(!args[0].contains("--resume"));
             assert!(args[1].ends_with("--resume fake-1"), "{}", args[1]);
             assert_ne!(fake.pid(), first_pid);
-            assert_eq!(fake.session.session_id(), "fake-1");
+            assert_eq!(fake.session.session_id().as_deref(), Some("fake-1"));
         }
 
         #[test]
         fn stop_when_idle_does_nothing() {
             let fake = Fake::start(None, &[], Duration::from_millis(100));
             fake.session.stop();
-            fake.session.send("hi").unwrap();
+            fake.session.send("hi", &[]).unwrap();
             assert_eq!(fake.until_done(), answer("fake-1"));
             fake.session.stop();
             fake.assert_quiet();
@@ -1647,7 +1992,7 @@ done
         #[test]
         fn crash_reports_stderr_and_send_fails_afterwards() {
             let fake = Fake::start(None, &[], INTERRUPT_GRACE);
-            fake.session.send("crash").unwrap();
+            fake.session.send("crash", &[]).unwrap();
             let events = fake.until(|e| matches!(e, ClaudeEvent::Error(_)));
             assert_eq!(
                 events,
@@ -1656,7 +2001,7 @@ done
                     ClaudeEvent::Error("boom: something broke".into())
                 ]
             );
-            let error = fake.session.send("hello?").unwrap_err();
+            let error = fake.session.send("hello?", &[]).unwrap_err();
             assert!(error.contains("exited"), "{error}");
             fake.session.stop(); // nothing to stop
             fake.assert_quiet();
@@ -1666,16 +2011,16 @@ done
         #[test]
         fn clean_exit_in_the_middle_of_a_turn_is_an_error() {
             let fake = Fake::start(None, &[], INTERRUPT_GRACE);
-            fake.session.send("quit").unwrap();
+            fake.session.send("quit", &[]).unwrap();
             let events = fake.until(|e| matches!(e, ClaudeEvent::Error(_)));
             assert_eq!(events.last(), Some(&ClaudeEvent::Error("Claude exited before the turn was finished".into())));
-            assert!(fake.session.send("hello?").is_err());
+            assert!(fake.session.send("hello?", &[]).is_err());
         }
 
         #[test]
         fn drop_stops_the_process() {
             let fake = Fake::start(None, &[], INTERRUPT_GRACE);
-            fake.session.send("hang").unwrap();
+            fake.session.send("hang", &[]).unwrap();
             fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_)));
             let pid = fake.pid();
             assert!(is_running(&pid));
@@ -1698,7 +2043,7 @@ done
         #[test]
         fn drop_while_a_stop_is_pending() {
             let fake = Fake::start(None, &[], Duration::from_secs(30));
-            fake.session.send("deaf").unwrap();
+            fake.session.send("deaf", &[]).unwrap();
             fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_)));
             let pid = fake.pid();
             fake.session.stop();
@@ -1726,15 +2071,14 @@ done
             let session = Session::start_with_config(
                 config,
                 dir.path(),
-                &[],
-                None,
+                &ClaudeOptions::default(),
                 Arc::new(move |event| {
                     if matches!(event, ClaudeEvent::Done { .. })
                         && dones.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
                     {
                         if let Some(session) = lock(&for_callback).as_ref() {
                             session.stop();
-                            session.send("from the callback").unwrap();
+                            session.send("from the callback", &[]).unwrap();
                         }
                     }
                     let _ = tx.send(event);
@@ -1742,7 +2086,7 @@ done
             )
             .unwrap();
             *lock(&slot) = Some(session);
-            lock(&slot).as_ref().unwrap().send("first").unwrap();
+            lock(&slot).as_ref().unwrap().send("first", &[]).unwrap();
 
             let mut dones_seen = 0;
             while dones_seen < 2 {

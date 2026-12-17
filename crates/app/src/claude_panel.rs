@@ -1,5 +1,6 @@
 //! The Claude panel: several conversations per ticket, each with its own CLI session, a streamed
-//! conversation view, an input with attachments, a model picker, history and settings.
+//! conversation view, an input with attachments, model, effort and permission pickers per
+//! session, history and settings.
 //!
 //! The shell creates one [`ClaudePanel`] per open ticket and listens to its
 //! [`ClaudePanelEvent`]s; see `claude_contract.rs`. Everything that blocks (starting the CLI,
@@ -18,7 +19,9 @@ mod tokens;
 #[allow(unused_imports)] // for the shell: `cx.set_global(claude_panel::ReduceMotion(true))`
 pub use motion::ReduceMotion;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +55,11 @@ const BUSY_NOTICE: &str = "Claude is still working. Wait for it or press Stop, t
 /// The paperclip of the Attach button. Drawn as an image, so that the panel needs no entry in
 /// the shell's icon assets; the stroke colour is `TEXT_SOFT`.
 const PAPERCLIP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 16 16" fill="none" stroke="#b4b8bf" stroke-width="1.4" stroke-linecap="round"><path d="M13 7.5l-5 5a3 3 0 01-4.2-4.2l5.5-5.5a2 2 0 012.8 2.8L6.7 11a1 1 0 01-1.4-1.4l4.5-4.5"/></svg>"##;
+
+/// The shield of the permissions button (Lucide "shield"), in `TEXT_SOFT`, and with an
+/// exclamation mark in `theme::RED_TEXT` for "Full access".
+const SHIELD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#b4b8bf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>"##;
+const SHIELD_WARNING_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#f08a80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>"##;
 
 /// One thing shown in a conversation.
 enum Item {
@@ -109,6 +117,8 @@ struct Session {
     turn_first_item: usize,
     /// The model the running turn was sent with; `None` is the CLI's default.
     sent_model: Option<String>,
+    /// The permission mode the running turn was sent with.
+    sent_mode: String,
     /// What the running turn was started with, until the CLI has taken it: put back into the
     /// input when the CLI could not be started.
     unsent: Option<(String, Vec<Pending>)>,
@@ -143,13 +153,21 @@ pub struct ClaudePanel {
     history_open: bool,
     settings_open: bool,
     model_open: bool,
+    effort_open: bool,
+    permission_open: bool,
     /// Counts popovers opened, so that each plays its enter animation.
     opened: u64,
     /// A line above the input: why something was not attached, or that Claude is busy.
     notice: Option<SharedString>,
     pasted_images: usize,
     paperclip: Arc<Image>,
+    shield: Arc<Image>,
+    shield_warning: Arc<Image>,
     tabs_scroll: ScrollHandle,
+    /// The session whose tab was last scrolled into view.
+    tabs_scrolled_to: Option<u64>,
+    /// How wide the row under the input was in the last frame; picks how much the pickers say.
+    composer_width: Rc<Cell<Pixels>>,
 }
 
 impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
@@ -167,11 +185,17 @@ impl ClaudePanel {
             history_open: false,
             settings_open: false,
             model_open: false,
+            effort_open: false,
+            permission_open: false,
             opened: 0,
             notice: None,
             pasted_images: 0,
             paperclip: Arc::new(Image::from_bytes(ImageFormat::Svg, PAPERCLIP_SVG.to_vec())),
+            shield: Arc::new(Image::from_bytes(ImageFormat::Svg, SHIELD_SVG.to_vec())),
+            shield_warning: Arc::new(Image::from_bytes(ImageFormat::Svg, SHIELD_WARNING_SVG.to_vec())),
             tabs_scroll: ScrollHandle::new(),
+            tabs_scrolled_to: None,
+            composer_width: Rc::new(Cell::new(px(0.))),
             ctx,
         };
         for info in panel.ctx.sessions.clone() {
@@ -179,7 +203,11 @@ impl ClaudePanel {
             panel.sessions.push(session);
         }
         if panel.sessions.is_empty() {
-            let info = SessionInfo { model: panel.settings.default_model.clone(), ..Default::default() };
+            let info = SessionInfo {
+                model: panel.settings.default_model.clone(),
+                effort: panel.settings.default_effort.clone(),
+                ..Default::default()
+            };
             let session = panel.make_session(info, window, cx);
             panel.sessions.push(session);
         }
@@ -289,6 +317,7 @@ impl ClaudePanel {
             turn_started: None,
             turn_first_item: 0,
             sent_model: None,
+            sent_mode: String::new(),
             unsent: None,
             attention: None,
             used_tools: false,
@@ -301,13 +330,19 @@ impl ClaudePanel {
         }
     }
 
-    /// What a new conversation starts with: the default model of the settings and, for the
+    /// What a new conversation starts with: the default model and effort of the settings (the
+    /// permission mode follows the settings until it is chosen for the session) and, for the
     /// model button, what the CLI's own default was the last time a session of this ticket
     /// heard of it (the session shown first, then any other).
     fn new_info(&self) -> SessionInfo {
         let known = |session: &Session| session.info.resolved_model.clone();
         let resolved_model = self.sessions.get(self.active).and_then(known).or_else(|| self.sessions.iter().rev().find_map(known));
-        SessionInfo { model: self.settings.default_model.clone(), resolved_model, ..Default::default() }
+        SessionInfo {
+            model: self.settings.default_model.clone(),
+            effort: self.settings.default_effort.clone(),
+            resolved_model,
+            ..Default::default()
+        }
     }
 
     fn session_mut(&mut self, key: u64) -> Option<&mut Session> {
@@ -334,7 +369,6 @@ impl ClaudePanel {
         }
         self.active = ix;
         self.notice = None;
-        self.tabs_scroll.scroll_to_item(ix);
         self.sessions[ix].input.update(cx, |input, cx| input.focus(window, cx));
         self.load_transcript_of_active(cx);
         self.emit_sessions(cx);
@@ -465,12 +499,18 @@ impl ClaudePanel {
     fn options_for(&self, info: &SessionInfo) -> ClaudeOptions {
         ClaudeOptions {
             model: info.model.clone(),
+            effort: info.effort.clone(),
             resume: info.id.clone(),
             add_dirs: self.ctx.add_dirs.clone(),
-            permission_mode: Some(self.settings.permission_mode.clone()),
+            permission_mode: Some(self.mode_of(info).to_string()),
             connection: self.settings.connection,
             program: self.program.clone(),
         }
+    }
+
+    /// The permission mode `info`'s session runs with.
+    fn mode_of<'a>(&'a self, info: &'a SessionInfo) -> &'a str {
+        logic::session_permission_mode(info.permission_mode.as_deref(), &self.settings)
     }
 
     fn send(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -489,6 +529,7 @@ impl ClaudePanel {
         }
         self.notice = None;
         let options = self.options_for(&self.sessions[ix].info);
+        let mode = self.mode_of(&self.sessions[ix].info).to_string();
         let session = &mut self.sessions[ix];
         session.input.update(cx, |input, cx| input.set_value("", window, cx));
         let pending = std::mem::take(&mut session.attachments);
@@ -506,6 +547,7 @@ impl ClaudePanel {
         session.turn += 1;
         session.turn_started = Some(Instant::now());
         session.sent_model = session.info.model.clone();
+        session.sent_mode = mode;
         session.unsent = Some((text.clone(), pending));
         session.attention = None;
         session.used_tools = false;
@@ -525,7 +567,8 @@ impl ClaudePanel {
             self.start_and_send(key, options, text, attachments, window, cx);
         }
         if titled {
-            self.tabs_scroll.scroll_to_item(ix);
+            // the tab got wider: keep it in view
+            self.tabs_scrolled_to = None;
             self.emit_sessions(cx);
         }
         cx.notify();
@@ -842,12 +885,18 @@ impl ClaudePanel {
     // -- settings ------------------------------------------------------------------------------
 
     fn apply_settings(&mut self, settings: ClaudeSettings) {
-        let restart = settings.connection != self.settings.connection || settings.permission_mode != self.settings.permission_mode;
+        let reconnect = settings.connection != self.settings.connection;
         self.settings = settings;
-        if restart {
-            // A running turn finishes with what it was started with.
-            for session in &mut self.sessions {
+        for session in &mut self.sessions {
+            if reconnect {
+                // A running turn finishes with what it was started with.
                 session.stale = session.claude.is_some();
+            }
+            if let Some(claude) = &session.claude {
+                // Sessions without a mode of their own follow the settings; the CLI restarts
+                // with --resume on the next send when that changed the mode.
+                let mode = logic::session_permission_mode(session.info.permission_mode.as_deref(), &self.settings);
+                claude.set_permission_mode(Some(mode.to_string()));
             }
         }
     }
@@ -879,6 +928,59 @@ impl ClaudePanel {
         cx.notify();
     }
 
+    fn set_session_effort(&mut self, key: u64, effort: Option<String>, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        if session.info.effort == effort {
+            return;
+        }
+        session.info.effort = effort.clone();
+        if let Some(claude) = &session.claude {
+            // takes effect on the next send made while no turn runs
+            claude.set_effort(effort);
+        }
+        self.emit_sessions(cx);
+        cx.notify();
+    }
+
+    /// Chooses the permission mode of one session. Choosing what the settings say clears the
+    /// session's own choice, so that it follows the settings again.
+    fn set_session_permission_mode(&mut self, key: u64, mode: String, cx: &mut Context<Self>) {
+        let own = (mode != self.settings.permission_mode).then_some(mode.clone());
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        if session.info.permission_mode == own {
+            return;
+        }
+        session.info.permission_mode = own;
+        if let Some(claude) = &session.claude {
+            // takes effect on the next send made while no turn runs
+            claude.set_permission_mode(Some(mode));
+        }
+        self.emit_sessions(cx);
+        cx.notify();
+    }
+
+    /// Opens or closes one of the pickers under the input; opening one closes the others.
+    fn open_picker(&mut self, picker: Picker, open: bool, cx: &mut Context<Self>) {
+        // A close may arrive after another picker opened (the click that opens one is the
+        // click outside the other): it only closes its own.
+        if open {
+            self.model_open = false;
+            self.effort_open = false;
+            self.permission_open = false;
+        }
+        match picker {
+            Picker::Model => self.model_open = open,
+            Picker::Effort => self.effort_open = open,
+            Picker::Permissions => self.permission_open = open,
+        }
+        self.opened += u64::from(open);
+        cx.notify();
+    }
+
     fn open_history(&mut self, open: bool, cx: &mut Context<Self>) {
         self.history_open = open;
         self.opened += u64::from(open);
@@ -897,6 +999,14 @@ impl ClaudePanel {
         }
         cx.notify();
     }
+}
+
+/// The pickers under the input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    Model,
+    Effort,
+    Permissions,
 }
 
 /// What the shell is told when a turn ends.
@@ -930,11 +1040,17 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
                 }
             }
         }
-        let mode = logic::permission_label(&settings.permission_mode);
+        // the mode the turn was sent with
+        let mode = if session.sent_mode.is_empty() {
+            logic::session_permission_mode(session.info.permission_mode.as_deref(), settings).to_string()
+        } else {
+            session.sent_mode.clone()
+        };
+        let mode = logic::permission_label(&mode);
         let reason = logic::denied_reason(denied_tools);
         session.items.push(Item::Note(
             format!(
-                "{reason}. Permissions are set to \"{mode}\"; change them in the settings (gear), or allow the tool in Claude Code's own settings."
+                "{reason}. This session's permissions are \"{mode}\"; change them with the permissions button under the input (or the default in the settings, gear), or allow the tool in Claude Code's own settings."
             )
             .into(),
         ));
@@ -1214,6 +1330,25 @@ impl ClaudePanel {
                 },
             )
         };
+        let effort = {
+            let view = view.clone();
+            let current = settings.default_effort.clone();
+            picker_button("claude-set-effort", logic::effort_label(current.as_deref())).dropdown_menu_with_anchor(
+                Anchor::TopRight,
+                move |menu, window, _| {
+                    api::claude_efforts().into_iter().fold(menu, |menu, choice| {
+                        let id = choice.id.clone();
+                        menu.item(PopupMenuItem::new(choice.label).checked(current == choice.id).on_click(window.listener_for(
+                            &view,
+                            move |this: &mut ClaudePanel, _, _, cx| {
+                                let id = id.clone();
+                                this.change_settings(|s| s.default_effort = id, cx)
+                            },
+                        )))
+                    })
+                },
+            )
+        };
         let permissions = {
             let view = view.clone();
             let current = settings.permission_mode.clone();
@@ -1231,11 +1366,8 @@ impl ClaudePanel {
                 },
             )
         };
-        let permission_hint = api::claude_permission_modes()
-            .into_iter()
-            .find(|choice| choice.id == settings.permission_mode)
-            .map(|choice| choice.hint)
-            .unwrap_or("");
+        let permission_hint = logic::permission_hint(&settings.permission_mode);
+        let hint_colour = if api::is_full_access(&settings.permission_mode) { theme::red_text() } else { theme::muted() };
         let sound_done = {
             let view = view.clone();
             Switch::new("claude-set-sound-done").small().checked(settings.sound_done).color(accent).on_click(move |on: &bool, _, cx| {
@@ -1259,8 +1391,10 @@ impl ClaudePanel {
                 list.child(settings_hint("ANTHROPIC_API_KEY is not set in the app's environment. Start the app with it set, or use the Claude Code login.", hex(AMBER_TEXT)))
             })
             .child(settings_row("Default model", model))
-            .child(settings_row("Permissions", permissions))
-            .when(!permission_hint.is_empty(), |list| list.child(settings_hint(permission_hint, theme::muted())))
+            .child(settings_row("Default effort", effort))
+            .child(settings_row("Default permissions", permissions))
+            .when(!permission_hint.is_empty(), |list| list.child(settings_hint(permission_hint, hint_colour)))
+            .child(settings_hint("Each session can choose its own model, effort and permissions under the input.", theme::muted()))
             .child(settings_row("Sound when done", sound_done))
             .child(settings_row("Sound on question", sound_question))
     }
@@ -1276,7 +1410,7 @@ impl ClaudePanel {
             let (rest, hover, pressed) =
                 if selected { (raised, raised, raised) } else { (motion::clear(hex(HOVER)), hex(HOVER), hex(PRESSED)) };
             let tab = h_flex()
-                .id(("claude-tab", key as usize))
+                .id(SharedString::from(format!("claude-tab-{key}")))
                 .group(group.clone())
                 .flex_none()
                 .h(ROW)
@@ -1319,10 +1453,19 @@ impl ClaudePanel {
             );
         }
 
+        // The active tab is scrolled into view once each time another session is shown (or its
+        // tab got wider). `scroll_to_item` waits until the strip has laid the tab out, so it
+        // also works for a tab that is new in this frame; the user can scroll it away after.
+        let handle = self.tabs_scroll.clone();
+        let active_key = self.sessions.get(active).map(|session| session.key);
+        if self.tabs_scrolled_to != active_key {
+            handle.scroll_to_item(active);
+            self.tabs_scrolled_to = active_key;
+        }
+
         // The underline of the active tab is drawn over the tab strip, so that it can slide from
         // one tab to the next. Where the tabs are is known from the last frame; the check below
         // asks for one more frame when that has changed (a new tab, a new title, scrolling).
-        let handle = self.tabs_scroll.clone();
         let strip = handle.bounds();
         let used = handle.bounds_for_item(active);
         let scrolled = handle.offset().x;
@@ -1340,30 +1483,69 @@ impl ClaudePanel {
                 .rounded(px(1.))
                 .bg(accent)
         });
-        let check = canvas(
-            move |_, window, _| {
-                let moved = match (handle.bounds_for_item(active), used) {
-                    (Some(now), Some(used)) => {
-                        (now.left() - used.left()).abs() > px(0.5)
-                            || (now.size.width - used.size.width).abs() > px(0.5)
-                            || (now.bottom() - used.bottom()).abs() > px(0.5)
+        let check = {
+            let handle = handle.clone();
+            canvas(
+                move |_, window, _| {
+                    let moved = match (handle.bounds_for_item(active), used) {
+                        (Some(now), Some(used)) => {
+                            (now.left() - used.left()).abs() > px(0.5)
+                                || (now.size.width - used.size.width).abs() > px(0.5)
+                                || (now.bottom() - used.bottom()).abs() > px(0.5)
+                        }
+                        (None, None) => false,
+                        _ => true,
+                    };
+                    // `scroll_to_item` is applied while the strip is laid out, after this render
+                    if moved || (handle.offset().x - scrolled).abs() > px(0.5) {
+                        window.request_animation_frame();
                     }
-                    (None, None) => false,
-                    _ => true,
-                };
-                // `scroll_to_item` is applied while the strip is laid out, after this render
-                if moved || (handle.offset().x - scrolled).abs() > px(0.5) {
-                    window.request_animation_frame();
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_0();
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0()
+        };
+
+        // More tabs than fit: a fade and a chevron at the side(s) with hidden tabs. The wheel
+        // (vertical too) and the trackpad scroll the strip as well.
+        let max = handle.max_offset().x;
+        let more_left = scrolled < px(-0.5);
+        let more_right = max > px(0.5) && scrolled > -max + px(0.5);
+        let edge = |left: bool, window: &mut Window, cx: &mut Context<Self>| {
+            let id = if left { "claude-tabs-left" } else { "claude-tabs-right" };
+            let panel = theme::panel();
+            let (from, to) = if left { (panel, panel.opacity(0.)) } else { (panel.opacity(0.), panel) };
+            let button = ghost(id, px(20.), false, window, cx)
+                .w(px(18.))
+                .px_0()
+                .justify_center()
+                .bg(panel)
+                .text_color(hex(TEXT_SOFT))
+                .child(Icon::new(if left { IconName::ChevronLeft } else { IconName::ChevronRight }).xsmall())
+                .tooltip(tip(if left { "Earlier tabs" } else { "More tabs" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.scroll_tabs_by(if left { TAB_SCROLL_STEP } else { -TAB_SCROLL_STEP }, cx)
+                }))
+                .test_support();
+            h_flex()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .when(left, |edge| edge.left_0().justify_start())
+                .when(!left, |edge| edge.right_0().justify_end())
+                .w(px(40.))
+                .bg(linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.)))
+                .child(button)
+        };
+        let left_edge = more_left.then(|| edge(true, window, cx));
+        let right_edge = more_right.then(|| edge(false, window, cx));
 
         h_flex()
             .h(px(34.))
             .flex_none()
+            .w_full()
+            .min_w_0()
             .px(px(6.))
             .gap(px(2.))
             .border_b_1()
@@ -1372,20 +1554,37 @@ impl ClaudePanel {
             .child(
                 div()
                     .relative()
+                    .flex_1()
                     .min_w_0()
-                    .flex_shrink(1.)
                     .h_full()
                     .overflow_hidden()
                     .child(
                         h_flex()
                             .id("claude-tabs")
-                            .h_full()
+                            .size_full()
                             .gap(px(2.))
                             .overflow_x_scroll()
                             .track_scroll(&self.tabs_scroll)
-                            .children(tabs),
+                            .on_scroll({
+                                let handle = self.tabs_scroll.clone();
+                                let view = cx.entity_id();
+                                move |event: &ScrollEvent, window, cx| {
+                                    let delta = event.delta.pixel_delta(window.line_height());
+                                    let fix = logic::tab_strip_scroll_fix(delta.x.into(), delta.y.into());
+                                    if fix != 0. {
+                                        // clamped by the strip when it is laid out
+                                        let offset = handle.offset();
+                                        handle.set_offset(point(offset.x + px(fix), offset.y));
+                                        cx.notify(view);
+                                    }
+                                }
+                            })
+                            .children(tabs)
+                            .test_support(),
                     )
                     .children(underline)
+                    .children(left_edge)
+                    .children(right_edge)
                     .child(check),
             )
             .child(
@@ -1399,6 +1598,35 @@ impl ClaudePanel {
                     .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx)))
                     .test_support(),
             )
+    }
+
+    /// An invisible element that keeps [`ClaudePanel::composer_width`] up to date: the row under
+    /// the input is measured after layout, and the panel renders again when that changed what
+    /// the pickers can show.
+    fn measure_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = self.composer_width.clone();
+        let view = cx.entity_id();
+        canvas(
+            move |bounds, _, cx| {
+                let tier = |w: Pixels| (w == px(0.) || w >= COMPOSER_ROOMY, w < COMPOSER_NARROW);
+                let before = width.replace(bounds.size.width);
+                if tier(before) != tier(bounds.size.width) {
+                    cx.notify(view);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
+    /// Scrolls the session tabs sideways by `by` (positive shows tabs further left).
+    fn scroll_tabs_by(&mut self, by: Pixels, cx: &mut Context<Self>) {
+        let handle = &self.tabs_scroll;
+        let max = handle.max_offset().x;
+        let x = (handle.offset().x + by).clamp(-max, px(0.));
+        handle.set_offset(point(x, handle.offset().y));
+        cx.notify();
     }
 
     fn render_conversation(&mut self, accent: Hsla, cx: &mut Context<Self>) -> AnyElement {
@@ -1518,39 +1746,37 @@ impl ClaudePanel {
         }
         let has_chips = !chips.is_empty();
 
+        // How much the pickers say depends on how wide this row was in the last frame.
+        let width = self.composer_width.get();
+        let roomy = width == px(0.) || width >= COMPOSER_ROOMY;
+        let narrow = !roomy && width < COMPOSER_NARROW;
+
+        // -- model
         let current = session.info.model.clone();
         let resolved = session.info.resolved_model.clone();
         let label = logic::picker_label(current.as_deref(), resolved.as_deref());
-        let model_button = ghost("claude-model", CONTROL, self.model_open, window, cx)
-            .child(SharedString::from(label.main))
-            .children(label.detail.map(|detail| div().text_color(theme::muted()).child(SharedString::from(detail))))
-            .child(Icon::new(IconName::ChevronDown).xsmall())
+        let model_button = shrinking(ghost("claude-model", CONTROL, self.model_open, window, cx))
+            .child(picker_text(label.main))
+            .when(roomy, |button| {
+                button.children(label.detail.map(|detail| picker_text(detail).text_color(theme::muted())))
+            })
+            .child(Icon::new(IconName::ChevronDown).xsmall().flex_none())
             .when(!self.model_open, |button| button.tooltip(tip(label.hint)))
             .test_support()
             .into_any_element();
         let model_menu = self.model_open.then(|| {
             let mut rows = Vec::new();
             for (ix, choice) in api::claude_models().into_iter().enumerate() {
-                let chosen = choice.id == current;
                 let id = choice.id.clone();
                 // the Default row says what it stands for, when that is known
                 let detail = choice.id.is_none().then(|| resolved.as_deref().map(logic::friendly_model)).flatten();
-                let row = h_flex().id(("claude-model-choice", ix)).h(px(28.)).pl(px(6.)).pr_3().gap(px(6.)).rounded(px(5.)).cursor_pointer();
                 rows.push(
-                    on_raised(row, &format!("claude-model-choice-{ix}"), window, cx)
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .size(px(16.))
-                                .justify_center()
-                                .when(chosen, |mark| mark.child(Icon::new(IconName::Check).xsmall())),
-                        )
+                    choice_row(format!("claude-model-choice-{ix}"), choice.id == current, window, cx)
                         .child(SharedString::from(choice.label))
                         .children(detail.map(|detail| div().text_color(theme::muted()).child(SharedString::from(detail))))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.model_open = false;
                             this.set_session_model(key, id.clone(), cx);
-                            cx.notify();
                         }))
                         .test_support()
                         .into_any_element(),
@@ -1559,17 +1785,98 @@ impl ClaudePanel {
             let content = v_flex().min_w(px(170.)).child(popover_title("Model for this session")).children(rows);
             popover_surface("claude-model-surface", self.opened, content, cx)
         });
-        let model = Popover::new("claude-model-popover")
-            .anchor(Anchor::BottomLeft)
-            .appearance(false)
-            .open(self.model_open)
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                this.model_open = *open;
-                this.opened += u64::from(*open);
-                cx.notify();
-            }))
-            .trigger(Trigger(model_button))
-            .children(model_menu);
+        let model = picker_popover(Picker::Model, Anchor::BottomLeft, self.model_open, model_button, model_menu, cx);
+
+        // -- effort
+        let effort = session.info.effort.clone();
+        let effort_button = shrinking(ghost("claude-effort", CONTROL, self.effort_open, window, cx))
+            .child(Icon::new(effort_icon(effort.as_deref())).small().flex_none())
+            .when(!narrow, |button| {
+                button
+                    .child(picker_text(logic::effort_short(effort.as_deref())))
+                    .child(Icon::new(IconName::ChevronDown).xsmall().flex_none())
+            })
+            .when(!self.effort_open, |button| button.tooltip(tip(logic::effort_hint(effort.as_deref()))))
+            .test_support()
+            .into_any_element();
+        let effort_menu = self.effort_open.then(|| {
+            let mut rows = Vec::new();
+            for (ix, choice) in api::claude_efforts().into_iter().enumerate() {
+                let id = choice.id.clone();
+                let detail = choice.id.is_none().then_some("Claude Code's own setting");
+                rows.push(
+                    choice_row(format!("claude-effort-choice-{ix}"), choice.id == effort, window, cx)
+                        .child(Icon::new(effort_icon(choice.id.as_deref())).small().flex_none().text_color(theme::muted()))
+                        .child(SharedString::from(choice.label))
+                        .children(detail.map(|detail| div().text_color(theme::muted()).child(detail)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.effort_open = false;
+                            this.set_session_effort(key, id.clone(), cx);
+                        }))
+                        .test_support()
+                        .into_any_element(),
+                );
+            }
+            let content = v_flex().min_w(px(190.)).child(popover_title("Effort for this session")).children(rows);
+            popover_surface("claude-effort-surface", self.opened, content, cx)
+        });
+        let effort = picker_popover(Picker::Effort, Anchor::BottomLeft, self.effort_open, effort_button, effort_menu, cx);
+
+        // -- permissions
+        let mode = self.mode_of(&session.info).to_string();
+        let full_access = api::is_full_access(&mode);
+        let mode_tip = if full_access {
+            format!("Full access: {}. Click to change", logic::permission_hint(&mode).to_lowercase())
+        } else {
+            format!("Permissions for this session: {}", logic::permission_label(&mode))
+        };
+        let shield = if full_access { self.shield_warning.clone() } else { self.shield.clone() };
+        let permission_button = shrinking(ghost("claude-permissions", CONTROL, self.permission_open, window, cx))
+            .when(full_access, |button| button.text_color(theme::red_text()))
+            .child(img(shield).size(px(13.)).flex_none())
+            .when(!narrow, |button| {
+                button
+                    .child(picker_text(logic::permission_short(&mode)))
+                    .child(Icon::new(IconName::ChevronDown).xsmall().flex_none())
+            })
+            .when(!self.permission_open, |button| button.tooltip(tip(mode_tip)))
+            .test_support()
+            .into_any_element();
+        let permission_menu = self.permission_open.then(|| {
+            let default_mode = self.settings.permission_mode.clone();
+            let mut rows = Vec::new();
+            for (ix, choice) in api::claude_permission_modes().into_iter().enumerate() {
+                let warn = api::is_full_access(choice.id);
+                let label = if choice.id == default_mode {
+                    format!("{} (default)", choice.label)
+                } else {
+                    choice.label.to_string()
+                };
+                rows.push(
+                    choice_row(format!("claude-permissions-choice-{ix}"), choice.id == mode, window, cx)
+                        .h_auto()
+                        .py(px(5.))
+                        .items_start()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().when(warn, |text| text.text_color(theme::red_text())).child(label))
+                                .child(div().text_size(SMALL_SIZE).text_color(theme::muted()).child(choice.hint)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.permission_open = false;
+                            this.set_session_permission_mode(key, choice.id.to_string(), cx);
+                        }))
+                        .test_support()
+                        .into_any_element(),
+                );
+            }
+            let content = v_flex().w(px(260.)).child(popover_title("Permissions for this session")).children(rows);
+            popover_surface("claude-permissions-surface", self.opened, content, cx)
+        });
+        let permissions =
+            picker_popover(Picker::Permissions, Anchor::BottomRight, self.permission_open, permission_button, permission_menu, cx);
 
         let action = if session.running {
             let stop = h_flex()
@@ -1605,7 +1912,7 @@ impl ClaudePanel {
         };
         let attach = ghost("claude-attach", CONTROL, false, window, cx)
             .child(img(self.paperclip.clone()).size(px(13.)).flex_none())
-            .child("Attach")
+            .when(roomy, |button| button.child("Attach"))
             .tooltip(tip("Attach files or images"))
             .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
             .test_support();
@@ -1634,6 +1941,8 @@ impl ClaudePanel {
             )
             .child(
                 h_flex()
+                    .relative()
+                    .min_w_0()
                     .gap(px(2.))
                     .px(px(6.))
                     .py(px(6.))
@@ -1641,10 +1950,68 @@ impl ClaudePanel {
                     .text_color(hex(TEXT_SOFT))
                     .child(attach)
                     .child(model)
-                    .child(div().flex_1())
-                    .child(action),
+                    .child(effort)
+                    .child(permissions)
+                    .child(div().flex_1().min_w(px(4.)))
+                    .child(action)
+                    .child(self.measure_composer(cx)),
             )
             .into_any_element()
+    }
+}
+
+/// A picker under the input as a popover above its button.
+fn picker_popover(
+    picker: Picker,
+    anchor: Anchor,
+    open: bool,
+    button: AnyElement,
+    menu: Option<AnyElement>,
+    cx: &mut Context<ClaudePanel>,
+) -> Popover {
+    let id = match picker {
+        Picker::Model => "claude-model-popover",
+        Picker::Effort => "claude-effort-popover",
+        Picker::Permissions => "claude-permissions-popover",
+    };
+    Popover::new(id)
+        .anchor(anchor)
+        .appearance(false)
+        .open(open)
+        // the button may get narrower than its text when the panel is narrow
+        .trigger_style(StyleRefinement::default().min_w_0().flex_shrink(1.))
+        .on_open_change(cx.listener(move |this, open: &bool, _, cx| this.open_picker(picker, *open, cx)))
+        .trigger(Trigger(button))
+        .children(menu)
+}
+
+/// A picker button that may shrink: its texts truncate.
+fn shrinking(button: Stateful<Div>) -> Stateful<Div> {
+    button.flex_shrink(1.).min_w_0().overflow_hidden()
+}
+
+/// A text on a picker button; cut with "…" when the button is too narrow.
+fn picker_text(text: impl Into<SharedString>) -> Div {
+    div().min_w_0().truncate().child(text.into())
+}
+
+/// One choice in a picker's popover: a check mark when it is the current one, then whatever
+/// the caller adds.
+fn choice_row(id: String, chosen: bool, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    let row = h_flex().id(SharedString::from(id.clone())).h(px(28.)).pl(px(6.)).pr_3().gap(px(6.)).rounded(px(5.)).cursor_pointer();
+    on_raised(row, &id, window, cx).child(
+        h_flex().flex_none().size(px(16.)).justify_center().when(chosen, |mark| mark.child(Icon::new(IconName::Check).xsmall())),
+    )
+}
+
+/// The icon of an effort level: a battery that fills up with the level.
+fn effort_icon(effort: Option<&str>) -> IconName {
+    match effort {
+        Some("low") => IconName::BatteryLow,
+        Some("medium") => IconName::BatteryMedium,
+        Some("high") | Some("xhigh") => IconName::BatteryFull,
+        Some("max") => IconName::BatteryCharging,
+        _ => IconName::Battery,
     }
 }
 

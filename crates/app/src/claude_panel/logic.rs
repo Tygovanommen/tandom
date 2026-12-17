@@ -287,6 +287,68 @@ pub fn permission_label(id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+/// What to add to GPUI's own sideways scroll of the session tabs for one wheel or trackpad
+/// event with the pixel deltas `dx`, `dy`.
+///
+/// A container that scrolls only sideways moves by `dx` when it is not zero and by `dy`
+/// otherwise (gpui 0.3 `paint_scroll_listener`). A vertical swipe on a trackpad nearly always
+/// carries a little `dx` as well, so the strip crawled by that bit instead of following the
+/// swipe. When the event is mostly vertical this returns `dy - dx`, which makes the total `dy`.
+pub fn tab_strip_scroll_fix(dx: f32, dy: f32) -> f32 {
+    if dx != 0. && dy.abs() > dx.abs() {
+        dy - dx
+    } else {
+        0.
+    }
+}
+
+/// The one-line explanation of a permission mode; empty for an unknown one.
+pub fn permission_hint(id: &str) -> &'static str {
+    ws_core::api::claude_permission_modes().into_iter().find(|choice| choice.id == id).map(|choice| choice.hint).unwrap_or("")
+}
+
+/// The permission mode a session runs with: its own choice, else the one of the settings.
+pub fn session_permission_mode<'a>(own: Option<&'a str>, settings: &'a ClaudeSettings) -> &'a str {
+    own.map(str::trim).filter(|mode| !mode.is_empty()).unwrap_or(&settings.permission_mode)
+}
+
+/// The label of an effort level in the pickers ("Default" for none); an unknown one is shown as
+/// it is.
+pub fn effort_label(id: Option<&str>) -> String {
+    ws_core::api::claude_efforts()
+        .into_iter()
+        .find(|choice| choice.id.as_deref() == id)
+        .map(|choice| choice.label)
+        .unwrap_or_else(|| id.unwrap_or("Default").to_string())
+}
+
+/// What the effort button of the input box says: the level, short, or "Effort" for the CLI's
+/// default.
+pub fn effort_short(id: Option<&str>) -> String {
+    match id {
+        None => "Effort".to_string(),
+        Some("xhigh") => "XHigh".to_string(),
+        Some(other) => effort_label(Some(other)),
+    }
+}
+
+/// The tooltip of the effort button.
+pub fn effort_hint(id: Option<&str>) -> String {
+    match id {
+        None => "Effort for this session: Claude Code's default".to_string(),
+        Some(_) => format!("Effort for this session: {}", effort_label(id)),
+    }
+}
+
+/// What the permissions button of the input box says: short, so that three pickers fit.
+pub fn permission_short(id: &str) -> String {
+    match id {
+        "acceptEdits" => "Edits".to_string(),
+        "plan" => "Plan".to_string(),
+        other => permission_label(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -295,8 +357,9 @@ mod tests {
     use ws_core::api::{ClaudeSettings, Sound};
 
     use super::{
-        ago, denied_reason, friendly_model, login_needed, model_label, pasted_paths, permission_label, picker_label,
-        sound_for_turn, title_from_prompt, tool_line, turn_seconds, ToolKind, DEFAULT_MODEL_HINT,
+        ago, denied_reason, effort_hint, effort_label, effort_short, friendly_model, login_needed, model_label,
+        pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
+        sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, DEFAULT_MODEL_HINT,
     };
 
     #[test]
@@ -454,6 +517,37 @@ mod tests {
         assert_eq!(model_label(Some("opus")), "Opus");
         assert_eq!(model_label(Some("claude-x-1")), "claude-x-1");
         assert_eq!(permission_label("acceptEdits"), "Accept edits");
+        assert_eq!(permission_label("bypassPermissions"), "Full access");
         assert_eq!(permission_label("odd"), "odd");
+        assert!(permission_hint("bypassPermissions").contains("shell commands"));
+        assert_eq!(permission_hint("odd"), "");
+        assert_eq!(permission_short("acceptEdits"), "Edits");
+        assert_eq!(permission_short("auto"), "Auto");
+        assert_eq!(permission_short("bypassPermissions"), "Full access");
+    }
+
+    #[test]
+    fn efforts_and_session_modes() {
+        assert_eq!(effort_label(None), "Default");
+        assert_eq!(effort_label(Some("xhigh")), "Extra high");
+        assert_eq!(effort_label(Some("odd")), "odd");
+        assert_eq!(effort_short(None), "Effort");
+        assert_eq!(effort_short(Some("xhigh")), "XHigh");
+        assert_eq!(effort_short(Some("max")), "Max");
+        assert!(effort_hint(None).contains("default"));
+        assert!(effort_hint(Some("low")).ends_with("Low"));
+
+        // a mouse wheel (no dx) and a sideways swipe need nothing; a vertical swipe with a bit
+        // of dx is made to scroll by its dy
+        assert_eq!(tab_strip_scroll_fix(0., -30.), 0.);
+        assert_eq!(tab_strip_scroll_fix(-25., 3.), 0.);
+        assert_eq!(tab_strip_scroll_fix(10., 10.), 0.);
+        assert_eq!(tab_strip_scroll_fix(0.5, -30.), -30.5);
+        assert_eq!(0.5 + tab_strip_scroll_fix(0.5, -30.), -30.);
+
+        let settings = ClaudeSettings { permission_mode: "plan".into(), ..Default::default() };
+        assert_eq!(session_permission_mode(None, &settings), "plan");
+        assert_eq!(session_permission_mode(Some(" "), &settings), "plan");
+        assert_eq!(session_permission_mode(Some("bypassPermissions"), &settings), "bypassPermissions");
     }
 }

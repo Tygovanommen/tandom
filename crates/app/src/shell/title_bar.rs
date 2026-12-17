@@ -9,7 +9,7 @@ use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
 
 /// The small square with a workspace's initials.
-fn badge(name: &str, accent: WorkspaceAccent, size: Pixels, radius: Pixels, font: Pixels) -> Div {
+pub(super) fn badge(name: &str, accent: WorkspaceAccent, size: Pixels, radius: Pixels, font: Pixels) -> Div {
     div()
         .flex()
         .flex_none()
@@ -24,10 +24,6 @@ fn badge(name: &str, accent: WorkspaceAccent, size: Pixels, radius: Pixels, font
         .child(ui::initials(name))
 }
 
-pub(super) fn workspace_badge(name: &str, accent: WorkspaceAccent) -> Div {
-    badge(name, accent, px(32.), px(9.), theme::FONT_TINY)
-}
-
 impl Shell {
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.active_workspace().map(|(ix, ws)| (ws.name.clone(), WorkspaceAccent::for_index(ix)));
@@ -36,8 +32,8 @@ impl Shell {
         let centre: String =
             [workspace.as_ref().map(|(name, _)| name.clone()), ticket.clone(), file].into_iter().flatten().collect::<Vec<_>>().join(" · ");
 
-        let switcher = |id: &'static str| {
-            ui::clickable(id).flex().flex_none().items_center().h(px(28.)).rounded(theme::RADIUS).cursor_pointer()
+        let switcher = |id: &'static str, rest: Hsla, hover: Hsla| {
+            ui::fade(id, rest, hover).flex().flex_none().items_center().h(px(28.)).rounded(theme::RADIUS).cursor_pointer()
         };
         let chevron = || ui::glyph(assets::ICON_CHEVRON_DOWN, theme::CHEVRON_SIZE, theme::muted());
 
@@ -48,21 +44,21 @@ impl Shell {
             .flex_none()
             .items_center()
             .gap(theme::GAP)
-            .pl(theme::TITLE_BAR_LEFT)
             .pr(px(10.))
-            // The whole bar moves the window (macOS, where the system title bar is hidden).
-            .window_control_area(WindowControlArea::Drag)
+            // Windows and Linux: the bar is a caption area for the system (drag, and on Windows
+            // the double click that maximises). On macOS the regions below do both themselves.
+            .when(!cfg!(target_os = "macos"), |bar| bar.window_control_area(WindowControlArea::Drag))
+            // The room for the traffic lights on macOS; it drags and zooms like the rest.
+            .child(self.title_region("title-bar-left", cx).w(theme::TITLE_BAR_LEFT).h_full().flex_none())
             .when_some(workspace, |bar, (name, accent)| {
                 bar.child(
                     div().relative().flex_none().child(
-                        switcher("workspace-switcher")
+                        switcher("workspace-switcher", theme::switcher_bg(), theme::raised())
                             .gap(px(8.))
                             .pl(px(4.))
                             .pr(px(8.))
-                            .bg(theme::switcher_bg())
-                            .hover(|s| s.bg(theme::raised()))
                             .child(badge(&name, accent, px(20.), px(5.), px(10.)))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                            .child(div().max_w(px(220.)).truncate().font_weight(FontWeight::SEMIBOLD).child(name))
                             .child(chevron())
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Workspaces, window, cx))),
                     )
@@ -72,11 +68,13 @@ impl Shell {
             .when_some(ticket, |bar, name| {
                 bar.child(
                     div().relative().flex_none().child(
-                        switcher("ticket-switcher")
-                            .gap(px(6.))
-                            .px(px(8.))
-                            .hover(|s| s.bg(theme::switcher_bg()))
-                            .when(self.menu == Some(Menu::Tickets), |s| s.bg(theme::switcher_bg()))
+                        switcher(
+                            "ticket-switcher",
+                            if self.menu == Some(Menu::Tickets) { theme::switcher_bg() } else { theme::switcher_bg().opacity(0.) },
+                            theme::switcher_bg(),
+                        )
+                        .gap(px(6.))
+                        .px(px(8.))
                             .child(ui::glyph(assets::ICON_BRANCH, px(14.), theme::muted()))
                             .child(name)
                             .child(chevron())
@@ -86,15 +84,62 @@ impl Shell {
                 )
             })
             .child(
-                div()
+                self.title_region("title-bar-centre", cx)
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_center()
-                    .text_size(theme::FONT_SMALL)
-                    .text_color(theme::muted())
-                    .child(centre),
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_center()
+                            .text_size(theme::FONT_SMALL)
+                            .text_color(theme::muted())
+                            .child(centre),
+                    ),
             )
+    }
+
+    /// An empty stretch of the title bar. A double click zooms the window the way the system
+    /// does it: on macOS whatever "double-click a window's title bar to" is set to (zoom by
+    /// default), on Linux maximise/restore; on Windows the system's own caption handling does
+    /// it (see `render_title_bar`). On macOS the region also moves the window: the window is
+    /// opened with `app_owns_titlebar_drag`, so AppKit leaves both to us and a double click is
+    /// not handled twice. The switchers are not part of a region, so clicking them never drags
+    /// or zooms.
+    fn title_region(&self, id: &'static str, cx: &mut Context<Self>) -> impl ui::Clickable {
+        let mac = cfg!(target_os = "macos");
+        let windows = cfg!(target_os = "windows");
+        ui::clickable(id)
+            .when(!windows, |region| {
+                region.on_click(cx.listener(move |_, event: &ClickEvent, window, _| {
+                    if event.click_count() == 2 {
+                        if mac {
+                            window.titlebar_double_click();
+                        } else {
+                            window.zoom_window();
+                        }
+                    }
+                }))
+            })
+            .when(mac, |region| {
+                region
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.title_drag = true))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.title_drag = false))
+                    .on_mouse_down_out(cx.listener(|this, _, _, _| this.title_drag = false))
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, _| {
+                        // The first movement with the button down hands the drag to the system.
+                        if this.title_drag && event.pressed_button == Some(MouseButton::Left) {
+                            this.title_drag = false;
+                            window.start_window_move();
+                        } else if event.pressed_button != Some(MouseButton::Left) {
+                            this.title_drag = false;
+                        }
+                    }))
+            })
     }
 
     /// A menu hanging under its switcher: painted above everything, closed by a click elsewhere.
@@ -104,27 +149,52 @@ impl Shell {
         (anchor, surface)
     }
 
+    /// The workspaces on the rail (the ones that were opened), and the way to all others.
     fn render_workspace_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active_workspace().map(|(ix, _)| ix);
         let (anchor, surface) = self.menu_surface(px(260.), cx);
-        let rows = self.workspaces.iter().enumerate().map(|(ix, ws)| {
+        let rows = self.rail_workspaces().into_iter().enumerate().map(|(row, ix)| {
+            let ws = &self.workspaces[ix];
             let selected = active == Some(ix);
-            ui::menu_row(ui::eid("workspace-item", ix), selected)
+            ui::menu_row(ui::eid("workspace-item", row), selected)
                 .child(badge(&ws.name, WorkspaceAccent::for_index(ix), px(20.), px(5.), px(10.)))
                 .child(div().flex_1().min_w_0().truncate().when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(ws.name.clone()))
                 .child(
                     div()
                         .text_size(theme::FONT_SMALL)
                         .text_color(if selected { theme::white() } else { theme::text_soft() })
-                        .child(match ws.tickets.len().saturating_sub(1) {
-                            0 => "no tickets".to_string(),
-                            1 => "1 ticket".to_string(),
-                            n => format!("{n} tickets"),
+                        .child(if self.workspace_unread(ws) {
+                            "Claude finished".to_string()
+                        } else {
+                            match ws.tickets.len().saturating_sub(1) {
+                                0 => "no tickets".to_string(),
+                                1 => "1 ticket".to_string(),
+                                n => format!("{n} tickets"),
+                            }
                         }),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| this.switch_workspace(ix, window, cx)))
         });
-        anchor.child(deferred(surface.child(ui::menu_title("Workspaces")).children(rows)).with_priority(1))
+        let total = self.workspaces.len();
+        anchor.child(
+            deferred(ui::pop_in(
+                "workspace-menu",
+                surface
+                    .child(ui::menu_title("Open workspaces"))
+                    .child(div().id("workspace-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows))
+                    .child(ui::menu_separator())
+                    .child(
+                        ui::menu_row("workspace-all", false)
+                            .child(div().flex_1().child("All workspaces…"))
+                            .child(ui::menu_hint(total.to_string()))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.menu = None;
+                                this.toggle_menu(Menu::AllWorkspaces, window, cx);
+                            })),
+                    ),
+            ))
+            .with_priority(1),
+        )
     }
 
     fn render_ticket_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -152,6 +222,7 @@ impl Shell {
                         .text_size(theme::FONT_SMALL)
                         .text_color(if selected { theme::white() } else { theme::text_soft() })
                         .child(match (running, summary) {
+                            _ if self.unread.contains(&ticket.dir) => "Claude finished".to_string(),
                             (true, _) => "Claude is working".to_string(),
                             (false, Some(summary)) => summary.label(),
                             (false, None) => "…".to_string(),
@@ -165,7 +236,8 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.open_finish(window, cx)))
         });
         anchor.child(
-            deferred(
+            deferred(ui::pop_in(
+                "ticket-menu",
                 surface
                     .child(ui::menu_title(format!("Tickets in {}", ws.name)))
                     .child(div().id("ticket-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows))
@@ -176,7 +248,7 @@ impl Shell {
                             .on_click(cx.listener(|this, _, window, cx| this.open_new_ticket(window, cx))),
                     )
                     .children(finish),
-            )
+            ))
             .with_priority(1),
         )
     }

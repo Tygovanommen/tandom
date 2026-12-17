@@ -2,19 +2,26 @@
 //! three panels of the active ticket. Everything that touches disk or git runs on the
 //! background executor and comes back as plain data.
 
+mod all_workspaces;
+mod cards;
+mod git_menu;
 mod rail;
 mod status_bar;
 mod title_bar;
 
-use std::collections::HashMap;
+pub(crate) use git_menu::change_word;
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, ResizableState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
-use ws_core::api::{self, AppState, RepoKind, RepoStatus, Ticket, Workspace};
+use gpui_kit::prelude::FluentBuilder as _;
+use ws_core::api::{self, AppState, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
 
 use crate::claude_contract::{ClaudePanelEvent, PanelContext};
 use crate::claude_panel::ClaudePanel;
@@ -23,6 +30,7 @@ use crate::file_tree::RepoRoot;
 use crate::files_panel::{FilesEvent, FilesPanel};
 use crate::finish_dialog::{FinishDialog, FinishEvent};
 use crate::new_ticket_dialog::{NewTicketDialog, NewTicketEvent};
+use crate::settings_dialog::{SettingsDialog, SettingsEvent};
 use crate::theme::{self, WorkspaceAccent};
 use crate::ui_state::{self, TicketUi, UiState};
 
@@ -40,10 +48,18 @@ struct TicketView {
     _subscriptions: Vec<Subscription>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Menu {
     Workspaces,
     Tickets,
+    /// The searchable list of every workspace, opened from the rail.
+    AllWorkspaces,
+    /// The git menu of a repo of the active ticket (index into its repos).
+    Git(usize),
+    /// "Show changes" of that repo.
+    Changes(usize),
+    /// The right-click menu of a rail badge.
+    RailContext { rail: usize, at: Point<Pixels> },
 }
 
 /// Changed files and commits to push of a ticket, over its own checkouts.
@@ -100,19 +116,50 @@ pub struct Shell {
     state_save: Option<Task<()>>,
     ui_save: Option<Task<()>>,
     dialog_subscription: Option<Subscription>,
+    /// Ticket folders in which Claude finished (or needs the user) and that were not shown since.
+    unread: HashSet<PathBuf>,
+    rail_scroll: ScrollHandle,
+    /// The rail position of the badge under the mouse.
+    rail_hover: Option<usize>,
+    /// The search box and selection of the All workspaces list.
+    all_search: Entity<InputState>,
+    all_selected: usize,
+    all_scroll: UniformListScrollHandle,
+    cards: Vec<cards::Card>,
+    next_card: u64,
+    /// What git is doing right now ("Pushing backend…"); one action at a time.
+    git_running: Option<SharedString>,
+    /// The open settings dialog, to tell it how many workspaces a new projects folder has.
+    settings_dialog: Option<WeakEntity<SettingsDialog>>,
+    /// macOS: a press on the empty part of the title bar that may become a window drag.
+    title_drag: bool,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
 
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && this.loaded {
-                this.reload_workspaces(None, window, cx);
-                this.refresh_git(window, cx);
-                this.refresh_active_files(window, cx);
-            }
-        })];
+        let all_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all workspaces"));
+        let subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && this.loaded {
+                    this.reload_workspaces(None, window, cx);
+                    this.refresh_git(window, cx);
+                    this.refresh_active_files(window, cx);
+                }
+            }),
+            cx.subscribe_in(&all_search, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.all_selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let selected = this.all_selected;
+                    this.all_workspaces_choose(selected, window, cx);
+                }
+                _ => {}
+            }),
+        ];
         let poll = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(GIT_POLL).await;
             let alive = this.update_in(cx, |this, window, cx| {
@@ -142,6 +189,17 @@ impl Shell {
             state_save: None,
             ui_save: None,
             dialog_subscription: None,
+            unread: HashSet::new(),
+            rail_scroll: ScrollHandle::new(),
+            rail_hover: None,
+            all_search,
+            all_selected: 0,
+            all_scroll: UniformListScrollHandle::new(),
+            cards: Vec::new(),
+            next_card: 0,
+            git_running: None,
+            settings_dialog: None,
+            title_drag: false,
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -171,6 +229,14 @@ impl Shell {
                 this.projects_dir = projects_dir;
                 this.workspaces = workspaces;
                 this.loaded = true;
+                this.apply_ui_settings(cx);
+                // A state file from before the rail was saved: the workspaces of the open tabs.
+                if this.state.rail.is_empty() {
+                    let rail = rail::rail_from_tabs(&this.state.open_tabs, |dir| {
+                        this.find_ticket(dir).map(|(ws, _)| this.workspaces[ws].root.clone())
+                    });
+                    this.state.rail = rail;
+                }
 
                 // The last ticket per workspace: open tabs are kept in most-recently-used order.
                 for dir in this.state.open_tabs.clone() {
@@ -255,6 +321,10 @@ impl Shell {
         }
         self.active = Some(dir.clone());
         self.menu = None;
+        self.rail_hover = None;
+        self.add_to_rail(&ws_root);
+        // Being shown is what clears the "Claude finished" dot.
+        self.unread.remove(&dir);
         self.last_ticket.insert(ws_root, dir.clone());
 
         // Most recently used last; the active one is the last.
@@ -322,16 +392,118 @@ impl Shell {
         TicketView { ticket: ticket.clone(), files, editor, claude, _subscriptions: subscriptions }
     }
 
-    /// Rail and workspace menu: go to the workspace's last ticket, or its main folder.
+    /// Rail, workspace menu and All workspaces: go to the ticket of the workspace in which
+    /// Claude finished unseen, else its last ticket, else its main folder.
     fn switch_workspace(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ws) = self.workspaces.get(ix) else {
             return;
         };
+        let unread = ws.tickets.iter().map(|t| &t.dir).find(|dir| self.unread.contains(*dir)).cloned();
         let last = self.last_ticket.get(&ws.root).filter(|dir| ws.tickets.iter().any(|t| t.dir == **dir)).cloned();
-        let Some(dir) = last.or_else(|| ws.tickets.first().map(|t| t.dir.clone())) else {
+        let Some(dir) = unread.or(last).or_else(|| ws.tickets.first().map(|t| t.dir.clone())) else {
             return;
         };
         self.activate(dir, window, cx);
+    }
+
+    /// Rail > Close: asks first when closing would lose something.
+    fn request_close_workspace(&mut self, ws_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+        let Some(ws) = self.workspaces.get(ws_ix) else {
+            return;
+        };
+        let name = ws.name.clone();
+        let views: Vec<&TicketView> = ws.tickets.iter().filter_map(|ticket| self.views.get(&ticket.dir)).collect();
+        let mut unsaved: Vec<String> = views
+            .iter()
+            .flat_map(|view| view.editor.read(cx).unsaved(cx))
+            .map(|(path, _)| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+            .collect();
+        unsaved.sort();
+        let running = views.iter().filter(|view| view.claude.read(cx).is_running()).count();
+        if unsaved.is_empty() && running == 0 {
+            self.close_workspace(ws_ix, window, cx);
+            return;
+        }
+        let mut text = String::new();
+        if !unsaved.is_empty() {
+            text.push_str(&format!(
+                "{} file(s) in {name} have changes that are not saved: {}. Closing discards them. ",
+                unsaved.len(),
+                unsaved.join(", ")
+            ));
+        }
+        if running > 0 {
+            text.push_str("Claude is still working there; closing stops it.");
+        }
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            dialog.title(SharedString::from(format!("Close {name}"))).w(px(460.)).overlay_closable(false).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(div().text_color(theme::text_soft()).child(text.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                crate::ui::button("close-ws-cancel", "Cancel", crate::ui::ButtonKind::Secondary, false)
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                crate::ui::button("close-ws-discard", "Discard and close", crate::ui::ButtonKind::Danger, false).on_click(
+                                    move |_, window, cx| {
+                                        window.close_dialog(cx);
+                                        view.update(cx, |this, cx| this.close_workspace(ws_ix, window, cx));
+                                    },
+                                ),
+                            ),
+                    ),
+            )
+        });
+    }
+
+    /// Takes a workspace off the rail: its tickets' panels (editor tabs, Claude sessions in
+    /// memory) are dropped and their tabs forgotten. Nothing on disk changes, and the remembered
+    /// files and conversations come back when it is opened again.
+    fn close_workspace(&mut self, ws_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspaces.get(ws_ix) else {
+            return;
+        };
+        let root = ws.root.clone();
+        let dirs: Vec<PathBuf> = ws.tickets.iter().map(|t| t.dir.clone()).collect();
+        let was_active = self.active.as_ref().is_some_and(|active| dirs.contains(active));
+        for dir in &dirs {
+            self.remember_ui(dir, cx);
+            self.views.remove(dir);
+            self.unread.remove(dir);
+        }
+        self.rail_hover = None;
+        self.state.rail.retain(|r| *r != root);
+        self.state.open_tabs.retain(|tab| !dirs.contains(tab));
+        self.last_ticket.remove(&root);
+        if was_active {
+            self.active = None;
+            // The next workspace on the rail takes over; without one the window is empty.
+            match self.rail_workspaces().first().copied() {
+                Some(next) => self.switch_workspace(next, window, cx),
+                None => {
+                    theme::set_active_accent(WorkspaceAccent::default(), cx);
+                    self.state.active_tab = None;
+                    self.update_title(window, cx);
+                }
+            }
+        } else {
+            let active = self.active.clone();
+            self.state.active_tab = active.and_then(|active| self.state.open_tabs.iter().position(|tab| *tab == active));
+        }
+        self.save_state(cx);
+        cx.notify();
     }
 
     fn update_title(&self, window: &mut Window, _cx: &mut Context<Self>) {
@@ -351,7 +523,13 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let workspaces = cx.background_spawn(async move { api::discover_workspaces(&projects_dir) }).await;
             this.update_in(cx, |this, window, cx| {
+                // Where the user is, in case the ticket on screen turns out to be gone.
+                let was_in = this.active_workspace().map(|(_, ws)| ws.root.clone());
                 this.workspaces = workspaces;
+                if let Some(dialog) = this.settings_dialog.as_ref().and_then(|dialog| dialog.upgrade()) {
+                    let (dir, count) = (this.projects_dir.clone(), this.workspaces.len());
+                    dialog.update(cx, |dialog, cx| dialog.set_workspace_count(dir, count, cx));
+                }
                 // Views of tickets that are gone go too (their Claude sessions stop).
                 let gone: Vec<PathBuf> = this.views.keys().filter(|dir| this.find_ticket(dir).is_none()).cloned().collect();
                 for dir in gone {
@@ -365,9 +543,14 @@ impl Shell {
                     Some(dir) if this.active.as_ref() != Some(&dir) => this.activate(dir, window, cx),
                     Some(_) => {}
                     None => {
+                        // The ticket on screen is gone, or nothing was open: stay in its
+                        // workspace when that still exists, else go to one of the rail. An
+                        // empty rail stays empty (the user closed everything).
                         this.active = None;
-                        if let Some(dir) = this.workspaces.first().and_then(|ws| ws.tickets.first()).map(|t| t.dir.clone()) {
-                            this.activate(dir, window, cx);
+                        let same = was_in.and_then(|root| this.workspaces.iter().position(|ws| ws.root == root));
+                        match same.or_else(|| this.rail_workspaces().first().copied()) {
+                            Some(next) => this.switch_workspace(next, window, cx),
+                            None => this.update_title(window, cx),
                         }
                     }
                 }
@@ -413,6 +596,7 @@ impl Shell {
         self.views.remove(dir);
         self.ui_state.remove(dir);
         self.last_ticket.retain(|_, last| last != dir);
+        self.unread.remove(dir);
         let active_dir = self.active.clone();
         self.state.open_tabs.retain(|tab| tab != dir);
         self.state.active_tab = active_dir.and_then(|active| self.state.open_tabs.iter().position(|tab| *tab == active));
@@ -577,6 +761,176 @@ impl Shell {
                     self.refresh_git(window, cx);
                 }
             }
+            ClaudePanelEvent::TurnFinished { session_title, ok, stopped, .. } => {
+                // The user pressed Stop: nothing to tell.
+                if !*stopped {
+                    let title = if *ok { "Claude finished" } else { "Claude stopped with an error" };
+                    self.claude_attention(dir, title, session_title, None, !*ok, window, cx);
+                }
+            }
+            ClaudePanelEvent::NeedsAttention { session_title, reason } => {
+                self.claude_attention(dir, "Claude needs you", session_title, Some(reason), true, window, cx);
+            }
+        }
+    }
+
+    /// Claude finished or is stuck in a ticket: a card, the dot on the workspace badge and, when
+    /// the window is not in front, a notification of the operating system. A ticket that is on
+    /// screen in the active window needs none of that.
+    #[allow(clippy::too_many_arguments)]
+    fn claude_attention(
+        &mut self,
+        dir: &Path,
+        title: &str,
+        session_title: &str,
+        reason: Option<&str>,
+        sticky: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((ws_ix, ticket)) = self.find_ticket(dir) else {
+            return;
+        };
+        let mut parts = vec![self.workspaces[ws_ix].name.clone(), ticket.name.clone()];
+        let window_active = window.is_window_active();
+        let on_screen = self.active.as_deref() == Some(dir);
+        if on_screen && window_active {
+            return;
+        }
+        if !session_title.trim().is_empty() {
+            parts.push(session_title.trim().to_string());
+        }
+        let mut body = parts.join(" · ");
+        if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+            body = format!("{body}: {reason}");
+        }
+        if !on_screen {
+            self.unread.insert(dir.to_path_buf());
+        }
+        if self.state.ui.notify_in_app {
+            let badge = self.badge_for(dir);
+            let action = (!on_screen).then(|| cards::CardAction::Show(dir.to_path_buf()));
+            if sticky {
+                self.push_sticky_card(badge, title.to_string(), &body, action, cx);
+            } else {
+                self.push_card(badge, title.to_string(), &body, cards::Tone::Info, action, cx);
+            }
+        }
+        if !window_active && self.state.ui.notify_native {
+            let (title, body) = (title.to_string(), body.clone());
+            cx.background_spawn(async move { api::notify_native(&title, &body) }).detach();
+        }
+        cx.notify();
+    }
+
+    /// Test hook: feeds the events listed in the file named by `WS_DEBUG_INJECT` to the shell as
+    /// if a Claude panel had sent them. One event per line, tab separated:
+    /// `finished<TAB>ticket folder<TAB>session title<TAB>ok|error|stopped` or
+    /// `attention<TAB>ticket folder<TAB>session title<TAB>reason`. Bound to a key in `main.rs`
+    /// only when that variable is set.
+    pub fn debug_inject(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = std::env::var_os("WS_DEBUG_INJECT").map(PathBuf::from) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let text = cx.background_spawn(async move { std::fs::read_to_string(file).unwrap_or_default() }).await;
+            this.update_in(cx, |this, window, cx| {
+                for line in text.lines() {
+                    let fields: Vec<&str> = line.split('\t').collect();
+                    let event = match fields.as_slice() {
+                        ["finished", _, title, outcome] => ClaudePanelEvent::TurnFinished {
+                            session_title: title.to_string(),
+                            ok: *outcome == "ok",
+                            stopped: *outcome == "stopped",
+                            seconds: 1,
+                        },
+                        ["attention", _, title, reason] => {
+                            ClaudePanelEvent::NeedsAttention { session_title: title.to_string(), reason: reason.to_string() }
+                        }
+                        _ => continue,
+                    };
+                    this.on_claude_event(Path::new(fields[1]), &event, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ----- settings ------------------------------------------------------------------------
+
+    /// Pushes the saved settings into the running app: editor font size and reduced motion.
+    fn apply_ui_settings(&mut self, cx: &mut Context<Self>) {
+        theme::set_editor_font_size(self.state.ui.font_size(), cx);
+        cx.set_reduce_motion(self.state.ui.reduce_motion);
+    }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let (settings, dir, count) = (self.state.ui.clone(), self.projects_dir.clone(), self.workspaces.len());
+        let dialog = cx.new(|cx| SettingsDialog::new(settings, dir, count, window, cx));
+        self.settings_dialog = Some(dialog.downgrade());
+        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &SettingsEvent, window, cx| match event {
+            SettingsEvent::Ui(settings) => this.set_ui_settings(settings.clone(), cx),
+            SettingsEvent::ProjectsDir(dir) => this.set_projects_dir(dir.clone(), window, cx),
+        }));
+        // `on_ok` false: Enter in the folder field applies the folder, it does not close the dialog.
+        window.open_dialog(cx, move |d, _, _| d.title("Settings").w(px(520.)).on_ok(|_, _, _| false).child(dialog.clone()));
+        cx.notify();
+    }
+
+    fn set_ui_settings(&mut self, settings: UiSettings, cx: &mut Context<Self>) {
+        if self.state.ui == settings {
+            return;
+        }
+        self.state.ui = settings;
+        self.apply_ui_settings(cx);
+        self.save_state(cx);
+        cx.notify();
+    }
+
+    /// Another projects folder: saved, and the workspaces are looked for there. This also
+    /// replaces a folder given with `WS_PROJECTS_DIR` for the rest of this run.
+    ///
+    /// The open tickets leave the window but are not forgotten: their tabs, conversations and
+    /// place on the rail stay in the saved state and are there again when the folder is set
+    /// back. Refused while files have unsaved changes, which would be lost with the panels.
+    fn set_projects_dir(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects_dir == dir {
+            return;
+        }
+        let unsaved = self.unsaved_files(cx);
+        if !unsaved.is_empty() {
+            let text = format!(
+                "{} file(s) have unsaved changes: {}. Save or close them, then choose the folder again.",
+                unsaved.len(),
+                unsaved.join(", ")
+            );
+            self.push_card(None, "Projects folder not changed", &text, cards::Tone::Error, None, cx);
+            if let Some(dialog) = self.settings_dialog.as_ref().and_then(|dialog| dialog.upgrade()) {
+                let (dir, count) = (self.projects_dir.clone(), self.workspaces.len());
+                dialog.update(cx, |dialog, cx| dialog.set_workspace_count(dir, count, cx));
+            }
+            return;
+        }
+        let open: Vec<PathBuf> = self.views.keys().cloned().collect();
+        for ticket in &open {
+            self.remember_ui(ticket, cx);
+        }
+        // Dropped here, so that the reload does not take them for tickets that were deleted.
+        self.views.clear();
+        self.unread.clear();
+        self.active = None;
+        self.projects_dir = dir.clone();
+        self.state.projects_dir = dir;
+        self.save_state(cx);
+        self.reload_workspaces(None, window, cx);
+        cx.notify();
+    }
+
+    fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_view() {
+            view.editor.update(cx, |editor, cx| editor.focus_active(window, cx));
         }
     }
 
@@ -721,8 +1075,12 @@ impl Shell {
             .take()
             .is_some_and(|(closed, at)| closed == menu && at.elapsed() < Duration::from_millis(400));
         self.menu = if self.menu == Some(menu) || just_closed { None } else { Some(menu) };
-        if self.menu == Some(Menu::Tickets) {
-            self.refresh_workspace_git(window, cx);
+        self.rail_hover = None;
+        match self.menu {
+            Some(Menu::Tickets) => self.refresh_workspace_git(window, cx),
+            Some(Menu::AllWorkspaces) => self.open_all_workspaces(window, cx),
+            Some(Menu::Git(_)) => self.refresh_git(window, cx),
+            _ => {}
         }
         cx.notify();
     }
@@ -842,14 +1200,17 @@ impl Render for Shell {
                 .text_color(theme::muted())
                 .child(if !self.loaded {
                     "Loading workspaces…".to_string()
+                } else if self.workspaces.is_empty() {
+                    format!("No workspaces found in {}. The gear at the bottom left sets the projects folder.", self.projects_dir.display())
                 } else {
-                    format!("No workspaces found in {}", self.projects_dir.display())
+                    "No workspace is open. Pick one with the All workspaces button at the bottom left.".to_string()
                 })
                 .into_any_element(),
         };
 
         div()
             .id("shell")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -876,5 +1237,12 @@ impl Render for Shell {
                     .child(body),
             )
             .child(self.render_status_bar(cx))
+            .children(self.render_rail_card(cx))
+            .when(self.menu == Some(Menu::AllWorkspaces), |shell| shell.child(self.render_all_workspaces(cx)))
+            .when_some(self.menu, |shell, menu| match menu {
+                Menu::RailContext { rail, at } => shell.children(self.render_rail_menu(rail, at, cx)),
+                _ => shell,
+            })
+            .children(self.render_cards(cx))
     }
 }

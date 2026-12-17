@@ -1,0 +1,4 @@
+File-type icons from "Symbols" by Miguel Solorio
+(https://github.com/miguelsolorio/vscode-symbols, `src/icons/files/`, version 0.0.25),
+MIT licence: see LICENSE in this folder. The files are unchanged copies; only the ones that
+`crates/app/src/file_icons.rs` maps to are bundled.

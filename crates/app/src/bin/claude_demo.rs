@@ -21,6 +21,7 @@
 #[allow(dead_code)]
 mod assets;
 #[path = "../claude_contract.rs"]
+#[allow(dead_code)] // r2-shell: the round 2 events are not emitted by the panel yet
 mod claude_contract;
 #[path = "../claude_panel.rs"]
 mod claude_panel;
@@ -66,6 +67,9 @@ impl Demo {
                     format!("SettingsChanged {settings:?}")
                 }
                 ClaudePanelEvent::FilesTouched => "FilesTouched".to_string(),
+                // Round 2 events; the shell turns them into notifications (r2-shell: this arm only
+                // keeps the demo compiling until the panel agent's version of this file lands).
+                other => format!("{other:?}"),
             };
             eprintln!("EVENT {line}");
             this.last_event = line.chars().take(48).collect::<String>().into();

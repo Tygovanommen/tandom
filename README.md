@@ -128,8 +128,8 @@ scripts/verify-ui.sh                                   # Linux: drives the real 
 
 ## Credits and license
 
-File icons from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)
-(MIT). Fonts: Inter and JetBrains Mono (OFL). Their licences are next to the files in
-`crates/app/assets/`.
+File icons from [Symbols](https://github.com/miguelsolorio/vscode-symbols) by Miguel Solorio
+(MIT). Folder and interface icons from Lucide (ISC, bundled with gpui-kit). Fonts: Inter and
+JetBrains Mono (OFL). Their licences are next to the files in `crates/app/assets/`.
 
 Tandom is MIT licensed. Made by [Netonic](https://netonic.nl).

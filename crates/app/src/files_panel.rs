@@ -373,32 +373,37 @@ impl FilesPanel {
                                 )
                                 .into_any_element(),
                             };
+                            // Folders are thin outline glyphs (the root in the workspace colour),
+                            // files get their type icon.
                             let icon = match row.kind {
-                                RowKind::Root(_) => ui::glyph(assets::ICON_FOLDER, theme::ICON_SIZE, accent).into_any_element(),
-                                RowKind::Dir => ui::file_icon(file_icons::for_folder(row.expanded)).into_any_element(),
+                                RowKind::Root(_) => {
+                                    ui::glyph(file_icons::for_folder(row.expanded), theme::ICON_SIZE, accent).into_any_element()
+                                }
+                                RowKind::Dir => {
+                                    ui::glyph(file_icons::for_folder(row.expanded), theme::ICON_SIZE, theme::muted()).into_any_element()
+                                }
                                 RowKind::File => ui::file_icon(file_icons::for_file(&row.label)).into_any_element(),
                             };
                             let path = row.path.clone();
                             let kind = row.kind;
                             let click_view = view.clone();
-                            let line = ui::clickable(ui::eid("tree-row", ix))
-                                .group("tree-row")
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .h(theme::ROW_HEIGHT)
-                                .w_full()
-                                .pl(px(6.) + theme::TREE_INDENT * row.depth as f32)
-                                .pr(px(8.))
-                                .rounded(theme::RADIUS_ROW)
-                                .whitespace_nowrap()
-                                .map(|line| {
-                                    if is_active {
-                                        line.bg(theme::selected()).text_color(theme::white())
-                                    } else {
-                                        line.hover(|s| s.bg(theme::hover()))
-                                    }
-                                })
+                            let line = if is_active {
+                                ui::fade(ui::eid("tree-row", ix), theme::selected(), theme::selected()).text_color(theme::white())
+                            } else {
+                                ui::fade_row(ui::eid("tree-row", ix), theme::hover())
+                            }
+                            .group("tree-row")
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(theme::TREE_ROW_HEIGHT)
+                            .w_full()
+                            .pl(px(6.) + theme::TREE_INDENT * row.depth as f32)
+                            .pr(px(8.))
+                            .rounded(theme::RADIUS_ROW)
+                            .whitespace_nowrap();
+                            let line = line
                                 .child(chevron)
                                 .child(icon)
                                 .on_click(move |_, _window, cx| {
@@ -411,32 +416,65 @@ impl FilesPanel {
                                 RowKind::Root(repo) => {
                                     let menu_view = view.clone();
                                     let button_view = view.clone();
+                                    // The name has priority: it keeps its full width while the
+                                    // branch is there, the branch shortens with an ellipsis, and
+                                    // when not even a few characters of it fit it wraps onto a
+                                    // second line that the row's height cuts off. Only then does
+                                    // the name itself shorten.
                                     line.child(
                                         div()
+                                            .flex()
+                                            .flex_wrap()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(SharedString::from(row.label.clone())),
+                                            .h(theme::TREE_ROW_HEIGHT)
+                                            .overflow_hidden()
+                                            .gap_x(px(6.))
+                                            .child(
+                                                div()
+                                                    .h(theme::TREE_ROW_HEIGHT)
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_shrink(1.)
+                                                    .min_w_0()
+                                                    .max_w_full()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(div().truncate().child(SharedString::from(row.label.clone()))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h(theme::TREE_ROW_HEIGHT)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .flex_grow(1.)
+                                                    .flex_shrink(1.)
+                                                    .flex_basis(px(0.))
+                                                    .min_w(theme::BRANCH_MIN_WIDTH)
+                                                    .font_family(mono.clone())
+                                                    .text_size(theme::FONT_TINY)
+                                                    .text_color(theme::muted())
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(branches.get(repo).cloned().unwrap_or_default()),
+                                                    ),
+                                            ),
                                     )
                                     .child(
-                                        div()
-                                            .flex_shrink(1.)
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(mono.clone())
-                                            .text_size(theme::FONT_TINY)
-                                            .text_color(theme::muted())
-                                            .child(branches.get(repo).cloned().unwrap_or_default()),
-                                    )
-                                    .child(
+                                        // Over the end of the row, so that it takes no room from the
+                                        // branch while it is hidden.
                                         ui::clickable(ui::eid("repo-menu", repo))
+                                            .absolute()
+                                            .right(px(4.))
+                                            .top(px(3.))
                                             .flex()
-                                            .flex_none()
                                             .items_center()
                                             .justify_center()
                                             .size(px(18.))
                                             .rounded(px(4.))
+                                            .bg(theme::raised())
                                             .invisible()
                                             .group_hover("tree-row", |s| s.visible())
                                             .hover(|s| s.bg(theme::border_input()))
@@ -470,7 +508,7 @@ impl FilesPanel {
                             };
                             // The list gives each row its full width; the 6 px at the sides
                             // are padding of this wrapper, not margin of the row.
-                            div().w_full().h(theme::ROW_HEIGHT).px(px(6.)).child(line)
+                            div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -498,7 +536,7 @@ impl FilesPanel {
                             let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_));
                             let view = view.clone();
                             let line = ui::clickable(ui::eid("result", ix))
-                                .h(theme::ROW_HEIGHT)
+                                .h(theme::TREE_ROW_HEIGHT)
                                 .w_full()
                                 .rounded(theme::RADIUS_ROW)
                                 .flex()
@@ -519,7 +557,7 @@ impl FilesPanel {
                                         view.update(cx, |this, cx| this.open_result(ix, window, cx));
                                     })
                                 });
-                            div().w_full().h(theme::ROW_HEIGHT).px(px(6.)).child(line)
+                            div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line)
                         })
                         .collect::<Vec<_>>()
                 })

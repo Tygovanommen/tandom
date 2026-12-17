@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Creates a projects folder with two workspaces in the plugin's disk format, to run the app
+# Creates a projects folder with workspaces in the plugin's disk format, to run the app
 # against by hand or under Xvfb (WS_PROJECTS_DIR=<dir>):
 #
 #   acme/  two repos (backend: Laravel-like, frontend: Nuxt-like) in main/, each with a bare
 #         "origin" under .remotes/, and ticket LOGIN-42 with a worktree per repo, one commit
-#         that is not pushed and a few uncommitted changes
+#         that is not pushed and a few uncommitted changes; backend also has a branch
+#         release/1.0 (on origin too) that changes routes/api.php
 #   chat/  single-repo workspace (main/ is the clone) with one modified file
+#   crm-portal/ ... warehouse-scanner-app-with-a-long-name/   twelve more small single-repo
+#         workspaces (the user has dozens), each with a bare origin; "kassa" also has a ticket
 #
 # Usage: scripts/make-fixture.sh [target-dir]   (default /tmp/ws-projects; it is replaced)
 set -euo pipefail
@@ -195,6 +198,14 @@ cat > "$dir/acme/.workspace.json" <<'JSON'
 }
 JSON
 
+# ---- acme: a release branch on backend's origin that changes routes/api.php ------------------
+# (LOGIN-42 has local changes in that file, so git refuses to switch to it there)
+g -C "$b" switch -q -c release/1.0
+printf "\nRoute::get('/version', fn () => '1.0');\n" >> "$b/routes/api.php"
+g -C "$b" commit -q -am "Version route"
+g -C "$b" push -q -u origin release/1.0
+g -C "$b" switch -q main
+
 # ---- acme: ticket LOGIN-42 (a worktree per repo) ------------------------------------------
 t="$dir/acme/LOGIN-42"
 mkdir -p "$t"
@@ -248,5 +259,27 @@ printf '# Notes\n\nSingle-repo workspace.\n' > "$s/docs/notes.md"
 publish "$s" chat
 printf '{\n  "name": "chat",\n  "repos": { "chat": {} }\n}\n' > "$dir/chat/.workspace.json"
 printf '\nexport const sub = (a: number, b: number): number => a - b\n' >> "$s/src/lib/math.ts"
+
+# ---- twelve more workspaces, to fill the All workspaces list ---------------------------------
+for name in crm-portal dienstrooster eindklant-api facturatie groothandel helpdesk intranet kassa \
+  ledenadministratie magazijn planning-tool warehouse-scanner-app-with-a-long-name; do
+  w="$dir/$name/main"
+  mkdir -p "$w/src"
+  printf '# %s\n\nA small workspace of the fixture.\n' "$name" > "$w/README.md"
+  printf '<?php\n\nreturn "%s";\n' "$name" > "$w/src/index.php"
+  printf '{\n  "name": "fixture/%s"\n}\n' "$name" > "$w/composer.json"
+  publish "$w" "$name"
+  printf '{\n  "name": "%s",\n  "repos": { "%s": {} }\n}\n' "$name" "$name" > "$dir/$name/.workspace.json"
+done
+# kassa: a ticket with one changed file, for the rail's hover card
+g -C "$dir/kassa/main" worktree add -q -b feature/PAY-7 "$dir/kassa/PAY-7" main
+printf '\n// PAY-7\n' >> "$dir/kassa/PAY-7/src/index.php"
+python3 -I - "$dir/kassa/.workspace.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+config = json.load(open(path))
+config["tickets"] = {"PAY-7": {"branch": "feature/PAY-7"}}
+json.dump(config, open(path, "w"), indent=2)
+PY
 
 echo "$dir"

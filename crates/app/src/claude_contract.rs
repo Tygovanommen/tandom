@@ -40,4 +40,11 @@ pub enum ClaudePanelEvent {
     SettingsChanged(ClaudeSettings),
     /// Claude finished a turn that used tools: files and git state may have changed, refresh them.
     FilesTouched,
+    /// A turn ended (answer complete, error, or stopped by the user). The shell uses it for the
+    /// notification card, the dot on the workspace badge and the native notification.
+    /// `seconds` is how long the turn took; `stopped` is true when the user pressed Stop.
+    TurnFinished { session_title: String, ok: bool, stopped: bool, seconds: u64 },
+    /// Claude cannot continue without the user (a tool was denied for lack of permission, or the
+    /// CLI needs a login). `reason` is one short line.
+    NeedsAttention { session_title: String, reason: String },
 }

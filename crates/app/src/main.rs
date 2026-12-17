@@ -17,6 +17,7 @@ mod file_tree;
 mod files_panel;
 mod finish_dialog;
 mod new_ticket_dialog;
+mod new_workspace_dialog;
 mod search_view;
 mod settings_dialog;
 mod shell;

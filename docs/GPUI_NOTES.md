@@ -975,6 +975,37 @@ marked *instant*. Errors are `String`s written for the user. Nothing panics.
 The destructive guards live in `ws_core::ops` and are not for the UI to second-guess: never pass
 anything but a `Ticket` that came from `discover_workspaces` / `load_workspace` / `create_ticket`.
 
+### New workspace
+
+Ported from the plugin's `WorkspaceOps` (`createWorkspace`, `moveAsideForWorkspace`,
+`addRepoByClone`, `adoptRepo`, `registerRepo`, `newRepoTarget`, `detectDefaultBranch`); the work is
+in `ws_core::workspace_ops`. Same disk format: `adoptedFrom`, `url`, `baseBranch`, default `copy`.
+
+| Item | What it is |
+|---|---|
+| `create_workspace(projects_dir, name, &[NewRepo]) -> Result<CreateWorkspaceResult, String>` | Makes `projects_dir/name` with `main/` and `.workspace.json`, then clones or adopts each repo and makes its Herd link. One repo goes in `main/` itself (single-repo workspace), more in `main/<repo>`; none gives an empty `main/`. Clones time out after 10 minutes each. **All or nothing**: `Err` = refused or failed, and what the call made is undone (clones deleted, adopted folders moved back, links, config and the folders it made removed; nothing that was there before is deleted). |
+| `create_workspace_with_progress(.., &mut dyn FnMut(&str))` | The same, reporting each step ("Cloning git@…", "Moving shop-api to main/api") on the calling (background) thread; forward it over an `async_channel` (see `new_workspace_dialog.rs`). |
+| `NewRepo::Clone { name, url }`, `NewRepo::Adopt { name, path }` | `name` is the folder in `main/` and the key in the config. Adopt **moves** the clone, runs `git worktree repair`, saves its old path as `adoptedFrom`; the link usually lands on the old path. A clone named like the new workspace is renamed aside first (`<name>.moving`). |
+| `CreateWorkspaceResult { workspace, warnings }` | The workspace as discovered (`tickets[0]` is main); `warnings`: a link that could not be made, a failed worktree repair. |
+| `add_repos(&Workspace, &[NewRepo], progress) -> Result<CreateWorkspaceResult, String>` | Adds repos as `main/<repo>` to an existing workspace, same checks, all or nothing. Refused for a single-repo workspace and for a name it already has. **No UI yet**: open ticket views keep the repo list they were built with, so the shell would have to rebuild them. |
+| `parse_repo_source(text) -> Option<RepoSource>` | *instant* (a stat). `Url(..)` for `https://`, `ssh://`, `git@…`, `user@host:path`, a bare repository on disk, or text ending in `.git`; `Folder(abs path)` for an existing absolute folder (`~/` expanded); `None` otherwise. |
+| `check_adoptable(path) -> Result<(), String>` | *instant* (a few stats). The refusals of adopt, to show before Create: a link, not a git checkout, a worktree (`.git` is a file), inside a workspace. |
+| `suggest_names(source) -> SuggestedNames { workspace, repo }` | *instant*. As the plugin: `…/billebly-api.git` gives `billebly` + `api` (split at the last `-`/`_`), else both the whole name; empty when nothing usable. |
+
+Refused before anything is touched: an invalid workspace or repo name, two repos with one name
+(ignoring case), an existing workspace, a non-empty folder or a link with that name (an empty
+folder is used), a folder named the same but in another letter case, a URL starting with `-`,
+an adopted folder that is a link, a worktree, not a checkout, part of a workspace (walks up 4
+levels for a `.workspace.json`), or the projects folder / a parent of the new workspace.
+
+UI: `new_workspace_dialog.rs`, opened by `Shell::open_new_workspace` from the rail's `+`
+(`rail-new-workspace`), the workspace menu (`workspace-new`) and the All workspaces list
+(`all-ws-new`). Element ids: `new-ws-name`, `new-ws-where`, `new-ws-repo-name-N`, `new-ws-source-N`,
+`new-ws-browse-N`, `new-ws-remove-N`, `new-ws-add-repo`, `new-ws-create`, `new-ws-cancel`,
+`new-ws-progress`, `new-ws-error`, `new-ws-problem`, `new-ws-warnings`, `new-ws-close`. While it
+clones the dialog can not be closed (`keyboard(false)`, no close button; the builder reads
+`is_busy()` on each render). On macOS the driver's own `screenshot <file>` works.
+
 ### Other programs
 
 | Item | What it is |

@@ -1164,7 +1164,10 @@ impl Render for ClaudePanel {
             .id("claude-panel")
             .size_full()
             .min_w_0()
+            // Its own background, so it must round like the island it sits in (the island's
+            // `overflow_hidden` clips to a rectangle, not to the rounded corners).
             .bg(theme::panel())
+            .rounded(theme::RADIUS_PANEL)
             .text_color(theme::text())
             .text_size(UI_SIZE)
             .font_family(cx.theme().font_family.clone())

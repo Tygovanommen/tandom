@@ -31,8 +31,8 @@ pub(crate) fn sessions_from_any<'de, D: Deserializer<'de>>(
     Ok(out)
 }
 
-/// One session: an object with `id`, `title`, `model` and `resolvedModel` (each optional), or
-/// just the id.
+/// One session: an object with `id`, `title`, `model`, `resolvedModel`, `effort` and
+/// `permissionMode` (each optional), or just the id.
 fn session_from(value: &Value) -> Option<SessionInfo> {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
     match value {
@@ -42,6 +42,8 @@ fn session_from(value: &Value) -> Option<SessionInfo> {
             title: text(fields.get("title")).unwrap_or_default(),
             model: text(fields.get("model")),
             resolved_model: text(fields.get("resolvedModel")),
+            effort: text(fields.get("effort")),
+            permission_mode: text(fields.get("permissionMode")),
         }),
         _ => None,
     }
@@ -112,6 +114,8 @@ mod tests {
                     title: "Fix the login".into(),
                     model: Some("opus".into()),
                     resolved_model: Some("claude-opus-5-5".into()),
+                    effort: Some("xhigh".into()),
+                    permission_mode: Some("bypassPermissions".into()),
                 },
                 SessionInfo::default(),
             ],
@@ -122,6 +126,7 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("\"openTabs\"") && text.contains("\"projectsDir\""), "{text}");
         assert!(text.contains("\"activeSession\"") && text.contains("\"title\": \"Fix the login\""), "{text}");
+        assert!(text.contains("\"effort\": \"xhigh\"") && text.contains("\"permissionMode\": \"bypassPermissions\""), "{text}");
 
         state.open_tabs.clear();
         state.active_tab = None;
@@ -195,6 +200,9 @@ mod tests {
         let state = load_from(&file);
         assert_eq!(state.open_tabs, [PathBuf::from("/p/acme/main")]);
         assert_eq!(state.sessions["/p/acme/main"][0].title, "One");
+        // sessions and settings from before effort and per-session permissions
+        assert_eq!((state.sessions["/p/acme/main"][0].effort.as_deref(), state.sessions["/p/acme/main"][0].permission_mode.as_deref()), (None, None));
+        assert_eq!((state.claude.default_effort.as_deref(), state.claude.permission_mode.as_str()), (None, "acceptEdits"));
         assert_eq!(state.ui, UiSettings::default());
         assert_eq!(
             (state.ui.editor_font_size, state.ui.notify_in_app, state.ui.notify_native, state.ui.reduce_motion),
@@ -239,7 +247,7 @@ mod tests {
                 "/c": "",
                 "/d": null,
                 "/e": [],
-                "/f": {"id": 9, "title": ["x"], "model": "sonnet"}
+                "/f": {"id": 9, "title": ["x"], "model": "sonnet", "effort": 3, "permissionMode": " plan "}
             },
             "activeSession": { "/a": 3, "/f": "x", "/g": -1, "/h": 1.5, "/i": 0 }
         }"#;
@@ -250,14 +258,17 @@ mod tests {
             id: id.map(String::from),
             title: title.into(),
             model: model.map(String::from),
-            resolved_model: None,
+            ..SessionInfo::default()
         };
         assert_eq!(state.sessions.keys().collect::<Vec<_>>(), ["/a", "/f"]);
         assert_eq!(
             state.sessions["/a"],
             [info(Some("plain-id"), "", None), info(Some("s2"), "Two", None), info(None, "new", None), info(None, "", None)]
         );
-        assert_eq!(state.sessions["/f"], [info(None, "", Some("sonnet"))]);
+        assert_eq!(
+            state.sessions["/f"],
+            [SessionInfo { permission_mode: Some("plan".into()), ..info(None, "", Some("sonnet")) }]
+        );
         assert_eq!(state.active_session, BTreeMap::from([("/a".to_string(), 3), ("/i".to_string(), 0)]));
         assert_eq!(state.active_session_for(Path::new("/a")), Some(3));
 

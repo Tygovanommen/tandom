@@ -34,8 +34,8 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   changed files are coloured in the tree.
 - **Search.** `Cmd/Ctrl+Shift+O` finds files by name and text across all repos of the ticket.
 - **Claude panel.** Runs the Claude Code CLI you already have. Several sessions per ticket,
-  history, model picker, attach or paste files and images, stop, and settings for login or API key,
-  permissions and sounds.
+  history, model, effort and permission pickers per session, attach or paste files and images,
+  stop, and settings for login or API key, defaults and sounds.
 - **Works with the PhpStorm plugin.** Same folders and the same `.workspace.json` as
   [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so you can use both
   on the same projects.
@@ -114,8 +114,10 @@ To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 ## Good to know
 
 - **Claude edits files without asking by default.** The permission setting starts on
-  "Accept edits". Change it under the gear in the Claude panel. In a `main` tab Claude works in
-  your real clones.
+  "Accept edits". Change the default under the gear in the Claude panel, or per session with the
+  shield button under the input (next to the model and effort). "Full access" runs every tool
+  without asking, shell commands included; the button turns red while a session uses it. In a
+  `main` tab Claude works in your real clones.
 - **Finish ticket removes the ticket folder.** Uncommitted and untracked files block it, and
   commits stay on the branch in `main/`. Files that git ignores (a locally edited `.env`, a sqlite
   file) are removed with the folder without a warning.

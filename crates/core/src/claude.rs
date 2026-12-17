@@ -5,8 +5,8 @@
 //!
 //! ```text
 //! claude -p --output-format stream-json --input-format stream-json --verbose
-//!        --include-partial-messages --permission-mode acceptEdits
-//!        [--model <name>] [--resume <session_id>] [--add-dir <dir>]...
+//!        --include-partial-messages --permission-mode <mode>
+//!        [--model <name>] [--effort <level>] [--resume <session_id>] [--add-dir <dir>]...
 //! ```
 //!
 //! with cwd = the ticket folder. Each prompt is one JSON line on stdin, each event one JSON line
@@ -101,6 +101,18 @@
 //! reusing the original") implies a plain `--resume` keeps the session id. Not run against a
 //! real CLI.
 //!
+//! [`Session::set_effort`] and [`Session::set_permission_mode`] work the same way: the choice is
+//! recorded, and the next send made while no turn runs restarts the CLI with `--resume` and the
+//! new `--effort` / `--permission-mode`.
+//!
+//! # Effort
+//!
+//! `claude --help` (v2.1.332, run on 2026-12-17) lists `--effort <level>` with the levels `low`,
+//! `medium`, `high`, `xhigh`, `max` ([`EFFORTS`]). An unknown level does not fail the CLI: it
+//! prints "Warning: Unknown --effort value 'bogus' — ignoring it and using the default effort"
+//! and goes on. Still, only the listed levels are passed ([`effort_arg`]). Without `--effort`
+//! the CLI uses the user's own default.
+//!
 //! # Attachments
 //!
 //! [`user_message_line`] builds the stdin line. Images are sent as `image` content blocks in the
@@ -113,7 +125,16 @@
 //!
 //! # Permissions
 //!
-//! v0 passes `--permission-mode acceptEdits`: file edits and common filesystem commands (`mkdir`,
+//! `--permission-mode` is always passed, one of [`PERMISSION_MODES`]; [`DEFAULT_PERMISSION_MODE`]
+//! when none or an unknown one is given. Checked with a real CLI (v2.1.332, 2026-12-17, tiny
+//! prompts in an empty temp folder): `--permission-mode bypassPermissions` alone is enough in
+//! `-p` mode, no `--dangerously-skip-permissions` or `--allow-dangerously-skip-permissions` is
+//! needed. The `init` line then reports `"permissionMode":"bypassPermissions"`, and a Bash call
+//! that `acceptEdits` denied (a `python3 -c` that writes a file; listed in `permission_denials`)
+//! ran and wrote the file. `auto` is accepted as well (`init` reports `"auto"`). Without the flag
+//! `init` reports `"default"`.
+//!
+//! With `acceptEdits` (the default): file edits and common filesystem commands (`mkdir`,
 //! `touch`, `mv`, `cp`) run without asking; reads in the working directories and read-only
 //! commands need no approval in any mode. Per the headless page, in a `-p` run a call that still
 //! needs approval (most other shell commands, network requests) "is denied unless something
@@ -379,10 +400,25 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
 // Command line and stdin lines
 // ---------------------------------------------------------------------------------------------
 
-/// The values `--permission-mode` gets from this app, as `claude --help` (v2.1.351) spells them:
-/// edits without asking, plan only, ask for everything. In a `-p` run nobody can answer a
-/// question, so with `manual` every call that needs approval is denied.
-pub const PERMISSION_MODES: &[&str] = &["acceptEdits", "plan", "manual"];
+/// The values `--permission-mode` gets from this app, as `claude --help` (v2.1.332 and v2.1.351)
+/// spells them: edits without asking, plan only, ask for everything, the CLI's own classifier
+/// decides, and everything without asking ("full access"). In a `-p` run nobody can answer a
+/// question, so with `manual` every call that needs approval is denied. The CLI's `dontAsk` is
+/// not offered: in a `-p` run it does what `manual` does.
+pub const PERMISSION_MODES: &[&str] = &["acceptEdits", "plan", "manual", "auto", "bypassPermissions"];
+
+/// The mode that runs every tool without asking.
+pub const FULL_ACCESS_MODE: &str = "bypassPermissions";
+
+/// The levels `--effort` takes, as `claude --help` (v2.1.332) lists them, lowest first.
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// `effort` when it is one of [`EFFORTS`] (surrounding blanks and case ignored), else `None`:
+/// no `--effort`, the CLI's own default.
+pub fn effort_arg(effort: Option<&str>) -> Option<&'static str> {
+    let effort = effort.map(str::trim)?;
+    EFFORTS.iter().copied().find(|known| known.eq_ignore_ascii_case(effort))
+}
 
 /// The mode used when none, or one this app does not offer, is given.
 pub const DEFAULT_PERMISSION_MODE: &str = "acceptEdits";
@@ -407,19 +443,40 @@ pub fn env_to_remove(connection: ClaudeConnection) -> &'static [&'static str] {
     }
 }
 
-/// The arguments for the CLI with the default permission mode, see [`build_args_with`].
+/// The arguments for the CLI with the default permission mode and effort, see
+/// [`build_args_with`].
 pub fn build_args(model: Option<&str>, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
-    build_args_with(model, resume, None, add_dirs)
+    build_args_with(&Launch { model: model.map(String::from), ..Launch::default() }, resume, add_dirs)
 }
 
-/// The arguments for the CLI. `permission_mode` goes through [`permission_mode_arg`].
-/// `--add-dir` comes last because it takes a list.
-pub fn build_args_with(
-    model: Option<&str>,
-    resume: Option<&str>,
-    permission_mode: Option<&str>,
-    add_dirs: &[PathBuf],
-) -> Vec<OsString> {
+/// What a CLI process is started with, apart from the conversation and the folders. A change of
+/// any of it takes a restart (with `--resume`) before the next turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// `--model`; `None` is the CLI's default.
+    pub model: Option<String>,
+    /// `--effort`, through [`effort_arg`]; `None` is the CLI's default.
+    pub effort: Option<String>,
+    /// `--permission-mode`, through [`permission_mode_arg`].
+    pub permission_mode: Option<String>,
+}
+
+impl Launch {
+    /// The launch settings of `options`, cleaned up as [`build_args_with`] would pass them.
+    fn from_options(options: &ClaudeOptions) -> Launch {
+        Launch {
+            model: clean_model(options.model.as_deref()),
+            effort: clean_effort(options.effort.as_deref()),
+            permission_mode: Some(permission_mode_arg(options.permission_mode.as_deref()).to_string()),
+        }
+    }
+}
+
+/// The arguments for the CLI. The permission mode goes through [`permission_mode_arg`], the
+/// effort through [`effort_arg`]. `--add-dir` comes last because it takes a list.
+pub fn build_args_with(launch: &Launch, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
+    let model = launch.model.as_deref();
+    let permission_mode = launch.permission_mode.as_deref();
     let mut args: Vec<OsString> = [
         "-p",
         "--output-format",
@@ -437,6 +494,10 @@ pub fn build_args_with(
     if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
         args.push("--model".into());
         args.push(model.into());
+    }
+    if let Some(effort) = effort_arg(launch.effort.as_deref()) {
+        args.push("--effort".into());
+        args.push(effort.into());
     }
     if let Some(id) = resume.filter(|id| !id.is_empty()) {
         args.push("--resume".into());
@@ -584,7 +645,6 @@ struct Shared {
     config: Config,
     cwd: PathBuf,
     add_dirs: Vec<PathBuf>,
-    permission_mode: Option<String>,
     connection: ClaudeConnection,
     on_event: Callback,
     state: Mutex<State>,
@@ -612,10 +672,10 @@ struct State {
     last_session_id: Option<String>,
     /// The model id the CLI last reported in `init`; what `SessionStarted` was last emitted with.
     reported_model: Option<String>,
-    /// The model the user wants; `None` is the CLI's default.
-    model: Option<String>,
-    /// The model the live process was started with.
-    process_model: Option<String>,
+    /// The model, effort and permission mode the user wants.
+    launch: Launch,
+    /// What the live process was started with.
+    process_launch: Launch,
     next_request: u64,
     watchdogs: Vec<JoinHandle<()>>,
 }
@@ -669,12 +729,10 @@ impl Session {
             return Err(format!("Folder not found: {}", cwd.display()));
         }
         let resume = options.resume.clone().filter(|id| !id.is_empty());
-        let model = clean_model(options.model.as_deref());
         let shared = Arc::new(Shared {
             config,
             cwd: cwd.to_path_buf(),
             add_dirs: options.add_dirs.clone(),
-            permission_mode: options.permission_mode.clone(),
             connection: options.connection,
             on_event,
             state: Mutex::new(State {
@@ -686,8 +744,8 @@ impl Session {
                 closed: false,
                 last_session_id: resume.clone(),
                 reported_model: None,
-                model,
-                process_model: None,
+                launch: Launch::from_options(options),
+                process_launch: Launch::default(),
                 next_request: 0,
                 watchdogs: Vec::new(),
             }),
@@ -711,16 +769,18 @@ impl Session {
     /// the answer arrives through `on_event`, ending with `Done` or `Error`.
     ///
     /// Fails, sending nothing, when an attachment is refused or the process has exited by
-    /// itself. After `stop` had to kill the process, or when [`Session::set_model`] chose another
-    /// model and no turn is running, this first starts a new process that resumes the
+    /// itself. After `stop` had to kill the process, or when [`Session::set_model`],
+    /// [`Session::set_effort`] or [`Session::set_permission_mode`] changed what the process runs
+    /// with and no turn is running, this first starts a new process that resumes the
     /// conversation.
     pub fn send(&self, prompt: &str, attachments: &[Attachment]) -> Result<(), String> {
         let line = user_message_line(prompt, attachments, &self.shared.cwd)?;
         let mut retired = None;
         let stdin = {
             let mut state = lock(&self.shared.state);
-            if state.process.is_some() && !state.busy && state.model != state.process_model {
-                // Another model was chosen: this process makes way for one with --resume.
+            if state.process.is_some() && !state.busy && state.launch != state.process_launch {
+                // Another model, effort or mode was chosen: this process makes way for one with
+                // --resume.
                 retired = state.process.take();
                 state.restart_on_send = true;
             }
@@ -755,12 +815,36 @@ impl Session {
     /// no turn runs restarts the CLI with `--resume` and the new `--model`. A prompt sent while
     /// a turn is still running is queued in the running process and so still uses the old model.
     pub fn set_model(&self, model: Option<String>) {
-        lock(&self.shared.state).model = clean_model(model.as_deref());
+        lock(&self.shared.state).launch.model = clean_model(model.as_deref());
     }
 
     /// The model chosen with `start` or [`Session::set_model`]; `None` is the CLI's default.
     pub fn model(&self) -> Option<String> {
-        lock(&self.shared.state).model.clone()
+        lock(&self.shared.state).launch.model.clone()
+    }
+
+    /// Chooses the effort for the following turns, like [`Session::set_model`]: the next send
+    /// made while no turn runs restarts the CLI with `--resume` and the new `--effort`. `None`,
+    /// or a level that is not in [`EFFORTS`], is the CLI's default.
+    pub fn set_effort(&self, effort: Option<String>) {
+        lock(&self.shared.state).launch.effort = clean_effort(effort.as_deref());
+    }
+
+    /// The effort chosen with `start` or [`Session::set_effort`]; `None` is the CLI's default.
+    pub fn effort(&self) -> Option<String> {
+        lock(&self.shared.state).launch.effort.clone()
+    }
+
+    /// Chooses the permission mode for the following turns, like [`Session::set_model`]: the
+    /// next send made while no turn runs restarts the CLI with `--resume` and the new
+    /// `--permission-mode`. Goes through [`permission_mode_arg`].
+    pub fn set_permission_mode(&self, mode: Option<String>) {
+        lock(&self.shared.state).launch.permission_mode = Some(permission_mode_arg(mode.as_deref()).to_string());
+    }
+
+    /// The permission mode the following turns run with, as passed to the CLI.
+    pub fn permission_mode(&self) -> String {
+        permission_mode_arg(lock(&self.shared.state).launch.permission_mode.as_deref()).to_string()
     }
 
     /// Interrupts the current turn (a `Done { ok: false, .. }` follows) or does nothing when idle.
@@ -993,7 +1077,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     let mut command = crate::env::command(&config.program);
     command
         .args(&config.pre_args)
-        .args(build_args_with(state.model.as_deref(), resume, shared.permission_mode.as_deref(), &shared.add_dirs))
+        .args(build_args_with(&state.launch, resume, &shared.add_dirs))
         .current_dir(&shared.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1039,13 +1123,18 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
 
     // The reader thread waits for the state lock our caller holds, so it sees this process.
     state.process = Some(Process { generation, child, stdin: Arc::new(Mutex::new(stdin)), reader });
-    state.process_model = state.model.clone();
+    state.process_launch = state.launch.clone();
     Ok(())
 }
 
 /// A model name as given by the UI: trimmed, and `None` when empty.
 fn clean_model(model: Option<&str>) -> Option<String> {
     model.map(str::trim).filter(|m| !m.is_empty()).map(String::from)
+}
+
+/// An effort as given by the UI: one of [`EFFORTS`], else `None`.
+fn clean_effort(effort: Option<&str>) -> Option<String> {
+    effort_arg(effort).map(String::from)
 }
 
 /// Shuts down a process that was replaced, on its own thread so the caller does not wait for it.
@@ -1591,12 +1680,41 @@ mod tests {
         assert_eq!(permission_mode_arg(Some("plan")), "plan");
         assert_eq!(permission_mode_arg(Some(" manual ")), "manual");
         assert_eq!(permission_mode_arg(Some("default")), "manual");
+        assert_eq!(permission_mode_arg(Some("auto")), "auto");
+        assert_eq!(permission_mode_arg(Some("bypassPermissions")), FULL_ACCESS_MODE);
         // not offered by this app: never passed on
-        assert_eq!(permission_mode_arg(Some("bypassPermissions")), "acceptEdits");
+        assert_eq!(permission_mode_arg(Some("dontAsk")), "acceptEdits");
+        assert_eq!(permission_mode_arg(Some("BypassPermissions")), "acceptEdits");
         assert_eq!(permission_mode_arg(Some("--dangerously-skip-permissions")), "acceptEdits");
-        let args = strings(&build_args_with(Some("opus"), None, Some("plan"), &[]));
+        let launch = |model: Option<&str>, mode: &str| Launch {
+            model: model.map(String::from),
+            permission_mode: Some(mode.into()),
+            ..Launch::default()
+        };
+        let args = strings(&build_args_with(&launch(Some("opus"), "plan"), None, &[]));
         assert_eq!(args[7..], ["--permission-mode", "plan", "--model", "opus"]);
-        assert_eq!(strings(&build_args_with(None, None, Some("nonsense"), &[])), BASE_ARGS);
+        let args = strings(&build_args_with(&launch(None, "bypassPermissions"), None, &[]));
+        assert_eq!(args[7..], ["--permission-mode", "bypassPermissions"]);
+        assert!(!args.iter().any(|a| a.contains("dangerously")), "{args:?}");
+        assert_eq!(strings(&build_args_with(&launch(None, "nonsense"), None, &[])), BASE_ARGS);
+    }
+
+    #[test]
+    fn efforts_are_checked() {
+        assert_eq!(EFFORTS, ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(effort_arg(None), None);
+        assert_eq!(effort_arg(Some("")), None);
+        assert_eq!(effort_arg(Some(" high ")), Some("high"));
+        assert_eq!(effort_arg(Some("XHigh")), Some("xhigh"));
+        assert_eq!(effort_arg(Some("bogus")), None);
+        assert_eq!(effort_arg(Some("--model")), None);
+        let with = |effort: &str| Launch { effort: Some(effort.into()), ..Launch::default() };
+        let args = strings(&build_args_with(&with("max"), Some("abc"), &[PathBuf::from("/p/b")]));
+        assert_eq!(args[..9], BASE_ARGS);
+        assert_eq!(args[9..], ["--effort", "max", "--resume", "abc", "--add-dir", "/p/b"]);
+        let both = Launch { model: Some("opus".into()), effort: Some("low".into()), ..Launch::default() };
+        assert_eq!(strings(&build_args_with(&both, None, &[]))[9..], ["--model", "opus", "--effort", "low"]);
+        assert_eq!(strings(&build_args_with(&with("extreme"), None, &[])), BASE_ARGS);
     }
 
     #[test]
@@ -2048,6 +2166,54 @@ done
             let args = fake.log("args.log");
             assert_eq!(args.len(), 3, "{args:?}");
             assert!(!args[2].contains("--model") && args[2].ends_with("--resume fake-1"), "{}", args[2]);
+        }
+
+        #[test]
+        fn effort_and_permission_mode_restart_on_the_next_send_and_resume() {
+            let fake = Fake::start_with(
+                ClaudeOptions { effort: Some("high".into()), permission_mode: Some("plan".into()), ..Default::default() },
+                INTERRUPT_GRACE,
+            );
+            assert_eq!(fake.session.effort().as_deref(), Some("high"));
+            assert_eq!(fake.session.permission_mode(), "plan");
+            fake.session.send("hi", &[]).unwrap();
+            assert_eq!(fake.until_done(), answer("fake-1"));
+            let first_pid = fake.pid();
+            let args = fake.log("args.log");
+            assert!(args[0].contains("--permission-mode plan --effort high"), "{}", args[0]);
+
+            fake.session.set_effort(Some(" Max ".into()));
+            assert_eq!(fake.session.effort().as_deref(), Some("max"));
+            // nothing happens until the next prompt
+            assert_eq!(fake.log("args.log").len(), 1);
+            assert!(is_running(&first_pid));
+            fake.session.send("again", &[]).unwrap();
+            // the model did not change: no new SessionStarted
+            assert_eq!(fake.until_done(), answer_without_init());
+            let args = fake.log("args.log");
+            assert_eq!(args.len(), 2, "{args:?}");
+            assert!(args[1].ends_with("--permission-mode plan --effort max --resume fake-1"), "{}", args[1]);
+            wait_for(|| (!is_running(&first_pid)).then_some(()));
+            fake.assert_quiet();
+
+            // full access, and the effort back to the CLI's default
+            fake.session.set_permission_mode(Some(FULL_ACCESS_MODE.into()));
+            fake.session.set_effort(Some("bogus".into()));
+            assert_eq!(fake.session.effort(), None);
+            assert_eq!(fake.session.permission_mode(), "bypassPermissions");
+            fake.session.send("third", &[]).unwrap();
+            assert_eq!(fake.until_done(), answer_without_init());
+            let args = fake.log("args.log");
+            assert_eq!(args.len(), 3, "{args:?}");
+            assert!(args[2].ends_with("--permission-mode bypassPermissions --resume fake-1"), "{}", args[2]);
+
+            // the same choices again: the process stays
+            fake.session.set_permission_mode(Some("bypassPermissions".into()));
+            fake.session.set_effort(None);
+            fake.session.send("fourth", &[]).unwrap();
+            assert_eq!(fake.until_done(), answer_without_init());
+            assert_eq!(fake.log("args.log").len(), 3);
+            assert_eq!(fake.session.session_id().as_deref(), Some("fake-1"));
         }
 
         #[test]

@@ -26,6 +26,12 @@ pub const SMALL_SIZE: Pixels = px(12.); // theme::FONT_SMALL
 pub const ROW: Pixels = px(26.); // theme::TAB_HEIGHT: session tabs and header buttons
 pub const CONTROL: Pixels = px(24.); // none yet: buttons in the input box, attachment chips
 pub const SESSION_TAB_MAX: Pixels = px(150.);
+/// How far a chevron at the side of the session tabs scrolls them.
+pub const TAB_SCROLL_STEP: Pixels = px(120.);
+/// Below this width of the row under the input the pickers there drop their details; below
+/// [`COMPOSER_NARROW`] effort and permissions show only their icon.
+pub const COMPOSER_ROOMY: Pixels = px(430.);
+pub const COMPOSER_NARROW: Pixels = px(330.);
 
 /// Hover and press colours (point 10 of round 2: 120 ms ease).
 pub const HOVER_TIME: Duration = Duration::from_millis(120);

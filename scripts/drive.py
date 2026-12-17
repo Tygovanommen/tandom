@@ -8,6 +8,7 @@ Extra commands handled here, not by the driver:
   shot <file.png>   X11 screenshot of the app window with ImageMagick (the driver's own
                     `screenshot` is not implemented on Linux/X11 in gpui 0.3.0)
   sleep <ms>        wait in this script (the driver's `wait` needs frames to be drawn)
+  shot "<title>" <file.png>   the same for another window, e.g. "Claude demo"
 """
 import json, os, re, socket, subprocess, sys, time
 
@@ -38,8 +39,11 @@ failed = False
 for command in commands:
     if command.startswith("shot "):
         time.sleep(0.5)
-        subprocess.run(["import", "-window", window_id(), command[5:]], check=True)
-        print(f"shot -> {command[5:]}")
+        title, target = None, command[5:]
+        if target.startswith('"') and '" ' in target[1:]:
+            title, target = target[1:].split('" ', 1)
+        subprocess.run(["import", "-window", title or window_id(), target], check=True)
+        print(f"shot -> {target}")
         continue
     if command.startswith("sleep "):
         time.sleep(int(command[6:]) / 1000)

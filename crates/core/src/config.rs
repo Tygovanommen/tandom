@@ -82,8 +82,8 @@ impl WorkspaceConfig {
             cfg.branch_pattern = DEFAULT_BRANCH_PATTERN.into();
         }
         // names become folders: never "../x" or "a/b"
-        cfg.repos.retain(|k| crate::model::is_valid_name(k));
-        cfg.tickets.retain(|k| crate::model::is_valid_name(k));
+        cfg.repos.retain(crate::model::is_valid_name);
+        cfg.tickets.retain(crate::model::is_valid_name);
         Ok(cfg)
     }
 
@@ -114,6 +114,27 @@ impl WorkspaceConfig {
         let entry = self.tickets.entry(ticket.to_string());
         entry.insert("branch".into(), Value::String(branch.to_string()));
     }
+
+    /// Forgets ticket folder `ticket` (after it was finished). Returns true if it was listed.
+    pub fn remove_ticket(&mut self, ticket: &str) -> bool {
+        let known = self.tickets.get(ticket).is_some();
+        self.tickets.remove(ticket);
+        known
+    }
+}
+
+/// Re-reads `file` right before writing, so edits made meanwhile (by the PhpStorm plugin, by hand)
+/// are kept: loads it, applies `change`, and saves it when `change` returns true. Returns the
+/// config as it is on disk afterwards. Calls within this process never overlap.
+pub fn update(file: &Path, change: impl FnOnce(&mut WorkspaceConfig) -> bool) -> Result<WorkspaceConfig, String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // a poisoned lock only means another update panicked; the file itself is still whole
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cfg = WorkspaceConfig::load(file)?;
+    if change(&mut cfg) {
+        cfg.save(file)?;
+    }
+    Ok(cfg)
 }
 
 /// A tiny insertion-ordered string map, so repos keep their order (backend before frontend)
@@ -233,6 +254,41 @@ mod tests {
         assert_eq!(again["newerField"]["a"], true);
         assert_eq!(again["repos"]["frontend"]["future"], 1);
         assert_eq!(again["tickets"]["LOGIN-42"]["note"], "x");
+    }
+
+    #[test]
+    fn update_rereads_and_remove_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join(FILE_NAME);
+        std::fs::write(&f, r#"{"name":"w","repos":{"api":{}},"tickets":{"A-1":{"branch":"feature/A-1"}}}"#).unwrap();
+        let stale = WorkspaceConfig::load(&f).unwrap();
+        // someone else adds a field and a ticket after we loaded
+        std::fs::write(
+            &f,
+            r#"{"name":"w","repos":{"api":{}},"tickets":{"A-1":{"branch":"feature/A-1"},"B-2":{"branch":"b2"}},"other":1}"#,
+        )
+        .unwrap();
+        assert!(stale.tickets.get("B-2").is_none());
+        let cfg = update(&f, |c| {
+            c.set_ticket_branch("C-3", "feature/C-3");
+            true
+        })
+        .unwrap();
+        assert_eq!(cfg.ticket_branch("B-2"), "b2");
+        let cfg = update(&f, |c| c.remove_ticket("A-1")).unwrap();
+        assert_eq!(cfg.ticket_branch("A-1"), "feature/A-1", "back to the pattern");
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(on_disk["other"], 1);
+        assert_eq!(on_disk["tickets"]["B-2"]["branch"], "b2");
+        assert_eq!(on_disk["tickets"]["C-3"]["branch"], "feature/C-3");
+        assert!(on_disk["tickets"].get("A-1").is_none());
+        // nothing to change: the file is not rewritten
+        let before = std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, before.replace("\n", "\n\n")).unwrap();
+        let spaced = std::fs::read_to_string(&f).unwrap();
+        update(&f, |c| c.remove_ticket("nope")).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), spaced);
+        assert!(update(&dir.path().join("missing.json"), |_| true).is_err());
     }
 
     #[test]

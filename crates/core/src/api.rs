@@ -31,6 +31,7 @@
 //!   ([`PermissionChoice`], [`is_full_access`]), [`api_key_in_env`],
 //!   [`list_past_sessions`] ([`PastSession`]), [`load_past_transcript`] ([`TranscriptItem`]).
 //! - **Sound**: [`play_sound`] ([`Sound`]).
+//! - **Updates**: in [`crate::update`] (`check`, `download`, `install`, `relaunch_after_exit`).
 //! - **App state**: [`AppState`] (`file`, `load`, `save`), [`SessionInfo`], [`UiSettings`].
 //!
 //! All functions are blocking (git, disk, starting programs). The UI must call them from GPUI's
@@ -1070,6 +1071,8 @@ pub struct UiSettings {
     pub notify_native: bool,
     /// Skip the fade and slide animations.
     pub reduce_motion: bool,
+    /// Look for a newer release of Tandom at start and every few hours (see [`crate::update`]).
+    pub check_updates: bool,
 }
 
 impl UiSettings {
@@ -1089,7 +1092,13 @@ impl UiSettings {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        UiSettings { editor_font_size: Self::DEFAULT_FONT_SIZE, notify_in_app: true, notify_native: true, reduce_motion: false }
+        UiSettings {
+            editor_font_size: Self::DEFAULT_FONT_SIZE,
+            notify_in_app: true,
+            notify_native: true,
+            reduce_motion: false,
+            check_updates: true,
+        }
     }
 }
 

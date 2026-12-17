@@ -72,7 +72,31 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so you can use both
   on the same projects.
 
-## Install on macOS
+## Download
+
+Every release on the [Releases page](https://github.com/Tygovanommen/tandom/releases) has
+`Tandom-macos-arm64.dmg` (Apple silicon), `Tandom-macos-x64.dmg` (Intel) and
+`Tandom-windows-x64.exe`. Open the disk image and drag Tandom to Applications.
+
+The app is not notarized by Apple, so macOS refuses the first start of a copy downloaded with a
+browser: right-click Tandom in Applications and choose **Open**, or run
+`xattr -dr com.apple.quarantine /Applications/Tandom.app` once.
+
+**Updates.** Tandom looks for a newer release at start and every few hours (Settings → Check for
+updates; also *Tandom → Check for Updates…* in the menu bar). A new version shows a notification:
+**Update** downloads it, **Restart** puts it in place and starts it. While the repository is
+private this needs the [GitHub CLI](https://cli.github.com) logged in (`gh auth login`) with
+access to it.
+
+### Releasing (maintainers)
+
+```bash
+scripts/release.sh 0.2.0    # sets the version, commits, tags v0.2.0 and offers to push
+```
+
+Pushing the tag makes CI build all three files and publish them as the GitHub release.
+
+## Build on macOS
 
 You need git, the Xcode command line tools, a current stable Rust, and for the Claude panel the
 [Claude Code CLI](https://code.claude.com), logged in once by running `claude` in a terminal.
@@ -93,7 +117,7 @@ To update later: `git pull`, then the last four commands again.
 
 To try it without installing: `cargo run --release -p workspaces --bin workspaces`.
 
-## Install on Windows
+## Build on Windows
 
 Needs git, Rust (from [rustup.rs](https://rustup.rs)) and the Visual Studio C++ build tools with a
 Windows SDK.

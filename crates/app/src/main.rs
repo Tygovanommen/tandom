@@ -32,6 +32,7 @@ mod terminal_view;
 mod theme;
 mod ui;
 mod ui_state;
+mod updater;
 mod vcs_dialogs;
 
 use gpui_kit::*;
@@ -40,7 +41,7 @@ use shell::Shell;
 
 // Actions are unit structs. `gpui_kit::actions!` (not gpui's own macro) so that the app only
 // depends on gpui-kit.
-actions!(workspaces, [Save, CloseTab, ReopenClosedTab, NextTab, FocusSearch, Quit, GitCommit, GitPush, GitPull, OpenSettings, DebugInject, ToggleTerminal, OpenFolder, CloneRepository]);
+actions!(workspaces, [Save, CloseTab, ReopenClosedTab, NextTab, FocusSearch, Quit, GitCommit, GitPush, GitPull, OpenSettings, DebugInject, ToggleTerminal, OpenFolder, CloneRepository, CheckForUpdates]);
 
 /// The main window's view, for the app-wide key bindings.
 struct MainShell(WeakEntity<Shell>, AnyWindowHandle);
@@ -154,6 +155,7 @@ fn main() {
         cx.on_action(|_: &OpenFolder, cx| with_shell(cx, |shell, window, cx| shell.open_folder(window, cx)));
         cx.on_action(|_: &CloneRepository, cx| with_shell(cx, |shell, window, cx| shell.open_clone_repo(window, cx)));
         cx.on_action(|_: &OpenSettings, cx| with_shell(cx, |shell, window, cx| shell.open_settings(window, cx)));
+        cx.on_action(|_: &CheckForUpdates, cx| updater::check_now(cx));
         cx.on_action(|_: &Save, cx| with_shell(cx, |shell, window, cx| shell.save_file(window, cx)));
         cx.on_action(|_: &CloseTab, cx| with_shell(cx, |shell, window, cx| shell.close_tab(window, cx)));
         cx.on_action(|_: &ReopenClosedTab, cx| with_shell(cx, |shell, window, cx| shell.reopen_closed_tab(window, cx)));
@@ -173,7 +175,12 @@ fn main() {
             gpui_kit::Menu {
                 name: "Workspaces".into(),
                 disabled: false,
-                items: vec![MenuItem::action("Settings…", OpenSettings), MenuItem::separator(), MenuItem::action("Quit Workspaces", Quit)],
+                items: vec![
+                    MenuItem::action("Check for Updates…", CheckForUpdates),
+                    MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Workspaces", Quit),
+                ],
             },
             gpui_kit::Menu {
                 name: "File".into(),
@@ -235,6 +242,8 @@ fn main() {
             shell
         })
         .detach_and_log_err(cx);
+        // Off until the saved settings are loaded (`Shell::apply_ui_settings`).
+        updater::init(cx);
         // A click on a notification about a Claude session shows that session.
         let clicks = notifications::init(cx);
         cx.spawn(async move |cx| {

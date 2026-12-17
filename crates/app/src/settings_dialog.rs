@@ -235,9 +235,35 @@ impl Render for SettingsDialog {
                 |s| s.reduce_motion = !s.reduce_motion,
                 cx,
             ))
-            .child(div().flex().justify_end().child(
-                ui::button("settings-close", "Close", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)),
-            ));
+            .child(switch(
+                "settings-check-updates",
+                self.settings.check_updates,
+                "Check for updates",
+                "Looks for a new version of Tandom on GitHub at start and every few hours.",
+                |s| s.check_updates = !s.check_updates,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(theme::FONT_SMALL)
+                            .text_color(theme::muted())
+                            .child(format!("Tandom {}", ws_core::update::CURRENT)),
+                    )
+                    .child(
+                        ui::button("settings-check-now", "Check for updates…", ui::ButtonKind::Secondary, false)
+                            .on_click(|_, _, cx| crate::updater::check_now(cx)),
+                    )
+                    .child(
+                        ui::button("settings-close", "Close", ui::ButtonKind::Secondary, false)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+            );
         ui::fade_in("settings-dialog", content)
     }
 }

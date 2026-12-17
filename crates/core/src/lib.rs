@@ -21,4 +21,5 @@ pub mod state;
 pub mod sound;
 pub mod markdown;
 pub mod terminal;
+pub mod update;
 pub mod search;

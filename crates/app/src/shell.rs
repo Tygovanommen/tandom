@@ -1072,6 +1072,7 @@ impl Shell {
     fn apply_ui_settings(&mut self, cx: &mut Context<Self>) {
         theme::set_editor_font_size(self.state.ui.font_size(), cx);
         cx.set_reduce_motion(self.state.ui.reduce_motion);
+        crate::updater::set_enabled(self.state.ui.check_updates, cx);
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1203,6 +1204,11 @@ impl Shell {
     }
 
     /// Names of the open files with unsaved changes, over all open tickets.
+    /// True when an editor tab has changes that are not saved (quitting would drop them).
+    pub fn has_unsaved_files(&self, cx: &App) -> bool {
+        !self.unsaved_files(cx).is_empty()
+    }
+
     fn unsaved_files(&self, cx: &App) -> Vec<String> {
         let mut names: Vec<String> = self
             .views

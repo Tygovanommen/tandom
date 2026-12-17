@@ -552,7 +552,7 @@ fn add_one(ws: &Target, repo: &Prepared, undo: &mut Undo, log: &mut dyn Log) -> 
             undo.cloned.push(target.clone());
             let leaf = file_name(&target);
             let parent = target.parent().unwrap_or(ws.root);
-            let cloned = git::run_timeout(parent, git::CLONE_TIMEOUT, &["clone", "--", url, &leaf]);
+            let cloned = git::run_remote(parent, git::CLONE_TIMEOUT, &["clone", "--", url, &leaf]);
             if !cloned.ok() {
                 let message = cloned.message();
                 let why: Vec<&str> = message.lines().filter(|l| !l.starts_with("Cloning into")).collect();

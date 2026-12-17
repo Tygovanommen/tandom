@@ -1,5 +1,5 @@
 //! The small dialogs of the git workflow, after PhpStorm's: Update Project (merge or rebase,
-//! remembered), Push (what goes where, per repo) and the file list of "Compare with current".
+//! remembered; only shown when a branch can not be fast-forwarded), Push (what goes where, per repo) and the file list of "Compare with current".
 //! They only collect the choice; the shell runs git.
 
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
@@ -78,6 +78,11 @@ impl Render for UpdateDialog {
             .flex_col()
             .gap(px(12.))
             .pt(px(6.))
+            .child(div().text_color(theme::text_soft()).child(if self.repos.len() == 1 {
+                "This branch and its remote both have new commits, so it can not simply be fast-forwarded."
+            } else {
+                "These branches and their remotes both have new commits, so they can not simply be fast-forwarded."
+            }))
             .child(div().flex().flex_col().gap(px(4.)).children(repos))
             .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child("Update type"))
             .child(
@@ -95,8 +100,8 @@ impl Render for UpdateDialog {
                     })),
             )
             .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(
-                "Fetches first. A branch with nothing of its own is fast-forwarded and keeps your uncommitted changes. \
-                 Merge and rebase do not start with uncommitted changes, and a conflict is undone: nothing is lost.",
+                "Merge and rebase do not start with uncommitted changes, and a conflict is undone: nothing is lost. \
+                 The choice is remembered for next time.",
             ))
             .child(
                 div()
@@ -128,10 +133,22 @@ pub struct PushDialog {
 impl EventEmitter<PushEvent> for PushDialog {}
 
 impl PushDialog {
-    pub fn new(repos: Vec<RepoRoot>, cx: &mut Context<Self>) -> Self {
+    /// `branch`: a local branch to push (the branches popup's "Push…" of a branch that is not
+    /// checked out); `None` pushes the current branch of each repo.
+    pub fn new(repos: Vec<RepoRoot>, branch: Option<String>, cx: &mut Context<Self>) -> Self {
         let dirs: Vec<_> = repos.iter().map(|r| r.dir.clone()).collect();
         cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move { dirs.iter().map(|d| api::git_outgoing(d).map_err(|e| e.message)).collect::<Vec<_>>() }).await;
+            let read = cx
+                .background_spawn(async move {
+                    dirs.iter()
+                        .map(|d| match &branch {
+                            Some(branch) => api::git_outgoing_of(d, branch),
+                            None => api::git_outgoing(d),
+                        })
+                        .map(|r| r.map_err(|e| e.message))
+                        .collect::<Vec<_>>()
+                })
+                .await;
             this.update(cx, |this, cx| {
                 for (slot, result) in this.repos.iter_mut().zip(read) {
                     slot.1 = Some(result);
@@ -240,18 +257,28 @@ pub enum CompareEvent {
     Open(FileChange),
 }
 
-/// The files that differ between a branch and the current HEAD; a click opens the diff.
+/// The files that differ between a branch and the current HEAD (or, with `working_tree`, the
+/// files on disk: "Show Diff with Working Tree"); a click opens the diff.
 pub struct CompareDialog {
     files: Option<Result<Vec<FileChange>, String>>,
+    working_tree: bool,
     scroll: ScrollHandle,
 }
 
 impl EventEmitter<CompareEvent> for CompareDialog {}
 
 impl CompareDialog {
-    pub fn new(repo: RepoRoot, branch: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(repo: RepoRoot, branch: String, working_tree: bool, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { api::git_compare_with(&repo.dir, &branch).map_err(|e| e.message) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    if working_tree {
+                        api::git_diff_with_working_tree(&repo.dir, &branch).map_err(|e| e.message)
+                    } else {
+                        api::git_compare_with(&repo.dir, &branch).map_err(|e| e.message)
+                    }
+                })
+                .await;
             this.update(cx, |this, cx| {
                 this.files = Some(result);
                 cx.notify();
@@ -259,7 +286,7 @@ impl CompareDialog {
             .ok();
         })
         .detach();
-        CompareDialog { files: None, scroll: ScrollHandle::new() }
+        CompareDialog { files: None, working_tree, scroll: ScrollHandle::new() }
     }
 }
 
@@ -270,10 +297,11 @@ impl Render for CompareDialog {
             Some(Err(message)) => div().text_color(theme::red_text()).child(message.clone()).into_any_element(),
             Some(Ok(files)) if files.is_empty() => div().text_color(theme::muted()).child("No files differ.").into_any_element(),
             Some(Ok(files)) => {
+                let current = if self.working_tree { "only on disk" } else { "only in current" };
                 let rows = files.iter().enumerate().map(|(ix, file)| {
                     let (word, colour) = match file.kind.as_str() {
-                        // As seen from the branch: "A" is only in the current branch.
-                        "A" => ("only in current", theme::green_text()),
+                        // As seen from the branch: "A" is only in the current branch (or on disk).
+                        "A" => (current, theme::green_text()),
                         "D" => ("only in branch", theme::red_text()),
                         _ => change_word(&file.kind),
                     };

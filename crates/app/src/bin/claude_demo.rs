@@ -80,12 +80,12 @@ impl Demo {
                     format!("SettingsChanged {settings:?}")
                 }
                 ClaudePanelEvent::FilesTouched => "FilesTouched".to_string(),
-                ClaudePanelEvent::TurnFinished { session_title, ok, stopped, seconds } => {
-                    format!("TurnFinished ok={ok} stopped={stopped} seconds={seconds} title={session_title:?}")
+                ClaudePanelEvent::TurnFinished { session, session_title, ok, stopped, seconds, attention } => {
+                    format!(
+                        "TurnFinished session={session} ok={ok} stopped={stopped} seconds={seconds} attention={attention:?} title={session_title:?}"
+                    )
                 }
-                ClaudePanelEvent::NeedsAttention { session_title, reason } => {
-                    format!("NeedsAttention reason={reason:?} title={session_title:?}")
-                }
+                ClaudePanelEvent::Hide => "Hide".to_string(),
             };
             eprintln!("EVENT {line}");
             this.last_event = line.chars().take(48).collect::<String>().into();

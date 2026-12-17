@@ -8,13 +8,13 @@ use std::path::Path;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, FileChange, GitError, GitPrefs, UpdateMethod};
+use ws_core::api::{self, FileChange, GitError, GitErrorKind, GitPrefs, UpdateMethod};
 
 use super::cards::Tone;
 use super::git_menu::{shortcut, GitOp};
 use super::{ahead_of, Menu, Shell};
 use crate::branch_dialog::BranchMode;
-use crate::branch_popup::{BranchPopup, BranchPopupEvent, VcsAction};
+use crate::branch_popup::{BranchPopup, BranchPopupEvent, TreeState, VcsAction};
 use crate::commit_panel::CommitRequest;
 use crate::diff_view::{DiffSource, DiffView, DiffViewEvent};
 use crate::editor_pane::TabIcon;
@@ -27,6 +27,8 @@ use crate::{assets, theme, ui};
 pub(super) struct VcsState {
     /// The branches popup while it is open.
     pub branch_popup: Option<Entity<BranchPopup>>,
+    /// Which nodes of the popup's branch tree are open, kept between openings.
+    tree_state: TreeState,
     _popup_subscription: Option<Subscription>,
     _dialog_subscription: Option<Subscription>,
 }
@@ -77,8 +79,14 @@ impl Shell {
         }
         let repos = self.active_repos();
         let shortcuts = [shortcut("T", false), shortcut("K", false), shortcut("K", true)];
-        let popup = cx.new(|cx| BranchPopup::new(repos, shortcuts, window, cx));
-        self.vcs._popup_subscription = Some(cx.subscribe_in(&popup, window, |this, _, event: &BranchPopupEvent, window, cx| {
+        let tree_state = self.vcs.tree_state.clone();
+        let popup = cx.new(|cx| BranchPopup::new(repos, shortcuts, tree_state, window, cx));
+        self.vcs._popup_subscription = Some(cx.subscribe_in(&popup, window, |this, popup, event: &BranchPopupEvent, window, cx| {
+            // As in PhpStorm, Fetch keeps the popup open and shows the branches again after it.
+            if let BranchPopupEvent::Action(VcsAction::Fetch) = event {
+                this.fetch_from_popup(popup.clone(), window, cx);
+                return;
+            }
             this.close_branch_popup(window, cx);
             if let BranchPopupEvent::Action(action) = event {
                 this.run_vcs_action(action.clone(), window, cx);
@@ -87,6 +95,30 @@ impl Shell {
         popup.update(cx, |popup, cx| popup.focus(window, cx));
         self.vcs.branch_popup = Some(popup);
         self.refresh_git(window, cx);
+    }
+
+    fn fetch_from_popup(&mut self, popup: Entity<BranchPopup>, window: &mut Window, cx: &mut Context<Self>) {
+        let repos = self.active_repos();
+        let what = if repos.len() == 1 { repos[0].name.clone() } else { format!("{} repos", repos.len()) };
+        // `run_git_job` closes menus; this one stays.
+        let menu = self.menu;
+        let started = self.run_git_job(
+            format!("Fetching {what}…"),
+            "Fetch".into(),
+            move || repos.into_iter().map(|repo| (api::git_fetch(&repo.dir), repo)).map(|(r, repo)| (repo, r)).collect(),
+            |this, _, _, cx| {
+                if let Some(popup) = this.vcs.branch_popup.clone() {
+                    popup.update(cx, |popup, cx| popup.reload(cx));
+                }
+            },
+            window,
+            cx,
+        );
+        self.menu = menu;
+        if started {
+            popup.update(cx, |popup, cx| popup.set_fetching(cx));
+        }
+        cx.notify();
     }
 
     fn close_branch_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -104,10 +136,39 @@ impl Shell {
             VcsAction::UpdateProject => self.open_update_project(window, cx),
             VcsAction::Commit => self.show_commit_view(window, cx),
             VcsAction::Push => self.open_push_dialog(window, cx),
+            VcsAction::PushBranch { repo, branch } => self.open_push_dialog_for(vec![repo], Some(branch), window, cx),
             VcsAction::Fetch => {
                 let repos = self.active_repos();
                 self.run_git(GitOp::Fetch, repos, window, cx);
             }
+            VcsAction::CheckoutRevision => {
+                let repos = self.active_repos();
+                self.open_branch_dialog_for(repos, BranchMode::Revision, None, window, cx);
+            }
+            VcsAction::Rename { repo, branch } => self.open_branch_dialog_for(vec![repo], BranchMode::Rename, Some(branch), window, cx),
+            VcsAction::CheckoutAndRebase { repo, branch } => {
+                let job_repo = repo.clone();
+                self.run_git_job(format!("Checking out {branch} and rebasing it…"), "Checkout and Rebase".into(), move || {
+                    let result = api::git_checkout_and_rebase(&job_repo.dir, &branch);
+                    vec![(job_repo, result)]
+                }, |_, _, _, _| {}, window, cx);
+            }
+            VcsAction::UpdateBranch { repo, branch } => {
+                let job_repo = repo.clone();
+                self.run_git_job(format!("Updating {branch}…"), "Update".into(), move || {
+                    let result = api::git_update_branch(&job_repo.dir, &branch);
+                    vec![(job_repo, result)]
+                }, |_, _, _, _| {}, window, cx);
+            }
+            VcsAction::PullInto { repo, branch, rebase } => {
+                let job_repo = repo.clone();
+                let (doing, title) = if rebase { ("Pulling with rebase", "Pull Using Rebase") } else { ("Pulling with merge", "Pull Using Merge") };
+                self.run_git_job(format!("{doing} from {branch}…"), title.into(), move || {
+                    let result = api::git_pull_into_current(&job_repo.dir, &branch, rebase);
+                    vec![(job_repo, result)]
+                }, |_, _, _, _| {}, window, cx);
+            }
+            VcsAction::DiffWithWorkingTree { repo, branch } => self.open_compare(repo, branch, true, window, cx),
             VcsAction::NewBranch => {
                 let repos = self.active_repos();
                 self.open_branch_dialog_for(repos, BranchMode::New, None, window, cx);
@@ -134,7 +195,7 @@ impl Shell {
                     vec![(job_repo, result)]
                 }, |_, _, _, _| {}, window, cx);
             }
-            VcsAction::Compare { repo, branch } => self.open_compare(repo, branch, window, cx),
+            VcsAction::Compare { repo, branch } => self.open_compare(repo, branch, false, window, cx),
             VcsAction::Delete { repo, branch } => self.confirm_delete_branch(repo, branch, window, cx),
         }
     }
@@ -198,14 +259,44 @@ impl Shell {
 
     // ----- Update Project, Push ------------------------------------------------------------------
 
-    /// PhpStorm's Update Project for every repo of the ticket: asks merge or rebase (the last
-    /// choice is preselected), then fetches and updates each repo.
+    /// Update Project (Cmd+T) for every repo of the ticket: fetch and fast-forward right away.
+    /// Only repos whose branch and remote both have new commits need a merge or a rebase; for
+    /// those (and only then) the Update dialog asks which, with the last choice preselected.
     pub(super) fn open_update_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         let repos = self.active_repos();
         if repos.is_empty() {
             return;
         }
+        let what = if repos.len() == 1 { repos[0].name.clone() } else { format!("{} repos", repos.len()) };
+        let diverged: std::sync::Arc<std::sync::Mutex<Vec<RepoRoot>>> = Default::default();
+        let found = diverged.clone();
+        self.run_git_job(
+            format!("Updating {what}…"),
+            "Update Project".into(),
+            move || {
+                let mut results = Vec::new();
+                for repo in repos {
+                    match api::git_update_fast_forward(&repo.dir) {
+                        Err(error) if error.kind == GitErrorKind::CannotFastForward => found.lock().unwrap().push(repo),
+                        result => results.push((repo, result)),
+                    }
+                }
+                results
+            },
+            move |this, _, window, cx| {
+                let diverged = std::mem::take(&mut *diverged.lock().unwrap());
+                if !diverged.is_empty() {
+                    this.ask_update_method(diverged, window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The Update dialog for repos that can not be fast-forwarded: merge or rebase.
+    fn ask_update_method(&mut self, repos: Vec<RepoRoot>, window: &mut Window, cx: &mut Context<Self>) {
         let names: Vec<(String, String)> = repos
             .iter()
             .map(|r| (r.name.clone(), self.statuses.get(&r.dir).and_then(|s| s.branch.clone()).unwrap_or_default()))
@@ -232,7 +323,9 @@ impl Shell {
     fn update_project(&mut self, repos: Vec<RepoRoot>, method: UpdateMethod, window: &mut Window, cx: &mut Context<Self>) {
         // Remember the choice for next time.
         cx.background_spawn(async move {
-            let _ = GitPrefs { update_method: method }.save();
+            let mut prefs = GitPrefs::load();
+            prefs.update_method = method;
+            let _ = prefs.save();
         })
         .detach();
         let what = if repos.len() == 1 { repos[0].name.clone() } else { format!("{} repos", repos.len()) };
@@ -249,16 +342,29 @@ impl Shell {
     /// The Push dialog: per repo what would be pushed where; Push pushes the repos that have
     /// something to push.
     pub(super) fn open_push_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
         let repos = self.active_repos();
+        self.open_push_dialog_for(repos, None, window, cx);
+    }
+
+    /// The Push dialog for the current branch of `repos`, or for local branch `branch`.
+    fn open_push_dialog_for(&mut self, repos: Vec<RepoRoot>, branch: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
         if repos.is_empty() {
             return;
         }
-        let dialog = cx.new(|cx| PushDialog::new(repos, cx));
-        self.vcs._dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &PushEvent, window, cx| {
+        let dialog = cx.new(|cx| PushDialog::new(repos, branch.clone(), cx));
+        self.vcs._dialog_subscription = Some(cx.subscribe_in(&dialog, window, move |this, _, event: &PushEvent, window, cx| {
             let PushEvent::Run(repos) = event;
             window.close_dialog(cx);
-            this.run_git(GitOp::Push, repos.clone(), window, cx);
+            match branch.clone() {
+                None => this.run_git(GitOp::Push, repos.clone(), window, cx),
+                Some(branch) => {
+                    let repos = repos.clone();
+                    this.run_git_job(format!("Pushing {branch}…"), "Push".into(), move || {
+                        repos.into_iter().map(|repo| (api::git_push_branch(&repo.dir, &branch), repo)).map(|(r, repo)| (repo, r)).collect()
+                    }, |_, _, _, _| {}, window, cx);
+                }
+            }
         }));
         window.open_dialog(cx, move |d, _, _| d.title("Push Commits").w(px(520.)).on_ok(|_, _, _| false).child(dialog.clone()));
         cx.notify();
@@ -490,10 +596,15 @@ impl Shell {
 
     // ----- branches ------------------------------------------------------------------------------
 
-    fn open_compare(&mut self, repo: RepoRoot, branch: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// "Compare with current", or with `working_tree` "Show Diff with Working Tree".
+    fn open_compare(&mut self, repo: RepoRoot, branch: String, working_tree: bool, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.statuses.get(&repo.dir).and_then(|s| s.branch.clone()).unwrap_or_else(|| "HEAD".into());
-        let title = format!("{} · {branch} ↔ {current}", repo.name);
-        let dialog = cx.new(|cx| CompareDialog::new(repo.clone(), branch.clone(), cx));
+        let title = if working_tree {
+            format!("{} · {branch} ↔ working tree", repo.name)
+        } else {
+            format!("{} · {branch} ↔ {current}", repo.name)
+        };
+        let dialog = cx.new(|cx| CompareDialog::new(repo.clone(), branch.clone(), working_tree, cx));
         self.vcs._dialog_subscription = Some(cx.subscribe_in(&dialog, window, move |this, _, event: &CompareEvent, window, cx| {
             let CompareEvent::Open(file) = event;
             window.close_dialog(cx);
@@ -501,7 +612,7 @@ impl Shell {
                 repo: repo.clone(),
                 path: file.path.clone(),
                 left: api::Version::Rev(branch.clone()),
-                right: api::Version::Rev("HEAD".into()),
+                right: if working_tree { api::Version::WorkTree } else { api::Version::Rev("HEAD".into()) },
             };
             this.open_diff(source, window, cx);
         }));

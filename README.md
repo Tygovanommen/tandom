@@ -27,16 +27,30 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   open files and Claude sessions stay as you left them.
 - **Several repos per workspace.** One file tree, one search and one Claude conversation across
   backend and frontend.
+- **Clone a repository.** *Clone repository…* (rail, workspace menu, File menu) works like
+  PhpStorm's Get from Version Control: paste any git URL (HTTPS, `git@host:…`,
+  `ssh://user@host:port/…`) and Test it, or pick one of your repos on GitHub or GitLab, also
+  GitHub Enterprise and self-hosted GitLab. The account comes from the `gh` or `glab` CLI, so
+  Tandom stores no tokens. The clone becomes a new workspace or is added to one with several repos.
 - **Tickets as worktrees.** *New ticket* creates a worktree in every repo you tick, on
   `feature/<ticket>`, and copies `.env`, `vendor/` and `node_modules/` from your main checkout.
   *Finish ticket* removes them again and refuses while there is uncommitted work.
 - **Git state at a glance.** Branch and changes per repo in the status bar and the ticket menu;
   changed files are coloured in the tree.
-- **Git like PhpStorm.** Next to the ticket in the title bar: the branch (or "2 branches"), and
-  Update Project (blue ↙), Commit (✓) and Push (↗) with counts of commits to pull and to push.
-  The branch opens the branches popup: search, the main actions, and per repo the local and
-  remote branches with Checkout, New Branch from, Compare with current, Merge into current,
-  Rebase onto and Delete. Update Project asks merge or rebase once and remembers it.
+- **Git like PhpStorm.** Next to the ticket in the title bar: PhpStorm's VCS widget, the branch
+  (or "2 branches") with a blue ↙ and a green ↗ when there are commits to pull or to push. It
+  opens the branches popup as PhpStorm 2026 has it: search with a Fetch button (the popup stays
+  open), Update Project, Commit, Push, New Branch, Checkout Tag or Revision, then per repo the
+  Local and Remote nodes, which fold like folders (Local names the checked-out branch; Remote
+  is folded every time the popup opens), with the branches as a tree (`feature/` is a folder,
+  remote branches sit under `origin`). Rows show the tracked branch and the commits to pull and
+  push; the checked-out branch is in bold accent with the tag icon, favourites have a star
+  (click the icon; `main` and `master` start starred). A branch's submenu has Checkout, New
+  Branch from, Checkout and Rebase onto current, Compare with current, Show Diff with Working
+  Tree, Rebase current onto, Merge into current, Update, Push…, Pull into current using rebase or
+  merge (remote branches), Rename… and Delete. Update Project (Cmd+T) fetches and fast-forwards
+  without asking; only when a branch and its remote both have new commits does it ask merge or
+  rebase (the last choice is preselected).
   The left panel has a *Commit* view next to *Project*: changed files per repo with check boxes,
   message, Amend, Commit and Commit and Push, Rollback. A changed file opens as a side-by-side
   or unified diff with syntax colours (green added, red deleted, blue modified), F7 / Shift+F7
@@ -119,7 +133,15 @@ workspace `shop`, repo `api`), so usually you only paste. Tandom then:
 It refuses a name that is taken and folders it must not move (a worktree, a link, a clone inside
 another workspace). If a clone fails, everything it did is undone.
 
-To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
+To work in a folder without making a workspace, click the folder button under **+** (or *Open
+folder…* in the workspace menu, the All workspaces list or the File menu) and pick any folder.
+It opens on its own: the file tree, editor, terminal, git and Claude all work, but there are no
+tickets. A folder with a `.workspace.json` opens as that workspace, also outside the projects
+folder, and a ticket folder of a known workspace opens that ticket. Opened folders stay listed
+with your workspaces until you close them from the rail (right-click the badge > Close); nothing
+on disk changes.
+
+To use another projects folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 
 | Key | Action |
 |---|---|

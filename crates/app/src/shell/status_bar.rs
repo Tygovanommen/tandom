@@ -50,7 +50,7 @@ impl Shell {
                 Some(s) => {
                     let ahead = ahead_of(s);
                     let state = match (s.changed, ahead) {
-                        (0, 0) => "clean".to_string(),
+                        (0, 0) => String::new(),
                         (0, ahead) => format!("↑{ahead}"),
                         (changed, 0) => format!("{changed} changed"),
                         (changed, ahead) => format!("{changed} changed ↑{ahead}"),
@@ -79,7 +79,9 @@ impl Shell {
                         .cursor_pointer()
                         .child(div().text_color(theme::text()).child(repo.name))
                         .child(branch)
-                        .child(div().text_color(if dirty { theme::amber_text() } else { theme::green_text() }).child(state))
+                        .when(!state.is_empty(), |row| {
+                            row.child(div().text_color(if dirty { theme::amber_text() } else { theme::green_text() }).child(state))
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| this.toggle_menu(Menu::Git(ix), window, cx))),
                 )
                 .when(self.menu == Some(Menu::Git(ix)), |anchor| anchor.child(self.render_git_menu(ix, cx)))

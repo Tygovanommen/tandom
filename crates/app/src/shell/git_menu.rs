@@ -162,6 +162,8 @@ impl Shell {
             (BranchMode::New, Some(start)) => format!("New branch from {start}"),
             (BranchMode::New, None) => format!("New branch in {names}"),
             (BranchMode::Switch, _) => format!("Switch branch in {}", first.name),
+            (BranchMode::Rename, old) => format!("Rename branch {}", old.as_deref().unwrap_or_default()),
+            (BranchMode::Revision, _) => "Checkout Tag or Revision".to_string(),
         };
         let current = self.statuses.get(&first.dir).and_then(|s| s.branch.clone());
         let dialog = cx.new(|cx| BranchDialog::new(repos, mode, current, start, window, cx));

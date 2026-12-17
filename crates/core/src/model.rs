@@ -85,7 +85,22 @@ pub fn load_workspace(root: &Path) -> Option<Workspace> {
             Ticket { name: ticket, dir, is_main, repos }
         })
         .collect();
-    Some(Workspace { name, root: root.to_path_buf(), single_repo, tickets })
+    Some(Workspace { name, root: root.to_path_buf(), single_repo, folder: false, tickets })
+}
+
+/// A folder opened on its own: its workspace when it has a `.workspace.json`, else a workspace
+/// whose one ticket and one repo are the folder itself. `None` when it is not a folder.
+pub fn load_folder(dir: &Path) -> Option<Workspace> {
+    if !dir.is_dir() {
+        return None;
+    }
+    if let Some(ws) = load_workspace(dir) {
+        return Some(ws);
+    }
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
+    let repo = TicketRepo { name: name.clone(), dir: dir.to_path_buf(), kind: RepoKind::Clone };
+    let ticket = Ticket { name: name.clone(), dir: dir.to_path_buf(), is_main: true, repos: vec![repo] };
+    Some(Workspace { name, root: dir.to_path_buf(), single_repo: true, folder: true, tickets: vec![ticket] })
 }
 
 fn multi_repos(config_repos: &[String], main: &Path, dir: &Path, is_main: bool) -> Vec<TicketRepo> {
@@ -336,6 +351,39 @@ mod tests {
         assert_eq!(shape(&broken.tickets[0]), [("api".to_string(), RepoKind::Clone)]);
         assert!(load_workspace(&p.join("plain-folder")).is_none());
         assert!(discover_workspaces(&p.join("nope")).is_empty());
+    }
+
+    #[test]
+    fn a_plain_folder_is_one_ticket_with_one_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("notes");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let w = load_folder(&dir).unwrap();
+        assert!(w.folder && w.single_repo);
+        assert_eq!((w.name.as_str(), w.root.as_path()), ("notes", dir.as_path()));
+        assert_eq!(w.tickets.len(), 1);
+        let t = &w.tickets[0];
+        assert!(t.is_main);
+        assert_eq!((t.name.as_str(), t.dir.as_path()), ("notes", dir.as_path()));
+        assert_eq!(shape(t), [("notes".to_string(), RepoKind::Clone)]);
+        assert_eq!(t.repos[0].dir, dir);
+
+        // a git checkout is opened the same way
+        let repo_dir = tmp.path().join("site");
+        repo(&repo_dir);
+        assert!(load_folder(&repo_dir).unwrap().folder);
+
+        // a folder with a .workspace.json is that workspace, wherever it is
+        let ws = tmp.path().join("acme");
+        repo(&ws.join("main/api"));
+        fs::write(ws.join(FILE_NAME), r#"{"name":"ACME","repos":{"api":{}}}"#).unwrap();
+        let w = load_folder(&ws).unwrap();
+        assert!(!w.folder);
+        assert_eq!((w.name.as_str(), w.tickets[0].dir.clone()), ("ACME", ws.join("main")));
+
+        assert!(load_folder(&tmp.path().join("nope")).is_none());
+        fs::write(tmp.path().join("file.txt"), "x").unwrap();
+        assert!(load_folder(&tmp.path().join("file.txt")).is_none());
     }
 
     #[test]

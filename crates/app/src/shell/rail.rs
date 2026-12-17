@@ -1,5 +1,6 @@
 //! The workspace rail: one coloured badge per workspace that was opened (the newest on top, the
-//! active one ringed, a dot when Claude finished there), the "New workspace" (+) and "All
+//! active one ringed, a dot when Claude finished there; clicking the active one reopens a
+//! collapsed Files panel), the "New workspace" (+), "Open folder" and "All
 //! workspaces" buttons and the settings gear. Hovering a badge shows a card with the workspace's name, tickets and repos;
 //! right-clicking it offers to close the workspace.
 
@@ -125,6 +126,10 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.rail_hover = None;
                     this.switch_workspace(ws_ix, window, cx);
+                    // The active workspace's badge brings a collapsed Files panel back.
+                    if is_active && this.state.files_collapsed {
+                        this.toggle_files_panel(window, cx);
+                    }
                 }))
         });
 
@@ -203,11 +208,30 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
             )
             .child(
+                tool("rail-open-folder", assets::ICON_FOLDER_OPEN)
+                    .mt(px(2.))
+                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open folder…").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
+            )
+            .child(
+                tool("rail-clone-repo", assets::ICON_FETCH)
+                    .mt(px(2.))
+                    .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Clone repository…").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
+            )
+            .child(
                 div().relative().flex_none().mt(px(2.)).child(
                     tool("all-workspaces", assets::ICON_GRID)
                         .when(all_open, |b| b.bg(theme::raised()))
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::AllWorkspaces, window, cx))),
                 ),
+            )
+            // PhpStorm keeps the Terminal tool window button at the bottom left.
+            .child(
+                tool("toggle-terminal-panel", assets::ICON_TERMINAL)
+                    .mt(px(2.))
+                    .when(self.state.terminal_open, |b| b.bg(theme::raised()))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal_panel(window, cx))),
             )
             .child(
                 tool("settings", assets::ICON_GEAR)
@@ -265,7 +289,8 @@ impl Shell {
             .when(more > 0, |card| {
                 card.child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(format!("+{more} more")))
             })
-            .child(div().text_size(theme::FONT_SMALL).text_color(theme::text_soft()).child(repos.join(", ")));
+            // A plain folder's one repo is the folder itself.
+            .when(!ws.folder, |card| card.child(div().text_size(theme::FONT_SMALL).text_color(theme::text_soft()).child(repos.join(", "))));
         Some(
             deferred(
                 div()
@@ -289,7 +314,7 @@ impl Shell {
             .child(
                 ui::menu_row("rail-close", false)
                     .child(div().flex_1().child("Close"))
-                    .child(ui::menu_hint("removes it from the rail"))
+                    .child(ui::menu_hint(if self.state.folders.contains(&ws.root) { "forgets the folder" } else { "removes it from the rail" }))
                     .on_click(cx.listener(move |this, _, window, cx| this.request_close_workspace(ws_ix, window, cx))),
             );
         Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(ui::pop_in("rail-menu", menu))).with_priority(1))
@@ -297,7 +322,7 @@ impl Shell {
 }
 
 /// The square with a workspace's initials at rail size, for cards.
-pub(super) fn small_badge(name: &str, accent: WorkspaceAccent) -> Div {
+pub(crate) fn small_badge(name: &str, accent: WorkspaceAccent) -> Div {
     badge(name, accent, px(24.), px(7.), px(9.))
 }
 

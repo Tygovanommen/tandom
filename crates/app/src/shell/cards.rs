@@ -31,8 +31,8 @@ pub(super) enum Tone {
 /// What the button on a card does.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum CardAction {
-    /// "Show": switch to this ticket folder.
-    Show(PathBuf),
+    /// "Show": switch to this ticket folder and, when given, this Claude session in it.
+    Show(PathBuf, Option<u64>),
     /// "Pull with rebase" for a repo that could not be fast-forwarded.
     PullRebase(RepoRoot),
 }
@@ -40,7 +40,7 @@ pub(super) enum CardAction {
 impl CardAction {
     fn label(&self) -> &'static str {
         match self {
-            CardAction::Show(_) => "Show",
+            CardAction::Show(..) => "Show",
             CardAction::PullRebase(_) => "Pull with rebase",
         }
     }
@@ -110,7 +110,7 @@ impl Shell {
     ) {
         let id = self.next_card;
         self.next_card += 1;
-        let wrap = sticky || !matches!(action, Some(CardAction::Show(_)));
+        let wrap = sticky || !matches!(action, Some(CardAction::Show(..)));
         self.cards.push(Card { id, badge, title, body: clip(body, MAX_BODY).into(), tone, action, wrap });
         if self.cards.len() > MAX_CARDS {
             let extra = self.cards.len() - MAX_CARDS;
@@ -147,7 +147,8 @@ impl Shell {
         };
         self.dismiss_card(id, cx);
         match action {
-            CardAction::Show(dir) => self.activate(dir, window, cx),
+            CardAction::Show(dir, Some(session)) => self.show_claude_session(&dir, session, window, cx),
+            CardAction::Show(dir, None) => self.activate(dir, window, cx),
             CardAction::PullRebase(repo) => self.run_git(super::git_menu::GitOp::PullRebase, vec![repo], window, cx),
         }
     }

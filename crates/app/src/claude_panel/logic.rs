@@ -13,6 +13,7 @@ pub const NEW_SESSION_TITLE: &str = "New session";
 pub const TITLE_CHARS: usize = 40;
 
 /// A turn shorter than this ends without a sound: the user is still looking at it.
+#[allow(dead_code)] // used by the shell (through `sound_for_turn`), not by claude_demo
 pub const QUIET_TURN: Duration = Duration::from_secs(3);
 
 /// The session title for a first prompt: one line, at most [`TITLE_CHARS`] characters.
@@ -116,18 +117,26 @@ pub fn pasted_paths(text: &str, exists: impl Fn(&Path) -> bool) -> Option<Vec<Pa
     (!paths.is_empty() && paths.len() <= 50).then_some(paths)
 }
 
-/// The sound to play when a turn ends, if any. A turn in which a tool was denied asks for the
-/// user's attention (the question sound, when that is on) however short it was; any other turn
-/// plays the done sound when that is on, the turn was not stopped by the user and it took
-/// longer than [`QUIET_TURN`].
-pub fn sound_for_turn(settings: &ClaudeSettings, took: Duration, denied: bool, stopped: bool) -> Option<Sound> {
+/// The sound to play when a turn ends, if any. `attention`: Claude cannot go on without the
+/// user (a tool was denied, the CLI needs a login); `watched`: the session is on screen in the
+/// active window.
+///
+/// - Stopped by the user: none.
+/// - Needs the user: the question sound when that is on, else the done sound when that is on,
+///   however short the turn was.
+/// - Otherwise the done sound when that is on, unless the user watched a turn that took no
+///   longer than [`QUIET_TURN`] (a quick answer in view needs no sound; one in another session,
+///   ticket or app does).
+#[allow(dead_code)] // for the shell; claude_demo has no use for it
+pub fn sound_for_turn(settings: &ClaudeSettings, took: Duration, attention: bool, stopped: bool, watched: bool) -> Option<Sound> {
     if stopped {
         return None;
     }
-    if denied && settings.sound_question {
+    if attention && settings.sound_question {
         return Some(Sound::Question);
     }
-    (settings.sound_done && took > QUIET_TURN).then_some(Sound::Done)
+    let worth_it = attention || !watched || took > QUIET_TURN;
+    (settings.sound_done && worth_it).then_some(Sound::Done)
 }
 
 /// "5 min ago", "3 h ago", "2 days ago" for the history list.
@@ -322,8 +331,8 @@ pub fn effort_label(id: Option<&str>) -> String {
         .unwrap_or_else(|| id.unwrap_or("Default").to_string())
 }
 
-/// What the effort button of the input box says: the level, short, or "Effort" for the CLI's
-/// default.
+/// The effort as the model button shows it: the level, short, or "Effort" for the CLI's
+/// default (which the button leaves out).
 pub fn effort_short(id: Option<&str>) -> String {
     match id {
         None => "Effort".to_string(),
@@ -332,7 +341,7 @@ pub fn effort_short(id: Option<&str>) -> String {
     }
 }
 
-/// The tooltip of the effort button.
+/// The effort line of the model button's tooltip.
 pub fn effort_hint(id: Option<&str>) -> String {
     match id {
         None => "Effort for this session: Claude Code's default".to_string(),
@@ -426,14 +435,17 @@ mod tests {
         let off = ClaudeSettings { sound_done: false, sound_question: false, ..Default::default() };
         let long = Duration::from_secs(10);
         let short = Duration::from_secs(1);
-        assert_eq!(sound_for_turn(&on, long, false, false), Some(Sound::Done));
-        assert_eq!(sound_for_turn(&on, short, false, false), None);
-        assert_eq!(sound_for_turn(&on, short, true, false), Some(Sound::Question));
-        assert_eq!(sound_for_turn(&on, long, true, true), None);
-        assert_eq!(sound_for_turn(&off, long, true, false), None);
-        // question sound off: a long turn with a denial still says it is done
+        assert_eq!(sound_for_turn(&on, long, false, false, true), Some(Sound::Done));
+        // a quick answer in view is quiet, one out of view is not
+        assert_eq!(sound_for_turn(&on, short, false, false, true), None);
+        assert_eq!(sound_for_turn(&on, short, false, false, false), Some(Sound::Done));
+        assert_eq!(sound_for_turn(&on, short, true, false, true), Some(Sound::Question));
+        assert_eq!(sound_for_turn(&on, long, true, true, false), None);
+        assert_eq!(sound_for_turn(&off, long, true, false, false), None);
+        // question sound off: a turn that needs the user still makes the done sound
         let done_only = ClaudeSettings { sound_done: true, sound_question: false, ..Default::default() };
-        assert_eq!(sound_for_turn(&done_only, long, true, false), Some(Sound::Done));
+        assert_eq!(sound_for_turn(&done_only, long, true, false, true), Some(Sound::Done));
+        assert_eq!(sound_for_turn(&done_only, short, true, false, true), Some(Sound::Done));
     }
 
     #[test]

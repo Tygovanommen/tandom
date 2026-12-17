@@ -42,16 +42,16 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           scripts/bundle-macos.sh target/release/workspaces dist
-          cd dist && zip -qry Workspaces-${{ matrix.name }}.zip Workspaces.app
+          cd dist && zip -qry Tandom-${{ matrix.name }}.zip Tandom.app
       - name: Collect (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir dist
-          cp target/release/workspaces.exe dist/Workspaces.exe
+          cp target/release/workspaces.exe dist/Tandom.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: Workspaces-${{ matrix.name }}
+          name: Tandom-${{ matrix.name }}
           path: |
             dist/*.zip
             dist/*.exe

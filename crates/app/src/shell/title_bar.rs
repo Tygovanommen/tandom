@@ -40,60 +40,115 @@ impl Shell {
             ui::clickable(id).flex().flex_none().items_center().h(px(28.)).rounded(theme::RADIUS).cursor_pointer()
         };
         let chevron = || ui::glyph(assets::ICON_CHEVRON_DOWN, theme::CHEVRON_SIZE, theme::muted());
+        let toggle = |id: &'static str, icon: &'static str| {
+            ui::clickable(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(theme::RADIUS)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::raised()))
+                .child(ui::glyph(icon, theme::ICON_SIZE, theme::muted()))
+        };
 
         div()
             .id("title-bar")
+            .relative()
             .h(theme::TITLE_BAR_HEIGHT)
-            .flex()
             .flex_none()
-            .items_center()
-            .gap(theme::GAP)
-            .pl(theme::TITLE_BAR_LEFT)
-            .pr(px(10.))
             // The whole bar moves the window (macOS, where the system title bar is hidden).
             .window_control_area(WindowControlArea::Drag)
-            .when_some(workspace, |bar, (name, accent)| {
-                bar.child(
-                    div().relative().flex_none().child(
-                        switcher("workspace-switcher")
-                            .gap(px(8.))
-                            .pl(px(4.))
-                            .pr(px(8.))
-                            .bg(theme::switcher_bg())
-                            .hover(|s| s.bg(theme::raised()))
-                            .child(badge(&name, accent, px(20.), px(5.), px(10.)))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                            .child(chevron())
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Workspaces, window, cx))),
-                    )
-                    .when(self.menu == Some(Menu::Workspaces), |anchor| anchor.child(self.render_workspace_menu(cx))),
-                )
-            })
-            .when_some(ticket, |bar, name| {
-                bar.child(
-                    div().relative().flex_none().child(
-                        switcher("ticket-switcher")
-                            .gap(px(6.))
-                            .px(px(8.))
-                            .hover(|s| s.bg(theme::switcher_bg()))
-                            .when(self.menu == Some(Menu::Tickets), |s| s.bg(theme::switcher_bg()))
-                            .child(ui::glyph(assets::ICON_BRANCH, px(14.), theme::muted()))
-                            .child(name)
-                            .child(chevron())
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Tickets, window, cx))),
-                    )
-                    .when(self.menu == Some(Menu::Tickets), |anchor| anchor.child(self.render_ticket_menu(cx))),
-                )
-            })
+            .child(
+                // Centred on the whole bar, regardless of how wide the switchers on either side
+                // are: painted first, so they (opaque) cover it where the two overlap.
+                div().absolute().inset_0().flex().items_center().justify_center().child(
+                    div()
+                        .max_w(px(460.))
+                        .min_w_0()
+                        .truncate()
+                        .text_center()
+                        .text_size(theme::FONT_SMALL)
+                        .text_color(theme::muted())
+                        .child(centre),
+                ),
+            )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_center()
-                    .text_size(theme::FONT_SMALL)
-                    .text_color(theme::muted())
-                    .child(centre),
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::GAP)
+                    .pl(theme::TITLE_BAR_LEFT)
+                    .pr(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(theme::GAP)
+                            .when_some(workspace, |bar, (name, accent)| {
+                                bar.child(
+                                    div().relative().flex_none().child(
+                                        switcher("workspace-switcher")
+                                            .gap(px(8.))
+                                            .pl(px(4.))
+                                            .pr(px(8.))
+                                            .bg(theme::switcher_bg())
+                                            .hover(|s| s.bg(theme::raised()))
+                                            .child(badge(&name, accent, px(20.), px(5.), px(10.)))
+                                            .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                                            .child(chevron())
+                                            .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Workspaces, window, cx))),
+                                    )
+                                    .when(self.menu == Some(Menu::Workspaces), |anchor| anchor.child(self.render_workspace_menu(cx))),
+                                )
+                            })
+                            .when_some(ticket, |bar, name| {
+                                bar.child(
+                                    div().relative().flex_none().child(
+                                        switcher("ticket-switcher")
+                                            .gap(px(6.))
+                                            .px(px(8.))
+                                            .hover(|s| s.bg(theme::switcher_bg()))
+                                            .when(self.menu == Some(Menu::Tickets), |s| s.bg(theme::switcher_bg()))
+                                            .child(ui::glyph(assets::ICON_BRANCH, px(14.), theme::muted()))
+                                            .child(name)
+                                            .child(chevron())
+                                            .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Tickets, window, cx))),
+                                    )
+                                    .when(self.menu == Some(Menu::Tickets), |anchor| anchor.child(self.render_ticket_menu(cx))),
+                                )
+                            })
+                            .child(
+                                toggle(
+                                    "toggle-files-panel",
+                                    if self.state.files_collapsed { assets::ICON_PANEL_LEFT_OPEN } else { assets::ICON_PANEL_LEFT_CLOSE },
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_files_panel(window, cx))),
+                            ),
+                    )
+                    .child({
+                        let right = div().flex().flex_none().items_center().gap(theme::GAP);
+                        #[cfg(target_os = "macos")]
+                        let browser_open = self.active_view().is_some_and(|view| view.editor.read(cx).browser_tab_open());
+                        #[cfg(target_os = "macos")]
+                        let right = right.child(
+                            toggle("toggle-browser-panel", assets::ICON_GLOBE)
+                                .when(browser_open, |b| b.bg(theme::switcher_bg()))
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_browser_panel(window, cx))),
+                        );
+                        right.child(
+                            toggle(
+                                "toggle-claude-panel",
+                                if self.state.claude_collapsed { assets::ICON_PANEL_RIGHT_OPEN } else { assets::ICON_PANEL_RIGHT_CLOSE },
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_claude_panel(window, cx))),
+                        )
+                    }),
             )
     }
 

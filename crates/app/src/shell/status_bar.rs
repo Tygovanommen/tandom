@@ -1,11 +1,25 @@
 //! The status bar: git state per repo on the left; path, language and Saved/Modified of the
-//! active file on the right.
+//! active file in the middle; a dropdown of running subagents, over every open ticket, on the
+//! right.
 
+use std::time::Instant;
+
+use gpui_kit::component::{spinner::Spinner, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{ahead_of, Shell};
-use crate::theme;
+use super::{ahead_of, Menu, Shell};
+use crate::{theme, ui};
+
+/// "45s", "1m 21s": how long a background task has been running.
+fn elapsed_label(started: Instant) -> String {
+    let secs = started.elapsed().as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
 
 fn language_label(language: &str) -> &'static str {
     match language {
@@ -49,6 +63,7 @@ impl Shell {
                 .child(div().text_color(if dirty { theme::amber_text() } else { theme::green_text() }).child(state))
         });
         let file = self.active_view().and_then(|view| view.editor.read(cx).active_file());
+        let tasks = self.background_tasks(cx);
         div()
             .id("status-bar")
             .h(theme::STATUS_BAR_HEIGHT)
@@ -79,6 +94,85 @@ impl Shell {
                             .when(file.modified, |d| d.text_color(theme::amber_text()))
                             .child(if file.modified { "Modified" } else { "Saved" }),
                     )
+            })
+            .when(!tasks.is_empty(), |bar| bar.child(self.render_background_tasks(tasks, cx)))
+    }
+
+    /// The "N running" chip, and its dropdown of subagents (open upward: it sits above the
+    /// chip, since the chip itself is at the bottom of the window).
+    fn render_background_tasks(&self, tasks: Vec<super::BackgroundTask>, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.menu == Some(Menu::Background);
+        let count = tasks.len();
+        div()
+            .relative()
+            .flex_none()
+            .child(
+                ui::clickable("background-tasks")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(20.))
+                    .px(px(8.))
+                    .rounded(theme::RADIUS)
+                    .cursor_pointer()
+                    .when(open, |d| d.bg(theme::switcher_bg()))
+                    .hover(|s| s.bg(theme::switcher_bg()))
+                    .child(Spinner::new().xsmall().color(theme::muted()))
+                    .child(if count == 1 { "1 running".to_string() } else { format!("{count} running") })
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Background, window, cx))),
+            )
+            .when(open, |anchor| {
+                let surface = ui::popup()
+                    .w(px(320.))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
+                    .child(ui::menu_title(if count == 1 { "1 background task".to_string() } else { format!("{count} background tasks") }));
+                let rows = tasks.into_iter().enumerate().map(|(ix, task)| {
+                    let dir = task.ticket_dir.clone();
+                    ui::clickable(ui::eid("background-task", ix))
+                        .flex()
+                        .flex_none()
+                        .items_start()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(theme::RADIUS_ROW)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::border_input()))
+                        .child(div().mt(px(2.)).child(Spinner::new().xsmall().color(theme::muted())))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().child(task.label))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.))
+                                        .text_size(theme::FONT_TINY)
+                                        .text_color(theme::muted())
+                                        .child(task.ticket_name)
+                                        .child(elapsed_label(task.started)),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| this.activate(dir.clone(), window, cx)))
+                });
+                anchor.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .bottom(theme::STATUS_BAR_HEIGHT + px(4.))
+                            .right_0()
+                            .child(
+                                surface.child(
+                                    div().id("background-task-list").flex().flex_col().max_h(px(280.)).overflow_y_scroll().children(rows),
+                                ),
+                            ),
+                    )
+                    .with_priority(1),
+                )
             })
     }
 }

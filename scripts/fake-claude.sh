@@ -10,6 +10,8 @@
 #   ...deny...    a Bash call that is denied (permission_denials in the result)
 #   ...fail...    a tool call whose result is an error
 #   ...slow...    like the default, but waits 4 s first (a turn long enough to count seconds)
+#   ...subagent... two subagents (Task and Agent calls) that run for FAKE_CLAUDE_AGENT_SECONDS (default 6),
+#                 for the background tasks dropdown in the status bar
 #   anything else text, three tool calls, text, result
 #
 # Everything it was started with is logged in $FAKE_CLAUDE_LOG (default /tmp/fake-claude):
@@ -94,6 +96,18 @@ while IFS= read -r line; do
       tool_result t1 true
       delta "That file does not exist."
       text "That file does not exist."
+      ok ;;
+    *subagent*)
+      init
+      delta "I'll let two subagents look at this."
+      text "I'll let two subagents look at this."
+      tool a1 Task '{"description":"Find the login form","prompt":"...","subagent_type":"Explore"}'
+      tool a2 Agent '{"description":"Review the API routes","prompt":"..."}'
+      sleep "${FAKE_CLAUDE_AGENT_SECONDS:-6}"
+      tool_result a1
+      tool_result a2
+      delta "Both are done."
+      text "Both are done."
       ok ;;
     *)
       case "$line" in *slow*) sleep 4 ;; esac

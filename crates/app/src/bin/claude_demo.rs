@@ -23,6 +23,7 @@
 #[allow(dead_code)]
 mod assets;
 #[path = "../claude_contract.rs"]
+#[allow(dead_code)]
 mod claude_contract;
 #[path = "../claude_panel.rs"]
 mod claude_panel;
@@ -94,6 +95,8 @@ impl Demo {
 impl Render for Demo {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.panel.read(cx).is_running();
+        // what the shell's background tasks dropdown would list
+        let agents = self.panel.read(cx).running_agent_tasks().len();
         v_flex()
             .size_full()
             .bg(theme::background())
@@ -135,8 +138,9 @@ impl Render for Demo {
                         },
                     )))
                     .child(div().flex_1().min_w_0().truncate().child(format!(
-                        "{} · {}",
+                        "{}{} · {}",
                         if running { "running" } else { "idle" },
+                        if agents > 0 { format!(" ({agents} agents)") } else { String::new() },
                         self.last_event
                     ))),
             )

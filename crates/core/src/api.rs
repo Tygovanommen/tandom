@@ -680,6 +680,10 @@ pub struct AppState {
     pub active_session: BTreeMap<String, usize>,
     /// Settings of the Claude panel.
     pub claude: ClaudeSettings,
+    /// The Files panel is hidden.
+    pub files_collapsed: bool,
+    /// The Claude panel is hidden.
+    pub claude_collapsed: bool,
     /// App settings (the gear at the bottom of the rail).
     #[serde(deserialize_with = "crate::state::lenient")]
     pub ui: UiSettings,
@@ -775,6 +779,8 @@ impl Default for AppState {
             claude: ClaudeSettings::default(),
             ui: UiSettings::default(),
             rail: Vec::new(),
+            files_collapsed: false,
+            claude_collapsed: false,
         }
     }
 }

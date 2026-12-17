@@ -16,6 +16,8 @@ failed=0
 # stand-in notify-send on the PATH records what a native notification would have shown.
 export WS_DEBUG_INJECT="$work/inject.txt"
 export PATH="$work/bin:$PATH"
+# The Claude panel talks to the stand-in CLI (for the background tasks dropdown).
+export WS_CLAUDE_CLI="$PWD/scripts/fake-claude.sh" FAKE_CLAUDE_LOG="$work/fake-claude" FAKE_CLAUDE_AGENT_SECONDS=30
 
 d() { scripts/drive.py "$sock" "$@" >>"$work/drive.log" 2>&1 || { echo "  (driver command failed: $*)"; failed=1; }; }
 check() { # check "<what>" <command...>
@@ -320,6 +322,33 @@ check "every workspace that was opened is on the rail (14)" state_is "len([r for
 d 'resize 1440 600' 'wait 900' "shot $shots/r2-rail-fade.png" 'scroll 26 300 0 -90' 'wait 600' "shot $shots/r2-rail-fade-scrolled.png" 'move 700 300' 'resize 1440 900' 'wait 900'
 d 'click id:all-workspaces' 'wait 400' 'type acme' 'wait 300' 'key enter' 'wait 1500'
 check "back in acme / LOGIN-42 for the last checks" state_is "s['openTabs'][s['activeTab']] == '$t'"
+
+# ==== Mac changes: centred title bar, collapsible panels, background tasks ========================
+d 'click id:editor-tab-0' 'wait 500' "shot $shots/merge-main.png"
+check "the title bar has both panel toggles next to the switchers" bash -c "$(declare -f has); sock=$sock; has id:toggle-files-panel && has id:toggle-claude-panel && has id:workspace-switcher && has id:ticket-switcher"
+d 'click id:toggle-files-panel' 'wait 700' "shot $shots/merge-files-collapsed.png"
+check "the Files toggle hides the Files panel and saves it" bash -c "$(declare -f has state_is); sock=$sock; state='$state'; ! has id:tree-row-0 && state_is \"s['filesCollapsed'] is True and s['claudeCollapsed'] is False\""
+d 'click id:toggle-claude-panel' 'wait 700' "shot $shots/merge-collapsed.png"
+check "the Claude toggle hides the Claude panel and saves it" bash -c "$(declare -f has state_is); sock=$sock; state='$state'; ! has id:claude-model && state_is \"s['filesCollapsed'] is True and s['claudeCollapsed'] is True\""
+d 'click id:toggle-files-panel' 'wait 500' 'click id:toggle-claude-panel' 'wait 700'
+check "both toggles bring the panels back" bash -c "$(declare -f has state_is); sock=$sock; state='$state'; has id:tree-row-0 && has id:claude-model && state_is \"s['filesCollapsed'] is False and s['claudeCollapsed'] is False\""
+check "no background tasks chip while no subagent runs" bash -c "$(declare -f has); sock=$sock; ! has id:background-tasks"
+d 'click label:"Ask Claude. Paste or drop files and images here"' 'type Use a subagent for both repos' 'key enter' 'wait 2500'
+check "two running subagents show the background tasks chip in the status bar" has id:background-tasks
+d 'click id:background-tasks' 'wait 700' "shot $shots/merge-background-tasks.png"
+check "its dropdown lists both subagents" bash -c "$(declare -f has); sock=$sock; has id:background-task-0 && has id:background-task-1 && ! has id:background-task-2"
+d 'click id:background-tasks' 'wait 400' 'click id:git-repo-0' 'wait 700' "shot $shots/merge-git-menu.png"
+check "the git menu opens next to the background tasks chip" bash -c "$(declare -f has); sock=$sock; has id:git-push && has id:background-tasks"
+d 'click id:git-repo-0' 'wait 400'
+printf 'finished\t%s\tFix failing tests\tok\n' "$projects/chat/main" > "$WS_DEBUG_INJECT"
+d 'key ctrl-alt-shift-f9' 'wait 900' "shot $shots/merge-notification.png"
+check "a notification card shows while subagents run" has id:card-0
+d 'click id:card-close-0' 'wait 400' 'click id:ticket-switcher' 'wait 500' 'click id:ticket-item-0' 'wait 1500'
+check "the chip counts subagents of other open tickets too (shown in acme/main)" bash -c "$(declare -f has state_is); sock=$sock; state='$state'; has id:background-tasks && state_is \"s['openTabs'][s['activeTab']] == '$projects/acme/main'\""
+d 'click id:background-tasks' 'wait 600' 'click id:background-task-0' 'wait 1500'
+check "a click on a background task goes to its ticket" state_is "s['openTabs'][s['activeTab']] == '$t'"
+for _ in $(seq 45); do has id:background-tasks || break; sleep 1; done
+check "the chip goes away when the subagents are done" bash -c "$(declare -f has); sock=$sock; ! has id:background-tasks"
 d 'click id:editor-tab-0' 'wait 500'
 
 # ---- quit and discard ------------------------------------------------------------------------

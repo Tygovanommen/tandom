@@ -56,6 +56,17 @@ pub(crate) fn indexes_from_any<'de, D: Deserializer<'de>>(deserializer: D) -> Re
         .collect())
 }
 
+/// Reads a newer field in whatever state it is: a value of the wrong shape gives the default
+/// instead of failing the whole file (which would drop the open tabs and sessions with it).
+pub(crate) fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + serde::de::DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// `<OS config dir>/workspaces-app/state.json`.
 pub fn default_file() -> PathBuf {
     dirs::config_dir().unwrap_or_default().join("workspaces-app").join("state.json")
@@ -157,6 +168,56 @@ mod tests {
         save_to(&state, &file).unwrap();
         assert_eq!(load_from(&file), state);
         assert!(std::fs::read_to_string(&file).unwrap().contains("\"id\": \"abc-123\""));
+    }
+
+    #[test]
+    fn state_from_before_settings_and_rail_still_loads() {
+        use crate::api::UiSettings;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        // Round 1 wrote exactly these fields.
+        let old = r#"{
+            "projectsDir": "/p",
+            "openTabs": ["/p/acme/main"],
+            "activeTab": 0,
+            "sessions": { "/p/acme/main": [{"id": "abc", "title": "One", "model": null}] },
+            "activeSession": { "/p/acme/main": 0 },
+            "claude": { "connection": "login", "defaultModel": null, "permissionMode": "acceptEdits", "soundDone": true, "soundQuestion": false }
+        }"#;
+        std::fs::write(&file, old).unwrap();
+        let state = load_from(&file);
+        assert_eq!(state.open_tabs, [PathBuf::from("/p/acme/main")]);
+        assert_eq!(state.sessions["/p/acme/main"][0].title, "One");
+        assert_eq!(state.ui, UiSettings::default());
+        assert_eq!(
+            (state.ui.editor_font_size, state.ui.notify_in_app, state.ui.notify_native, state.ui.reduce_motion),
+            (13.0, true, true, false)
+        );
+        assert!(state.rail.is_empty());
+
+        // New fields round-trip, partly filled settings get defaults for the rest.
+        let mut state = state;
+        state.ui = UiSettings { editor_font_size: 15.0, notify_in_app: false, notify_native: true, reduce_motion: true };
+        state.rail = vec!["/p/chat".into(), "/p/acme".into()];
+        save_to(&state, &file).unwrap();
+        assert_eq!(load_from(&file), state);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"editorFontSize\": 15.0") && text.contains("\"reduceMotion\": true"), "{text}");
+        assert!(text.contains("\"rail\""), "{text}");
+        std::fs::write(&file, r#"{"openTabs": ["/x"], "ui": {"editorFontSize": 16}}"#).unwrap();
+        let partial = load_from(&file);
+        assert_eq!((partial.ui.editor_font_size, partial.ui.notify_in_app), (16.0, true));
+
+        // Settings or a rail of the wrong shape do not take the rest of the file down.
+        std::fs::write(&file, r#"{"openTabs": ["/x"], "ui": "big", "rail": {"a": 1}}"#).unwrap();
+        let odd = load_from(&file);
+        assert_eq!(odd.open_tabs, [PathBuf::from("/x")]);
+        assert_eq!(odd.ui, UiSettings::default());
+        assert!(odd.rail.is_empty());
+        std::fs::write(&file, r#"{"ui": {"editorFontSize": 900}}"#).unwrap();
+        assert_eq!(load_from(&file).ui.font_size(), UiSettings::MAX_FONT_SIZE);
+        std::fs::write(&file, r#"{"ui": {"editorFontSize": -3}}"#).unwrap();
+        assert_eq!(load_from(&file).ui.font_size(), UiSettings::MIN_FONT_SIZE);
     }
 
     #[test]

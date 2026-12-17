@@ -9,12 +9,15 @@
 //! - **Tickets**: [`create_ticket`] ([`RepoChoice`], [`CreateResult`]), [`check_before_finish`]
 //!   ([`Problem`], [`ProblemKind`]), [`finish_ticket`] ([`FinishResult`]).
 //! - **Other programs**: [`open_in`] ([`ExternalApp`]).
+//! - **Git menu**: [`git_fetch`], [`git_pull`], [`git_push`], [`git_commit`], [`git_branches`],
+//!   [`git_create_branch`], [`git_switch_branch`] ([`GitError`], [`GitErrorKind`], [`BranchList`]).
+//! - **Notifications**: [`notify_native`].
 //! - **Claude**: [`ClaudeSession`] (`start`, `send`, `stop`, `set_model`, `model`, `session_id`),
 //!   [`ClaudeOptions`], [`ClaudeEvent`], [`Attachment`], [`attachment_from_path`],
 //!   [`claude_models`] ([`ModelChoice`]), [`claude_permission_modes`], [`api_key_in_env`],
 //!   [`list_past_sessions`] ([`PastSession`]), [`load_past_transcript`] ([`TranscriptItem`]).
 //! - **Sound**: [`play_sound`] ([`Sound`]).
-//! - **App state**: [`AppState`] (`file`, `load`, `save`), [`SessionInfo`].
+//! - **App state**: [`AppState`] (`file`, `load`, `save`), [`SessionInfo`], [`UiSettings`].
 //!
 //! All functions are blocking (git, disk, starting programs). The UI must call them from GPUI's
 //! background executor, never from `render` or an event handler directly. The exceptions, which
@@ -321,6 +324,64 @@ pub fn open_in(app: ExternalApp, dir: &Path) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Git menu
+// ---------------------------------------------------------------------------------------------
+
+pub use crate::gitops::{BranchList, GitError, GitErrorKind};
+
+/// `git fetch --all --prune` in one checkout. Changes no branch and no file. `Ok` is one line
+/// for the user ("Fetched. 2 commits to pull.").
+pub fn git_fetch(repo_dir: &Path) -> Result<String, GitError> {
+    crate::gitops::fetch(repo_dir)
+}
+
+/// `git pull --ff-only`, or `git pull --rebase` when `rebase` is set. Without `rebase` nothing is
+/// merged: a branch that can not be fast-forwarded gives [`GitErrorKind::CannotFastForward`] and
+/// stays as it is; offer "Pull with rebase" then. A rebase that hits a conflict is undone
+/// ([`GitErrorKind::Conflict`]).
+pub fn git_pull(repo_dir: &Path, rebase: bool) -> Result<String, GitError> {
+    crate::gitops::pull(repo_dir, rebase)
+}
+
+/// `git push`, or `git push -u origin <branch>` for a branch without an upstream. Never forces.
+pub fn git_push(repo_dir: &Path) -> Result<String, GitError> {
+    crate::gitops::push(repo_dir)
+}
+
+/// Commits exactly `paths` ([`FileChange::path`] values: modified, untracked or deleted files)
+/// with `message`. Other staged changes stay staged and other files stay as they are; see
+/// [`crate::gitops::commit`] for the details.
+pub fn git_commit(repo_dir: &Path, paths: &[String], message: &str) -> Result<String, GitError> {
+    crate::gitops::commit(repo_dir, paths, message)
+}
+
+/// The current branch, the local branches and the branches that only exist on a remote.
+pub fn git_branches(repo_dir: &Path) -> Result<BranchList, GitError> {
+    crate::gitops::branches(repo_dir)
+}
+
+/// Creates a branch at the current commit and switches to it; local changes come along.
+pub fn git_create_branch(repo_dir: &Path, name: &str) -> Result<String, GitError> {
+    crate::gitops::create_branch(repo_dir, name)
+}
+
+/// Switches branch. When local changes are in the way git refuses
+/// ([`GitErrorKind::LocalChanges`]) and nothing changes; nothing is ever discarded.
+pub fn git_switch_branch(repo_dir: &Path, name: &str) -> Result<String, GitError> {
+    crate::gitops::switch_branch(repo_dir, name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------------------------
+
+/// Shows a notification of the operating system (macOS `osascript`, Windows tray balloon, Linux
+/// `notify-send`) without waiting for it. Never fails: without a notifier nothing is shown.
+pub fn notify_native(title: &str, body: &str) {
+    crate::notify::send(title, body)
+}
+
+// ---------------------------------------------------------------------------------------------
 // Claude
 // ---------------------------------------------------------------------------------------------
 
@@ -608,6 +669,50 @@ pub struct AppState {
     pub active_session: BTreeMap<String, usize>,
     /// Settings of the Claude panel.
     pub claude: ClaudeSettings,
+    /// App settings (the gear at the bottom of the rail).
+    #[serde(deserialize_with = "crate::state::lenient")]
+    pub ui: UiSettings,
+    /// The workspaces on the rail, as workspace folders ([`Workspace::root`]), the one opened
+    /// last first. Empty in a state file from before the rail showed only opened workspaces:
+    /// the UI then derives it from `open_tabs`.
+    #[serde(deserialize_with = "crate::state::lenient")]
+    pub rail: Vec<PathBuf>,
+}
+
+/// App settings, stored in [`AppState`]. Fields missing from the file get their default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UiSettings {
+    /// Font size of the code editor in pixels ([`UiSettings::MIN_FONT_SIZE`] to
+    /// [`UiSettings::MAX_FONT_SIZE`]; use [`UiSettings::font_size`], which clamps).
+    pub editor_font_size: f32,
+    /// Show a card inside the window when Claude finishes or needs the user.
+    pub notify_in_app: bool,
+    /// Show a notification of the operating system when the window is not active.
+    pub notify_native: bool,
+    /// Skip the fade and slide animations.
+    pub reduce_motion: bool,
+}
+
+impl UiSettings {
+    pub const MIN_FONT_SIZE: f32 = 9.0;
+    pub const MAX_FONT_SIZE: f32 = 28.0;
+    pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+
+    /// The editor font size, within the allowed range whatever the file said.
+    pub fn font_size(&self) -> f32 {
+        if self.editor_font_size.is_finite() {
+            self.editor_font_size.clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE)
+        } else {
+            Self::DEFAULT_FONT_SIZE
+        }
+    }
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        UiSettings { editor_font_size: Self::DEFAULT_FONT_SIZE, notify_in_app: true, notify_native: true, reduce_motion: false }
+    }
 }
 
 /// How the app talks to Claude, chosen in the Claude panel's settings.
@@ -657,6 +762,8 @@ impl Default for AppState {
             sessions: BTreeMap::new(),
             active_session: BTreeMap::new(),
             claude: ClaudeSettings::default(),
+            ui: UiSettings::default(),
+            rail: Vec::new(),
         }
     }
 }

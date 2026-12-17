@@ -325,7 +325,7 @@ impl FilesPanel {
                         Input::new(&self.search_input).id("search").appearance(false).bordered(false).focus_bordered(false),
                     ),
                 )
-                .child(div().flex_none().text_size(theme::FONT_TINY).text_color(theme::muted()).child(ui::shortcut("P"))),
+                .child(div().flex_none().text_size(theme::FONT_TINY).text_color(theme::muted()).child(ui::search_shortcut())),
         )
     }
 

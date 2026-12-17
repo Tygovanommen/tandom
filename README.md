@@ -32,7 +32,7 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   *Finish ticket* removes them again and refuses while there is uncommitted work.
 - **Git state at a glance.** Branch and changes per repo in the status bar and the ticket menu;
   changed files are coloured in the tree.
-- **Search.** `Cmd/Ctrl+P` finds files by name and text across all repos of the ticket.
+- **Search.** `Cmd/Ctrl+Shift+O` finds files by name and text across all repos of the ticket.
 - **Claude panel.** Runs the Claude Code CLI you already have. Several sessions per ticket,
   history, model picker, attach or paste files and images, stop, and settings for login or API key,
   permissions and sounds.
@@ -93,7 +93,7 @@ To use another folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
 
 | Key | Action |
 |---|---|
-| `Cmd/Ctrl+P` | Search files and text |
+| `Cmd/Ctrl+Shift+O` | Search files and text |
 | `Cmd/Ctrl+S` | Save |
 | `Cmd/Ctrl+W` | Close editor tab |
 | `Ctrl+Tab` | Next editor tab |

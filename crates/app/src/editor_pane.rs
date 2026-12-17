@@ -16,16 +16,37 @@ use ws_core::api;
 
 use crate::file_tree::RepoRoot;
 #[cfg(target_os = "macos")]
-use crate::browser_panel::BrowserPanel;
+use crate::browser_panel::{BrowserEvent, BrowserPanel};
 use crate::{assets, file_icons, theme, ui};
 
-/// Which tab is shown: an open file, or the in-app browser (macOS only), appended after the
-/// files like a pinned tab.
+/// Which tab is shown: an open file, or a view tab (browser, preview, diff), which come after
+/// the files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     File(usize),
-    #[cfg(target_os = "macos")]
-    Browser,
+    View(usize),
+}
+
+/// The icon of a view tab.
+#[derive(Clone)]
+#[allow(dead_code)] // `File` is for previews of a file
+pub enum TabIcon {
+    /// A one-colour interface icon (`assets::ICON_*`).
+    Glyph(&'static str),
+    /// The file-type icon for this file name.
+    File(SharedString),
+}
+
+/// A tab that shows something other than a file editor: the in-app browser, a Markdown
+/// preview, a diff. Made with [`EditorPane::open_view`].
+struct ViewTab {
+    /// Unique in the pane; opening the same key again shows the existing tab.
+    key: SharedString,
+    title: Box<dyn Fn(&App) -> SharedString>,
+    icon: TabIcon,
+    view: AnyView,
+    focus: Option<FocusHandle>,
+    _observe: Subscription,
 }
 
 pub enum EditorEvent {
@@ -69,15 +90,17 @@ struct OpenFile {
 pub struct EditorPane {
     repos: Vec<RepoRoot>,
     tabs: Vec<OpenFile>,
+    views: Vec<ViewTab>,
     active: Option<Tab>,
     tab_scroll: ScrollHandle,
     /// Where each tab was drawn in the last frame (window coordinates), for the underline that
     /// slides to the active tab.
     tab_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
-    /// Created the first time the browser tab is shown; kept alive while its tab stays open, so
-    /// navigation history survives switching away and back.
+    /// The list of every tab, opened from the chevron at the end of an overflowing tab row.
+    tab_list_open: bool,
+    /// Numbers the browser tabs, so each gets its own key.
     #[cfg(target_os = "macos")]
-    browser: Option<Entity<BrowserPanel>>,
+    next_browser: u32,
 }
 
 /// How long the active tab's underline takes to slide to another tab.
@@ -90,11 +113,13 @@ impl EditorPane {
         EditorPane {
             repos,
             tabs: Vec::new(),
+            views: Vec::new(),
             active: None,
             tab_scroll: ScrollHandle::new(),
             tab_bounds: Rc::default(),
+            tab_list_open: false,
             #[cfg(target_os = "macos")]
-            browser: None,
+            next_browser: 0,
         }
     }
 
@@ -220,6 +245,7 @@ impl EditorPane {
             return;
         }
         self.active = Some(Tab::File(ix));
+        self.tab_list_open = false;
         self.tab_scroll.scroll_to_item(ix);
         if focus {
             self.tabs[ix].editor.update(cx, |editor, cx| editor.focus(window, cx));
@@ -236,19 +262,30 @@ impl EditorPane {
     }
 
     pub fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Tab::File(ix)) = self.active {
-            if let Some(tab) = self.tabs.get(ix) {
-                tab.editor.update(cx, |editor, cx| editor.focus(window, cx));
+        match self.active {
+            Some(Tab::File(ix)) => {
+                if let Some(tab) = self.tabs.get(ix) {
+                    tab.editor.update(cx, |editor, cx| editor.focus(window, cx));
+                }
             }
+            Some(Tab::View(ix)) => {
+                if let Some(handle) = self.views.get(ix).and_then(|v| v.focus.clone()) {
+                    handle.focus(window, cx);
+                }
+            }
+            None => {}
         }
     }
 
     pub fn next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Tab::File(ix)) = self.active {
-            if self.tabs.len() > 1 {
-                self.activate((ix + 1) % self.tabs.len(), true, window, cx);
-            }
+        let order = self.order();
+        if order.len() < 2 {
+            return;
         }
+        let Some(pos) = self.active.and_then(|active| order.iter().position(|t| *t == active)) else {
+            return;
+        };
+        self.activate_tab(order[(pos + 1) % order.len()], true, window, cx);
     }
 
     /// Writes the active tab to disk.
@@ -354,8 +391,7 @@ impl EditorPane {
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active {
             Some(Tab::File(ix)) => self.close(ix, window, cx),
-            #[cfg(target_os = "macos")]
-            Some(Tab::Browser) => self.close_browser_tab(window, cx),
+            Some(Tab::View(ix)) => self.remove_view(ix, window, cx),
             None => {}
         }
     }
@@ -426,47 +462,175 @@ impl EditorPane {
         }
         self.tabs.remove(ix);
         self.active = match self.active {
-            Some(Tab::File(_)) if self.tabs.is_empty() => None,
+            Some(Tab::File(_)) if self.tabs.is_empty() => (!self.views.is_empty()).then_some(Tab::View(0)),
             Some(Tab::File(active)) if active > ix => Some(Tab::File(active - 1)),
             Some(Tab::File(active)) => Some(Tab::File(active.min(self.tabs.len() - 1))),
             other => other,
         };
-        if let Some(Tab::File(active)) = self.active {
-            self.tabs[active].editor.update(cx, |editor, cx| editor.focus(window, cx));
-        }
+        self.focus_active(window, cx);
         cx.emit(EditorEvent::Changed);
         cx.notify();
     }
 
-    /// Shows the browser tab, creating it (and its `WKWebView`) the first time.
-    #[cfg(target_os = "macos")]
-    pub fn show_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browser.is_none() {
-            self.browser = Some(cx.new(|cx| BrowserPanel::new(window, cx)));
+    // ----- view tabs -------------------------------------------------------------------------
+
+    /// Shows `view` in a tab after the files. When a tab with `key` is already open it is shown
+    /// instead and `view` is dropped. `title` is read on every render, so it can follow the
+    /// view's state (a page title); the tab row re-renders whenever the view notifies.
+    pub fn open_view<V: Render>(
+        &mut self,
+        key: impl Into<SharedString>,
+        icon: TabIcon,
+        view: Entity<V>,
+        title: impl Fn(&V, &App) -> SharedString + 'static,
+        focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = key.into();
+        if let Some(ix) = self.views.iter().position(|v| v.key == key) {
+            self.activate_tab(Tab::View(ix), true, window, cx);
+            return;
         }
-        self.active = Some(Tab::Browser);
+        let observe = cx.observe(&view, |_, _, cx| cx.notify());
+        let title_of = view.clone();
+        self.views.push(ViewTab {
+            key,
+            title: Box::new(move |cx| title(title_of.read(cx), cx)),
+            icon,
+            view: view.into(),
+            focus,
+            _observe: observe,
+        });
+        let ix = self.views.len() - 1;
+        self.activate_tab(Tab::View(ix), true, window, cx);
+    }
+
+    /// Shows the open view tab with `key`; false when there is none.
+    #[allow(dead_code)] // part of the view tab API
+    pub fn activate_view(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.views.iter().position(|v| v.key.as_ref() == key) {
+            Some(ix) => {
+                self.activate_tab(Tab::View(ix), true, window, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The view of the open tab with `key`, when it is a `V`.
+    #[allow(dead_code)] // part of the view tab API
+    pub fn view<V: 'static>(&self, key: &str) -> Option<Entity<V>> {
+        self.views.iter().find(|v| v.key.as_ref() == key).and_then(|v| v.view.clone().downcast::<V>().ok())
+    }
+
+    /// The key of the active tab when it is a view tab.
+    pub fn active_view_key(&self) -> Option<SharedString> {
+        match self.active {
+            Some(Tab::View(ix)) => self.views.get(ix).map(|v| v.key.clone()),
+            _ => None,
+        }
+    }
+
+    /// Keys of the open view tabs, in tab order.
+    #[allow(dead_code)] // part of the view tab API
+    pub fn view_keys(&self) -> Vec<SharedString> {
+        self.views.iter().map(|v| v.key.clone()).collect()
+    }
+
+    /// Closes the view tab with `key`, dropping its view.
+    #[allow(dead_code)] // part of the view tab API
+    pub fn close_view(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.views.iter().position(|v| v.key.as_ref() == key) {
+            self.remove_view(ix, window, cx);
+        }
+    }
+
+    fn remove_view(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.views.len() {
+            return;
+        }
+        self.views.remove(ix);
+        // The neighbour to the left takes over, as when a file tab closes.
+        let order = self.order();
+        let removed_pos = self.tabs.len() + ix;
+        self.active = match self.active {
+            Some(Tab::View(active)) if active == ix => {
+                if order.is_empty() {
+                    None
+                } else {
+                    Some(order[removed_pos.saturating_sub(1).min(order.len() - 1)])
+                }
+            }
+            Some(Tab::View(active)) if active > ix => Some(Tab::View(active - 1)),
+            other => other,
+        };
+        self.focus_active(window, cx);
         cx.emit(EditorEvent::Changed);
         cx.notify();
     }
 
-    /// Whether the browser tab is currently in the tab row.
-    #[cfg(target_os = "macos")]
-    pub fn browser_tab_open(&self) -> bool {
-        self.browser.is_some()
+    /// Every tab in the order they are drawn: files, then views.
+    fn order(&self) -> Vec<Tab> {
+        (0..self.tabs.len()).map(Tab::File).chain((0..self.views.len()).map(Tab::View)).collect()
     }
 
-    /// Closes the browser tab, dropping its webview and navigation history.
-    #[cfg(target_os = "macos")]
-    fn close_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.browser = None;
-        if self.active == Some(Tab::Browser) {
-            self.active = if self.tabs.is_empty() { None } else { Some(Tab::File(self.tabs.len() - 1)) };
-            if let Some(Tab::File(active)) = self.active {
-                self.tabs[active].editor.update(cx, |editor, cx| editor.focus(window, cx));
+    fn activate_tab(&mut self, tab: Tab, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
+            Tab::File(ix) => self.activate(ix, focus, window, cx),
+            Tab::View(ix) => {
+                if ix >= self.views.len() {
+                    return;
+                }
+                self.active = Some(tab);
+                self.tab_list_open = false;
+                self.tab_scroll.scroll_to_item(self.tabs.len() + ix);
+                if focus {
+                    if let Some(handle) = &self.views[ix].focus {
+                        handle.focus(window, cx);
+                    }
+                }
+                cx.emit(EditorEvent::Changed);
+                cx.notify();
             }
         }
-        cx.emit(EditorEvent::Changed);
-        cx.notify();
+    }
+
+    // ----- browser tabs (macOS) -----------------------------------------------------------
+
+    /// The globe in the title bar: opens a browser tab when there is none or a browser tab is
+    /// already in front (so pressing it again gives another one), else shows the last one.
+    #[cfg(target_os = "macos")]
+    pub fn show_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let in_front = self.active_view_key().is_some_and(|key| key.starts_with("browser-"));
+        let last = self.views.iter().rposition(|v| v.key.starts_with("browser-"));
+        match last {
+            Some(ix) if !in_front => self.activate_tab(Tab::View(ix), true, window, cx),
+            _ => self.new_browser_tab(None, window, cx),
+        }
+    }
+
+    /// Opens a new browser tab, optionally loading `url` right away.
+    #[cfg(target_os = "macos")]
+    pub fn new_browser_tab(&mut self, url: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_browser += 1;
+        let key = format!("browser-{}", self.next_browser);
+        let browser = cx.new(|cx| BrowserPanel::new(window, cx));
+        if let Some(url) = url {
+            browser.update(cx, |browser, cx| browser.open_url(&url, window, cx));
+        }
+        cx.subscribe_in(&browser, window, move |this, _, event: &BrowserEvent, window, cx| match event {
+            BrowserEvent::NewTab(url) => this.new_browser_tab(url.clone(), window, cx),
+        })
+        .detach();
+        let focus = browser.read(cx).focus_handle(cx);
+        self.open_view(key, TabIcon::Glyph(assets::ICON_GLOBE), browser, |browser, _| browser.tab_title(), Some(focus), window, cx);
+    }
+
+    /// Whether any browser tab is open.
+    #[cfg(target_os = "macos")]
+    pub fn browser_tab_open(&self) -> bool {
+        self.views.iter().any(|v| v.key.starts_with("browser-"))
     }
 
     /// Reads the open files that have no unsaved edits again and shows the new text when it
@@ -529,17 +693,15 @@ impl EditorPane {
 
     fn render_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::active_accent(cx).color();
+        let order = self.order();
+        let count = order.len();
+        let active_pos = self.active.and_then(|active| order.iter().position(|t| *t == active));
         // The underline is one element that slides between the tabs. It needs to know where
         // the tabs are, which is only known after a frame was laid out: until then (and for a
         // tab that was just opened) the active tab draws a fixed underline itself.
-        let count = self.tabs.len();
         let slide = {
             let bounds = self.tab_bounds.borrow();
-            let active_file = match self.active {
-                Some(Tab::File(ix)) => Some(ix),
-                _ => None,
-            };
-            match (active_file.and_then(|ix| bounds.get(ix)), bounds.first()) {
+            match (active_pos.and_then(|ix| bounds.get(ix)), bounds.first()) {
                 (Some(tab), Some(first)) if bounds.len() == count => {
                     let strip = self.tab_scroll.bounds();
                     Some((px(6.) + (tab.left() - first.left()) + px(2.), tab.size.width - px(4.), tab.bottom() - strip.top() - px(2.)))
@@ -554,9 +716,39 @@ impl EditorPane {
             div().absolute().left(left).top(top).w(width).h(px(2.)).rounded(px(1.)).bg(accent)
         });
         let has_slide = underline.is_some();
-        let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
-            let active = self.active == Some(Tab::File(ix));
-            if active { ui::fade(ui::eid("editor-tab", ix), theme::raised(), theme::raised()) } else { ui::fade_row(ui::eid("editor-tab", ix), theme::hover()) }
+
+        let tabs = order.iter().map(|tab| {
+            let tab = *tab;
+            let active = self.active == Some(tab);
+            let (id, close_id, icon, title, repo, modified) = match tab {
+                Tab::File(ix) => {
+                    let file = &self.tabs[ix];
+                    (
+                        ui::eid("editor-tab", ix),
+                        ui::eid("close-tab", ix),
+                        ui::file_icon(file_icons::for_file(&file.name)).into_any_element(),
+                        file.name.clone(),
+                        file.repo.clone(),
+                        file.modified,
+                    )
+                }
+                Tab::View(ix) => {
+                    let view = &self.views[ix];
+                    let icon = match &view.icon {
+                        TabIcon::Glyph(path) => ui::glyph(path, theme::ICON_SIZE, theme::muted()).into_any_element(),
+                        TabIcon::File(name) => ui::file_icon(file_icons::for_file(name)).into_any_element(),
+                    };
+                    (
+                        ElementId::Name(format!("editor-tab-{}", view.key).into()),
+                        ElementId::Name(format!("close-tab-{}", view.key).into()),
+                        icon,
+                        (view.title)(cx),
+                        SharedString::default(),
+                        false,
+                    )
+                }
+            };
+            if active { ui::fade(id, theme::raised(), theme::raised()) } else { ui::fade_row(id, theme::hover()) }
                 .group("editor-tab")
                 .relative()
                 .flex()
@@ -570,14 +762,12 @@ impl EditorPane {
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .text_color(if active { theme::text() } else { theme::text_soft() })
-                .child(ui::file_icon(file_icons::for_file(&tab.name)))
-                .child(tab.name.clone())
-                .when(!tab.repo.is_empty(), |el| {
-                    el.child(div().text_size(theme::FONT_TINY).text_color(theme::muted()).child(tab.repo.clone()))
-                })
+                .child(icon)
+                .child(div().max_w(px(220.)).truncate().child(title))
+                .when(!repo.is_empty(), |el| el.child(div().text_size(theme::FONT_TINY).text_color(theme::muted()).child(repo)))
                 .child(
                     // One 16 px slot: the modified dot, replaced by the close button on hover.
-                    ui::clickable(ui::eid("close-tab", ix))
+                    ui::clickable(close_id)
                         .relative()
                         .flex()
                         .flex_none()
@@ -586,7 +776,7 @@ impl EditorPane {
                         .size(px(16.))
                         .rounded(px(4.))
                         .hover(|s| s.bg(theme::border_input()))
-                        .when(tab.modified, |slot| {
+                        .when(modified, |slot| {
                             slot.child(
                                 div()
                                     .absolute()
@@ -598,69 +788,29 @@ impl EditorPane {
                         })
                         .child(
                             ui::glyph(assets::ICON_CLOSE, px(10.), theme::muted())
-                                .when(!active || tab.modified, |x| x.invisible())
+                                .when(!active || modified, |x| x.invisible())
                                 .group_hover("editor-tab", |s| s.visible()),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.close(ix, window, cx);
+                            match tab {
+                                Tab::File(ix) => this.close(ix, window, cx),
+                                Tab::View(ix) => this.remove_view(ix, window, cx),
+                            }
                         })),
+                )
+                // Middle click closes, as in browsers and IDEs.
+                .on_mouse_up(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| match tab {
+                        Tab::File(ix) => this.close(ix, window, cx),
+                        Tab::View(ix) => this.remove_view(ix, window, cx),
+                    }),
                 )
                 .when(active && !has_slide, |el| {
                     el.child(div().absolute().left(px(2.)).right(px(2.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent))
                 })
-                .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, true, window, cx)))
-        });
-
-        #[cfg(target_os = "macos")]
-        let browser_tab = self.browser.is_some().then(|| {
-            let active = self.active == Some(Tab::Browser);
-            ui::clickable("editor-tab-browser")
-                .group("editor-tab")
-                .relative()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(8.))
-                .h(theme::TAB_HEIGHT)
-                .pl(px(10.))
-                .pr(px(6.))
-                .rounded(theme::RADIUS)
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .map(|el| {
-                    if active {
-                        el.bg(theme::raised()).text_color(theme::text())
-                    } else {
-                        el.text_color(theme::text_soft()).hover(|s| s.bg(theme::hover()))
-                    }
-                })
-                .child(ui::glyph(assets::ICON_GLOBE, theme::ICON_SIZE, theme::muted()))
-                .child("Browser")
-                .child(
-                    ui::clickable("close-browser-tab")
-                        .relative()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .size(px(16.))
-                        .rounded(px(4.))
-                        .hover(|s| s.bg(theme::border_input()))
-                        .child(
-                            ui::glyph(assets::ICON_CLOSE, px(10.), theme::muted())
-                                .when(!active, |x| x.invisible())
-                                .group_hover("editor-tab", |s| s.visible()),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_browser_tab(window, cx);
-                        })),
-                )
-                .when(active, |el| {
-                    el.child(div().absolute().left(px(2.)).right(px(2.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent))
-                })
-                .on_click(cx.listener(|this, _, window, cx| this.show_browser_tab(window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(tab, true, window, cx)))
         });
 
         let row = div()
@@ -681,18 +831,87 @@ impl EditorPane {
             .flex()
             .items_center()
             .gap(px(2.))
-            .size_full()
+            .h_full()
+            .flex_1()
+            .min_w_0()
             .px(px(6.))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll)
-            .children(tabs);
-        // After the file tabs, so the bounds stored above (the first `count` children) stay
-        // those of the files; the sliding underline is the last child.
-        #[cfg(target_os = "macos")]
-        let row = row.children(browser_tab);
-        let row = row.children(underline);
+            .children(tabs)
+            .children(underline);
 
-        div().h(theme::TAB_BAR_HEIGHT).flex_none().border_b_1().border_color(theme::border()).child(row)
+        // When the tabs do not fit, a chevron at the end lists them all.
+        let overflowing = self.tab_scroll.max_offset().x > px(0.);
+        let list_button = (overflowing || self.tab_list_open).then(|| {
+            div()
+                .relative()
+                .flex_none()
+                .pr(px(6.))
+                .child(
+                    ui::clickable("editor-tab-list")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(24.))
+                        .rounded(theme::RADIUS)
+                        .cursor_pointer()
+                        .when(self.tab_list_open, |b| b.bg(theme::raised()))
+                        .hover(|s| s.bg(theme::raised()))
+                        .child(ui::glyph(assets::ICON_CHEVRON_DOWN, theme::CHEVRON_SIZE, theme::muted()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.tab_list_open = !this.tab_list_open;
+                            cx.notify();
+                        })),
+                )
+                .when(self.tab_list_open, |anchor| anchor.child(self.render_tab_list(&order, cx)))
+        });
+
+        div()
+            .h(theme::TAB_BAR_HEIGHT)
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(theme::border())
+            .child(row)
+            .children(list_button)
+    }
+
+    /// The dropdown with every open tab, for when the row does not show them all.
+    fn render_tab_list(&self, order: &[Tab], cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = order.iter().enumerate().map(|(pos, tab)| {
+            let tab = *tab;
+            let (icon, title, detail) = match tab {
+                Tab::File(ix) => {
+                    let file = &self.tabs[ix];
+                    (ui::file_icon(file_icons::for_file(&file.name)).into_any_element(), file.name.clone(), file.repo.clone())
+                }
+                Tab::View(ix) => {
+                    let view = &self.views[ix];
+                    let icon = match &view.icon {
+                        TabIcon::Glyph(path) => ui::glyph(path, theme::ICON_SIZE, theme::muted()).into_any_element(),
+                        TabIcon::File(name) => ui::file_icon(file_icons::for_file(name)).into_any_element(),
+                    };
+                    (icon, (view.title)(cx), SharedString::default())
+                }
+            };
+            ui::menu_row(ui::eid("editor-tab-list-item", pos), self.active == Some(tab))
+                .child(icon)
+                .child(div().flex_1().min_w_0().truncate().child(title))
+                .child(ui::menu_hint(detail.to_string()))
+                .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(tab, true, window, cx)))
+        });
+        let surface = ui::popup()
+            .w(px(300.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.tab_list_open = false;
+                cx.notify();
+            }))
+            .child(div().id("editor-tab-list-items").flex().flex_col().max_h(px(420.)).overflow_y_scroll().children(rows));
+        div().absolute().top(px(28.)).right(px(6.)).child(deferred(ui::pop_in("editor-tab-list-popup", surface)).with_priority(1))
     }
 }
 
@@ -703,7 +922,7 @@ impl Render for EditorPane {
         };
         let empty = || {
             message("Open a file from the Files panel, or search with ".to_string().into())
-                .child(div().ml(px(4.)).text_color(theme::text_soft()).child(ui::shortcut("P")))
+                .child(div().ml(px(4.)).text_color(theme::text_soft()).child(ui::search_shortcut()))
                 .into_any_element()
         };
         let file = match self.active {
@@ -730,19 +949,15 @@ impl Render for EditorPane {
                     .into_any_element(),
             },
         };
-        #[cfg(target_os = "macos")]
-        let body = match &self.browser {
-            Some(browser) if self.active == Some(Tab::Browser) => {
-                div().flex_1().min_h_0().child(browser.clone()).into_any_element()
-            }
+        let body = match self.active {
+            Some(Tab::View(ix)) => match self.views.get(ix) {
+                Some(view) => div().flex_1().min_h_0().child(view.view.clone()).into_any_element(),
+                None => body,
+            },
             _ => body,
         };
+        let show_tabs = !self.tabs.is_empty() || !self.views.is_empty();
 
-        #[cfg(target_os = "macos")]
-        let show_tabs = !self.tabs.is_empty() || self.browser.is_some();
-        #[cfg(not(target_os = "macos"))]
-        let show_tabs = !self.tabs.is_empty();
-
-        div().size_full().flex().flex_col().when(show_tabs, |pane| pane.child(self.render_tabs(window, cx))).child(body)
+        div().size_full().min_w_0().flex().flex_col().when(show_tabs, |pane| pane.child(self.render_tabs(window, cx))).child(body)
     }
 }

@@ -38,7 +38,7 @@ refocus() { # focus away and back: the app looks for workspaces again when its w
   root="$(xwininfo -root | awk '/Window id/ {print $4}')"
   xdotool windowfocus "$root" 2>/dev/null; sleep 0.7; xdotool windowfocus "$win" 2>/dev/null; sleep 0.7
 }
-open_by_search() { d 'key ctrl-p' "type $1" 'wait 1200' 'key enter' 'wait 900'; }
+open_by_search() { d 'key ctrl-shift-o' "type $1" 'wait 1200' 'key enter' 'wait 900'; }
 has() { scripts/drive.py "$sock" "find $1" 2>/dev/null | grep -q '"count":[1-9]'; } # an element with this selector is on screen
 state_is() { python3 -I -c "import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if ($1) else 1)" "$state"; } # a Python test on the state file (s)
 unfocus() { xdotool windowfocus "$(xwininfo -root | awk '/Window id/ {print $4}')" 2>/dev/null; sleep 0.7; }
@@ -69,10 +69,10 @@ check "ticket menu switches to LOGIN-42 (saved as active tab)" grep -q '"activeT
 # ---- open files from both repos, search, jump to a text hit ---------------------------------
 open_by_search 'api.php'
 open_by_search 'login.vue'
-d 'key ctrl-p' 'type login' 'wait 1500' "shot $shots/search.png"
+d 'key ctrl-shift-o' 'type login' 'wait 1500' "shot $shots/search.png"
 # 5 file hits, then the text hits: the 6th "down" is line 10 of LoginController.php
 d 'key down' 'key down' 'key down' 'key down' 'key down' 'key down' 'wait 200' 'key enter' 'wait 1000'
-d 'key ctrl-p' 'key escape' 'wait 1200' 'click id:editor-tab-2' 'wait 600' "shot $shots/main.png"
+d 'key ctrl-shift-o' 'key escape' 'wait 1200' 'click id:editor-tab-2' 'wait 600' "shot $shots/main.png"
 check "open files of both repos are remembered" bash -c "grep -q 'file.$t/backend/routes/api.php' '$ui' && grep -q 'file.$t/frontend/pages/login.vue' '$ui'"
 check "text hit opened LoginController.php as the active tab" grep -q "active.$t/backend/app/Http/Controllers/LoginController.php" "$ui"
 
@@ -200,7 +200,7 @@ local_before="$(rev "$be")"; remote_head="$(rev "$work/other-be")"
 d 'click id:git-repo-0' 'wait 500' 'click id:git-fetch' 'wait 3000'
 check "Fetch updated origin's branch and left the local branch alone" bash -c "test \"\$(git -C '$be' rev-parse origin/feature/LOGIN-42)\" = '$remote_head' && test \"\$(git -C '$be' rev-parse HEAD)\" = '$local_before' && ! test -e '$be/NOTES.md'"
 open_by_search 'LogoutController'
-d 'key ctrl-p' 'key escape' 'wait 600' 'key ctrl-t' 'wait 3000'
+d 'key ctrl-shift-o' 'key escape' 'wait 600' 'key ctrl-t' 'wait 3000'
 check "Ctrl+T pulled (fast-forward) the repo of the active file and kept the local changes" bash -c "test \"\$(git -C '$be' rev-parse HEAD)\" = '$remote_head' && test -f '$be/NOTES.md' && git -C '$be' status --porcelain | grep -q 'routes/api.php'"
 
 # ---- branches: refused switch, new branch, switch back ---------------------------------------
@@ -218,14 +218,14 @@ d 'click id:git-repo-1' 'wait 500' 'click id:git-commit' 'wait 1200' 'type Add t
 check "Commit took exactly the ticked file" bash -c "test \"\$(git -C '$fe' show --name-only --format= HEAD)\" = pages/login.vue && test \"\$(git -C '$fe' log -1 --format=%s)\" = 'Add the login page'"
 check "the file that was not ticked is still modified and not staged" bash -c "test \"\$(git -C '$fe' status --porcelain)\" = ' M assets/css/main.css'"
 open_by_search 'main.css'
-d 'key ctrl-p' 'key escape' 'wait 600' 'key ctrl-k' 'wait 1500'
+d 'key ctrl-shift-o' 'key escape' 'wait 600' 'key ctrl-k' 'wait 1500'
 check "Ctrl+K opens the commit dialog for the repo of the active file (focus in the editor)" has id:commit-confirm
 d 'type Style the login form' 'wait 300' 'click id:commit-push' 'wait 4000'
 check "Commit and push committed the rest and pushed frontend's branch to origin" bash -c "test -z \"\$(git -C '$fe' status --porcelain)\" && test \"\$(git -C '$origin_fe' rev-parse feature/LOGIN-42)\" = \"\$(git -C '$fe' rev-parse HEAD)\""
 d 'click id:git-repo-0' 'wait 500' 'click id:git-commit' 'wait 1200' 'type Login route and controller notes' 'wait 300' 'click id:commit-confirm' 'wait 2500'
 check "Commit with everything ticked leaves backend clean" bash -c "test -z \"\$(git -C '$be' status --porcelain)\" && test \"\$(git -C '$be' rev-list --count origin/feature/LOGIN-42..HEAD)\" = 1"
 open_by_search 'LogoutController'
-d 'key ctrl-p' 'key escape' 'wait 600' 'key ctrl-shift-k' 'wait 3000'
+d 'key ctrl-shift-o' 'key escape' 'wait 600' 'key ctrl-shift-k' 'wait 3000'
 check "Ctrl+Shift+K pushed backend" bash -c "test \"\$(git -C '$origin_be' rev-parse feature/LOGIN-42)\" = \"\$(git -C '$be' rev-parse HEAD)\""
 
 # ---- pull that can not fast-forward: nothing changes, rebase is a separate button -------------
@@ -297,7 +297,7 @@ check "NeedsAttention gives a card that stays (still there after 7 s)" has id:ca
 
 # ---- close a workspace from the rail, with the unsaved check ---------------------------------
 open_by_search 'index.php'
-d 'key ctrl-p' 'key escape' 'wait 600' 'click id:editor-tab-0' 'wait 400' 'key ctrl-end' 'type //unsaved-close' 'wait 400'
+d 'key ctrl-shift-o' 'key escape' 'wait 600' 'click id:editor-tab-0' 'wait 400' 'key ctrl-end' 'type //unsaved-close' 'wait 400'
 d 'click id:rail-workspace-0 right' 'wait 600' "shot $shots/r2-rail-menu.png" 'click id:rail-close' 'wait 900' "shot $shots/r2-close-unsaved.png"
 check "Close on a badge asks first when files are unsaved" has id:close-ws-discard
 d 'click id:close-ws-cancel' 'wait 600'

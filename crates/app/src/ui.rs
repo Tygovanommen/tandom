@@ -388,6 +388,16 @@ pub fn initials(name: &str) -> SharedString {
 }
 
 /// The modifier key name for hints: "⌘" on macOS, "Ctrl" elsewhere.
+/// The search shortcut, as shown in hints.
+pub fn search_shortcut() -> SharedString {
+    if cfg!(target_os = "macos") {
+        "⇧⌘O".into()
+    } else {
+        "Ctrl+Shift+O".into()
+    }
+}
+
+#[allow(dead_code)]
 pub fn shortcut(key: &str) -> SharedString {
     if cfg!(target_os = "macos") {
         format!("⌘{key}").into()

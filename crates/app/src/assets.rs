@@ -97,3 +97,24 @@ pub const ICON_ARROW_RIGHT: &str = "icons/arrow-right.svg";
 pub const ICON_REFRESH: &str = "icons/refresh-cw.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_GLOBE: &str = "icons/globe.svg";
+// More of gpui-kit's Lucide set, served by the fallback in `load`.
+pub const ICON_PLUS: &str = "icons/plus.svg";
+#[allow(dead_code)]
+pub const ICON_TERMINAL: &str = "icons/square-terminal.svg";
+#[allow(dead_code)]
+pub const ICON_PLAY: &str = "icons/play.svg";
+#[allow(dead_code)]
+pub const ICON_EYE: &str = "icons/eye.svg";
+#[allow(dead_code)]
+pub const ICON_DIFF: &str = "icons/file-diff.svg";
+/// PhpStorm's "Update project" is a blue arrow pointing down-left; push points up-right.
+#[allow(dead_code)]
+pub const ICON_PULL: &str = "icons/arrow-down-left.svg";
+#[allow(dead_code)]
+pub const ICON_PUSH: &str = "icons/arrow-up-right.svg";
+#[allow(dead_code)]
+pub const ICON_COMMIT: &str = "icons/git-commit-horizontal.svg";
+#[allow(dead_code)]
+pub const ICON_ROLLBACK: &str = "icons/undo-2.svg";
+#[allow(dead_code)]
+pub const ICON_HISTORY: &str = "icons/clock.svg";

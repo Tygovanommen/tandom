@@ -68,7 +68,9 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new(key("s"), Save, None),
             KeyBinding::new(key("w"), CloseTab, None),
-            KeyBinding::new(key("p"), FocusSearch, None),
+            // Search: Cmd+Shift+O as PhpStorm's "Go to file". Cmd+P is left free (the user has it
+            // bound elsewhere) and Cmd+Shift+F is the editor's Replace.
+            KeyBinding::new(key("shift-o"), FocusSearch, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
             KeyBinding::new(key("q"), Quit, None),
             // Git for the repo of the active file, as in the git menu.

@@ -100,7 +100,7 @@ Vulkan, Xvfb, `import` for screenshots, fonts). This is a superset; the minimal 
 scripts/make-fixture.sh                 # projects folder with 14 workspaces (acme: 2 repos + ticket LOGIN-42, chat, kassa with ticket PAY-7, ...), at /tmp/ws-projects
 scripts/run-xvfb.sh                     # builds with --features driver, starts the app on :99 with HOME=/tmp/ws-home
 scripts/drive.py /tmp/ws.sock 'wait 1500' 'click id:ticket-switcher' 'shot /tmp/menu.png' 'key escape'
-scripts/drive.py /tmp/ws.sock 'key ctrl-p' 'type login' 'wait 1200' 'key enter' 'shot /tmp/hit.png'
+scripts/drive.py /tmp/ws.sock 'key ctrl-shift-o' 'type login' 'wait 1200' 'key enter' 'shot /tmp/hit.png'
 scripts/drive.py /tmp/ws.sock quit
 scripts/verify-ui.sh                    # the whole end-to-end check; writes docs/shots/*.png
 ```
@@ -889,7 +889,7 @@ under Xvfb unless a line says otherwise.
   `branch-item-N`, `branch-create|cancel`, `branch-error`, `card-N`, `card-action-N`,
   `card-close-N`, `close-ws-cancel|discard`, `title-bar-left|centre`, `git-running`.
 - Merged from the Mac branch: `toggle-files-panel`, `toggle-claude-panel`, `toggle-browser-panel`
-  (macOS only, like the browser tab `editor-tab-browser`), `background-tasks`, `background-task-N`.
+  (macOS only, like the browser tabs `editor-tab-browser-N`), `background-tasks`, `background-task-N`.
   The title bar is two layers: the centred label, and above it the switchers and toggles with
   the `title-bar-left|centre` regions between them. `scripts/fake-claude.sh` has a `subagent`
   scenario for the background tasks chip.
@@ -908,6 +908,22 @@ under Xvfb unless a line says otherwise.
 | `notify_native(title, body)` | *instant*. macOS `osascript`, Windows tray balloon, Linux `notify-send`; nothing when none works. |
 | `AppState.ui: UiSettings { editor_font_size, notify_in_app, notify_native, reduce_motion }` | Defaults 13, on, on, off; `ui.font_size()` clamps to 9..28. A missing or malformed `ui` loads as the default. |
 | `AppState.rail: Vec<PathBuf>` | Workspace folders on the rail, newest first. Empty in old files: the shell derives it from `open_tabs`. |
+
+## Round 3: view tabs in the editor pane
+
+- `EditorPane::open_view(key, TabIcon, Entity<V>, title_fn, focus, window, cx)` shows any view in
+  a tab after the file tabs (browser tabs, Markdown previews, diffs). Opening a key that is open
+  shows that tab. `title_fn(&V, &App)` is read on every render and the pane observes the view,
+  so a title can follow the view's state. Also `activate_view(key)`, `view::<V>(key)`,
+  `active_view_key()`, `view_keys()`, `close_view(key)`. `Cmd+W`, `Ctrl+Tab`, middle click and the
+  close button work on them like on files. View tabs are not restored after a restart.
+- Ids: a view tab is `editor-tab-<key>` with close button `close-tab-<key>`; file tabs keep
+  `editor-tab-N`. Browser keys are `browser-N`.
+- Tab overflow: the tab row is `flex_1().min_w_0()` inside a bar with `overflow_hidden()`. Without
+  `min_w_0` the row grew to the width of its tabs and was clipped by the island, so it never had
+  anything to scroll. GPUI already turns a vertical wheel into horizontal scrolling on an
+  x-only scroll container. When the row overflows (`ScrollHandle::max_offset().x > 0`), a chevron
+  at its end (`editor-tab-list`) lists every tab.
 
 ## macOS and Windows (for CI; nothing here was run on either)
 

@@ -1,5 +1,5 @@
 //! The in-app browser: an embedded `WKWebView`, so a server under test can be opened without
-//! leaving the ticket. One panel per ticket, its own history.
+//! leaving the ticket. Each browser tab of the editor is one panel with its own history.
 //!
 //! macOS only: GPUI composites a native platform view into its window on macOS alone
 //! (`gpui::NativeView`); the shell does not offer this panel on other platforms.
@@ -24,13 +24,26 @@ use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSString, NSURLRequest, NSURL};
 use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
 
+use gpui_kit::component::tooltip::Tooltip;
+
 use crate::{assets, theme, ui};
 
 /// How often the toolbar re-reads the webview's loading/back/forward/URL state.
 const POLL: Duration = Duration::from_millis(200);
 
+/// What a browser tab asks of the editor pane that holds it.
+pub enum BrowserEvent {
+    /// Open another browser tab, optionally with this URL.
+    NewTab(Option<String>),
+}
+
 pub struct BrowserPanel {
     webview: Retained<WKWebView>,
+    focus: FocusHandle,
+    /// The page's `<title>`, for the tab.
+    page_title: Option<String>,
+    /// The host of the page, for the tab while there is no title.
+    host: Option<String>,
     native: NativeView,
     address: Entity<InputState>,
     /// The webview is mounted (shown in place of the empty state) once a URL has been requested.
@@ -77,6 +90,9 @@ impl BrowserPanel {
 
         BrowserPanel {
             webview,
+            focus: cx.focus_handle(),
+            page_title: None,
+            host: None,
             native,
             address,
             loaded: false,
@@ -88,12 +104,34 @@ impl BrowserPanel {
         }
     }
 
+    /// What the tab shows: the page title, else the host, else "Browser".
+    pub fn tab_title(&self) -> SharedString {
+        self.page_title.clone().or_else(|| self.host.clone()).unwrap_or_else(|| "Browser".into()).into()
+    }
+
+    /// Puts `url` in the address bar and loads it.
+    pub fn open_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.address.update(cx, |input, cx| input.set_value(url.to_string(), window, cx));
+        self.navigate(window, cx);
+    }
+
     fn navigate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.address.read(cx).value().trim().to_string();
         if typed.is_empty() {
             return;
         }
-        let with_scheme = if typed.contains("://") { typed } else { format!("https://{typed}") };
+        // Local servers rarely have TLS: localhost and plain IP addresses default to http.
+        let local = typed.starts_with("localhost")
+            || typed.starts_with("127.")
+            || typed.starts_with("0.0.0.0")
+            || typed.split(['/', ':']).next().is_some_and(|host| host.ends_with(".test") || host.parse::<std::net::Ipv4Addr>().is_ok());
+        let with_scheme = if typed.contains("://") {
+            typed
+        } else if local {
+            format!("http://{typed}")
+        } else {
+            format!("https://{typed}")
+        };
         // SAFETY: `webview` is a live, uniquely-owned `WKWebView`; the arguments are freshly
         // built Foundation objects used only for this call.
         unsafe {
@@ -128,9 +166,20 @@ impl BrowserPanel {
     /// focused, so a redirect does not clobber what the user is typing.
     fn sync_from_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // SAFETY: see `navigate`.
-        let (is_loading, can_go_back, can_go_forward, url) =
-            unsafe { (self.webview.isLoading(), self.webview.canGoBack(), self.webview.canGoForward(), self.webview.URL()) };
+        let (is_loading, can_go_back, can_go_forward, url, title) = unsafe {
+            (self.webview.isLoading(), self.webview.canGoBack(), self.webview.canGoForward(), self.webview.URL(), self.webview.title())
+        };
         let mut changed = false;
+        let title = title.map(|t| t.to_string()).filter(|t| !t.trim().is_empty());
+        if self.page_title != title {
+            self.page_title = title;
+            changed = true;
+        }
+        let host = url.as_ref().and_then(|url| url.host()).map(|h| h.to_string());
+        if self.host != host {
+            self.host = host;
+            changed = true;
+        }
         if self.is_loading != is_loading {
             self.is_loading = is_loading;
             changed = true;
@@ -157,6 +206,14 @@ impl BrowserPanel {
     }
 }
 
+impl EventEmitter<BrowserEvent> for BrowserPanel {}
+
+impl Focusable for BrowserPanel {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl Render for BrowserPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = |id: &'static str, icon: &'static str, enabled: bool| {
@@ -178,6 +235,7 @@ impl Render for BrowserPanel {
         };
 
         div()
+            .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
@@ -204,7 +262,12 @@ impl Render for BrowserPanel {
                     .child(div().flex_1().min_w_0().child(Input::new(&self.address).id("browser-address")))
                     .when(self.is_loading, |bar| {
                         bar.child(div().flex_none().pr(px(4.)).child(gpui_kit::component::spinner::Spinner::new()))
-                    }),
+                    })
+                    .child(
+                        nav("browser-new-tab", assets::ICON_PLUS, true)
+                            .tooltip(|window, cx| Tooltip::new("New browser tab").build(window, cx))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::NewTab(None)))),
+                    ),
             )
             .child(if self.loaded {
                 div().flex_1().min_h_0().child(self.native.clone()).into_any_element()

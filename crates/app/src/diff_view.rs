@@ -1,0 +1,385 @@
+//! A diff of one file as an editor tab, as in PhpStorm: the old version (HEAD, or a branch) on
+//! the left and the new one (the file on disk, or HEAD) on the right, side by side or unified.
+//! Added lines are green, deleted ones grey-red, modified ones blue; a toolbar steps through the
+//! changes (also F7 / Shift+F7), rolls the file back, opens it in the editor and switches the
+//! layout. The drawing (virtualised rows, line numbers, syntax colours, word-level changes,
+//! scrolling both sides as one) is gpui-kit's `Diff` component; the versions and the change
+//! blocks come from `ws_core` (`api::git_file_diff`).
+
+use std::path::PathBuf;
+
+use gpui_kit::component::diff::{Diff, DiffChangeIndicator, DiffDecoration, DiffFile, DiffHunkSeparator, DiffLineRange, DiffMode, DiffSide, DiffState};
+use gpui_kit::component::scroll::ScrollbarMode;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use ws_core::api::{self, ChangeKind, DiffChange, Version};
+
+use crate::file_tree::RepoRoot;
+use crate::{assets, theme, ui};
+
+/// PhpStorm's dark diff colours, laid over the code as translucent fills.
+const ADDED: u32 = 0x3f8a4f;
+const DELETED: u32 = 0x8a5a57;
+const MODIFIED: u32 = 0x3d6fb4;
+const FILL: f32 = 0.32;
+/// Lines of unchanged code kept around each change when unchanged parts are folded.
+const FOLD_CONTEXT: usize = 4;
+
+/// What a diff tab compares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffSource {
+    pub repo: RepoRoot,
+    /// Inside the repo, with `/`.
+    pub path: String,
+    /// The old version: `Version::Rev("HEAD")` for local changes, a branch for "Compare with".
+    pub left: Version,
+    /// The new version: `Version::WorkTree` for local changes.
+    pub right: Version,
+}
+
+impl DiffSource {
+    /// Local changes of a file: HEAD against the file on disk.
+    pub fn local(repo: RepoRoot, path: String) -> Self {
+        DiffSource { repo, path, left: Version::Rev("HEAD".into()), right: Version::WorkTree }
+    }
+
+    /// The editor-tab key: one tab per file and comparison.
+    pub fn key(&self) -> String {
+        let abs = self.abs_path();
+        match (&self.left, &self.right) {
+            (Version::Rev(rev), Version::WorkTree) if rev == "HEAD" => format!("diff:{}", abs.display()),
+            (Version::Rev(rev), _) => format!("compare:{rev}:{}", abs.display()),
+            (Version::WorkTree, _) => format!("diff-worktree:{}", abs.display()),
+        }
+    }
+
+    pub fn abs_path(&self) -> PathBuf {
+        self.repo.dir.join(&self.path)
+    }
+
+    pub fn file_name(&self) -> String {
+        self.path.rsplit('/').next().unwrap_or(&self.path).to_string()
+    }
+
+    /// Only a diff against the file on disk can be rolled back.
+    pub fn is_local(&self) -> bool {
+        self.right == Version::WorkTree && self.left == Version::Rev("HEAD".into())
+    }
+
+    fn label(version: &Version) -> String {
+        match version {
+            Version::Rev(rev) if rev == "HEAD" => "HEAD (last commit)".to_string(),
+            Version::Rev(rev) => rev.clone(),
+            Version::WorkTree => "Your version".to_string(),
+        }
+    }
+}
+
+pub enum DiffViewEvent {
+    /// "Open in editor".
+    OpenFile(PathBuf),
+    /// "Rollback": the shell asks first, then rolls back.
+    Rollback(DiffSource),
+}
+
+pub struct DiffView {
+    source: DiffSource,
+    state: Entity<DiffState>,
+    /// The patch on screen, to skip reloads that changed nothing.
+    patch: String,
+    changes: Vec<DiffChange>,
+    added: usize,
+    deleted: usize,
+    /// The path as the diff component knows it (for decorations).
+    file_path: SharedString,
+    loading: bool,
+    /// Why there is nothing to show: an error, or "no differences".
+    message: Option<SharedString>,
+    mode: DiffMode,
+    folded: bool,
+    /// The new side does not exist (a deleted file): nothing to open.
+    right_missing: bool,
+    focus: FocusHandle,
+}
+
+impl EventEmitter<DiffViewEvent> for DiffView {}
+
+impl DiffView {
+    pub fn new(source: DiffSource, cx: &mut Context<Self>) -> Self {
+        let mode = DiffMode::Split;
+        let state = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_mode(mode).with_context_lines(None));
+        let focus = state.read(cx).focus_handle(cx);
+        let mut this = DiffView {
+            source,
+            state,
+            patch: String::new(),
+            changes: Vec::new(),
+            added: 0,
+            deleted: 0,
+            file_path: SharedString::default(),
+            loading: true,
+            message: None,
+            mode,
+            folded: false,
+            right_missing: false,
+            focus,
+        };
+        this.reload(cx);
+        this
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub fn title(&self) -> SharedString {
+        match &self.source.left {
+            Version::Rev(rev) if rev != "HEAD" => format!("{} ↔ {rev}", self.source.file_name()).into(),
+            _ => self.source.file_name().into(),
+        }
+    }
+
+    /// Reads both versions again (after a save, a rollback, a pull).
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let source = self.source.clone();
+        cx.spawn(async move |this, cx| {
+            let result =
+                cx.background_spawn(async move { api::git_file_diff(&source.repo.dir, &source.path, &source.left, &source.right) }).await;
+            this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Err(error) => {
+                        this.message = Some(error.message.into());
+                        this.patch.clear();
+                        this.changes.clear();
+                    }
+                    Ok(diff) if diff.patch.is_empty() => {
+                        this.message = Some("No differences: both versions are the same.".into());
+                        this.patch.clear();
+                        this.changes.clear();
+                        this.added = 0;
+                        this.deleted = 0;
+                    }
+                    Ok(diff) => {
+                        if diff.patch != this.patch || this.message.is_some() {
+                            match DiffFile::parse(&diff.patch) {
+                                Ok(files) => {
+                                    let language = api::language_for(&this.source.abs_path());
+                                    let files: Vec<DiffFile> = files.into_iter().map(|f| f.with_language(language)).collect();
+                                    this.file_path = files.first().map(|f| f.path().clone()).unwrap_or_default();
+                                    this.state.update(cx, |state, cx| state.set_files(files, cx));
+                                    this.message = None;
+                                }
+                                Err(error) => this.message = Some(format!("Could not show this diff: {error}").into()),
+                            }
+                            this.patch = diff.patch;
+                        }
+                        this.right_missing = this.patch.contains("\n+++ /dev/null\n");
+                        this.changes = diff.changes;
+                        this.added = diff.added;
+                        this.deleted = diff.deleted;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.state.update(cx, |state, cx| state.set_mode(mode, cx));
+        cx.notify();
+    }
+
+    fn toggle_fold(&mut self, cx: &mut Context<Self>) {
+        self.folded = !self.folded;
+        let lines = self.folded.then_some(FOLD_CONTEXT);
+        self.state.update(cx, |state, cx| state.set_context_lines(lines, cx));
+        cx.notify();
+    }
+
+    fn step(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| if next { state.next_change(cx) } else { state.previous_change(cx) });
+        self.focus.focus(window, cx);
+    }
+
+    /// PhpStorm's colours: green for added lines, grey-red for deleted ones, blue for modified
+    /// ones on both sides (unified: the old lines red, the new ones green).
+    fn decorations(&self) -> Vec<DiffDecoration> {
+        let path = self.file_path.clone();
+        let fill = |hex: u32| theme::hsla(hex).opacity(FILL);
+        let range = |side: DiffSide, start: usize, len: usize| DiffLineRange::new(path.clone(), side, start, start + len - 1);
+        let unified = self.mode == DiffMode::Unified;
+        let mut out = Vec::new();
+        for change in &self.changes {
+            let (old, new) = match change.kind {
+                ChangeKind::Added => (DELETED, ADDED),
+                ChangeKind::Deleted => (DELETED, ADDED),
+                ChangeKind::Modified if unified => (DELETED, ADDED),
+                ChangeKind::Modified => (MODIFIED, MODIFIED),
+            };
+            if change.old_len > 0 {
+                out.push(DiffDecoration::new(range(DiffSide::Original, change.old_start, change.old_len)).with_background(fill(old)));
+            }
+            if change.new_len > 0 {
+                out.push(DiffDecoration::new(range(DiffSide::Modified, change.new_start, change.new_len)).with_background(fill(new)));
+            }
+        }
+        out
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_changes = !self.changes.is_empty() && self.message.is_none();
+        let split = self.mode == DiffMode::Split;
+        let count = self.changes.len();
+        let summary = if self.loading {
+            "Reading…".to_string()
+        } else if self.message.is_some() {
+            String::new()
+        } else {
+            format!("{} · +{} −{}", if count == 1 { "1 change".to_string() } else { format!("{count} changes") }, self.added, self.deleted)
+        };
+        let local = self.source.is_local();
+        let exists_on_disk = self.source.right == Version::WorkTree && !self.right_missing;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .h(px(34.))
+            .px(px(8.))
+            .border_b_1()
+            .border_color(theme::border())
+            .text_size(theme::FONT_SMALL)
+            .child(
+                tool("diff-prev", assets::ICON_ARROW_UP, "Previous difference (Shift+F7)", false, !has_changes)
+                    .when(has_changes, |b| b.on_click(cx.listener(|this, _, window, cx| this.step(false, window, cx)))),
+            )
+            .child(
+                tool("diff-next", assets::ICON_ARROW_DOWN, "Next difference (F7)", false, !has_changes)
+                    .when(has_changes, |b| b.on_click(cx.listener(|this, _, window, cx| this.step(true, window, cx)))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx(px(6.)).bg(theme::border_input()))
+            .child(tool("diff-split", assets::ICON_SPLIT, "Side-by-side viewer", split, false).on_click(cx.listener(|this, _, _, cx| this.set_mode(DiffMode::Split, cx))))
+            .child(
+                tool("diff-unified", assets::ICON_UNIFIED, "Unified viewer", !split, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_mode(DiffMode::Unified, cx))),
+            )
+            .child(
+                tool("diff-fold", assets::ICON_FOLD, "Collapse unchanged fragments", self.folded, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fold(cx))),
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx(px(6.)).bg(theme::border_input()))
+            .when(local, |bar| {
+                bar.child(tool("diff-rollback", assets::ICON_ROLLBACK, "Rollback…", false, false).on_click(cx.listener(|this, _, _, cx| {
+                    cx.emit(DiffViewEvent::Rollback(this.source.clone()));
+                })))
+            })
+            .when(exists_on_disk, |bar| {
+                bar.child(tool("diff-open", assets::ICON_EXTERNAL, "Open in editor", false, false).on_click(cx.listener(|this, _, _, cx| {
+                    cx.emit(DiffViewEvent::OpenFile(this.source.abs_path()));
+                })))
+            })
+            .child(tool("diff-reload", assets::ICON_RELOAD, "Refresh", false, false).on_click(cx.listener(|this, _, _, cx| this.reload(cx))))
+            .child(div().ml(px(8.)).flex_none().text_color(theme::muted()).child(summary))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme::muted())
+                    .child(format!("{} · {}", self.source.repo.name, self.source.path)),
+            )
+    }
+
+    /// The names of the two versions above the code.
+    fn render_sides(&self) -> impl IntoElement {
+        let left = DiffSource::label(&self.source.left);
+        let right = DiffSource::label(&self.source.right);
+        let cell = |text: String| div().flex_1().min_w_0().px(px(12.)).truncate().child(text);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(24.))
+            .border_b_1()
+            .border_color(theme::border())
+            .text_size(theme::FONT_TINY)
+            .text_color(theme::muted())
+            .map(|row| {
+                if self.mode == DiffMode::Split {
+                    row.child(cell(left)).child(div().w(px(1.)).h_full().bg(theme::border())).child(cell(right))
+                } else {
+                    row.child(cell(format!("{left}  →  {right}")))
+                }
+            })
+    }
+}
+
+/// A square toolbar button with a tooltip; `on` draws it pressed.
+fn tool(id: &'static str, icon: &'static str, tip: &'static str, on: bool, disabled: bool) -> impl ui::Clickable {
+    ui::clickable(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(26.))
+        .rounded(theme::RADIUS)
+        .when(on, |b| b.bg(theme::raised()))
+        .when(!disabled, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())))
+        .when(disabled, |b| b.opacity(0.4))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .child(ui::glyph(icon, px(15.), if on { theme::text() } else { theme::text_soft() }))
+}
+
+impl Render for DiffView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match &self.message {
+            Some(message) => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(24.))
+                .text_color(theme::muted())
+                .child(message.clone())
+                .into_any_element(),
+            None if self.loading => div().flex_1().into_any_element(),
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    Diff::new(&self.state)
+                        .header_visible(false)
+                        .hunk_separator(DiffHunkSeparator::Simple)
+                        .change_indicator(DiffChangeIndicator::Bars)
+                        .change_background(false)
+                        .decorations(self.decorations())
+                        .horizontal_scrollbar_mode(ScrollbarMode::Scrolling)
+                        .size_full(),
+                )
+                .into_any_element(),
+        };
+        div()
+            .id("diff-view")
+            .key_context("DiffView")
+            // JetBrains Mono would draw `->` as an arrow.
+            .font_features(FontFeatures::disable_ligatures())
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::panel())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "f7" {
+                    this.step(!event.keystroke.modifiers.shift, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(self.render_toolbar(cx))
+            .when(self.message.is_none(), |view| view.child(self.render_sides()))
+            .child(body)
+    }
+}

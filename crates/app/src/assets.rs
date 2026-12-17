@@ -28,6 +28,14 @@ const ICONS: &[(&str, &[u8])] = embed!(
     ["git-branch", "branch", "chevron-down", "chevron-right", "search", "close", "more", "check", "grid"]
 );
 
+/// Lucide icons of the git workflow that gpui-kit's default bundle (`default-icons.txt`) leaves
+/// out: its `Assets` only serves the listed ~100 icons, so these are copied into
+/// `assets/icons/` (Lucide, ISC licence) and embedded here.
+const GIT_ICONS: &[(&str, &[u8])] = embed!(
+    "icons",
+    ["arrow-down-left", "arrow-up-right", "git-commit-horizontal", "file-diff", "columns-2", "rows-2", "git-merge", "trash", "fold-vertical"]
+);
+
 /// The Symbols files that `file_icons.rs` maps to.
 const FILE_ICONS: &[(&str, &[u8])] = embed!(
     "file-icons",
@@ -44,7 +52,7 @@ pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().chain(FILE_ICONS).find(|(p, _)| *p == path) {
+        if let Some((_, bytes)) = ICONS.iter().chain(GIT_ICONS).chain(FILE_ICONS).find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
         gpui_kit::assets::Assets.load(path)
@@ -53,7 +61,7 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut all = gpui_kit::assets::Assets.list(path)?;
         all.extend(
-            ICONS.iter().chain(FILE_ICONS).filter(|(p, _)| p.starts_with(path)).map(|(p, _)| SharedString::from(*p)),
+            ICONS.iter().chain(GIT_ICONS).chain(FILE_ICONS).filter(|(p, _)| p.starts_with(path)).map(|(p, _)| SharedString::from(*p)),
         );
         Ok(all)
     }
@@ -105,16 +113,22 @@ pub const ICON_TERMINAL: &str = "icons/square-terminal.svg";
 pub const ICON_PLAY: &str = "icons/play.svg";
 #[allow(dead_code)]
 pub const ICON_EYE: &str = "icons/eye.svg";
-#[allow(dead_code)]
 pub const ICON_DIFF: &str = "icons/file-diff.svg";
 /// PhpStorm's "Update project" is a blue arrow pointing down-left; push points up-right.
-#[allow(dead_code)]
 pub const ICON_PULL: &str = "icons/arrow-down-left.svg";
-#[allow(dead_code)]
 pub const ICON_PUSH: &str = "icons/arrow-up-right.svg";
 #[allow(dead_code)]
 pub const ICON_COMMIT: &str = "icons/git-commit-horizontal.svg";
-#[allow(dead_code)]
 pub const ICON_ROLLBACK: &str = "icons/undo-2.svg";
+// The git workflow (embedded in `GIT_ICONS`, or in gpui-kit's default bundle).
+pub const ICON_ARROW_UP: &str = "icons/arrow-up.svg";
+pub const ICON_ARROW_DOWN: &str = "icons/arrow-down.svg";
+pub const ICON_EXTERNAL: &str = "icons/external-link.svg";
+pub const ICON_SPLIT: &str = "icons/columns-2.svg";
+pub const ICON_UNIFIED: &str = "icons/rows-2.svg";
+pub const ICON_MERGE: &str = "icons/git-merge.svg";
+pub const ICON_TRASH: &str = "icons/trash.svg";
+pub const ICON_FOLD: &str = "icons/fold-vertical.svg";
+pub const ICON_RELOAD: &str = "icons/refresh-cw.svg";
 #[allow(dead_code)]
 pub const ICON_HISTORY: &str = "icons/clock.svg";

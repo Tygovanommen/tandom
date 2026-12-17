@@ -1,0 +1,196 @@
+//! The "All workspaces" list: every workspace found in the projects folder with its full name,
+//! filtered by typing. Choosing one opens it and puts it on the rail.
+
+use gpui_kit::component::input::{Escape, Input, MoveDown, MoveUp};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::title_bar::badge;
+use super::Shell;
+use crate::theme::{self, WorkspaceAccent};
+use crate::{assets, ui};
+
+/// The workspaces whose name matches `query`, best first: names that start with the query, then
+/// names that contain it, then names that have its letters in order. Case is ignored; an empty
+/// query matches all, in their own order. Returns indexes into `names`.
+pub(super) fn filter_workspaces(names: &[&str], query: &str) -> Vec<usize> {
+    let query: String = query.trim().to_lowercase();
+    if query.is_empty() {
+        return (0..names.len()).collect();
+    }
+    let rank = |name: &str| -> Option<u8> {
+        let name = name.to_lowercase();
+        if name.starts_with(&query) {
+            Some(0)
+        } else if name.contains(&query) {
+            Some(1)
+        } else {
+            let mut letters = name.chars();
+            query.chars().all(|q| letters.any(|c| c == q)).then_some(2)
+        }
+    };
+    let mut hits: Vec<(u8, usize)> = names.iter().enumerate().filter_map(|(ix, name)| Some((rank(name)?, ix))).collect();
+    hits.sort();
+    hits.into_iter().map(|(_, ix)| ix).collect()
+}
+
+impl Shell {
+    /// Indexes into `workspaces` of what the list shows now.
+    pub(super) fn all_workspaces_hits(&self, cx: &App) -> Vec<usize> {
+        let names: Vec<&str> = self.workspaces.iter().map(|ws| ws.name.as_str()).collect();
+        filter_workspaces(&names, self.all_search.read(cx).value().as_ref())
+    }
+
+    pub(super) fn open_all_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.all_selected = 0;
+        self.all_search.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+    }
+
+    pub(super) fn all_workspaces_move(&mut self, down: bool, cx: &mut Context<Self>) {
+        let count = self.all_workspaces_hits(cx).len();
+        if count == 0 {
+            return;
+        }
+        self.all_selected = if down { (self.all_selected + 1).min(count - 1) } else { self.all_selected.saturating_sub(1) };
+        self.all_scroll.scroll_to_item(self.all_selected, ScrollStrategy::Center);
+        cx.notify();
+    }
+
+    pub(super) fn all_workspaces_choose(&mut self, hit: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ws_ix) = self.all_workspaces_hits(cx).get(hit).copied() else {
+            return;
+        };
+        self.menu = None;
+        self.switch_workspace(ws_ix, window, cx);
+    }
+
+    pub(super) fn render_all_workspaces(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hits = self.all_workspaces_hits(cx);
+        let on_rail = self.rail_workspaces();
+        let active = self.active_workspace().map(|(ix, _)| ix);
+        let selected = self.all_selected.min(hits.len().saturating_sub(1));
+        let total = self.workspaces.len();
+        let rows: Vec<(usize, SharedString, WorkspaceAccent, SharedString, bool)> = hits
+            .iter()
+            .map(|&ws_ix| {
+                let ws = &self.workspaces[ws_ix];
+                let note = if active == Some(ws_ix) {
+                    "open".to_string()
+                } else if on_rail.contains(&ws_ix) {
+                    "on the rail".to_string()
+                } else {
+                    match ws.tickets.len().saturating_sub(1) {
+                        0 => String::new(),
+                        1 => "1 ticket".to_string(),
+                        n => format!("{n} tickets"),
+                    }
+                };
+                (ws_ix, ws.name.clone().into(), WorkspaceAccent::for_index(ws_ix), note.into(), active == Some(ws_ix))
+            })
+            .collect();
+        let count = rows.len();
+        let view = cx.entity();
+        let list = uniform_list("all-workspaces-list", count, move |range, _window, _cx| {
+            range
+                .map(|ix| {
+                    let (_, name, accent, note, is_active) = rows[ix].clone();
+                    let view = view.clone();
+                    let row = ui::menu_row(ui::eid("all-ws-item", ix), ix == selected)
+                        .w_full()
+                        .child(badge(&name, accent, px(20.), px(5.), px(10.)))
+                        .child(div().flex_1().min_w_0().truncate().when(is_active, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name))
+                        .child(ui::menu_hint(note).when(ix == selected, |hint| hint.text_color(theme::white())))
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| this.all_workspaces_choose(ix, window, cx));
+                        });
+                    div().w_full().h(px(28.)).pr(px(10.)).child(row)
+                })
+                .collect::<Vec<_>>()
+        })
+        .track_scroll(&self.all_scroll)
+        .h(px(28.) * count.clamp(1, 12) as f32);
+
+        let surface = ui::popup()
+            .w(px(300.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
+            // Up, Down and Escape belong to the list while the search box has focus.
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                this.all_workspaces_move(false, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                this.all_workspaces_move(true, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.close_menu(cx);
+                this.focus_editor(window, cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .h(px(28.))
+                    .mb(px(6.))
+                    .px(px(8.))
+                    .rounded(theme::RADIUS)
+                    .bg(theme::input_bg())
+                    .border_1()
+                    .border_color(theme::border_input())
+                    .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.all_search).id("all-ws-search").appearance(false).bordered(false).focus_bordered(false),
+                        ),
+                    )
+                    .child(div().flex_none().text_size(theme::FONT_TINY).text_color(theme::muted()).child(
+                        if count == total { format!("{total}") } else { format!("{count} of {total}") },
+                    )),
+            )
+            .map(|surface| {
+                if count == 0 {
+                    surface.child(
+                        div().h(px(28.)).px(px(8.)).flex().items_center().text_color(theme::muted()).child(if total == 0 {
+                            format!("No workspaces in {}", self.projects_dir.display())
+                        } else {
+                            "No workspace with that name".to_string()
+                        }),
+                    )
+                } else {
+                    surface.child(div().relative().child(list).child(ui::scrollbar(&self.all_scroll, true)))
+                }
+            });
+        // Hangs to the right of the rail, bottom aligned with the button.
+        deferred(
+            div()
+                .absolute()
+                .left(theme::GAP + theme::RAIL_WIDTH + px(4.))
+                .bottom(theme::STATUS_BAR_HEIGHT + px(6.))
+                .child(ui::pop_in("all-workspaces-menu", surface)),
+        )
+        .with_priority(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filter_workspaces;
+
+    #[test]
+    fn filter_ranks_prefix_then_substring_then_letters_in_order() {
+        let names = ["acme", "chat", "shop-backend", "BackOffice", "kassa", "habits"];
+        let found = |query: &str| filter_workspaces(&names, query).into_iter().map(|ix| names[ix]).collect::<Vec<_>>();
+        assert_eq!(found(""), names);
+        assert_eq!(found("  "), names);
+        assert_eq!(found("back"), ["BackOffice", "shop-backend"]);
+        assert_eq!(found("CHAT"), ["chat"]);
+        assert_eq!(found("ha"), ["habits", "chat", "shop-backend"]);
+        assert_eq!(found("ks"), ["kassa"]);
+        assert!(found("zzz").is_empty());
+    }
+}

@@ -97,7 +97,7 @@ Vulkan, Xvfb, `import` for screenshots, fonts). This is a superset; the minimal 
 ## Running and screenshots in the container
 
 ```sh
-scripts/make-fixture.sh                 # projects folder with workspaces acme (2 repos + ticket LOGIN-42) and chat, at /tmp/ws-projects
+scripts/make-fixture.sh                 # projects folder with 14 workspaces (acme: 2 repos + ticket LOGIN-42, chat, kassa with ticket PAY-7, ...), at /tmp/ws-projects
 scripts/run-xvfb.sh                     # builds with --features driver, starts the app on :99 with HOME=/tmp/ws-home
 scripts/drive.py /tmp/ws.sock 'wait 1500' 'click id:ticket-switcher' 'shot /tmp/menu.png' 'key escape'
 scripts/drive.py /tmp/ws.sock 'key ctrl-p' 'type login' 'wait 1200' 'key enter' 'shot /tmp/hit.png'
@@ -765,7 +765,7 @@ Found while building the real window (`crates/app/src/shell.rs` and friends). Al
   helpers return `impl Clickable` (a trait alias for the fluent traits, `ui.rs`) instead of naming
   it. Use string ids (`ElementId::Name(format!("row-{ix}").into())`), not `("row", ix)` tuples.
 - **Multi-colour SVGs.** `img("file-icons/php.svg")` loads from the asset source and keeps the
-  file's colours (the Material file icons). `svg().path(..)` paints a one-colour mask.
+  file's colours (the file-type icons). `svg().path(..)` paints a one-colour mask.
 - **Fonts.** `cx.text_system().add_fonts(vec![Cow::Borrowed(bytes)])` in `theme::apply`, then
   `t.font_family = "Inter".into()`. JetBrains Mono draws `->` as an arrow unless the element has
   `.font_features(FontFeatures::disable_ligatures())`.
@@ -801,6 +801,108 @@ Found while building the real window (`crates/app/src/shell.rs` and friends). Al
 - **Title bar.** macOS: `TitlebarOptions { appears_transparent: true, traffic_light_position }` and
   `.window_control_area(WindowControlArea::Drag)` on our bar (not run on a Mac yet). Elsewhere the
   system title bar stays and ours is the row below it.
+
+## Round 2: patterns and pitfalls (r2-shell)
+
+Found while building the rail, git menu, settings, notification cards and animations. Ran here
+under Xvfb unless a line says otherwise.
+
+- **Animations that cost nothing while idle.** Three tools, all of which stop asking for frames
+  when they are done and all of which honour `cx.reduce_motion()`:
+  - *Appear* (menus, cards, hover cards): `element.with_animation(id, Animation::new(160ms)
+    .with_easing(ease_out_quint()), |el, t| el.opacity(t).top(px(4.) * (1. - t)))`
+    (`gpui_kit::AnimationExt`; `ui::pop_in`). It runs once each time the element with that id
+    appears; keep the id stable while it is on screen (a card uses its own id, not its index, or
+    it fades in again when the card above it closes). The result is an `AnimationElement`, no
+    longer a `Div`: apply it last. `top()` on a `relative()` element shifts it without moving its
+    neighbours.
+  - *Value transitions* (hover colours, the switch knob, the tab underline):
+    `gpui_kit::base::motion::transition(id, target, Transition::new(120ms), window, cx) -> T`
+    returns the value on its way to `target` and requests frames only while it moves. `T` is
+    anything with `Lerp` (`Hsla`, `Pixels`, `f32`). It needs `window` and `cx`, so it lives in a
+    `RenderOnce` component (`ui::Fade`, `ui::Toggle`) or in a `render` that has the window.
+    Fading from "no background" must go to the same colour with alpha 0 (`hover.opacity(0.)`),
+    not to `transparent_black()`, or the colour passes through grey.
+  - *Dialogs*: the library's `Dialog` already slides and fades in and out by itself.
+- **Hover as state.** `.hover(|s| ..)` is applied at paint time and can not be animated. For a
+  fade, keep "is hovered" in element state: `window.use_keyed_state(id, cx, |_, _| false)` gives
+  an `Entity<bool>` tied to the element id; set it from `.on_hover(..)` and `cx.notify()` on it,
+  which re-renders the view the element is in. A `Div` takes one `on_hover` listener, so a
+  wrapper that uses it must offer its own callback (`Fade::on_hover_change`).
+- **A component that still chains like a div.** `#[derive(IntoElement)] struct Fade { base:
+  Stateful<Div>, .. }` plus `impl Styled` (`self.base.style()`), `ParentElement`
+  (`self.base.extend(..)`), `InteractiveElement` (`self.base.interactivity()`) and an empty
+  `StatefulInteractiveElement` impl: callers keep writing `.flex().child(..).on_click(..)`, and
+  `RenderOnce::render` gets the window. Call `.test_support()` on the base at the end of `render`.
+- **Reduced motion.** gpui 0.3 has `cx.reduce_motion()` / `cx.set_reduce_motion(bool)` but
+  nothing sets it from the operating system (no platform code calls it). The app sets it from the
+  "Reduce motion" switch in settings (`Shell::apply_ui_settings`).
+- **Title bar double click.** `window.titlebar_double_click()` does what the macOS setting says
+  (zoom, minimise or nothing); `window.zoom_window()` toggles maximise on X11 and maximises on
+  Windows. On macOS a window with `WindowOptions::app_owns_titlebar_drag: true` gets neither
+  dragging nor the double click from AppKit, so the app does both: `window.start_window_move()`
+  on the first mouse move with the left button down, and `click_count() == 2` on the same region
+  (this is what the library's own `TitleBar` does). **Not run on a Mac.** `WindowControlArea::Drag`
+  is ignored on macOS (no hit test callback); it is still set for Windows and Linux. Under Xvfb
+  there is no window manager, so maximising can not be seen here either.
+- **Enter closes a library dialog.** A `Dialog` handles the `Confirm` action (Enter) by closing,
+  also while a text field inside has focus and its own Enter handling. `.on_ok(|_, _, _| false)`
+  keeps it open (the handler's result says whether to close).
+- **Ctrl+K in inputs.** The library binds `ctrl-k` (delete to end of line), `ctrl-a`, `ctrl-e`
+  and other Emacs keys in the `Input` key context on every platform. A binding with a context
+  wins over one without, so an app-wide Ctrl+K never fires while an editor has focus unless it is
+  bound in `Some("Input")` as well (`main.rs`). On macOS the app uses Cmd and is not affected.
+- **Bounds of children.** `div().on_children_prepainted(|bounds: Vec<Bounds<Pixels>>, window, cx|
+  ..)` (on `Div`, before `.id(..)`) gives the window bounds of each child after layout. Store
+  them and `cx.notify(entity_id)` when they changed; the next frame can then place an
+  `absolute()` child (the sliding tab underline) over one of them. An absolute child of a
+  scrolling container scrolls with the content.
+- **A fade over a scrolling list.** `div().absolute().bottom_0().h(px(36.)).bg(linear_gradient(180.,
+  linear_color_stop(color.opacity(0.), 0.), linear_color_stop(color, 1.)))` as a sibling after the
+  list; it has no listeners, so clicks go through. `ScrollHandle::offset().y` (0 or negative) and
+  `max_offset().y` tell whether there is more above or below; re-render on
+  `.on_scroll(..)` so the fades follow.
+- **Name before branch in one row** (a row where one text has priority and the other disappears
+  when there is no room): a `flex_wrap()` container with a fixed height and `overflow_hidden()`,
+  the name with `flex_shrink(1.)`, the branch with `flex_grow(1.)`, `flex_basis(px(0.))` and a
+  `min_w`. While both fit on one line the branch takes the rest and truncates; when the branch's
+  minimum no longer fits it wraps to a second line that the height cuts off, and only then does
+  the name start to shrink.
+- **Folder picker.** `cx.prompt_for_paths(PathPromptOptions { files: false, directories: true,
+  multiple: false, prompt })` returns a oneshot receiver of `Result<Option<Vec<PathBuf>>>`; await
+  it in `cx.spawn_in`. It can fail on Linux without a portal: keep a text field as the other way
+  in. Not clicked through here (no portal under Xvfb).
+- **Live editor font size.** Editors read `cx.theme().mono_font_size`; `Theme::update(cx, |t|
+  t.mono_font_size = px(n))` followed by `cx.refresh_windows()` changes every open editor at once.
+- **Driver additions.** `move <target>` hovers, `click <target> right`, `click <target> count=2`,
+  `drag x y to x y`, `find id:x` (answers `"count":N`; `scripts/verify-ui.sh` has a `has` helper).
+  A plain `div().id("x")` is invisible to the driver: it needs `.test_support()`.
+- **Injecting Claude panel events in tests.** Start the app with `WS_DEBUG_INJECT=<file>`; the key
+  Ctrl+Alt+Shift+F9 then reads the file and feeds each line to the shell as a panel event
+  (`finished<TAB>ticket dir<TAB>session title<TAB>ok|error|stopped`,
+  `attention<TAB>ticket dir<TAB>session title<TAB>reason`). Without the variable the key is not
+  bound.
+- New element ids: `rail-workspace-N` (rail position, newest first), `rail-dot-N`, `rail-card`,
+  `rail-close`, `all-workspaces`, `all-ws-item-N`, `workspace-all`, `settings`, `settings-*`,
+  `git-repo-N`, `git-commit|push|pull|fetch|new-branch|switch-branch|show-changes|pull-all|push-all`,
+  `change-item-N`, `commit-file-N`, `commit-confirm|push|cancel|toggle-all`, `commit-error`,
+  `branch-item-N`, `branch-create|cancel`, `branch-error`, `card-N`, `card-action-N`,
+  `card-close-N`, `close-ws-cancel|discard`, `title-bar-left|centre`, `git-running`.
+
+### Core API added in round 2
+
+| Item | What it is |
+|---|---|
+| `git_fetch(repo_dir) -> Result<String, GitError>` | `git fetch --all --prune`. `Ok` is one line for the user. |
+| `git_pull(repo_dir, rebase: bool) -> Result<String, GitError>` | `git pull --ff-only`; with `rebase`, `git pull --rebase` (a conflict aborts the rebase). Never merges. |
+| `git_push(repo_dir) -> Result<String, GitError>` | `git push`, or `git push -u origin <branch>` without an upstream. Never forces. |
+| `git_commit(repo_dir, paths: &[String], message) -> Result<String, GitError>` | Stages and commits exactly `paths` (`FileChange::path` values, incl. deleted and untracked); other staged changes stay staged. |
+| `git_branches(repo_dir) -> Result<BranchList, GitError>` | `BranchList { current, local, remote_only }`. |
+| `git_create_branch(repo_dir, name)`, `git_switch_branch(repo_dir, name)` | `git switch -c` / `git switch`; git's refusal (local changes) comes back as `GitErrorKind::LocalChanges`. |
+| `GitError { kind, message }`, `GitErrorKind` | `CannotFastForward`, `Credentials` (message ends with a "run it once in a terminal" hint), `NoUpstream`, `LocalChanges`, `Conflict`, `Rejected`, `Invalid`, `Other`. |
+| `notify_native(title, body)` | *instant*. macOS `osascript`, Windows tray balloon, Linux `notify-send`; nothing when none works. |
+| `AppState.ui: UiSettings { editor_font_size, notify_in_app, notify_native, reduce_motion }` | Defaults 13, on, on, off; `ui.font_size()` clamps to 9..28. A missing or malformed `ui` loads as the default. |
+| `AppState.rail: Vec<PathBuf>` | Workspace folders on the rail, newest first. Empty in old files: the shell derives it from `open_tabs`. |
 
 ## macOS and Windows (for CI; nothing here was run on either)
 

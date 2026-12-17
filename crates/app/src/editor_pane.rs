@@ -1,8 +1,12 @@
 //! The editor panel of one ticket: a row of tabs and one code editor per open file, so unsaved
 //! edits, the cursor and undo history survive switching tabs, tickets and workspaces.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
 
+use gpui_kit::base::motion::{transition, Transition};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, Position};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
@@ -56,13 +60,19 @@ pub struct EditorPane {
     tabs: Vec<OpenFile>,
     active: Option<usize>,
     tab_scroll: ScrollHandle,
+    /// Where each tab was drawn in the last frame (window coordinates), for the underline that
+    /// slides to the active tab.
+    tab_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
 }
+
+/// How long the active tab's underline takes to slide to another tab.
+const UNDERLINE_SLIDE: Duration = Duration::from_millis(180);
 
 impl EventEmitter<EditorEvent> for EditorPane {}
 
 impl EditorPane {
     pub fn new(repos: Vec<RepoRoot>) -> Self {
-        EditorPane { repos, tabs: Vec::new(), active: None, tab_scroll: ScrollHandle::new() }
+        EditorPane { repos, tabs: Vec::new(), active: None, tab_scroll: ScrollHandle::new(), tab_bounds: Rc::default() }
     }
 
     pub fn active_file(&self) -> Option<ActiveFile> {
@@ -457,11 +467,32 @@ impl EditorPane {
 
     // ----- rendering -----------------------------------------------------------------------
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::active_accent(cx).color();
+        // The underline is one element that slides between the tabs. It needs to know where
+        // the tabs are, which is only known after a frame was laid out: until then (and for a
+        // tab that was just opened) the active tab draws a fixed underline itself.
+        let count = self.tabs.len();
+        let slide = {
+            let bounds = self.tab_bounds.borrow();
+            match (self.active.and_then(|ix| bounds.get(ix)), bounds.first()) {
+                (Some(tab), Some(first)) if bounds.len() == count => {
+                    let strip = self.tab_scroll.bounds();
+                    Some((px(6.) + (tab.left() - first.left()) + px(2.), tab.size.width - px(4.), tab.bottom() - strip.top() - px(2.)))
+                }
+                _ => None,
+            }
+        };
+        let underline = slide.map(|(left, width, top)| {
+            let policy = || Transition::new(UNDERLINE_SLIDE);
+            let left = transition("editor-tab-underline-left", left, policy(), window, cx);
+            let width = transition("editor-tab-underline-width", width, policy(), window, cx);
+            div().absolute().left(left).top(top).w(width).h(px(2.)).rounded(px(1.)).bg(accent)
+        });
+        let has_slide = underline.is_some();
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let active = self.active == Some(ix);
-            ui::clickable(ui::eid("editor-tab", ix))
+            if active { ui::fade(ui::eid("editor-tab", ix), theme::raised(), theme::raised()) } else { ui::fade_row(ui::eid("editor-tab", ix), theme::hover()) }
                 .group("editor-tab")
                 .relative()
                 .flex()
@@ -474,13 +505,7 @@ impl EditorPane {
                 .rounded(theme::RADIUS)
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .map(|el| {
-                    if active {
-                        el.bg(theme::raised()).text_color(theme::text())
-                    } else {
-                        el.text_color(theme::text_soft()).hover(|s| s.bg(theme::hover()))
-                    }
-                })
+                .text_color(if active { theme::text() } else { theme::text_soft() })
                 .child(ui::file_icon(file_icons::for_file(&tab.name)))
                 .child(tab.name.clone())
                 .when(!tab.repo.is_empty(), |el| {
@@ -517,7 +542,7 @@ impl EditorPane {
                             this.close(ix, window, cx);
                         })),
                 )
-                .when(active, |el| {
+                .when(active && !has_slide, |el| {
                     el.child(div().absolute().left(px(2.)).right(px(2.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent))
                 })
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, true, window, cx)))
@@ -529,7 +554,20 @@ impl EditorPane {
             .border_color(theme::border())
             .child(
                 div()
+                    .on_children_prepainted({
+                        let store = self.tab_bounds.clone();
+                        let pane = cx.entity_id();
+                        move |mut bounds, _, cx| {
+                            // The tabs come first; the underline itself is the last child.
+                            bounds.truncate(count);
+                            if *store.borrow() != bounds {
+                                *store.borrow_mut() = bounds;
+                                cx.notify(pane);
+                            }
+                        }
+                    })
                     .id("editor-tabs")
+                    .relative()
                     .flex()
                     .items_center()
                     .gap(px(2.))
@@ -537,13 +575,14 @@ impl EditorPane {
                     .px(px(6.))
                     .overflow_x_scroll()
                     .track_scroll(&self.tab_scroll)
-                    .children(tabs),
+                    .children(tabs)
+                    .children(underline),
             )
     }
 }
 
 impl Render for EditorPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let message = |text: SharedString| {
             div().flex_1().flex().items_center().justify_center().px(px(24.)).text_color(theme::muted()).child(text)
         };
@@ -569,6 +608,6 @@ impl Render for EditorPane {
                     .into_any_element(),
             },
         };
-        div().size_full().flex().flex_col().when(!self.tabs.is_empty(), |pane| pane.child(self.render_tabs(cx))).child(body)
+        div().size_full().flex().flex_col().when(!self.tabs.is_empty(), |pane| pane.child(self.render_tabs(window, cx))).child(body)
     }
 }

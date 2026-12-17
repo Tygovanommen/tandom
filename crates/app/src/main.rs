@@ -3,10 +3,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")] // no console window in release
 
 mod assets;
+mod branch_dialog;
 // Parts of the contract are only used by the real Claude panel.
 #[allow(dead_code)]
 mod claude_contract;
 mod claude_panel;
+mod commit_dialog;
 mod editor_pane;
 mod file_icons;
 mod file_tree;
@@ -14,6 +16,7 @@ mod files_panel;
 mod finish_dialog;
 mod new_ticket_dialog;
 mod search_view;
+mod settings_dialog;
 mod shell;
 mod theme;
 mod ui;
@@ -25,7 +28,7 @@ use shell::Shell;
 
 // Actions are unit structs. `gpui_kit::actions!` (not gpui's own macro) so that the app only
 // depends on gpui-kit.
-actions!(workspaces, [Save, CloseTab, NextTab, FocusSearch, Quit]);
+actions!(workspaces, [Save, CloseTab, NextTab, FocusSearch, Quit, GitCommit, GitPush, GitPull, OpenSettings, DebugInject]);
 
 /// The main window's view, for the app-wide key bindings.
 struct MainShell(WeakEntity<Shell>, AnyWindowHandle);
@@ -66,7 +69,26 @@ fn main() {
             KeyBinding::new(key("p"), FocusSearch, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
             KeyBinding::new(key("q"), Quit, None),
+            // Git for the repo of the active file, as in the git menu.
+            KeyBinding::new(key("k"), GitCommit, None),
+            KeyBinding::new(key("shift-k"), GitPush, None),
+            KeyBinding::new(key("t"), GitPull, None),
+            KeyBinding::new(key(","), OpenSettings, None),
         ]);
+        // The library binds Ctrl+K in text inputs to "delete to the end of the line" (an Emacs
+        // habit) on every system. Off macOS that is our Commit key, and a binding with a context
+        // beats one without, so Commit is bound in that context too.
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([KeyBinding::new("ctrl-k", GitCommit, Some("Input"))]);
+        // Tests inject Claude panel events through a file (see `Shell::debug_inject`).
+        if std::env::var_os("WS_DEBUG_INJECT").is_some() {
+            cx.bind_keys([KeyBinding::new("ctrl-alt-shift-f9", DebugInject, None)]);
+            cx.on_action(|_: &DebugInject, cx| with_shell(cx, |shell, window, cx| shell.debug_inject(window, cx)));
+        }
+        cx.on_action(|_: &GitCommit, cx| with_shell(cx, |shell, window, cx| shell.commit_shortcut(window, cx)));
+        cx.on_action(|_: &GitPush, cx| with_shell(cx, |shell, window, cx| shell.push_shortcut(window, cx)));
+        cx.on_action(|_: &GitPull, cx| with_shell(cx, |shell, window, cx| shell.pull_shortcut(window, cx)));
+        cx.on_action(|_: &OpenSettings, cx| with_shell(cx, |shell, window, cx| shell.open_settings(window, cx)));
         cx.on_action(|_: &Save, cx| with_shell(cx, |shell, window, cx| shell.save_file(window, cx)));
         cx.on_action(|_: &CloseTab, cx| with_shell(cx, |shell, window, cx| shell.close_tab(window, cx)));
         cx.on_action(|_: &NextTab, cx| with_shell(cx, |shell, window, cx| shell.next_tab(window, cx)));
@@ -85,7 +107,7 @@ fn main() {
             gpui_kit::Menu {
                 name: "Workspaces".into(),
                 disabled: false,
-                items: vec![MenuItem::action("Quit Workspaces", Quit)],
+                items: vec![MenuItem::action("Settings…", OpenSettings), MenuItem::separator(), MenuItem::action("Quit Workspaces", Quit)],
             },
             gpui_kit::Menu {
                 name: "File".into(),
@@ -97,6 +119,11 @@ fn main() {
                     MenuItem::action("Search Files and Text", FocusSearch),
                     MenuItem::action("Next Tab", NextTab),
                 ],
+            },
+            gpui_kit::Menu {
+                name: "Git".into(),
+                disabled: false,
+                items: vec![MenuItem::action("Commit…", GitCommit), MenuItem::action("Push", GitPush), MenuItem::action("Pull", GitPull)],
             },
         ]);
         // Without this the process keeps running after the last window closes (macOS habit).
@@ -118,6 +145,10 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
             window_min_size: Some(size(px(900.), px(560.))),
             titlebar: Some(titlebar),
+            // macOS: our title bar moves and zooms the window itself (`Shell::title_region`), so
+            // AppKit must not also treat it as a system title bar (a double click would then be
+            // handled twice). Has no effect on other systems.
+            app_owns_titlebar_drag: cfg!(target_os = "macos"),
             ..Default::default()
         };
         // gpui_kit::open_window wraps the view in the library's Root, which draws dialogs,

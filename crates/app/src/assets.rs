@@ -4,8 +4,10 @@
 //!
 //! - `assets/icons/`: single-colour UI glyphs, painted as a mask in the text colour:
 //!   `svg().path(assets::ICON_SEARCH).size(px(13.)).text_color(theme::muted())`.
-//! - `assets/file-icons/`: file-type icons from Material Icon Theme (MIT, see the LICENSE file
-//!   there), drawn in their own colours with `img(path)`. Mapped in `file_icons.rs`.
+//! - `assets/file-icons/`: file-type icons from the Symbols set (MIT, see the LICENSE and NOTICE
+//!   files there), drawn in their own colours with `img(path)`. Mapped in `file_icons.rs`.
+//! - Folders, the settings gear and a few more glyphs are Lucide icons that gpui-kit bundles
+//!   (`icons/folder.svg`, ...); they are served by the fallback to the library's assets.
 
 use std::borrow::Cow;
 
@@ -23,18 +25,18 @@ macro_rules! embed {
 /// Add a name per SVG file. These must use `currentColor`-style strokes/fills.
 const ICONS: &[(&str, &[u8])] = embed!(
     "icons",
-    ["git-branch", "branch", "chevron-down", "chevron-right", "search", "gear", "close", "folder", "more", "check"]
+    ["git-branch", "branch", "chevron-down", "chevron-right", "search", "close", "more", "check", "grid"]
 );
 
-/// The Material Icon Theme files that `file_icons.rs` maps to.
+/// The Symbols files that `file_icons.rs` maps to.
 const FILE_ICONS: &[(&str, &[u8])] = embed!(
     "file-icons",
     [
-        "console", "css", "database", "docker", "document", "eslint", "file", "folder", "folder-open", "font", "git",
-        "html", "image", "javascript", "json", "laravel", "less", "license", "lock", "log", "markdown", "nodejs", "nuxt",
-        "pdf", "php", "phpunit", "pnpm", "prettier", "react", "react_ts", "readme", "sass", "settings", "svg",
-        "tailwindcss", "test-js", "test-ts", "toml", "tsconfig", "tune", "twig", "typescript", "typescript-def", "vite",
-        "vue", "xml", "yaml", "yarn", "zip",
+        "brackets-purple", "brackets-sky", "brackets-yellow", "bun", "code-orange", "compressed", "csv", "database",
+        "docker", "document", "editorconfig", "eslint", "font", "gear", "git", "go", "ignore", "image", "js", "js-test",
+        "laravel", "license", "lock", "markdown", "node", "nuxt", "pdf", "php", "pnpm", "prettier", "python", "react",
+        "react-ts", "readme", "rust", "sass", "shell", "svg", "tailwind", "text", "ts", "ts-test", "ts-types",
+        "tsconfig", "twig", "vite", "vitest", "vue", "xml", "yaml", "yarn",
     ]
 );
 
@@ -64,7 +66,7 @@ pub fn file_icon_path(name: &str) -> &'static str {
         .iter()
         .map(|(path, _)| *path)
         .find(|path| path.strip_prefix("file-icons/").and_then(|p| p.strip_suffix(".svg")) == Some(name))
-        .unwrap_or("file-icons/file.svg")
+        .unwrap_or("file-icons/document.svg")
 }
 
 #[allow(dead_code)] // used by the Claude panel
@@ -73,8 +75,12 @@ pub const ICON_BRANCH: &str = "icons/branch.svg";
 pub const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const ICON_CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 pub const ICON_SEARCH: &str = "icons/search.svg";
-pub const ICON_GEAR: &str = "icons/gear.svg";
+/// Lucide "settings": a proper gear (from the library's assets).
+pub const ICON_GEAR: &str = "icons/settings.svg";
 pub const ICON_CLOSE: &str = "icons/close.svg";
+/// Lucide outline folders (from the library's assets).
 pub const ICON_FOLDER: &str = "icons/folder.svg";
+pub const ICON_FOLDER_OPEN: &str = "icons/folder-open.svg";
+pub const ICON_GRID: &str = "icons/grid.svg";
 pub const ICON_MORE: &str = "icons/more.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";

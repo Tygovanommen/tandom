@@ -36,6 +36,7 @@ pub const AMBER: u32 = 0xe2a53a;
 pub const AMBER_TEXT: u32 = 0xf0b95a;
 pub const ON_ACCENT: u32 = 0x1a1305;
 pub const RED_TEXT: u32 = 0xf08a80;
+pub const RED: u32 = 0xd9695f;
 pub const WHITE: u32 = 0xffffff;
 pub const SCROLL_THUMB: u32 = 0x43454a;
 pub const SCROLL_THUMB_HOVER: u32 = 0x55585e;
@@ -61,10 +62,16 @@ pub const STATUS_BAR_HEIGHT: Pixels = px(26.);
 pub const TAB_BAR_HEIGHT: Pixels = px(36.);
 pub const TAB_HEIGHT: Pixels = px(26.);
 pub const ROW_HEIGHT: Pixels = px(26.);
+/// Rows of the file tree and the search results (round 2: tighter than list rows elsewhere).
+pub const TREE_ROW_HEIGHT: Pixels = px(24.);
 pub const TREE_INDENT: Pixels = px(16.);
+/// The least room a branch name needs next to a repo name; with less it is not shown.
+pub const BRANCH_MIN_WIDTH: Pixels = px(44.);
 pub const ICON_SIZE: Pixels = px(16.);
 pub const CHEVRON_SIZE: Pixels = px(10.);
 pub const RAIL_WIDTH: Pixels = px(40.);
+pub const RAIL_BADGE: Pixels = px(28.);
+pub const RAIL_GAP: Pixels = px(7.);
 pub const BAR_HEIGHT: Pixels = TITLE_BAR_HEIGHT;
 /// Room for the traffic lights on macOS.
 #[cfg(target_os = "macos")]
@@ -148,6 +155,14 @@ pub fn red_text() -> Hsla {
 }
 pub fn white() -> Hsla {
     hsla(WHITE)
+}
+pub fn red() -> Hsla {
+    hsla(RED)
+}
+
+/// `color` with its lightness multiplied by `factor` (hover on filled buttons: 1.18).
+pub fn brighten(color: Hsla, factor: f32) -> Hsla {
+    Hsla { l: (color.l * factor).clamp(0., 1.), ..color }
 }
 
 /// The colour that marks one workspace: its rail badge, tab underlines and primary buttons.
@@ -358,6 +373,14 @@ pub fn apply(cx: &mut App) {
         highlight.style.editor_active_line = Some(hover());
         t.highlight_theme = Arc::new(highlight);
     });
+}
+
+/// Sets the font size of the code editors, live: every editor reads it from the library theme.
+pub fn set_editor_font_size(size: f32, cx: &mut App) {
+    if Theme::global(cx).mono_font_size != px(size) {
+        Theme::update(cx, |t| t.mono_font_size = px(size));
+        cx.refresh_windows();
+    }
 }
 
 /// The accent of the workspace that is on screen, set by the shell when it switches.

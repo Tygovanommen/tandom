@@ -12,9 +12,11 @@
 //! - **Git menu**: [`git_fetch`], [`git_pull`], [`git_push`], [`git_commit`], [`git_branches`],
 //!   [`git_create_branch`], [`git_switch_branch`] ([`GitError`], [`GitErrorKind`], [`BranchList`]).
 //! - **Notifications**: [`notify_native`].
-//! - **Claude**: [`ClaudeSession`] (`start`, `send`, `stop`, `set_model`, `model`, `session_id`),
-//!   [`ClaudeOptions`], [`ClaudeEvent`], [`Attachment`], [`attachment_from_path`],
-//!   [`claude_models`] ([`ModelChoice`]), [`claude_permission_modes`], [`api_key_in_env`],
+//! - **Claude**: [`ClaudeSession`] (`start`, `send`, `stop`, `set_model`, `model`, `set_effort`,
+//!   `effort`, `set_permission_mode`, `permission_mode`, `session_id`), [`ClaudeOptions`],
+//!   [`ClaudeEvent`], [`Attachment`], [`attachment_from_path`], [`claude_models`]
+//!   ([`ModelChoice`]), [`claude_efforts`] ([`EffortChoice`]), [`claude_permission_modes`]
+//!   ([`PermissionChoice`], [`is_full_access`]), [`api_key_in_env`],
 //!   [`list_past_sessions`] ([`PastSession`]), [`load_past_transcript`] ([`TranscriptItem`]).
 //! - **Sound**: [`play_sound`] ([`Sound`]).
 //! - **App state**: [`AppState`] (`file`, `load`, `save`), [`SessionInfo`], [`UiSettings`].
@@ -22,7 +24,10 @@
 //! All functions are blocking (git, disk, starting programs). The UI must call them from GPUI's
 //! background executor, never from `render` or an event handler directly. The exceptions, which
 //! return at once: [`ClaudeSession::send`], [`ClaudeSession::stop`], [`ClaudeSession::set_model`],
-//! [`ClaudeSession::model`], [`ClaudeSession::session_id`], [`claude_models`], [`language_for`].
+//! [`ClaudeSession::model`], [`ClaudeSession::set_effort`], [`ClaudeSession::effort`],
+//! [`ClaudeSession::set_permission_mode`], [`ClaudeSession::permission_mode`],
+//! [`ClaudeSession::session_id`], [`claude_models`], [`claude_efforts`],
+//! [`claude_permission_modes`], [`language_for`].
 //!
 //! Errors are `String`s written for the user; show them as they are. Nothing here panics.
 
@@ -431,6 +436,9 @@ pub enum ClaudeEvent {
 pub struct ClaudeOptions {
     /// `--model`: an alias or full model name, see [`claude_models`]. `None` is the CLI's default.
     pub model: Option<String>,
+    /// `--effort`: one of [`claude_efforts`]. `None`, or a level that is not offered there, is
+    /// the CLI's default (no `--effort`).
+    pub effort: Option<String>,
     /// `--resume`: the id of the conversation to continue ([`SessionInfo::id`],
     /// [`PastSession::id`]). `None` starts a new conversation.
     pub resume: Option<String>,
@@ -460,15 +468,56 @@ pub struct PermissionChoice {
     pub hint: &'static str,
 }
 
-/// The permission modes offered in the settings, named as `claude --help` (v2.1.351) names
-/// them: `acceptEdits`, `plan`, `manual`. The CLI runs without a terminal, so nothing can be
-/// asked: a call that needs approval in the chosen mode is denied and reported in
-/// `Done { denied_tools, .. }`.
+/// The permission modes offered in the settings and per session, named as `claude --help`
+/// (v2.1.332) names them: `acceptEdits`, `plan`, `manual`, `auto`, `bypassPermissions`. The CLI
+/// runs without a terminal, so nothing can be asked: a call that needs approval in the chosen
+/// mode is denied and reported in `Done { denied_tools, .. }`. `bypassPermissions` ("Full
+/// access") runs everything without asking; checked with a real CLI, it needs no other flag in
+/// `-p` mode.
 pub fn claude_permission_modes() -> Vec<PermissionChoice> {
     vec![
         PermissionChoice { id: "acceptEdits", label: "Accept edits", hint: "Edits files without asking" },
         PermissionChoice { id: "plan", label: "Plan only", hint: "Reads and plans, changes nothing" },
         PermissionChoice { id: "manual", label: "Manual", hint: "Denies what would need approval" },
+        PermissionChoice {
+            id: "auto",
+            label: "Auto",
+            hint: "Claude Code decides per action, denies risky ones",
+        },
+        PermissionChoice {
+            id: crate::claude::FULL_ACCESS_MODE,
+            label: "Full access",
+            hint: "Runs every tool without asking, including shell commands",
+        },
+    ]
+}
+
+/// *instant*. True for the mode that runs every tool without asking (`bypassPermissions`).
+pub fn is_full_access(mode: &str) -> bool {
+    crate::claude::permission_mode_arg(Some(mode)) == crate::claude::FULL_ACCESS_MODE
+}
+
+/// One entry of the effort picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortChoice {
+    /// The value for [`ClaudeOptions::effort`] / [`ClaudeSession::set_effort`]; `None` is
+    /// "Default".
+    pub id: Option<String>,
+    /// What to show.
+    pub label: String,
+}
+
+/// The efforts offered in the picker: "Default" (no `--effort`, the CLI's own setting) and the
+/// levels `claude --help` (v2.1.332) lists, lowest first: low, medium, high, xhigh, max.
+pub fn claude_efforts() -> Vec<EffortChoice> {
+    let level = |id: &str, label: &str| EffortChoice { id: Some(id.to_string()), label: label.to_string() };
+    vec![
+        EffortChoice { id: None, label: "Default".to_string() },
+        level("low", "Low"),
+        level("medium", "Medium"),
+        level("high", "High"),
+        level("xhigh", "Extra high"),
+        level("max", "Max"),
     ]
 }
 
@@ -575,6 +624,30 @@ impl ClaudeSession {
         self.inner.model()
     }
 
+    /// Chooses the effort for the following turns; `None` is the CLI's default. Returns at once.
+    /// Like [`ClaudeSession::set_model`], the CLI restarts with `--resume` and the new `--effort`
+    /// on the next send made while no turn runs.
+    pub fn set_effort(&self, effort: Option<String>) {
+        self.inner.set_effort(effort)
+    }
+
+    /// The effort chosen with `start` or `set_effort`; `None` is the CLI's default.
+    pub fn effort(&self) -> Option<String> {
+        self.inner.effort()
+    }
+
+    /// Chooses the permission mode (one of [`claude_permission_modes`]) for the following turns.
+    /// Returns at once. Like [`ClaudeSession::set_model`], the CLI restarts with `--resume` and
+    /// the new `--permission-mode` on the next send made while no turn runs.
+    pub fn set_permission_mode(&self, mode: Option<String>) {
+        self.inner.set_permission_mode(mode)
+    }
+
+    /// The permission mode the following turns run with.
+    pub fn permission_mode(&self) -> String {
+        self.inner.permission_mode()
+    }
+
     /// True when the CLI process has exited by itself (it crashed, or quit): `send` would fail
     /// and no `Done` will come. Start a new session with `resume`. Returns at once. Already
     /// correct while the `Error` event that reports the exit is handled.
@@ -656,6 +729,11 @@ pub struct SessionInfo {
     /// ([`ClaudeEvent::SessionStarted`]), so the picker can say "Default Opus 5.5" before the
     /// first reply of a restored session. `None` until the CLI named one.
     pub resolved_model: Option<String>,
+    /// The effort chosen for it; `None` is the CLI's default.
+    pub effort: Option<String>,
+    /// The permission mode chosen for it in the composer; `None` follows
+    /// [`ClaudeSettings::permission_mode`].
+    pub permission_mode: Option<String>,
 }
 
 /// What the app remembers between runs. Stored as JSON in the OS config folder. Unknown fields
@@ -748,7 +826,9 @@ pub struct ClaudeSettings {
     pub connection: ClaudeConnection,
     /// Model for new sessions; `None` = the CLI's default.
     pub default_model: Option<String>,
-    /// Passed as `--permission-mode`.
+    /// Effort for new sessions; `None` = the CLI's default.
+    pub default_effort: Option<String>,
+    /// Passed as `--permission-mode` for every session that has no mode of its own.
     pub permission_mode: String,
     /// Play a sound when Claude finishes a turn.
     pub sound_done: bool,
@@ -761,6 +841,7 @@ impl Default for ClaudeSettings {
         ClaudeSettings {
             connection: ClaudeConnection::Login,
             default_model: None,
+            default_effort: None,
             permission_mode: "acceptEdits".into(),
             sound_done: true,
             sound_question: false,
@@ -1012,6 +1093,20 @@ mod tests {
         let ids: Vec<_> = models.iter().filter_map(|m| m.id.as_deref()).collect();
         assert_eq!(ids, ["fable", "opus", "sonnet", "haiku"]);
         assert!(models.iter().all(|m| !m.label.is_empty()));
+
+        // every effort and permission mode offered is one the command line passes on
+        let efforts = claude_efforts();
+        assert_eq!(efforts[0], EffortChoice { id: None, label: "Default".into() });
+        let ids: Vec<_> = efforts.iter().filter_map(|e| e.id.as_deref()).collect();
+        assert_eq!(ids, crate::claude::EFFORTS);
+        assert!(ids.iter().all(|id| crate::claude::effort_arg(Some(id)) == Some(*id)));
+        let modes: Vec<_> = claude_permission_modes().iter().map(|m| m.id).collect();
+        assert_eq!(modes, ["acceptEdits", "plan", "manual", "auto", "bypassPermissions"]);
+        assert!(modes.iter().all(|id| crate::claude::permission_mode_arg(Some(id)) == *id));
+        assert!(claude_permission_modes().iter().all(|m| !m.label.is_empty() && !m.hint.is_empty()));
+        let full: Vec<_> = modes.iter().filter(|id| is_full_access(id)).collect();
+        assert_eq!(full, [&"bypassPermissions"]);
+        assert!(!is_full_access("nonsense") && !is_full_access(""));
 
         // fails before any process is started
         let dir = tempfile::tempdir().unwrap();

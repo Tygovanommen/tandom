@@ -894,6 +894,33 @@ under Xvfb unless a line says otherwise.
   the `title-bar-left|centre` regions between them. `scripts/fake-claude.sh` has a `subagent`
   scenario for the background tasks chip.
 
+### Claude panel: effort, permissions, scrolling tabs (round 3)
+
+- **Pickers under the input.** Model, effort (`claude-effort`, `claude-effort-choice-N`) and
+  permissions (`claude-permissions`, `claude-permissions-choice-N`) are library `Popover`s
+  with our own surface. Their trigger container is what the row lays out: pass
+  `.trigger_style(StyleRefinement::default().min_w_0().flex_shrink(1.))` or the button never
+  gets narrower than its text. How much they say depends on the width of the row in the last
+  frame (a `canvas` stores it in an `Rc<Cell<Pixels>>` and `cx.notify(entity_id)`s when the
+  tier changes): from 430 px everything, below that no "Attach" label and no model detail,
+  below 330 px only icons for effort and permissions. Labels truncate as a last resort.
+- **Session tabs that scroll.** Measured with the driver in the demo and in the app: the strip
+  was laid out right (340 px wide in a 380 px panel, ~1500 px of tabs) and synthetic wheel
+  events scrolled it. What did not work: (1) gpui 0.3's x-only scroll container moves by
+  `delta.x` whenever it is not zero and maps `delta.y` only when `delta.x` is exactly 0; a
+  vertical trackpad swipe almost always has a bit of `delta.x`, so the strip crawled. An extra
+  `.on_scroll(..)` on the strip adds `dy - dx` for mostly vertical events
+  (`logic::tab_strip_scroll_fix`; both listeners add to the same offset, so their order does not
+  matter). (2) Nothing showed that more tabs exist: now a fade and a chevron button
+  (`claude-tabs-left|right`) appear at a side with hidden tabs. (3) The active tab is scrolled
+  into view once per change of the shown session (`scroll_to_item` from `render`, which waits
+  until the tab has been laid out). Real macOS input events were not posted (that would move
+  the user's cursor); the Mac path (`gpui-fast-macos` `events.rs`) builds the same
+  `ScrollEvent` with `ScrollDelta::Pixels` for trackpads and `Lines` for wheels.
+- **Icons.** The library's default bundle has `Battery`, `BatteryLow|Medium|Full|Charging`
+  (used for effort), `TriangleAlert`, `ChevronLeft|Right`, but no shield or lock: the
+  permissions shield is an inline SVG image like the paperclip.
+
 ### Core API added in round 2
 
 | Item | What it is |
@@ -987,11 +1014,16 @@ anything but a `Ticket` that came from `discover_workspaces` / `load_workspace` 
 | Item | What it is |
 |---|---|
 | `ClaudeSession::start(cwd, &ClaudeOptions, on_event) -> Result<ClaudeSession, String>` | Starts the CLI for one conversation. Errors when the CLI is not installed or `cwd` is gone. Dropping the session stops the process. |
-| `ClaudeOptions { model, resume, add_dirs }` | `Default` = new conversation, default model. `resume` = a session id. `add_dirs` = folders outside `cwd` (the `dir` of `Attached` repos). |
+| `ClaudeOptions { model, effort, resume, add_dirs, permission_mode, connection, program }` | `Default` = new conversation, the CLI's default model and effort, `acceptEdits`. `resume` = a session id. `add_dirs` = folders outside `cwd` (the `dir` of `Attached` repos). `effort` outside `claude_efforts()` and an unknown `permission_mode` are not passed on. |
 | `session.send(prompt, &[Attachment]) -> Result<(), String>` | *instant*. `Err` = nothing was sent (refused attachment, nothing to send, process gone). |
 | `session.stop()` | *instant*. Interrupts the turn; `Done { ok: false }` follows within about 5 s. No-op when idle. |
 | `session.set_model(Option<String>)` | *instant*. Takes effect on the next `send` made while no turn runs (the CLI restarts with `--resume` and the new `--model`; same session id). |
 | `session.model() -> Option<String>` | *instant*. `None` = the CLI's default. |
+| `session.set_effort(Option<String>)`, `session.effort()` | *instant*. Like `set_model`: the next `send` while idle restarts with `--resume` and the new `--effort`. `None` (or an unknown level) = no `--effort`. |
+| `session.set_permission_mode(Option<String>)`, `session.permission_mode() -> String` | *instant*. Like `set_model`, for `--permission-mode`. |
+| `claude_efforts() -> Vec<EffortChoice { id, label }>` | *instant*. Default (`id: None`), `low`, `medium`, `high`, `xhigh` ("Extra high"), `max`: what `claude --help` (2.1.332) lists. An unknown `--effort` only gives a warning on stderr; the CLI goes on with its default. |
+| `claude_permission_modes() -> Vec<PermissionChoice { id, label, hint }>` | *instant*. `acceptEdits`, `plan`, `manual`, `auto`, `bypassPermissions` ("Full access"). Checked with a real CLI: `--permission-mode bypassPermissions` alone is enough in `-p` mode (no `--dangerously-skip-permissions`); `init` reports it and a Bash call `acceptEdits` denied runs. `dontAsk` is not offered (in `-p` it is `manual`). |
+| `is_full_access(mode) -> bool` | *instant*. True for `bypassPermissions`; the panel shows that mode in red. |
 | `session.session_id() -> Option<String>` | *instant*. `None` until the CLI reported it; prefer the `SessionStarted` event. |
 | `claude_models() -> Vec<ModelChoice>` | *instant*. For the picker: Default (`id: None`), `fable`, `opus`, `sonnet`, `haiku`. |
 | `ModelChoice { id, label }` | `id` goes into `ClaudeOptions::model` / `set_model`. |
@@ -1032,7 +1064,8 @@ Several conversations per ticket: one `ClaudeSession` per conversation, each wit
 | Item | What it is |
 |---|---|
 | `AppState { projects_dir, open_tabs, active_tab, sessions, active_session }` | Stored as JSON. `sessions: BTreeMap<String, Vec<SessionInfo>>` and `active_session: BTreeMap<String, usize>` are keyed by `AppState::key(ticket_dir)`. |
-| `SessionInfo { id, title, model }` | One conversation. `id: None` until the CLI reported it. |
+| `SessionInfo { id, title, model, resolved_model, effort, permission_mode }` | One conversation. `id: None` until the CLI reported it. `effort` starts as `ClaudeSettings::default_effort`; `permission_mode: None` follows `ClaudeSettings::permission_mode` (choosing the settings' mode in the composer clears it). Files without the two fields load them as `None`. |
+| `ClaudeSettings { connection, default_model, default_effort, permission_mode, sound_done, sound_question }` | `permission_mode` is the default for sessions without their own. |
 | `AppState::load() -> AppState` | Never fails; a missing or broken file gives the default. Old files (one session id per ticket) are read as a list of one. |
 | `state.save() -> Result<(), String>` | Writes `AppState::file()` in one step. |
 | `AppState::file() -> PathBuf` | `<OS config dir>/workspaces-app/state.json`. |

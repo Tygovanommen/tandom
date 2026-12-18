@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, BranchList};
 
+use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::{theme, ui};
 
@@ -216,7 +217,7 @@ impl Render for BranchDialog {
                     ui::menu_row(ui::eid("branch-item", ix), false)
                 };
                 let switch_to = name.clone();
-                row.child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(theme::FONT_SMALL).child(name))
+                row.child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(theme::font_small()).child(name))
                     .child(ui::menu_hint(hint))
                     .when(!is_current && !busy, |row| {
                         row.on_click(cx.listener(move |this, _, window, cx| this.run(switch_to.clone(), window, cx)))
@@ -228,7 +229,7 @@ impl Render for BranchDialog {
                 .flex_col()
                 .max_h(px(260.))
                 .p(px(4.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .bg(theme::input_bg())
                 .border_1()
                 .border_color(theme::border_input())
@@ -266,9 +267,9 @@ impl Render for BranchDialog {
             .gap(px(12.))
             .child(Input::new(&self.input).id("branch-input").disabled(busy))
             .children(list)
-            .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(note))
+            .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(note))
             .when_some(self.error.clone(), |col, error| {
-                col.child(div().id("branch-error").test_support().text_size(theme::FONT_SMALL).text_color(theme::red_text()).child(error))
+                col.child(div().id("branch-error").test_support().text_size(theme::font_small()).text_color(theme::red_text()).child(error))
             })
             .child(
                 div()

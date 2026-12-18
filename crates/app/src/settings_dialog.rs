@@ -23,6 +23,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, ModelChoice, Provider, UiSettings};
 
+use crate::theme::px;
 use crate::claude_panel::{logic, provider_mark, provider_mark_colour, provider_mark_path};
 use crate::{assets, theme, ui};
 
@@ -39,9 +40,9 @@ pub enum SettingsEvent {
 }
 
 /// The dialog's size; it shrinks with a small window.
-pub const WIDTH: Pixels = px(800.);
-const HEIGHT: Pixels = px(540.);
-const SIDEBAR_WIDTH: Pixels = px(200.);
+pub fn dialog_width() -> Pixels { px(800.) }
+fn dialog_height() -> Pixels { px(540.) }
+fn sidebar_width() -> Pixels { px(200.) }
 
 /// A page of the settings, in the order of the sidebar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,7 +114,7 @@ impl Page {
     /// What the search field finds the page by, besides its title: the words on it.
     fn keywords(self) -> &'static [&'static str] {
         match self {
-            Page::Appearance => &["Font size", "Editor", "Reduce motion", "animation", "Motion", "Agentic mode", "Focus"],
+            Page::Appearance => &["Zoom", "Interface", "size", "bigger", "smaller", "Font size", "Editor", "Reduce motion", "animation", "Motion", "Agentic mode", "Focus"],
             Page::Workspaces => &["Projects folder", "directory", "workspace.json"],
             Page::Notifications => &[
                 "Cards in the window",
@@ -451,6 +452,12 @@ impl SettingsDialog {
         .detach();
     }
 
+    /// The zoom changed outside the dialog (Cmd+= / Cmd+-): shown here, without an event back.
+    pub fn set_zoom(&mut self, percent: f32, cx: &mut Context<Self>) {
+        self.settings.ui_zoom = percent;
+        cx.notify();
+    }
+
     fn change(&mut self, edit: impl FnOnce(&mut UiSettings), cx: &mut Context<Self>) {
         edit(&mut self.settings);
         cx.emit(SettingsEvent::Ui(self.settings.clone()));
@@ -682,7 +689,7 @@ fn marked(text: &'static str, query: &str, accent: Hsla) -> StyledText {
 
 /// Small text under a setting.
 fn hint(text: impl Into<SharedString>, colour: Hsla) -> Div {
-    div().text_size(theme::FONT_SMALL).text_color(colour).child(text.into())
+    div().text_size(theme::font_small()).text_color(colour).child(text.into())
 }
 
 /// The button of a choice on a page: the current value and a caret.
@@ -695,7 +702,7 @@ fn rows_box(rows: Vec<AnyElement>) -> Div {
     div()
         .flex()
         .flex_col()
-        .rounded(theme::RADIUS_PANEL)
+        .rounded(theme::radius_panel())
         .border_1()
         .border_color(theme::border())
         .bg(theme::hover())
@@ -714,7 +721,7 @@ fn icon_button(id: ElementId, icon: &'static str, disabled: bool) -> ui::Fade {
         .items_center()
         .justify_center()
         .size(px(28.))
-        .rounded(theme::RADIUS)
+        .rounded(theme::radius())
         .map(|b| if disabled { b.opacity(0.45) } else { b.cursor_pointer().active(|s| s.opacity(0.82)) })
         .child(ui::glyph(icon, px(14.), theme::text_soft()))
 }
@@ -728,7 +735,7 @@ fn card(title: &'static str, query: &str, accent: Hsla, rows: Vec<AnyElement>) -
         .child(
             div()
                 .px(px(2.))
-                .text_size(theme::FONT_SMALL)
+                .text_size(theme::font_small())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_soft())
                 .child(marked(title, query, accent)),
@@ -738,7 +745,7 @@ fn card(title: &'static str, query: &str, accent: Hsla, rows: Vec<AnyElement>) -
 
 impl Render for SettingsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let height = (window.viewport_size().height - px(96.)).clamp(px(320.), HEIGHT);
+        let height = (window.viewport_size().height - px(96.)).clamp(px(320.), dialog_height());
         let page = self.render_page(cx);
         let content = div()
             .flex()
@@ -781,7 +788,7 @@ impl SettingsDialog {
         let accent = theme::active_accent(cx).color();
         let pages: Vec<Page> = Page::ALL.into_iter().filter(|page| self.query.is_empty() || page.matches(&self.query)).collect();
         let rows: Vec<AnyElement> = if pages.is_empty() {
-            vec![div().px(px(8.)).py(px(6.)).text_size(theme::FONT_SMALL).text_color(theme::muted()).child("No setting matches that.").into_any_element()]
+            vec![div().px(px(8.)).py(px(6.)).text_size(theme::font_small()).text_color(theme::muted()).child("No setting matches that.").into_any_element()]
         } else {
             pages
                 .into_iter()
@@ -798,14 +805,14 @@ impl SettingsDialog {
 
         div()
             .flex_none()
-            .w(SIDEBAR_WIDTH)
+            .w(sidebar_width())
             .h_full()
             .flex()
             .flex_col()
             .gap(px(10.))
             .p(px(10.))
             .bg(theme::ground())
-            .rounded_l(theme::RADIUS_PANEL)
+            .rounded_l(theme::radius_panel())
             .border_r_1()
             .border_color(theme::border())
             .child(div().px(px(6.)).pt(px(6.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
@@ -817,7 +824,7 @@ impl SettingsDialog {
                     .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted())),
             )
             .child(div().id("settings-pages").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
-            .child(div().px(px(6.)).text_size(theme::FONT_TINY).text_color(theme::muted()).child(format!("Tandom {}", tandom_core::update::CURRENT)))
+            .child(div().px(px(6.)).text_size(theme::font_tiny()).text_color(theme::muted()).child(format!("Tandom {}", tandom_core::update::CURRENT)))
     }
 
     /// The page's title and what it is for, with the cross that closes the dialog.
@@ -847,7 +854,7 @@ impl SettingsDialog {
                     .items_center()
                     .justify_center()
                     .size(px(24.))
-                    .rounded(theme::RADIUS_ROW)
+                    .rounded(theme::radius_row())
                     .cursor_pointer()
                     .child(ui::glyph(assets::ICON_CLOSE, px(11.), theme::muted()))
                     .on_click(|_, window, cx| window.close_dialog(cx)),
@@ -932,7 +939,33 @@ impl SettingsDialog {
             .child(step("settings-font-minus", "−", -1., size > UiSettings::MIN_FONT_SIZE, cx))
             .child(div().id("settings-font-size").test_support().w(px(44.)).text_center().child(format!("{size:.0} px")))
             .child(step("settings-font-plus", "+", 1., size < UiSettings::MAX_FONT_SIZE, cx));
+        let zoom = self.settings.zoom();
+        let zoom_step = |id: &'static str, label: &'static str, up: bool, enabled: bool, cx: &mut Context<Self>| {
+            ui::small_button(id, label)
+                .w(px(28.))
+                .px(px(0.))
+                .when(!enabled, |b| b.opacity(0.4))
+                .when(enabled, |b| b.on_click(cx.listener(move |this, _, _, cx| this.change(|s| s.ui_zoom = s.zoom_step(up), cx))))
+        };
+        let zoom_stepper = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .when(zoom != UiSettings::DEFAULT_ZOOM, |row| {
+                row.child(
+                    ui::small_button("settings-zoom-reset", "Reset")
+                        .px(px(8.))
+                        .on_click(cx.listener(|this, _, _, cx| this.change(|s| s.ui_zoom = UiSettings::DEFAULT_ZOOM, cx))),
+                )
+            })
+            .child(zoom_step("settings-zoom-minus", "−", false, zoom > UiSettings::MIN_ZOOM, cx))
+            .child(div().id("settings-zoom").test_support().w(px(44.)).text_center().child(format!("{zoom:.0}%")))
+            .child(zoom_step("settings-zoom-plus", "+", true, zoom < UiSettings::MAX_ZOOM, cx));
         vec![
+            card(
+                "Interface",
+                vec![self.row("Zoom", "Makes all text, icons and spacing bigger or smaller. Also Cmd+= and Cmd+−, Cmd+0 for 100%.", zoom_stepper, cx)],
+            ),
             card("Editor", vec![self.row("Font size", "Used by every editor tab; changes show right away.", stepper, cx)]),
             card(
                 "Motion",
@@ -1247,14 +1280,14 @@ impl SettingsDialog {
             .child(provider_mark(provider, px(14.)))
             .child(
                 div()
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_soft())
                     .child(marked(provider.cli_name(), &self.query, accent)),
             )
             .child(
                 div()
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .text_color(theme::muted())
                     .child(provider.vendor()),
             );

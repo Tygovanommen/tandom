@@ -14,7 +14,7 @@
 #[path = "claude_panel/logic.rs"]
 pub(crate) mod logic;
 #[path = "claude_panel/motion.rs"]
-mod motion;
+pub(crate) mod motion;
 #[path = "claude_panel/tokens.rs"]
 mod tokens;
 
@@ -27,12 +27,13 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::base::{SelectableText, Side};
 use gpui_kit::component::{
     h_flex,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{self, InputEvent, Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement as _,
@@ -47,22 +48,11 @@ use tandom_core::api::{
 };
 use tandom_core::dev_server;
 
+use crate::theme::px;
 use crate::claude_contract::{AgentTask, ClaudePanelEvent, PanelContext};
 use crate::{assets, file_icons, theme, ui};
 use logic::{ToolKind, ToolLine, NEW_SESSION_TITLE};
 use tokens::*;
-
-/// Shown above the input, after the provider's name, when Enter is pressed while a turn runs.
-const BUSY_NOTICE: &str = " is still working. Wait for it or press Stop, then send.";
-
-/// The busy notice for a session of `provider`.
-fn busy_notice(provider: Provider) -> SharedString {
-    format!("{}{BUSY_NOTICE}", provider.name()).into()
-}
-
-fn is_busy_notice(notice: &Option<SharedString>) -> bool {
-    notice.as_ref().is_some_and(|notice| notice.ends_with(BUSY_NOTICE))
-}
 
 /// The placeholder of a session's input.
 fn input_placeholder(provider: Provider) -> String {
@@ -109,11 +99,65 @@ enum Item {
     },
     /// A text block of the answer, rendered as Markdown. The entity is updated while it streams.
     Assistant(Entity<TextViewState>),
-    /// Consecutive tool calls, shown as one bordered list.
-    Tools(Vec<ToolRow>),
+    /// Consecutive tool calls, shown as one group that folds open.
+    Tools(ToolGroup),
     Error(SharedString),
     /// A quiet line: "Stopped", "Resumed", denied tools.
     Note(SharedString),
+    /// The end of a turn: how long it took and the tokens it cost.
+    Summary { took: Duration, input: u64, output: u64 },
+}
+
+/// A run of tool calls with no text in between. Two or more fold behind one header line that
+/// says what runs now, how long the run took and what it cost; a click opens it.
+struct ToolGroup {
+    rows: Vec<ToolRow>,
+    started: Instant,
+    /// How long the run took, once text or the end of the turn closed it; `None` while open.
+    /// `Duration::ZERO` for a run from an earlier session's history: its time is not known.
+    took: Option<Duration>,
+    /// The tokens of the messages that asked for these calls.
+    input: u64,
+    output: u64,
+    /// The user clicked the header: `Some(open)`. `None` is closed. A call waiting for Allow or
+    /// Deny opens it regardless.
+    open: Option<bool>,
+}
+
+impl ToolGroup {
+    fn new(row: ToolRow) -> Self {
+        ToolGroup { rows: vec![row], started: Instant::now(), took: None, input: 0, output: 0, open: None }
+    }
+
+    fn running(&self) -> bool {
+        self.rows.iter().any(|row| row.ok.is_none())
+    }
+
+    fn is_open(&self) -> bool {
+        self.rows.iter().any(|row| row.pending_permission.is_some()) || self.open.unwrap_or(false)
+    }
+
+    /// How long it ran, or has been running.
+    fn elapsed(&self) -> Duration {
+        self.took.unwrap_or_else(|| self.started.elapsed())
+    }
+}
+
+/// Adds `row` to the run of calls at the end of `items`, or starts a run.
+fn push_tool_row(items: &mut Vec<Item>, row: ToolRow) {
+    match items.last_mut() {
+        Some(Item::Tools(group)) if group.took.is_none() => group.rows.push(row),
+        _ => items.push(Item::Tools(ToolGroup::new(row))),
+    }
+}
+
+/// Text came, or the turn ended: the run of calls that was open has taken its time.
+fn close_tool_group(items: &mut [Item]) {
+    if let Some(Item::Tools(group)) = items.iter_mut().rev().find(|item| matches!(item, Item::Tools(_))) {
+        if group.took.is_none() {
+            group.took = Some(group.started.elapsed());
+        }
+    }
 }
 
 struct ToolRow {
@@ -156,6 +200,20 @@ struct Pending {
     is_dir: bool,
 }
 
+/// A prompt sent while a turn ran. It waits above the input and goes out by itself when the
+/// turn ends well; until then it can be edited, removed, or sent at once (which stops the turn).
+struct Queued {
+    /// Stable for the life of the panel; used in element ids.
+    id: u64,
+    /// What will be sent. The input below only differs from it while it is being edited.
+    text: String,
+    attachments: Vec<Pending>,
+    input: Entity<TextareaState>,
+    /// Being edited: it is not sent, and a turn that ends waits for it while it is first.
+    editing: bool,
+    _input_events: Subscription,
+}
+
 /// What the dot on a session tab says about a turn that ended while the tab was not in view.
 /// Cleared when the session is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +244,11 @@ struct Session {
     /// Counts sends; tells a late answer of an earlier start apart.
     turn: u64,
     turn_started: Option<Instant>,
+    /// The tokens the running turn cost so far (input, output).
+    turn_tokens: (u64, u64),
+    /// The usage last heard for each message of the running turn, by message id: a later line
+    /// of the same message replaces it.
+    message_tokens: HashMap<String, (u64, u64)>,
     /// Where in `items` the running turn starts (its user message).
     turn_first_item: usize,
     /// The model the running turn was sent with; `None` is the CLI's default.
@@ -195,6 +258,15 @@ struct Session {
     /// What the running turn was started with, until the CLI has taken it: put back into the
     /// input when the CLI could not be started.
     unsent: Option<(String, Vec<Pending>)>,
+    /// Prompts sent while a turn ran, first sent first.
+    queue: Vec<Queued>,
+    /// The last turn was stopped or failed: the queue waits until a prompt is sent by hand (or
+    /// "Send now" is clicked) and that turn ends well.
+    queue_paused: bool,
+    /// "Send now" was clicked on a queued prompt: it goes out as soon as the turn has stopped.
+    send_next: bool,
+    /// The queue's list, which scrolls once it is long.
+    queue_scroll: ScrollHandle,
     /// Why Claude cannot go on without the user (the CLI is not logged in); told to the shell
     /// when the turn ends.
     attention: Option<String>,
@@ -247,9 +319,11 @@ pub struct ClaudePanel {
     permission_open: bool,
     /// The popover with the context and the usage limits.
     usage_open: bool,
+    /// The picture of a tool row that was clicked, shown over the panel until closed.
+    image_preview: Option<PathBuf>,
     /// Counts popovers opened, so that each plays its enter animation.
     opened: u64,
-    /// A line above the input: why something was not attached, or that Claude is busy.
+    /// A line above the input: why something was not attached.
     notice: Option<SharedString>,
     pasted_images: usize,
     paperclip: Arc<Image>,
@@ -264,9 +338,22 @@ pub struct ClaudePanel {
     /// sidebar. It drops its own card (background, rounding) so it blends with the app behind it,
     /// and centres the conversation and input in a readable column, like a regular chat screen.
     wide: bool,
+    /// A task redraws the panel every second while a turn runs, so that its clocks move.
+    ticking: bool,
 }
 
 impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
+
+/// The panel goes when its ticket or workspace is closed. Dropping a CLI session stops its
+/// process and waits for it (up to seconds): that happens on a thread of its own, not the UI's.
+impl Drop for ClaudePanel {
+    fn drop(&mut self) {
+        let live: Vec<Arc<ClaudeSession>> = self.sessions.iter_mut().filter_map(|session| session.claude.take()).collect();
+        if !live.is_empty() {
+            let _ = std::thread::Builder::new().name("claude-shutdown".into()).spawn(move || drop(live));
+        }
+    }
+}
 
 impl ClaudePanel {
     pub fn new(ctx: PanelContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -286,6 +373,7 @@ impl ClaudePanel {
             provider_open: false,
             permission_open: false,
             usage_open: false,
+            image_preview: None,
             opened: 0,
             notice: None,
             pasted_images: 0,
@@ -296,6 +384,7 @@ impl ClaudePanel {
             tabs_scrolled_to: None,
             composer_width: Rc::new(Cell::new(px(0.))),
             wide: false,
+            ticking: false,
             ctx,
         };
         for info in panel.ctx.sessions.clone() {
@@ -407,7 +496,7 @@ impl ClaudePanel {
             .iter()
             .flat_map(|session| session.items.iter())
             .filter_map(|item| match item {
-                Item::Tools(rows) => Some(rows.iter()),
+                Item::Tools(group) => Some(group.rows.iter()),
                 _ => None,
             })
             .flatten()
@@ -489,10 +578,16 @@ impl ClaudePanel {
             running: false,
             turn: 0,
             turn_started: None,
+            turn_tokens: (0, 0),
+            message_tokens: HashMap::new(),
             turn_first_item: 0,
             sent_model: None,
             sent_mode: String::new(),
             unsent: None,
+            queue: Vec::new(),
+            queue_paused: false,
+            send_next: false,
+            queue_scroll: ScrollHandle::new(),
             attention: None,
             used_tools: false,
             server_command: false,
@@ -581,19 +676,29 @@ impl ClaudePanel {
         let Some(session) = self.sessions.iter().find(|session| session.key == key) else {
             return;
         };
-        if !session.running {
+        let queued = session.queue.len();
+        if !session.running && queued == 0 {
             self.close(key, window, cx);
             return;
         }
         let title = tab_title(&session.info);
         let name = session.info.provider.name();
+        let prompts = if queued == 1 { "1 queued prompt".to_string() } else { format!("{queued} queued prompts") };
+        let (description, ok) = match (session.running, queued) {
+            (true, 0) => (format!("{name} is still working in \"{title}\". Closing the session stops it."), "Stop and close"),
+            (true, _) => (
+                format!("{name} is still working in \"{title}\". Closing the session stops it and drops the {prompts}."),
+                "Stop and close",
+            ),
+            (false, _) => (format!("\"{title}\" has {prompts} that were not sent. Closing the session drops them."), "Close"),
+        };
         let view = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let view = view.clone();
             alert
                 .title("Close this session?")
-                .description(format!("{name} is still working in \"{title}\". Closing the session stops it."))
-                .ok_text("Stop and close")
+                .description(description.clone())
+                .ok_text(ok)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     view.update(cx, |this, cx| this.close(key, window, cx)).ok();
@@ -623,6 +728,69 @@ impl ClaudePanel {
             self.active
         };
         self.select(next.min(self.sessions.len() - 1), window, cx);
+    }
+
+    /// Shows the picture of a clicked tool row over the panel.
+    fn show_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.image_preview = Some(path);
+        self.opened += 1;
+        cx.notify();
+    }
+
+    fn close_image(&mut self, cx: &mut Context<Self>) {
+        if self.image_preview.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The picture a tool row was clicked for, fitted into the panel (small ones at their own
+    /// size), with its name, Open (the system's viewer) and close. A click outside the buttons
+    /// or Escape closes it.
+    fn render_image_preview(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let path = self.image_preview.clone()?;
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        let open_path = path.clone();
+        let header = h_flex()
+            .flex_none()
+            .gap_1()
+            .child(div().flex_1().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).child(name))
+            .child(
+                ghost("claude-image-open", control_size(), false, window, cx)
+                    .child("Open")
+                    .tooltip(tip("Open in the default app"))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        cx.open_with_system(&open_path);
+                    }),
+            )
+            .child(
+                ghost("claude-image-close", control_size(), false, window, cx)
+                    .child(Icon::new(IconName::Close).small())
+                    .tooltip(tip("Close (Esc)"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_image(cx);
+                    })),
+            );
+        let picture = img(path)
+            .size_full()
+            .object_fit(ObjectFit::ScaleDown)
+            .with_fallback(|| div().text_color(theme::muted()).child("This image could not be shown").into_any_element());
+        let surface = v_flex()
+            .id("claude-image-preview")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .p(px(10.))
+            .gap(px(8.))
+            .bg(theme::panel())
+            // The conversation underneath gets no clicks while this is shown.
+            .occlude()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.close_image(cx)))
+            .child(header)
+            .child(div().flex_1().min_h_0().flex().items_center().justify_center().child(picture));
+        Some(ui::fade_in(SharedString::from(format!("claude-image-in-{}", self.opened)), div().absolute().inset_0().child(surface)))
     }
 
     /// Shows what was said earlier in a restored session, when Claude Code's history has it.
@@ -671,11 +839,14 @@ impl ClaudePanel {
                                 started: Instant::now(),
                                 shows_output: false,
                             };
-                            match earlier.last_mut() {
-                                Some(Item::Tools(rows)) => rows.push(row),
-                                _ => earlier.push(Item::Tools(vec![row])),
-                            }
+                            push_tool_row(&mut earlier, row);
                         }
+                    }
+                }
+                // a run from the history took a time that is not known
+                for item in &mut earlier {
+                    if let Item::Tools(group) = item {
+                        group.took = Some(Duration::ZERO);
                     }
                 }
                 earlier.push(Item::Note(note.into()));
@@ -732,26 +903,177 @@ impl ClaudePanel {
         logic::session_permission_mode(info.provider, info.permission_mode.as_deref(), &self.settings)
     }
 
+    /// Sends what is in the input of session `key`; while a turn runs it is queued instead.
     fn send(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.sessions.iter().position(|session| session.key == key) else {
             return;
         };
         let text = self.sessions[ix].input.read(cx).value().trim().to_string();
-        if self.sessions[ix].running {
-            // Nothing is queued: the text stays in the box.
-            self.notice = Some(busy_notice(self.sessions[ix].info.provider));
-            cx.notify();
-            return;
-        }
         if text.is_empty() && self.sessions[ix].attachments.is_empty() {
             return;
         }
         self.notice = None;
-        let options = self.options_for(&self.sessions[ix].info);
-        let mode = self.mode_of(&self.sessions[ix].info).to_string();
         let session = &mut self.sessions[ix];
         session.input.update(cx, |input, cx| input.set_value("", window, cx));
         let pending = std::mem::take(&mut session.attachments);
+        if session.running {
+            self.enqueue(key, text, pending, window, cx);
+        } else {
+            self.dispatch(key, text, pending, window, cx);
+        }
+    }
+
+    // -- the queue -----------------------------------------------------------------------------
+
+    /// Puts a prompt in the queue of session `key`, sent when the running turn ends.
+    fn enqueue(&mut self, key: u64, text: String, attachments: Vec<Pending>, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_key;
+        self.next_key += 1;
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true).default_value(text.clone())
+        });
+        let input_events = cx.subscribe_in(&input, window, move |this, _input, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.save_queued(key, id, window, cx);
+            }
+        });
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        session.follow = true;
+        session.queue.push(Queued { id, text, attachments, input, editing: false, _input_events: input_events });
+        cx.notify();
+    }
+
+    /// Opens queued prompt `id` for editing, in place.
+    fn edit_queued(&mut self, key: u64, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let Some(ix) = session.queue.iter().position(|queued| queued.id == id) else {
+            return;
+        };
+        session.queue_scroll.scroll_to_item(ix);
+        let queued = &mut session.queue[ix];
+        queued.editing = true;
+        let text = queued.text.clone();
+        let end = text.len();
+        queued.input.update(cx, |input, cx| {
+            input.set_value(text, window, cx);
+            input.focus(window, cx);
+            // typing goes on at the end
+            input.set_selected_range(end..end, cx);
+        });
+        cx.notify();
+    }
+
+    /// Takes the edit of queued prompt `id`; emptied (and without attachments), it is removed.
+    /// A turn that ended while it was edited sends it now.
+    fn save_queued(&mut self, key: u64, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let Some(ix) = session.queue.iter().position(|queued| queued.id == id) else {
+            return;
+        };
+        let queued = &mut session.queue[ix];
+        let text = queued.input.read(cx).value().trim().to_string();
+        if text.is_empty() && queued.attachments.is_empty() {
+            session.queue.remove(ix);
+        } else {
+            queued.text = text;
+            queued.editing = false;
+        }
+        let input = session.input.clone();
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.send_from_queue(key, window, cx);
+        cx.notify();
+    }
+
+    /// Drops the edit of queued prompt `id`.
+    fn cancel_queued_edit(&mut self, key: u64, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let main = session.input.clone();
+        let Some(queued) = session.queue.iter_mut().find(|queued| queued.id == id) else {
+            return;
+        };
+        queued.editing = false;
+        main.update(cx, |input, cx| input.focus(window, cx));
+        self.send_from_queue(key, window, cx);
+        cx.notify();
+    }
+
+    fn remove_queued(&mut self, key: u64, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        session.queue.retain(|queued| queued.id != id);
+        if session.queue.is_empty() {
+            session.queue_paused = false;
+            session.send_next = false;
+        }
+        // the one that was first may have been holding the queue up while edited
+        self.send_from_queue(key, window, cx);
+        cx.notify();
+    }
+
+    /// Sends queued prompt `id` now: it moves to the front, and a running turn is stopped so
+    /// that it goes out as soon as the CLI has ended it.
+    fn send_queued_now(&mut self, key: u64, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let Some(ix) = session.queue.iter().position(|queued| queued.id == id) else {
+            return;
+        };
+        let mut queued = session.queue.remove(ix);
+        if queued.editing {
+            let text = queued.input.read(cx).value().trim().to_string();
+            if text.is_empty() && queued.attachments.is_empty() {
+                cx.notify();
+                return;
+            }
+            queued.text = text;
+            queued.editing = false;
+        }
+        session.queue.insert(0, queued);
+        session.queue_paused = false;
+        if session.running {
+            session.send_next = true;
+            self.stop(key, cx);
+        } else {
+            self.send_from_queue(key, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Sends the first queued prompt of session `key`, if no turn runs, the queue is not paused
+    /// and that prompt is not being edited.
+    fn send_from_queue(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let ready = session.queue.first().is_some_and(|queued| !queued.editing);
+        if session.running || session.queue_paused || !ready {
+            return;
+        }
+        let queued = session.queue.remove(0);
+        self.dispatch(key, queued.text, queued.attachments, window, cx);
+    }
+
+    /// Starts a turn of session `key` with `text` and `pending`.
+    fn dispatch(&mut self, key: u64, text: String, pending: Vec<Pending>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.sessions.iter().position(|session| session.key == key) else {
+            return;
+        };
+        let options = self.options_for(&self.sessions[ix].info);
+        let mode = self.mode_of(&self.sessions[ix].info).to_string();
+        let session = &mut self.sessions[ix];
+        // a prompt sent by hand (or "Send now") lets a paused queue go on after it
+        session.queue_paused = false;
+        session.send_next = false;
         let names: Vec<SharedString> = pending.iter().map(|p| p.name.clone()).collect();
         let attachments: Vec<api::Attachment> = pending.iter().map(|p| p.attachment.clone()).collect();
 
@@ -765,6 +1087,8 @@ impl ClaudePanel {
         session.running = true;
         session.turn += 1;
         session.turn_started = Some(Instant::now());
+        session.turn_tokens = (0, 0);
+        session.message_tokens.clear();
         session.sent_model = session.info.model.clone();
         session.sent_mode = mode;
         session.unsent = Some((text.clone(), pending));
@@ -814,9 +1138,9 @@ impl ClaudePanel {
         session.stale = false;
         let turn = session.turn;
         let (tx, rx) = async_channel::unbounded::<ClaudeEvent>();
-        session.events = Some(cx.spawn(async move |this, cx| {
+        session.events = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = rx.recv().await {
-                let alive = this.update(cx, |this, cx| this.on_claude_event(key, event, cx));
+                let alive = this.update_in(cx, |this, window, cx| this.on_claude_event(key, event, window, cx));
                 if alive.is_err() {
                     break;
                 }
@@ -888,9 +1212,6 @@ impl ClaudePanel {
     }
 
     fn emit_turn_end(&mut self, end: TurnEnd, cx: &mut Context<Self>) {
-        if !self.is_running() && is_busy_notice(&self.notice) {
-            self.notice = None;
-        }
         if end.files_touched {
             cx.emit(ClaudePanelEvent::FilesTouched);
         }
@@ -919,9 +1240,10 @@ impl ClaudePanel {
             return;
         };
         let row = session.items.iter_mut().rev().find_map(|item| match item {
-            Item::Tools(rows) => {
-                rows.iter_mut().find(|row| row.pending_permission.as_ref().is_some_and(|p| p.request_id == request_id))
-            }
+            Item::Tools(group) => group
+                .rows
+                .iter_mut()
+                .find(|row| row.pending_permission.as_ref().is_some_and(|p| p.request_id == request_id)),
             _ => None,
         });
         let Some(row) = row else {
@@ -939,7 +1261,7 @@ impl ClaudePanel {
         cx.notify();
     }
 
-    fn on_claude_event(&mut self, key: u64, event: ClaudeEvent, cx: &mut Context<Self>) {
+    fn on_claude_event(&mut self, key: u64, event: ClaudeEvent, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.roots();
         let settings = self.settings.clone();
         let Some(session) = self.session_mut(key) else {
@@ -966,6 +1288,7 @@ impl ClaudePanel {
                 let block = match &session.streaming {
                     Some(block) => block.clone(),
                     None => {
+                        close_tool_group(&mut session.items);
                         let block = cx.new(|cx| TextViewState::markdown("", cx));
                         session.items.push(Item::Assistant(block.clone()));
                         session.streaming = Some(block.clone());
@@ -980,7 +1303,10 @@ impl ClaudePanel {
                 }
                 match session.streaming.take() {
                     Some(block) => block.update(cx, |state, cx| state.set_text(&text, cx)),
-                    None => session.items.push(Item::Assistant(cx.new(|cx| TextViewState::markdown(&text, cx)))),
+                    None => {
+                        close_tool_group(&mut session.items);
+                        session.items.push(Item::Assistant(cx.new(|cx| TextViewState::markdown(&text, cx))));
+                    }
                 }
             }
             ClaudeEvent::ToolUse { name, summary } => {
@@ -1002,17 +1328,14 @@ impl ClaudePanel {
                     started: Instant::now(),
                     shows_output,
                 };
-                match session.items.last_mut() {
-                    Some(Item::Tools(rows)) => rows.push(row),
-                    _ => session.items.push(Item::Tools(vec![row])),
-                }
+                push_tool_row(&mut session.items, row);
             }
             ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input } => {
                 session.streaming = None;
                 // the row of the call that asked, if its ToolUse already arrived (the expected
                 // order); else a safety net so the ask is not silently lost
                 let open = session.items.iter_mut().rev().find_map(|item| match item {
-                    Item::Tools(rows) => rows.iter_mut().rev().find(|row| row.ok.is_none()),
+                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| row.ok.is_none()),
                     _ => None,
                 });
                 match open {
@@ -1031,10 +1354,7 @@ impl ClaudePanel {
                             started: Instant::now(),
                             shows_output,
                         };
-                        match session.items.last_mut() {
-                            Some(Item::Tools(rows)) => rows.push(row),
-                            _ => session.items.push(Item::Tools(vec![row])),
-                        }
+                        push_tool_row(&mut session.items, row);
                     }
                 }
                 // Claude cannot go on without the user: say so at once, not only at turn's end.
@@ -1043,7 +1363,7 @@ impl ClaudePanel {
             ClaudeEvent::ToolResult { ok, server_url, reason } => {
                 // for the latest call that has no result yet
                 let open = session.items.iter_mut().rev().find_map(|item| match item {
-                    Item::Tools(rows) => rows.iter_mut().rev().find(|row| row.ok.is_none()),
+                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| row.ok.is_none()),
                     _ => None,
                 });
                 if let Some(row) = open {
@@ -1080,6 +1400,23 @@ impl ClaudePanel {
                     finish_open_tools(session);
                 }
             }
+            ClaudeEvent::Usage { message_id, input, output } => {
+                // a later line of the same message counts instead of the earlier one
+                let before = match message_id {
+                    Some(id) => session.message_tokens.insert(id, (input, output)).unwrap_or((0, 0)),
+                    None => (0, 0),
+                };
+                let (more_in, more_out) = (input.saturating_sub(before.0), output.saturating_sub(before.1));
+                session.turn_tokens.0 += more_in;
+                session.turn_tokens.1 += more_out;
+                // the message that asked for the calls of the open run
+                if let Some(Item::Tools(group)) = session.items.last_mut() {
+                    if group.took.is_none() {
+                        group.input += more_in;
+                        group.output += more_out;
+                    }
+                }
+            }
             ClaudeEvent::ContextUsed { model, tokens } => {
                 session.context = Some(ContextFill { model, tokens });
             }
@@ -1108,9 +1445,6 @@ impl ClaudePanel {
                 usage.limits_at = now_unix();
             }
         }
-        if !self.is_running() && is_busy_notice(&self.notice) {
-            self.notice = None;
-        }
         if let Some(url) = server {
             self.open_server(key, url, cx);
         }
@@ -1119,6 +1453,7 @@ impl ClaudePanel {
         }
         if let Some(end) = ended {
             self.emit_turn_end(end, cx);
+            self.send_from_queue(key, window, cx);
         }
         cx.notify();
     }
@@ -1293,9 +1628,6 @@ impl ClaudePanel {
             session.info = info;
             session.stale = false;
             session.input.update(cx, |input, cx| input.set_placeholder(input_placeholder(provider), window, cx));
-            if is_busy_notice(&self.notice) {
-                self.notice = None;
-            }
             self.emit_sessions(cx);
             cx.notify();
             return;
@@ -1371,6 +1703,41 @@ impl ClaudePanel {
     }
 
     /// Opens or closes one of the pickers under the input; opening one closes the others.
+    /// Folds a run of tool calls open or closed.
+    fn toggle_tool_group(&mut self, key: u64, ix: usize, cx: &mut Context<Self>) {
+        if let Some(Item::Tools(group)) = self.session_mut(key).and_then(|session| session.items.get_mut(ix)) {
+            group.open = Some(!group.is_open());
+            cx.notify();
+        }
+    }
+
+    /// While a turn runs anywhere in the panel, redraws it every second: the clocks of the
+    /// running turn and of its open run of calls move, which no animation asks frames for.
+    fn keep_ticking(&mut self, cx: &mut Context<Self>) {
+        if self.ticking || !self.sessions.iter().any(|session| session.running) {
+            return;
+        }
+        self.ticking = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let go_on = this
+                .update(cx, |this, cx| {
+                    let running = this.sessions.iter().any(|session| session.running);
+                    if running {
+                        cx.notify();
+                    } else {
+                        this.ticking = false;
+                    }
+                    running
+                })
+                .unwrap_or(false);
+            if !go_on {
+                break;
+            }
+        })
+        .detach();
+    }
+
     fn open_picker(&mut self, picker: Picker, open: bool, cx: &mut Context<Self>) {
         // A close may arrive after another picker opened (the click that opens one is the
         // click outside the other): it only closes its own.
@@ -1439,6 +1806,9 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
     session.unsent = None;
     finish_open_tools(session);
     let stopped = std::mem::take(&mut session.stop_requested);
+    // The queue goes on after a turn that ended well, or after a stop for "Send now"; else it
+    // waits, so that prompts meant to follow up on this turn are not sent after a failure.
+    session.queue_paused = !std::mem::take(&mut session.send_next) && (stopped || !ok);
     if stopped {
         session.items.push(Item::Note("Stopped.".into()));
     }
@@ -1450,8 +1820,8 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
         // were refused with nobody ever asked.
         let mut unexplained: Vec<String> = Vec::new();
         for item in session.items.iter_mut().skip(session.turn_first_item) {
-            if let Item::Tools(rows) = item {
-                for row in rows.iter_mut().filter(|row| row.ok == Some(false) && denied_tools.contains(&row.name)) {
+            if let Item::Tools(group) = item {
+                for row in group.rows.iter_mut().filter(|row| row.ok == Some(false) && denied_tools.contains(&row.name)) {
                     if row.declined {
                         continue;
                     }
@@ -1482,6 +1852,9 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
         }
     }
     let took = session.turn_started.take().map(|at| at.elapsed()).unwrap_or_default();
+    let (input, output) = std::mem::take(&mut session.turn_tokens);
+    session.message_tokens.clear();
+    session.items.push(Item::Summary { took, input, output });
     session.mark = match () {
         _ if attention.is_some() => Some(Mark::Attention),
         _ if stopped => None,
@@ -1504,9 +1877,10 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
 
 /// A turn that ended leaves no tool row spinning: a call without a result did not finish.
 fn finish_open_tools(session: &mut Session) {
+    close_tool_group(&mut session.items);
     for item in &mut session.items {
-        if let Item::Tools(rows) = item {
-            for row in rows.iter_mut().filter(|row| row.ok.is_none()) {
+        if let Item::Tools(group) = item {
+            for row in group.rows.iter_mut().filter(|row| row.ok.is_none()) {
                 row.ok = Some(false);
                 // The turn is over; a reply would reach nobody.
                 row.pending_permission = None;
@@ -1550,15 +1924,15 @@ fn now_unix() -> u64 {
 
 /// How wide the conversation and input get in agentic (wide) mode: narrower than the content
 /// area so lines stay readable, like a regular chat app rather than a stretched sidebar.
-const WIDE_COLUMN: Pixels = px(760.);
+fn wide_column() -> Pixels { px(760.) }
 
-/// Centres `content` in a column up to [`WIDE_COLUMN`] wide, for agentic mode. `grow` makes the
+/// Centres `content` in a column up to [`wide_column()`] wide, for agentic mode. `grow` makes the
 /// wrapper take the remaining height (the conversation); otherwise it sizes to its content (the
 /// input).
 fn centered_column(content: impl IntoElement, grow: bool) -> AnyElement {
     let row = h_flex().w_full().justify_center();
     let row = if grow { row.flex_1().min_h_0().h_full() } else { row.flex_none() };
-    let column = v_flex().w_full().max_w(WIDE_COLUMN).child(content);
+    let column = v_flex().w_full().max_w(wide_column()).child(content);
     let column = if grow { column.h_full() } else { column };
     row.child(column).into_any_element()
 }
@@ -1566,6 +1940,7 @@ fn centered_column(content: impl IntoElement, grow: bool) -> AnyElement {
 impl Render for ClaudePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = hex(self.ctx.accent);
+        self.keep_ticking(cx);
         if self.active >= self.sessions.len() {
             self.active = self.sessions.len().saturating_sub(1);
         }
@@ -1590,17 +1965,26 @@ impl Render for ClaudePanel {
             // `overflow_hidden` clips to a rectangle, not to the rounded corners). In wide mode
             // there is no island: the panel fills the content area and blends into it instead.
             .when(self.wide, |panel| panel.bg(theme::ground()))
-            .when(!self.wide, |panel| panel.bg(theme::panel()).rounded(theme::RADIUS_PANEL).overflow_hidden())
+            .when(!self.wide, |panel| panel.bg(theme::panel()).rounded(theme::radius_panel()).overflow_hidden())
             .text_color(theme::text())
-            .text_size(UI_SIZE)
+            .text_size(ui_size())
             .font_family(cx.theme().font_family.clone())
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
+            // Escape closes a shown picture before the input or anything else sees it.
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.image_preview.is_some() && event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_image(cx);
+                }
+            }))
+            .relative()
             .child(self.render_header(window, cx))
             .child(self.render_tabs(accent, window, cx))
             .child(conversation)
             .child(input)
+            .children(self.render_image_preview(window, cx))
     }
 }
 
@@ -1658,9 +2042,9 @@ fn popover_surface(name: &'static str, opened: u64, content: impl IntoElement, c
         .bg(theme::raised())
         .border_1()
         .border_color(hex(POPOVER_BORDER))
-        .text_size(UI_SIZE)
+        .text_size(ui_size())
         .child(content);
-    motion::enter_popover(surface, (name, opened as usize), POPOVER_RISE, cx)
+    motion::enter_popover(surface, (name, opened as usize), popover_rise(), cx)
 }
 
 impl ClaudePanel {
@@ -1669,11 +2053,11 @@ impl ClaudePanel {
     /// moves when it appears (History lives in the tab strip for the same reason).
     fn render_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reveal = motion::reveal("claude-hide-reveal", self.hovered, window, cx);
-        let hide_button = ghost("claude-hide", ROW, false, window, cx)
-            .w(ROW)
+        let hide_button = ghost("claude-hide", row_size(), false, window, cx)
+            .w(row_size())
             .px_0()
             .justify_center()
-            .child(ui::glyph(assets::ICON_PANEL_RIGHT_CLOSE, theme::ICON_SIZE, theme::muted()))
+            .child(ui::glyph(assets::ICON_PANEL_RIGHT_CLOSE, theme::icon_size(), theme::muted()))
             .tooltip(tip("Hide"))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ClaudePanelEvent::Hide)))
             .test_support();
@@ -1697,11 +2081,11 @@ impl ClaudePanel {
 
     /// The clock right of "+" in the tab strip: earlier sessions in this ticket, in a popover.
     fn render_history_button(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = ghost("claude-history", ROW, self.history_open, window, cx)
-            .w(ROW)
+        let button = ghost("claude-history", row_size(), self.history_open, window, cx)
+            .w(row_size())
             .px_0()
             .justify_center()
-            .child(ui::glyph(assets::ICON_HISTORY, theme::ICON_SIZE, hex(TEXT_SOFT)))
+            .child(ui::glyph(assets::ICON_HISTORY, theme::icon_size(), hex(TEXT_SOFT)))
             .when(!self.history_open, |button| button.tooltip(tip("History")))
             .test_support()
             .into_any_element();
@@ -1730,7 +2114,7 @@ impl ClaudePanel {
                 on_raised(row, &format!("claude-history-row-{ix}"), window, cx)
                     .child(div().flex_1().min_w_0().truncate().child(SharedString::from(past.title.clone())))
                     .child(provider_mark(past.provider, px(12.)))
-                    .child(div().flex_none().text_size(SMALL_SIZE).text_color(theme::muted()).child(if open {
+                    .child(div().flex_none().text_size(small_size()).text_color(theme::muted()).child(if open {
                         "open".to_string()
                     } else {
                         logic::ago(now, past.modified_unix)
@@ -1771,8 +2155,8 @@ impl ClaudePanel {
                 .id(SharedString::from(format!("claude-tab-{key}")))
                 .group(group.clone())
                 .flex_none()
-                .h(ROW)
-                .max_w(SESSION_TAB_MAX)
+                .h(row_size())
+                .max_w(session_tab_max())
                 .pl(px(10.))
                 .pr(px(4.))
                 .gap(px(4.))
@@ -1899,7 +2283,7 @@ impl ClaudePanel {
                 .child(Icon::new(if left { IconName::ChevronLeft } else { IconName::ChevronRight }).xsmall())
                 .tooltip(tip(if left { "Earlier tabs" } else { "More tabs" }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.scroll_tabs_by(if left { TAB_SCROLL_STEP } else { -TAB_SCROLL_STEP }, cx)
+                    this.scroll_tabs_by(if left { tab_scroll_step() } else { -tab_scroll_step() }, cx)
                 }))
                 .test_support();
             h_flex()
@@ -1948,7 +2332,7 @@ impl ClaudePanel {
                                     if fix != 0. {
                                         // clamped by the strip when it is laid out
                                         let offset = handle.offset();
-                                        handle.set_offset(point(offset.x + px(fix), offset.y));
+                                        handle.set_offset(point(offset.x + theme::raw_px(fix), offset.y));
                                         cx.notify(view);
                                     }
                                 }
@@ -1962,8 +2346,8 @@ impl ClaudePanel {
                     .child(check),
             )
             .child(
-                ghost("claude-new-session", ROW, false, window, cx)
-                    .w(ROW)
+                ghost("claude-new-session", row_size(), false, window, cx)
+                    .w(row_size())
                     .px_0()
                     .justify_center()
                     .text_color(hex(TEXT_SOFT))
@@ -1983,7 +2367,7 @@ impl ClaudePanel {
         let view = cx.entity_id();
         canvas(
             move |bounds, _, cx| {
-                let tier = |w: Pixels| (w == px(0.) || w >= COMPOSER_ROOMY, w < COMPOSER_NARROW);
+                let tier = |w: Pixels| (w == px(0.) || w >= composer_roomy(), w < composer_narrow());
                 let before = width.replace(bounds.size.width);
                 if tier(before) != tier(bounds.size.width) {
                     cx.notify(view);
@@ -2031,7 +2415,7 @@ impl ClaudePanel {
                 .child(div().text_color(hex(TEXT_SOFT)).child(format!("Ask {name} about this ticket")))
                 .child(
                     div()
-                        .text_size(SMALL_SIZE)
+                        .text_size(small_size())
                         .text_center()
                         .child("It works in the ticket folder and can read and edit all of its repos. Switch between Claude and Codex with the button at the bottom left."),
                 )
@@ -2045,6 +2429,10 @@ impl ClaudePanel {
         let running = session.running.then(|| {
             let label =
                 if session.stop_requested { "Stopping…".to_string() } else { format!("{name} is working…") };
+            // how long it has run and what it cost so far
+            let took = session.turn_started.map(|at| logic::clock(at.elapsed()));
+            let tokens = logic::tokens_line(session.turn_tokens.0, session.turn_tokens.1);
+            let stats = [took, tokens].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let dots = (0..3usize).map(|ix| {
                 let dot = div().flex_none().size(px(5.)).rounded_full().bg(accent);
                 motion::pulse(dot, ("claude-working-dot", ix), ix as f32 * 0.16, cx)
@@ -2052,9 +2440,10 @@ impl ClaudePanel {
             h_flex()
                 .gap_2()
                 .text_color(theme::muted())
-                .text_size(SMALL_SIZE)
+                .text_size(small_size())
                 .child(h_flex().gap(px(3.)).children(dots.collect::<Vec<_>>()))
                 .child(label)
+                .when(!stats.is_empty(), |line| line.child(div().text_color(theme::muted()).font_family(mono.clone()).child(stats)))
         });
         let view = cx.entity().downgrade();
         let scroll = session.scroll.clone();
@@ -2110,7 +2499,7 @@ impl ClaudePanel {
                 .on_click(cx.listener(move |this, _, _, cx| this.remove_attachment(key, ix, cx)))
                 .test_support();
             let chip = h_flex()
-                .h(CONTROL)
+                .h(control_size())
                 .max_w(px(220.))
                 .pl(if pending.thumbnail.is_some() { px(3.) } else { px(6.) })
                 .pr(px(4.))
@@ -2124,16 +2513,15 @@ impl ClaudePanel {
             chips.push(motion::enter(
                 chip,
                 SharedString::from(format!("claude-chip-{key}-{}", pending.name)),
-                ITEM_RISE,
+                item_rise(),
                 cx,
             ));
         }
-        let has_chips = !chips.is_empty();
 
         // How much the pickers say depends on how wide this row was in the last frame.
         let width = self.composer_width.get();
-        let roomy = width == px(0.) || width >= COMPOSER_ROOMY;
-        let narrow = !roomy && width < COMPOSER_NARROW;
+        let roomy = width == px(0.) || width >= composer_roomy();
+        let narrow = !roomy && width < composer_narrow();
 
         // -- model, and under the models the effort
         let provider = session.info.provider;
@@ -2153,7 +2541,7 @@ impl ClaudePanel {
         } else {
             format!("{} session. Choose another provider to switch it", provider.cli_name())
         };
-        let provider_button = shrinking(ghost("claude-provider", CONTROL, self.provider_open, window, cx))
+        let provider_button = shrinking(ghost("claude-provider", control_size(), self.provider_open, window, cx))
             .child(provider_mark(provider, px(13.)))
             .when(roomy, |button| button.child(picker_text(provider.name())))
             .child(Icon::new(IconName::ChevronDown).xsmall().flex_none())
@@ -2191,7 +2579,7 @@ impl ClaudePanel {
             });
 
         // the model and effort of that provider
-        let model_button = shrinking(ghost("claude-model", CONTROL, self.model_open, window, cx))
+        let model_button = shrinking(ghost("claude-model", control_size(), self.model_open, window, cx))
             .child(picker_text(label.main))
             .when(roomy, |button| {
                 button.children(label.detail.map(|detail| picker_text(detail).text_color(theme::muted())))
@@ -2264,7 +2652,7 @@ impl ClaudePanel {
             format!("Permissions for this session: {}", logic::permission_label(&mode))
         };
         let shield = if full_access { self.shield_warning.clone() } else { self.shield.clone() };
-        let permission_button = shrinking(ghost("claude-permissions", CONTROL, self.permission_open, window, cx))
+        let permission_button = shrinking(ghost("claude-permissions", control_size(), self.permission_open, window, cx))
             .when(full_access, |button| button.text_color(theme::red_text()))
             .child(img(shield).size(px(13.)).flex_none())
             .when(!narrow, |button| {
@@ -2295,7 +2683,7 @@ impl ClaudePanel {
                                 .flex_1()
                                 .min_w_0()
                                 .child(div().when(warn, |text| text.text_color(theme::red_text())).child(label))
-                                .child(div().text_size(SMALL_SIZE).text_color(theme::muted()).child(choice.hint)),
+                                .child(div().text_size(small_size()).text_color(theme::muted()).child(choice.hint)),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.permission_open = false;
@@ -2320,10 +2708,21 @@ impl ClaudePanel {
         // -- context and usage limits
         let usage = self.render_usage(session, roomy, narrow, window, cx);
 
+        let queue = self.render_queue(session, accent, window, cx);
+        // while a turn runs, Enter (or this) puts the prompt in the queue
+        let has_draft =
+            !session.input.read(cx).value().trim().is_empty() || !session.attachments.is_empty();
+        let queue_button = (session.running && has_draft).then(|| {
+            ghost("claude-queue", control_size(), false, window, cx)
+                .child("Queue")
+                .tooltip(tip(format!("Send when {} finishes (Enter)", provider.name())))
+                .on_click(cx.listener(move |this, _, window, cx| this.send(key, window, cx)))
+                .test_support()
+        });
         let action = if session.running {
             let stop = h_flex()
                 .id("claude-stop")
-                .h(CONTROL)
+                .h(control_size())
                 .px_3()
                 .gap(px(6.))
                 .rounded(px(5.))
@@ -2347,7 +2746,7 @@ impl ClaudePanel {
         } else {
             let send = h_flex()
                 .id("claude-send")
-                .h(CONTROL)
+                .h(control_size())
                 .px_3()
                 .rounded(px(5.))
                 .cursor_pointer()
@@ -2360,16 +2759,28 @@ impl ClaudePanel {
                 .test_support()
                 .into_any_element()
         };
-        let attach = ghost("claude-attach", CONTROL, false, window, cx)
+        let attach = ghost("claude-attach", control_size(), false, window, cx)
             .child(img(self.paperclip.clone()).size(px(13.)).flex_none())
-            .when(roomy, |button| button.child("Attach"))
+            .child("Attach")
             .tooltip(tip("Attach files or images"))
             .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
             .test_support();
         let paste_view = cx.entity().downgrade();
 
-        v_flex()
+        let card = v_flex()
             .flex_none()
+            // Up in an empty input edits the last queued prompt, as in the CLI
+            .capture_action(cx.listener(move |this, _: &input::MoveUp, window, cx| {
+                let Some(session) = this.session_mut(key) else {
+                    return;
+                };
+                let empty = session.input.read(cx).value().is_empty() && session.attachments.is_empty();
+                let last = session.queue.last().filter(|queued| !queued.editing).map(|queued| queued.id);
+                if let (true, Some(id)) = (empty, last) {
+                    cx.stop_propagation();
+                    this.edit_queued(key, id, window, cx);
+                }
+            }))
             .mx_2()
             .mb_2()
             .border_1()
@@ -2378,11 +2789,20 @@ impl ClaudePanel {
             .bg(hex(INPUT_BG))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(accent))
             .when_some(self.notice.clone(), |input, notice| {
-                input.child(div().px(px(10.)).pt_2().text_size(SMALL_SIZE).text_color(hex(AMBER_TEXT)).child(notice))
+                input.child(div().px(px(10.)).pt_2().text_size(small_size()).text_color(hex(AMBER_TEXT)).child(notice))
             })
-            .when(has_chips, |input| {
-                input.child(h_flex().flex_wrap().gap(px(6.)).px_2().pt_2().text_size(SMALL_SIZE).children(chips))
-            })
+            // Attach sits above the input, left of the files it attached
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .px(px(6.))
+                    .pt(px(6.))
+                    .text_size(small_size())
+                    .text_color(hex(TEXT_SOFT))
+                    .child(attach)
+                    .children(chips),
+            )
             .child(
                 Textarea::new(&session.input).appearance(false).bordered(false).on_paste(move |item, _, cx| {
                     paste_view.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
@@ -2395,18 +2815,161 @@ impl ClaudePanel {
                     .gap(px(2.))
                     .px(px(6.))
                     .py(px(6.))
-                    .text_size(SMALL_SIZE)
+                    .text_size(small_size())
                     .text_color(hex(TEXT_SOFT))
                     .child(provider_menu)
                     .child(model)
                     .child(permissions)
-                    .child(attach)
                     .child(div().flex_1().min_w(px(4.)))
                     .children(usage)
+                    .children(queue_button)
                     .child(action)
                     .child(self.measure_composer(cx)),
-            )
-            .into_any_element()
+            );
+        match queue {
+            Some(queue) => v_flex().flex_none().child(queue).child(card).into_any_element(),
+            None => card.into_any_element(),
+        }
+    }
+
+    /// The prompts waiting for the running turn, above the input: each can be edited in place,
+    /// sent now (stopping the turn) or removed.
+    fn render_queue(&self, session: &Session, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if session.queue.is_empty() {
+            return None;
+        }
+        let key = session.key;
+        let name = session.info.provider.name();
+        let waiting = session.queue.first().is_some_and(|queued| queued.editing) && !session.running;
+        let title = if session.running {
+            format!("Queued, sent when {name} finishes")
+        } else if session.queue_paused {
+            "On hold: the last turn was stopped or failed. Send now to go on".to_string()
+        } else if waiting {
+            "Queued, sent once you are done editing".to_string()
+        } else {
+            "Queued".to_string()
+        };
+        let text_button = |id: String, label: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            let button = h_flex()
+                .id(SharedString::from(id.clone()))
+                .flex_none()
+                .h(px(20.))
+                .px(px(6.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_color(hex(TEXT_SOFT))
+                .hover(|style| style.text_color(theme::text()));
+            on_raised(button, &id, window, cx).child(label)
+        };
+        let mut rows = Vec::with_capacity(session.queue.len());
+        for queued in &session.queue {
+            let id = queued.id;
+            let files = (!queued.attachments.is_empty()).then(|| {
+                let names: Vec<&str> = queued.attachments.iter().map(|pending| pending.name.as_ref()).collect();
+                div()
+                    .text_size(small_size())
+                    .text_color(theme::muted())
+                    .truncate()
+                    .child(format!("+ {}", names.join(", ")))
+            });
+            let row = if queued.editing {
+                let save = text_button(format!("claude-queued-save-{id}"), "Save", window, cx)
+                    .tooltip(tip("Save the edit (Enter)"))
+                    .on_click(cx.listener(move |this, _, window, cx| this.save_queued(key, id, window, cx)));
+                let cancel = text_button(format!("claude-queued-cancel-{id}"), "Cancel", window, cx)
+                    .tooltip(tip("Drop the edit (Escape)"))
+                    .on_click(cx.listener(move |this, _, window, cx| this.cancel_queued_edit(key, id, window, cx)));
+                v_flex()
+                    .id(SharedString::from(format!("claude-queued-{id}")))
+                    .gap(px(2.))
+                    .px(px(4.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(accent)
+                    .bg(hex(INPUT_BG))
+                    .capture_action(cx.listener(move |this, _: &input::Escape, window, cx| {
+                        cx.stop_propagation();
+                        this.cancel_queued_edit(key, id, window, cx);
+                    }))
+                    .child(Textarea::new(&queued.input).appearance(false).bordered(false))
+                    .children(files)
+                    .child(h_flex().justify_end().gap(px(2.)).text_size(small_size()).child(cancel).child(save))
+            } else {
+                let text = div()
+                    .id(SharedString::from(format!("claude-queued-text-{id}")))
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .child(div().line_clamp(2).child(queued.text.clone()))
+                    .children(files)
+                    .tooltip(tip("Click to edit"))
+                    .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(key, id, window, cx)));
+                let edit = text_button(format!("claude-queued-edit-{id}"), "Edit", window, cx)
+                    .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(key, id, window, cx)))
+                    .test_support();
+                let now_tip = if session.running {
+                    format!("Stop {name} and send this now")
+                } else {
+                    "Send this now".to_string()
+                };
+                let now = text_button(format!("claude-queued-now-{id}"), "Send now", window, cx)
+                    .tooltip(tip(now_tip))
+                    .on_click(cx.listener(move |this, _, window, cx| this.send_queued_now(key, id, window, cx)))
+                    .test_support();
+                let remove = h_flex()
+                    .id(SharedString::from(format!("claude-queued-remove-{id}")))
+                    .flex_none()
+                    .size(px(20.))
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_color(theme::muted())
+                    .hover(|style| style.text_color(theme::text()));
+                let remove = on_raised(remove, &format!("claude-queued-remove-{id}"), window, cx)
+                    .child(Icon::new(IconName::Close).xsmall())
+                    .tooltip(tip("Remove from the queue"))
+                    .on_click(cx.listener(move |this, _, window, cx| this.remove_queued(key, id, window, cx)))
+                    .test_support();
+                h_flex()
+                    .id(SharedString::from(format!("claude-queued-{id}")))
+                    .items_start()
+                    .gap(px(6.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(theme::raised())
+                    .child(text)
+                    .child(h_flex().flex_none().gap(px(2.)).text_size(small_size()).child(edit).child(now).child(remove))
+            };
+            rows.push(motion::enter(row, SharedString::from(format!("claude-queued-{key}-{id}")), item_rise(), cx));
+        }
+        Some(
+            v_flex()
+                .flex_none()
+                .mx_2()
+                .mb(px(6.))
+                .gap(px(4.))
+                .child(
+                    div()
+                        .px(px(2.))
+                        .text_size(small_size())
+                        .text_color(if session.queue_paused && !session.running { hex(AMBER_TEXT) } else { theme::muted() })
+                        .child(title),
+                )
+                .child(
+                    v_flex()
+                        .id(SharedString::from(format!("claude-queue-{key}")))
+                        .max_h(px(220.))
+                        .gap(px(4.))
+                        .overflow_y_scroll()
+                        .track_scroll(&session.queue_scroll)
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -2443,7 +3006,7 @@ impl ClaudePanel {
         let now = now_unix();
 
         // -- the button
-        let mut button = shrinking(ghost("claude-usage", CONTROL, self.usage_open, window, cx)).gap(px(5.));
+        let mut button = shrinking(ghost("claude-usage", control_size(), self.usage_open, window, cx)).gap(px(5.));
         if let Some(context) = &context {
             let text = match context_fraction {
                 Some(f) => logic::percent(f),
@@ -2486,7 +3049,7 @@ impl ClaudePanel {
             if let Some(context) = &context {
                 content = content.child(popover_title("Context")).child(
                     v_flex().px_2().gap(px(6.)).children(context_fraction.map(|f| meter(f, relative(1.)))).child(
-                        div().text_size(SMALL_SIZE).text_color(theme::muted()).child(context_line(
+                        div().text_size(small_size()).text_color(theme::muted()).child(context_line(
                             context,
                             context_window,
                             context_fraction,
@@ -2516,13 +3079,13 @@ impl ClaudePanel {
                                     })),
                             )
                             .children(used.map(|u| meter(u, relative(1.))))
-                            .children(detail.map(|d| div().text_size(SMALL_SIZE).text_color(theme::muted()).child(d))),
+                            .children(detail.map(|d| div().text_size(small_size()).text_color(theme::muted()).child(d))),
                     );
                 }
                 content = content.child(
                     div()
                         .px_2()
-                        .text_size(SMALL_SIZE)
+                        .text_size(small_size())
                         .text_color(theme::muted())
                         .child(format!("Updated {}", logic::ago(now, limits_at))),
                 );
@@ -2658,7 +3221,7 @@ fn effort_icon(effort: Option<&str>) -> IconName {
 }
 
 fn popover_title(text: &'static str) -> impl IntoElement {
-    div().px_2().pt_1().pb(px(6.)).text_size(SMALL_SIZE).text_color(hex(TEXT_SOFT)).child(text)
+    div().px_2().pt_1().pb(px(6.)).text_size(small_size()).text_color(hex(TEXT_SOFT)).child(text)
 }
 
 /// The last part of a path as the tool row shows it ("routes/api.php" gives "api.php").
@@ -2693,7 +3256,7 @@ fn render_item(
                         .flex_wrap()
                         .gap_x_2()
                         .gap_y_1()
-                        .text_size(SMALL_SIZE)
+                        .text_size(small_size())
                         .text_color(hex(TEXT_SOFT))
                         .font_family(mono.clone())
                         .children(attachments.iter().map(|name| {
@@ -2730,13 +3293,19 @@ fn render_item(
                 ))
                 .into_any_element()
         }
-        Item::Tools(rows) => {
+        Item::Tools(group) => {
+            let rows = &group.rows;
+            // one call shows as it is; a run of them folds behind a header
+            let folds = rows.len() > 1;
+            let open = !folds || group.is_open();
+            let header = folds.then(|| tool_group_header(key, ix, group, mono, accent, panel, cx));
             return v_flex()
                 .border_1()
                 .border_color(theme::border())
                 .rounded(px(6.))
-                .text_size(SMALL_SIZE)
-                .children(rows.iter().enumerate().map(|(row_ix, row)| {
+                .text_size(small_size())
+                .children(header)
+                .when(open, |list| list.children(rows.iter().enumerate().map(|(row_ix, row)| {
                     let failed = row.ok == Some(false);
                     let verb_colour = match row.line.kind {
                         _ if row.pending_permission.is_some() || row.declined => hex(AMBER_TEXT),
@@ -2813,7 +3382,7 @@ fn render_item(
                         .gap_2()
                         .px(px(10.))
                         .h(px(28.))
-                        .when(row_ix > 0, |el| el.border_t_1().border_color(theme::border()))
+                        .when(row_ix > 0 || folds, |el| el.border_t_1().border_color(theme::border()))
                         .child(
                             div()
                                 .flex_none()
@@ -2834,15 +3403,47 @@ fn render_item(
                                 .when(failed, |el| el.text_color(theme::muted()))
                                 .child(SharedString::from(row.line.detail.clone())),
                         )
-                        .children(trailing);
+                        .children(trailing)
+                        // A picture Claude read or made: a click shows it.
+                        .when_some(row.line.image().filter(|_| !failed).map(Path::to_path_buf), |el, path| {
+                            let panel = panel.clone();
+                            el.cursor_pointer()
+                                .hover(|el| el.bg(hex(HOVER)))
+                                .on_click(move |_, _, cx| {
+                                    let path = path.clone();
+                                    panel.update(cx, |this, cx| this.show_image(path, cx)).ok();
+                                })
+                        });
                     motion::enter(
                         line,
                         SharedString::from(format!("claude-tool-in-{key}-{ix}-{row_ix}")),
-                        ITEM_RISE,
+                        item_rise(),
                         cx,
                     )
-                }))
+                })))
                 .into_any_element();
+        }
+        Item::Summary { took, input, output } => {
+            let mut line = format!("This reply took {}", logic::clock(*took));
+            if let Some(tokens) = logic::tokens_line(*input, *output) {
+                line.push_str(" · ");
+                line.push_str(&tokens);
+            }
+            h_flex()
+                .w_full()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::border())
+                        .text_size(small_size())
+                        .text_color(theme::muted())
+                        .child(line),
+                )
+                .into_any_element()
         }
         Item::Error(message) => h_flex()
             .items_start()
@@ -2858,10 +3459,90 @@ fn render_item(
             .child(div().flex_1().min_w_0().child(message.clone()))
             .into_any_element(),
         Item::Note(text) => {
-            div().text_size(SMALL_SIZE).text_color(theme::muted()).child(text.clone()).into_any_element()
+            div().text_size(small_size()).text_color(theme::muted()).child(text.clone()).into_any_element()
         }
     };
     // Each message fades in once, when it first appears. The rows of a tool list do that
     // themselves (above), so that a call added to a list comes in on its own.
-    motion::enter(div().w_full().flex().flex_col().child(element), item_id(""), ITEM_RISE, cx)
+    motion::enter(div().w_full().flex().flex_col().child(element), item_id(""), item_rise(), cx)
+}
+
+/// The header of a run of tool calls: a chevron, what runs now (or how many calls ran and how
+/// many failed), and on the right how long the run took and the tokens it cost. A click folds
+/// it open or closed.
+fn tool_group_header(
+    key: u64,
+    ix: usize,
+    group: &ToolGroup,
+    mono: &SharedString,
+    accent: Hsla,
+    panel: &WeakEntity<ClaudePanel>,
+    cx: &App,
+) -> AnyElement {
+    let open = group.is_open();
+    let running = group.running();
+    let count = group.rows.len();
+    let failed = group.rows.iter().filter(|row| row.ok == Some(false)).count();
+    let asking = group.rows.iter().any(|row| row.pending_permission.is_some());
+    let mut status = h_flex().flex_1().min_w_0().gap_2();
+    if running {
+        let dot = div().flex_none().size(px(6.)).rounded_full().bg(if asking { hex(AMBER_TEXT) } else { accent });
+        status = status.child(motion::pulse(dot, SharedString::from(format!("claude-group-dot-{key}-{ix}")), 0., cx));
+        let label = if asking { "Waiting for you" } else { "Running" };
+        status = status.child(
+            div().flex_none().text_color(if asking { hex(AMBER_TEXT) } else { hex(TEXT_SOFT) }).child(label),
+        );
+        // the call that runs now
+        if let Some(row) = group.rows.iter().rev().find(|row| row.ok.is_none()) {
+            status = status
+                .child(div().flex_none().text_color(theme::muted()).child(SharedString::from(row.line.verb.clone())))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_color(theme::muted())
+                        .child(SharedString::from(row.line.detail.clone())),
+                );
+        }
+    } else {
+        status = status.child(div().flex_none().text_color(hex(TEXT_SOFT)).child(format!("{count} tool calls")));
+        if failed > 0 {
+            status = status.child(div().flex_none().text_color(hex(ERROR_TEXT)).child(format!("{failed} failed")));
+        }
+    }
+    let took = group.elapsed();
+    let stats = [
+        (!took.is_zero()).then(|| logic::clock(took)),
+        logic::tokens_line(group.input, group.output),
+        running.then(|| format!("{count} calls")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let panel = panel.clone();
+    h_flex()
+        .id(SharedString::from(format!("claude-group-{key}-{ix}")))
+        .gap_2()
+        .px(px(10.))
+        .h(px(28.))
+        .cursor_pointer()
+        .rounded(px(6.))
+        .hover(|el| el.bg(hex(HOVER)))
+        .child(
+            Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                .xsmall()
+                .flex_none()
+                .text_color(theme::muted()),
+        )
+        .child(status)
+        .when(!stats.is_empty(), |el| {
+            el.child(div().flex_none().font_family(mono.clone()).text_color(theme::muted()).child(stats))
+        })
+        .on_click(move |_, _, cx| {
+            panel.update(cx, |this, cx| this.toggle_tool_group(key, ix, cx)).ok();
+        })
+        .into_any_element()
 }

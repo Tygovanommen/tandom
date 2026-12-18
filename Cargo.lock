@@ -7102,6 +7102,7 @@ dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
  "dirs 6.0.0",
+ "imagesize",
  "regex",
  "serde",
  "serde_json",

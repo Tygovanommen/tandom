@@ -7,6 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::search::{FileHit, TextHit};
 
+use crate::theme::px;
 use crate::{file_icons, theme, ui};
 
 pub const FILE_LIMIT: usize = 30;
@@ -138,7 +139,7 @@ fn file_row(path: &Path, rel: &str, repo: &str, matched: &[usize]) -> Div {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(theme::FONT_TINY)
+                .text_size(theme::font_tiny())
                 .text_color(theme::muted())
                 .child(location(repo, dir)),
         )
@@ -152,7 +153,7 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
             .flex()
             .items_center()
             .px(px(8.))
-            .text_size(theme::FONT_TINY)
+            .text_size(theme::font_tiny())
             .text_color(theme::muted())
             .child(label.clone()),
         SearchRow::Info(label) => div().flex().items_center().px(px(8.)).text_color(theme::muted()).child(label.clone()),
@@ -187,14 +188,14 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
                     .min_w_0()
                     .font_family(mono.clone())
                     .font_features(FontFeatures::disable_ligatures())
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .child(
                         div()
                             .w(px(30.))
                             .flex_none()
                             .flex()
                             .justify_end()
-                            .text_size(theme::FONT_TINY)
+                            .text_size(theme::font_tiny())
                             .text_color(theme::muted())
                             .child(hit.line.to_string()),
                     )

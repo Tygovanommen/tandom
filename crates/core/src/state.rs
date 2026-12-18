@@ -279,6 +279,7 @@ mod tests {
         let mut state = state;
         state.ui = UiSettings {
             editor_font_size: 15.0,
+            ui_zoom: 125.0,
             notify_in_app: false,
             notify_native: true,
             reduce_motion: true,
@@ -290,11 +291,12 @@ mod tests {
         save_to(&state, &file).unwrap();
         assert_eq!(load_from(&file), state);
         let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"uiZoom\": 125.0"), "{text}");
         assert!(text.contains("\"editorFontSize\": 15.0") && text.contains("\"reduceMotion\": true"), "{text}");
         assert!(text.contains("\"rail\"") && text.contains("\"folders\""), "{text}");
         std::fs::write(&file, r#"{"openTabs": ["/x"], "ui": {"editorFontSize": 16}}"#).unwrap();
         let partial = load_from(&file);
-        assert_eq!((partial.ui.editor_font_size, partial.ui.notify_in_app), (16.0, true));
+        assert_eq!((partial.ui.editor_font_size, partial.ui.notify_in_app, partial.ui.zoom()), (16.0, true, 100.0));
 
         // Settings or a rail of the wrong shape do not take the rest of the file down.
         std::fs::write(&file, r#"{"openTabs": ["/x"], "ui": "big", "rail": {"a": 1}, "folders": 3}"#).unwrap();
@@ -306,6 +308,19 @@ mod tests {
         assert_eq!(load_from(&file).ui.font_size(), UiSettings::MAX_FONT_SIZE);
         std::fs::write(&file, r#"{"ui": {"editorFontSize": -3}}"#).unwrap();
         assert_eq!(load_from(&file).ui.font_size(), UiSettings::MIN_FONT_SIZE);
+        std::fs::write(&file, r#"{"ui": {"uiZoom": 900}}"#).unwrap();
+        assert_eq!(load_from(&file).ui.zoom(), UiSettings::MAX_ZOOM);
+        std::fs::write(&file, r#"{"ui": {"uiZoom": 10}}"#).unwrap();
+        assert_eq!(load_from(&file).ui.zoom(), UiSettings::MIN_ZOOM);
+    }
+
+    #[test]
+    fn zoom_steps_stop_at_the_ends() {
+        use crate::api::UiSettings;
+        let at = |ui_zoom| UiSettings { ui_zoom, ..UiSettings::default() };
+        assert_eq!((at(100.0).zoom_step(true), at(100.0).zoom_step(false)), (110.0, 90.0));
+        assert_eq!((at(115.0).zoom_step(true), at(115.0).zoom_step(false)), (125.0, 110.0));
+        assert_eq!((at(200.0).zoom_step(true), at(80.0).zoom_step(false)), (200.0, 80.0));
     }
 
     #[test]

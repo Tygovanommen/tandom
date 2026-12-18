@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::terminal_view::{CloseTerminalTab, NewTerminalTab, TerminalView, TerminalViewEvent};
 use crate::{assets, theme, ui};
@@ -201,7 +202,7 @@ impl TerminalPanel {
                 .items_center()
                 .justify_center()
                 .size(px(22.))
-                .rounded(theme::RADIUS_ROW)
+                .rounded(theme::radius_row())
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::raised()))
                 .child(ui::glyph(icon, px(14.), theme::muted()))
@@ -218,10 +219,10 @@ impl TerminalPanel {
                 .h(px(24.))
                 .pl(px(8.))
                 .pr(px(4.))
-                .rounded(theme::RADIUS_ROW)
+                .rounded(theme::radius_row())
                 .cursor_pointer()
                 .whitespace_nowrap()
-                .text_size(theme::FONT_SMALL)
+                .text_size(theme::font_small())
                 .map(|el| if active { el.bg(theme::raised()).text_color(theme::text()) } else { el.text_color(theme::text_soft()).hover(|s| s.bg(theme::hover())) })
                 .child(div().max_w(px(220.)).truncate().child(tab.label.clone()))
                 .child(
@@ -262,7 +263,7 @@ impl TerminalPanel {
                     .items_center()
                     .gap(px(6.))
                     .pr(px(6.))
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_soft())
                     .child(ui::glyph(assets::ICON_TERMINAL, px(14.), theme::muted()))

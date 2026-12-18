@@ -2,7 +2,7 @@
 //! and scrollbars, all drawn from the tokens in `theme.rs`.
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::motion::{transition, Transition};
 use gpui_kit::component::menu::DropdownMenu;
@@ -11,6 +11,7 @@ use gpui_kit::component::Selectable;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::theme::px;
 use crate::{assets, theme};
 
 /// An element with an id that can be clicked, hovered and styled. With the `driver` feature it
@@ -139,9 +140,70 @@ pub fn glyph(path: &'static str, size: Pixels, color: Hsla) -> Svg {
     svg().path(path).size(size).flex_none().text_color(color)
 }
 
+/// How long a busy refresh icon takes for one turn.
+pub const SPIN_TURN: Duration = Duration::from_millis(800);
+
+/// The turning icon of a Refresh button, so the user sees that a reload runs and when it is done.
+/// [`Spin::start`] when the work starts, [`Spin::stop`] when it is done: the icon then finishes
+/// the turn it is in, so a reload that takes a few milliseconds still shows one turn and the icon
+/// comes to rest upright. With reduced motion the icon dims instead of turning.
+#[derive(Default)]
+pub struct Spin {
+    since: Option<Instant>,
+    /// Counts starts, so a stop that was waiting for the end of a turn leaves a new run alone.
+    runs: usize,
+}
+
+impl Spin {
+    pub fn start(&mut self) {
+        self.runs += 1;
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// Ends the spin at the end of its current turn. `spin` finds this `Spin` in the view again.
+    pub fn stop<T: 'static>(&mut self, cx: &mut Context<T>, spin: fn(&mut T) -> &mut Spin) {
+        let Some(since) = self.since else {
+            return;
+        };
+        let runs = self.runs;
+        let turn = SPIN_TURN.as_secs_f32();
+        let rest = turn - since.elapsed().as_secs_f32() % turn;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs_f32(rest)).await;
+            this.update(cx, |this, cx| {
+                let spin = spin(this);
+                if spin.runs == runs {
+                    spin.since = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `glyph`, turning while busy.
+    pub fn icon(&self, id: impl Into<ElementId>, glyph: Svg, cx: &App) -> AnyElement {
+        let Some(since) = self.since else {
+            return glyph.into_any_element();
+        };
+        if crate::claude_panel::motion::reduced(cx) {
+            return glyph.opacity(0.45).into_any_element();
+        }
+        // The angle comes from the start time, not from the animation's own clock, so the stop
+        // at the end of a turn lands upright.
+        glyph
+            .with_animation(id, Animation::new(SPIN_TURN).repeat(), move |glyph, _| {
+                let turns = since.elapsed().as_secs_f32() / SPIN_TURN.as_secs_f32();
+                glyph.with_transformation(Transformation::rotate(radians(turns.fract() * std::f32::consts::TAU)))
+            })
+            .into_any_element()
+    }
+}
+
 /// A multi-colour file-type icon from `assets/file-icons/`.
 pub fn file_icon(path: &'static str) -> Img {
-    img(path).size(theme::ICON_SIZE).flex_none()
+    img(path).size(theme::icon_size()).flex_none()
 }
 
 /// The look of a menu, popover or card, without taking the mouse (hover cards).
@@ -150,13 +212,13 @@ pub fn popup_surface() -> Div {
         .flex()
         .flex_col()
         .p(px(6.))
-        .rounded(theme::RADIUS_PANEL)
+        .rounded(theme::radius_panel())
         .bg(theme::raised())
         .border_1()
         .border_color(theme::border_popover())
         .shadow_lg()
         .text_color(theme::text())
-        .text_size(theme::FONT_SIZE)
+        .text_size(theme::font_size())
 }
 
 /// The surface of a menu or popover: what is under it does not get the mouse.
@@ -166,7 +228,7 @@ pub fn popup() -> Div {
 
 /// The small heading at the top of a menu.
 pub fn menu_title(text: impl Into<SharedString>) -> Div {
-    div().px(px(8.)).pt(px(4.)).pb(px(6.)).text_size(theme::FONT_SMALL).text_color(theme::muted()).child(text.into())
+    div().px(px(8.)).pt(px(4.)).pb(px(6.)).text_size(theme::font_small()).text_color(theme::muted()).child(text.into())
 }
 
 /// The line between groups of menu rows.
@@ -184,7 +246,7 @@ pub fn menu_row(id: impl Into<ElementId>, selected: bool) -> Fade {
         .gap(px(8.))
         .h(px(28.))
         .px(px(8.))
-        .rounded(theme::RADIUS_ROW)
+        .rounded(theme::radius_row())
         .cursor_pointer()
         .when(selected, |row| row.text_color(theme::white()))
 }
@@ -192,12 +254,12 @@ pub fn menu_row(id: impl Into<ElementId>, selected: bool) -> Fade {
 /// A menu row that can not be used right now: dimmed, no hover, give it no `on_click`.
 pub fn menu_row_disabled(id: impl Into<ElementId>) -> Fade {
     let nothing = gpui_kit::transparent_black();
-    fade(id, nothing, nothing).flex().flex_none().items_center().gap(px(8.)).h(px(28.)).px(px(8.)).rounded(theme::RADIUS_ROW).opacity(0.45)
+    fade(id, nothing, nothing).flex().flex_none().items_center().gap(px(8.)).h(px(28.)).px(px(8.)).rounded(theme::radius_row()).opacity(0.45)
 }
 
 /// The muted text at the right end of a menu row (a count, a shortcut).
 pub fn menu_hint(text: impl Into<SharedString>) -> Div {
-    div().flex_none().text_size(theme::FONT_SMALL).font_weight(FontWeight::NORMAL).text_color(theme::text_soft()).child(text.into())
+    div().flex_none().text_size(theme::font_small()).font_weight(FontWeight::NORMAL).text_color(theme::text_soft()).child(text.into())
 }
 
 /// How a [`button`] looks.
@@ -226,8 +288,8 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Bu
         .justify_center()
         .h(px(28.))
         .px(px(12.))
-        .rounded(theme::RADIUS)
-        .text_size(theme::FONT_SIZE)
+        .rounded(theme::radius())
+        .text_size(theme::font_size())
         .map(|b| match kind {
             ButtonKind::Primary(_) => b.text_color(theme::on_accent()).font_weight(FontWeight::SEMIBOLD),
             ButtonKind::Secondary => b.text_color(theme::text()),
@@ -252,7 +314,7 @@ pub fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .justify_center()
         .h(px(24.))
         .px(px(10.))
-        .rounded(theme::RADIUS_ROW)
+        .rounded(theme::radius_row())
         .cursor_pointer()
         .active(|s| s.opacity(0.82))
         .child(label.into())
@@ -325,7 +387,7 @@ pub fn checkbox(id: impl Into<ElementId>, checked: bool, accent: Hsla, label: im
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(theme::ROW_HEIGHT)
+        .h(theme::row_height())
         .cursor_pointer()
         .child(
             div()

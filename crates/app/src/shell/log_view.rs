@@ -1,7 +1,7 @@
 //! The Git Log and Git History tabs (`git_log.rs`) in the window: opening them, and running
 //! what their menus ask for. Everything git does goes through [`Shell::run_git_job`] (one action
 //! at a time, a card with the result, git state read again), after which the log tabs of the
-//! ticket read their commits again. Reset and Get This Revision ask first.
+//! ticket read their commits again. Reset, Drop Commit and Get This Revision ask first.
 
 use std::path::Path;
 
@@ -11,6 +11,7 @@ use tandom_core::gitlog;
 
 use super::cards::Tone;
 use super::Shell;
+use crate::theme::px;
 use crate::branch_dialog::BranchMode;
 use crate::editor_pane::TabIcon;
 use crate::file_tree::RepoRoot;
@@ -166,6 +167,7 @@ impl Shell {
                 let work = job(&repo, Box::new(gitlog::undo_commit));
                 self.run_git_job("Undoing the last commit…".into(), "Undo Commit".into(), work, |_, _, _, _| {}, window, cx);
             }
+            LogAction::Drop { hash, subject } => self.confirm_drop(repo, hash, subject, window, cx),
             LogAction::Reset { hash, subject } => self.confirm_reset(repo, hash, subject, window, cx),
             LogAction::GetRevision { hash, rev_path, target } => self.confirm_get_revision(repo, hash, rev_path, target, window, cx),
         }
@@ -195,6 +197,53 @@ impl Shell {
         })
         .detach();
         window.open_dialog(cx, move |d, _, _| d.title("Reset Current Branch to Here").w(px(500.)).overlay_closable(false).child(dialog.clone()));
+        cx.notify();
+    }
+
+    /// "Drop Commit…": asks, then removes the commit from the branch (a rebase of the commits
+    /// after it, aborted on a conflict).
+    fn confirm_drop(&mut self, repo: RepoRoot, hash: String, subject: String, window: &mut Window, cx: &mut Context<Self>) {
+        let branch = self.statuses.get(&repo.dir).and_then(|s| s.branch.clone()).unwrap_or_else(|| "the current branch".into());
+        let text = format!(
+            "Remove commit {} ({}) from {branch}? Its changes are gone from the branch; the commits after it stay. If they build on it, nothing is changed.",
+            gitlog::short(&hash),
+            short_subject(&subject)
+        );
+        let view = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (view, repo, hash) = (view.clone(), repo.clone(), hash.clone());
+            dialog.title("Drop Commit").w(px(460.)).overlay_closable(false).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(div().text_color(theme::text_soft()).child(text.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(ui::button("drop-commit-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
+                            .child(ui::button("drop-commit-confirm", "Drop", ui::ButtonKind::Danger, false).on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let (repo, hash) = (repo.clone(), hash.clone());
+                                view.update(cx, |this, cx| {
+                                    this.run_git_job(
+                                        format!("Dropping {}…", gitlog::short(&hash)),
+                                        "Drop Commit".into(),
+                                        move || {
+                                            let result = gitlog::drop_commit(&repo.dir, &hash);
+                                            vec![(repo, result)]
+                                        },
+                                        |_, _, _, _| {},
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })),
+                    ),
+            )
+        });
         cx.notify();
     }
 

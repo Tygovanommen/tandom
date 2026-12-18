@@ -15,6 +15,7 @@ wait-timeout = "0.2"
 base64 = "0.22"
 alacritty_terminal = { version = "0.26", default-features = false }
 similar = "2"
+imagesize = "0.15"
 
 [dev-dependencies]
 tempfile = "3"

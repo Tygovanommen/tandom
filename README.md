@@ -59,7 +59,8 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 - **Claude panel, with Claude or Codex.** Runs the [Claude Code CLI](https://code.claude.com) or
   OpenAI's [Codex CLI](https://github.com/openai/codex) you already have. Several sessions per
   ticket, history, model, effort and permission pickers per session, file and image attachments,
-  and settings for the default provider, login or API key, and sounds.
+  a queue for prompts sent while it works (edit them in place, or send one now), and settings for
+  the default provider, login or API key, and sounds.
 - **Works with the PhpStorm plugin.** Same folders and the same `.workspace.json` as
   [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so you can use both
   on the same projects.

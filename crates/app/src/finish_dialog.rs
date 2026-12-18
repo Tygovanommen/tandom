@@ -7,6 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, FinishResult, Problem, ProblemKind, Ticket};
 
+use crate::theme::px;
 use crate::{theme, ui};
 
 pub enum FinishEvent {
@@ -227,10 +228,10 @@ impl Render for FinishDialog {
                         .max_h(px(200.))
                         .overflow_y_scroll()
                         .p(px(8.))
-                        .rounded(theme::RADIUS)
+                        .rounded(theme::radius())
                         .bg(theme::input_bg())
                         .font_family(mono)
-                        .text_size(theme::FONT_SMALL)
+                        .text_size(theme::font_small())
                         .text_color(theme::text_soft())
                         .children(result.messages.iter().map(|line| div().child(line.clone()))),
                 )

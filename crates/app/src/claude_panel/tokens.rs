@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use gpui_kit::{px, rgb, Hsla, Pixels};
+use gpui_kit::{rgb, Hsla, Pixels};
+use crate::theme::px;
 
 pub const INPUT_BG: u32 = 0x17181a; // theme::INPUT_BG
 pub const INPUT_BORDER: u32 = 0x393b40; // theme::BORDER_INPUT
@@ -26,17 +27,17 @@ pub const STATUS_DONE: u32 = 0x57a55a; // theme::GREEN
 pub const STATUS_ATTENTION: u32 = 0xe2a53a; // theme::AMBER
 pub const STATUS_ERROR: u32 = 0xd9695f; // theme::RED
 
-pub const UI_SIZE: Pixels = px(13.); // theme::FONT_SIZE
-pub const SMALL_SIZE: Pixels = px(12.); // theme::FONT_SMALL
-pub const ROW: Pixels = px(26.); // theme::TAB_HEIGHT: session tabs and header buttons
-pub const CONTROL: Pixels = px(24.); // none yet: buttons in the input box, attachment chips
-pub const SESSION_TAB_MAX: Pixels = px(150.);
+pub fn ui_size() -> Pixels { px(13.) } // theme::font_size()
+pub fn small_size() -> Pixels { px(12.) } // theme::font_small()
+pub fn row_size() -> Pixels { px(26.) } // theme::tab_height(): session tabs and header buttons
+pub fn control_size() -> Pixels { px(24.) } // none yet: buttons in the input box, attachment chips
+pub fn session_tab_max() -> Pixels { px(150.) }
 /// How far a chevron at the side of the session tabs scrolls them.
-pub const TAB_SCROLL_STEP: Pixels = px(120.);
+pub fn tab_scroll_step() -> Pixels { px(120.) }
 /// Below this width of the row under the input the pickers there drop their details; below
-/// [`COMPOSER_NARROW`] effort and permissions show only their icon.
-pub const COMPOSER_ROOMY: Pixels = px(430.);
-pub const COMPOSER_NARROW: Pixels = px(330.);
+/// [`composer_narrow()`] effort and permissions show only their icon.
+pub fn composer_roomy() -> Pixels { px(430.) }
+pub fn composer_narrow() -> Pixels { px(330.) }
 
 /// Hover and press colours (point 10 of round 2: 120 ms ease).
 pub const HOVER_TIME: Duration = Duration::from_millis(120);
@@ -45,9 +46,9 @@ pub const ENTER_TIME: Duration = Duration::from_millis(160);
 /// One beat of the "Claude is working" dots.
 pub const PULSE_TIME: Duration = Duration::from_millis(1200);
 /// How far a popover rises while it fades in.
-pub const POPOVER_RISE: Pixels = px(6.);
+pub fn popover_rise() -> Pixels { px(6.) }
 /// How far a new message or tool row rises while it fades in.
-pub const ITEM_RISE: Pixels = px(4.);
+pub fn item_rise() -> Pixels { px(4.) }
 
 pub fn hex(value: u32) -> Hsla {
     rgb(value).into()

@@ -13,6 +13,7 @@ use tandom_core::api::{self, FileChange, GitError, GitErrorKind, GitPrefs, Updat
 use super::cards::Tone;
 use super::git_menu::{shortcut, GitOp};
 use super::{ahead_of, Menu, Shell};
+use crate::theme::px;
 use crate::branch_dialog::BranchMode;
 use crate::branch_popup::{BranchPopup, BranchPopupEvent, TreeState, VcsAction};
 use crate::commit_panel::CommitRequest;
@@ -385,6 +386,62 @@ impl Shell {
         cx.notify();
     }
 
+    /// A notification about a generated commit message was clicked: show its ticket with the
+    /// Commit view.
+    pub fn show_ticket_commit(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        window.activate_window();
+        if self.find_ticket(dir).is_none() {
+            return;
+        }
+        if self.active.as_deref() != Some(dir) {
+            self.activate(dir.to_path_buf(), window, cx);
+        }
+        self.show_commit_view(window, cx);
+    }
+
+    /// Claude finished writing a commit message (the sparkles button). It can take a while, so
+    /// when the user is not looking at that Commit view they are told, as for a Claude session:
+    /// a card while the window is active, Tandom's desktop notification while it is not.
+    pub(super) fn commit_message_generated(
+        &mut self,
+        dir: &Path,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let in_front = window.is_window_active();
+        let watched = in_front
+            && self.active.as_deref() == Some(dir)
+            && !self.state.files_collapsed
+            && self.views.get(dir).is_some_and(|view| view.files.read(cx).showing_commit());
+        if watched {
+            return;
+        }
+        let Some((ws_ix, ticket)) = self.find_ticket(dir) else {
+            return;
+        };
+        let place = format!("{} · {}", self.workspaces[ws_ix].name, ticket.name);
+        let (title, body, tone) = match &result {
+            Ok(()) => ("Commit message ready", place, Tone::Info),
+            Err(error) => ("Commit message failed", format!("{place}: {}", error.trim()), Tone::Error),
+        };
+        if self.state.ui.notify_in_app && in_front {
+            self.push_card(Some(dir), title, &body, tone, Some(super::cards::CardAction::Commit), cx);
+        }
+        if self.state.ui.notify_native && (!in_front || !self.state.ui.notify_in_app) {
+            let notice = crate::notifications::Notice {
+                badge: self.badge_for(dir),
+                title: title.into(),
+                body: body.into(),
+                target: crate::notifications::Target { dir: dir.to_path_buf(), place: crate::notifications::Place::Commit },
+                sticky: result.is_err(),
+            };
+            let display = window.display(cx).map(|display| display.id());
+            crate::notifications::show(notice, display, cx);
+        }
+        cx.notify();
+    }
+
     /// Commit (and push) from the Commit view.
     pub(super) fn commit_from_panel(&mut self, request: CommitRequest, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ticket_dir) = self.active.clone() else {
@@ -465,7 +522,7 @@ impl Shell {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .child(div().flex_1().min_w_0().truncate().child(path.clone()))
                     .when(*new, |row| row.child(div().flex_none().text_color(theme::red_text()).child("deleted from disk")))
             });
@@ -489,7 +546,7 @@ impl Shell {
                             .max_h(px(220.))
                             .overflow_y_scroll()
                             .p(px(8.))
-                            .rounded(theme::RADIUS)
+                            .rounded(theme::radius())
                             .bg(theme::input_bg())
                             .children(rows),
                     )

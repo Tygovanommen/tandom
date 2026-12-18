@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{px, rgb, App, Hsla, Pixels};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use gpui_kit::{rgb, App, Hsla, Pixels, Window};
 
 // Colours (dark). 0xRRGGBB.
 pub const GROUND: u32 = 0x131416;
@@ -48,36 +50,85 @@ pub const BACKGROUND: u32 = GROUND;
 pub const ACCENT: u32 = AMBER;
 pub const ORANGE: u32 = AMBER_TEXT;
 
-// Sizes.
-pub const RADIUS: Pixels = px(6.);
-pub const RADIUS_PANEL: Pixels = px(8.);
-pub const RADIUS_ROW: Pixels = px(5.);
-pub const GAP: Pixels = px(6.);
-pub const FONT_SIZE: Pixels = px(13.);
-pub const FONT_SMALL: Pixels = px(12.);
-pub const FONT_TINY: Pixels = px(11.);
-pub const MONO_FONT_SIZE: Pixels = px(13.);
-pub const TITLE_BAR_HEIGHT: Pixels = px(40.);
-pub const STATUS_BAR_HEIGHT: Pixels = px(26.);
-pub const TAB_BAR_HEIGHT: Pixels = px(36.);
-pub const TAB_HEIGHT: Pixels = px(26.);
-pub const ROW_HEIGHT: Pixels = px(26.);
+// Sizes. Functions, not constants: they follow the interface zoom (see [`px`]).
+pub fn radius() -> Pixels { px(6.) }
+pub fn radius_panel() -> Pixels { px(8.) }
+pub fn radius_row() -> Pixels { px(5.) }
+pub fn gap() -> Pixels { px(6.) }
+pub fn font_size() -> Pixels { px(13.) }
+pub fn font_small() -> Pixels { px(12.) }
+pub fn font_tiny() -> Pixels { px(11.) }
+pub fn mono_font_size() -> Pixels { px(13.) }
+pub fn title_bar_height() -> Pixels { px(40.) }
+pub fn status_bar_height() -> Pixels { px(26.) }
+pub fn tab_bar_height() -> Pixels { px(36.) }
+pub fn tab_height() -> Pixels { px(26.) }
+pub fn row_height() -> Pixels { px(26.) }
 /// Rows of the file tree and the search results (round 2: tighter than list rows elsewhere).
-pub const TREE_ROW_HEIGHT: Pixels = px(24.);
-pub const TREE_INDENT: Pixels = px(16.);
+pub fn tree_row_height() -> Pixels { px(24.) }
+pub fn tree_indent() -> Pixels { px(16.) }
 /// The least room a branch name needs next to a repo name; with less it is not shown.
-pub const BRANCH_MIN_WIDTH: Pixels = px(44.);
-pub const ICON_SIZE: Pixels = px(16.);
-pub const CHEVRON_SIZE: Pixels = px(10.);
-pub const RAIL_WIDTH: Pixels = px(34.);
-pub const RAIL_BADGE: Pixels = px(24.);
-pub const RAIL_GAP: Pixels = px(7.);
-pub const BAR_HEIGHT: Pixels = TITLE_BAR_HEIGHT;
+pub fn branch_min_width() -> Pixels { px(44.) }
+pub fn icon_size() -> Pixels { px(16.) }
+pub fn chevron_size() -> Pixels { px(10.) }
+pub fn rail_width() -> Pixels { px(34.) }
+pub fn rail_badge() -> Pixels { px(24.) }
+pub fn rail_gap() -> Pixels { px(7.) }
+pub fn bar_height() -> Pixels { title_bar_height() }
 /// Room for the traffic lights on macOS.
 #[cfg(target_os = "macos")]
-pub const TITLE_BAR_LEFT: Pixels = px(84.);
+pub fn title_bar_left() -> Pixels { px(84.) }
 #[cfg(not(target_os = "macos"))]
-pub const TITLE_BAR_LEFT: Pixels = px(10.);
+pub fn title_bar_left() -> Pixels { px(10.) }
+
+/// The interface zoom as a factor (1.0 = 100%), as f32 bits. Read while rendering, from any view,
+/// so it is a plain static rather than a GPUI global; set with [`set_ui_zoom`].
+static ZOOM: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
+
+/// The interface zoom as a factor (1.0 = 100%).
+pub fn zoom() -> f32 {
+    f32::from_bits(ZOOM.load(Ordering::Relaxed))
+}
+
+/// `value` logical pixels at the interface zoom. Every view of the app sizes with this `px`
+/// (`use crate::theme::px;` shadows GPUI's), so the whole interface grows and shrinks together.
+/// Values that are already zoomed (measured bounds, scroll offsets) or that must not zoom (window
+/// positions) go through [`raw_px`].
+pub fn px(value: f32) -> Pixels {
+    gpui_kit::px(value * zoom())
+}
+
+/// GPUI's own `px`: not zoomed.
+pub fn raw_px(value: f32) -> Pixels {
+    gpui_kit::px(value)
+}
+
+/// The rem size of the library components (buttons, inputs, menus, dialogs size in rems).
+/// GPUI keeps it per window, so each window's root view calls this when it renders.
+pub fn apply_rem_size(window: &mut Window) {
+    let rem = px(16.);
+    if window.rem_size() != rem {
+        window.set_rem_size(rem);
+    }
+}
+
+/// Sets the interface zoom (in percent) and the code editor's font size, live.
+pub fn set_ui_zoom(percent: f32, editor_font_size: f32, cx: &mut App) {
+    let factor = percent / 100.;
+    let changed = (factor - zoom()).abs() > f32::EPSILON;
+    if changed {
+        ZOOM.store(factor.to_bits(), Ordering::Relaxed);
+        Theme::update(cx, |t| {
+            t.radius = radius();
+            t.radius_lg = radius_panel();
+            t.font_size = font_size();
+        });
+    }
+    set_editor_font_size(editor_font_size, cx);
+    if changed {
+        cx.refresh_windows();
+    }
+}
 
 pub const UI_FONT: &str = "Inter";
 pub const MONO_FONT: &str = "JetBrains Mono";
@@ -305,10 +356,10 @@ pub fn apply(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     // ...so our overrides go in a second step.
     Theme::update(cx, |t| {
-        t.radius = RADIUS;
-        t.radius_lg = RADIUS_PANEL;
-        t.font_size = FONT_SIZE;
-        t.mono_font_size = MONO_FONT_SIZE;
+        t.radius = radius();
+        t.radius_lg = radius_panel();
+        t.font_size = font_size();
+        t.mono_font_size = mono_font_size();
         t.font_family = UI_FONT.into();
         t.mono_font_family = MONO_FONT.into();
         t.scrollbar_mode = ScrollbarMode::Always;
@@ -394,7 +445,8 @@ pub fn apply(cx: &mut App) {
     });
 }
 
-/// Sets the font size of the code editors, live: every editor reads it from the library theme.
+/// Sets the font size of the code editors (before zoom), live: every editor reads it from the
+/// library theme.
 pub fn set_editor_font_size(size: f32, cx: &mut App) {
     if Theme::global(cx).mono_font_size != px(size) {
         Theme::update(cx, |t| t.mono_font_size = px(size));

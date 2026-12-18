@@ -214,7 +214,17 @@ impl Parser {
             },
             Some("turn.completed") => {
                 self.finished = true;
-                vec![ClaudeEvent::Done { ok: true, cost_usd: None, denied_tools: Vec::new() }]
+                let mut events = Vec::new();
+                // `input_tokens` already counts the cached ones (`cached_input_tokens`)
+                if let Some(usage) = value.get("usage") {
+                    let field = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+                    let (input, output) = (field("input_tokens"), field("output_tokens"));
+                    if input > 0 || output > 0 {
+                        events.push(ClaudeEvent::Usage { message_id: None, input, output });
+                    }
+                }
+                events.push(ClaudeEvent::Done { ok: true, cost_usd: None, denied_tools: Vec::new() });
+                events
             }
             Some("turn.failed") => {
                 self.finished = true;
@@ -1370,6 +1380,7 @@ mod tests {
                 ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None },
                 ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None },
                 ClaudeEvent::Text("hello".into()),
+                ClaudeEvent::Usage { message_id: None, input: 39053, output: 121 },
                 ClaudeEvent::Done { ok: true, cost_usd: None, denied_tools: Vec::new() },
             ]
         );

@@ -19,9 +19,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api;
 
+use crate::theme::px;
 use crate::file_tree::RepoRoot;
 #[cfg(target_os = "macos")]
 use crate::browser_panel::{BrowserEvent, BrowserPanel};
+use crate::image_view::ImageView;
 use crate::markdown_preview::{self, MarkdownDoc, MdMode, PreviewAction, PREVIEW_DELAY};
 use crate::{assets, file_icons, theme, ui};
 
@@ -240,6 +242,19 @@ impl EditorPane {
                     Self::jump_to(&self.tabs[ix].editor, jump, window, cx);
                 }
             }
+            return;
+        }
+
+        // A PDF is shown, not edited: WebKit's own viewer, in a browser tab of its own.
+        #[cfg(target_os = "macos")]
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
+            self.open_pdf(path, focus, window, cx);
+            return;
+        }
+
+        // A picture is shown, not edited.
+        if api::is_image(&path) {
+            self.open_image(path, focus, window, cx);
             return;
         }
 
@@ -906,6 +921,37 @@ impl EditorPane {
         self.open_view_focused(key, TabIcon::Glyph(assets::ICON_GLOBE), browser, title, Some(focus), take_focus, window, cx);
     }
 
+    /// Shows `path` in a browser tab keyed by the path, so opening it again shows that tab.
+    #[cfg(target_os = "macos")]
+    fn open_pdf(&mut self, path: PathBuf, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let key = format!("pdf:{}", path.display());
+        if self.views.iter().any(|v| v.key.as_ref() == key) {
+            self.activate_view(&key, window, cx);
+            return;
+        }
+        let browser = cx.new(|cx| BrowserPanel::new(window, cx));
+        browser.update(cx, |browser, cx| browser.open_file(&path, window, cx));
+        cx.subscribe_in(&browser, window, move |this, _, event: &BrowserEvent, window, cx| match event {
+            BrowserEvent::NewTab(url) => this.new_browser_tab(url.clone(), window, cx),
+        })
+        .detach();
+        let focus = browser.read(cx).focus_handle(cx);
+        let name: SharedString = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into();
+        let icon = TabIcon::File(name.clone());
+        self.open_view_focused(key, icon, browser, move |_, _| name.clone(), Some(focus), take_focus, window, cx);
+    }
+
+    /// Shows the picture `path` in a view tab keyed by the path, so opening it again shows that
+    /// tab.
+    fn open_image(&mut self, path: PathBuf, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let key = format!("image:{}", path.display());
+        let name: SharedString = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into();
+        let view = cx.new(|cx| ImageView::new(path, window, cx));
+        let focus = view.read(cx).focus_handle();
+        let icon = TabIcon::File(name.clone());
+        self.open_view_focused(key, icon, view, move |_, _| name.clone(), Some(focus), take_focus, window, cx);
+    }
+
     /// Whether any browser tab is open.
     #[cfg(target_os = "macos")]
     pub fn browser_tab_open(&self) -> bool {
@@ -1092,9 +1138,9 @@ impl EditorPane {
                 .gap(px(5.))
                 .h(px(22.))
                 .px(px(8.))
-                .rounded(theme::RADIUS_ROW)
+                .rounded(theme::radius_row())
                 .cursor_pointer()
-                .text_size(theme::FONT_SMALL)
+                .text_size(theme::font_small())
                 .map(|el| if active { el.bg(theme::raised()).text_color(theme::text()) } else { el.text_color(theme::muted()).hover(|s| s.text_color(theme::text())) })
                 .child(ui::glyph(icon, px(13.), if active { theme::text_soft() } else { theme::muted() }))
                 .child(mode.label())
@@ -1117,9 +1163,9 @@ impl EditorPane {
                         .gap(px(5.))
                         .h(px(22.))
                         .px(px(8.))
-                        .rounded(theme::RADIUS_ROW)
+                        .rounded(theme::radius_row())
                         .cursor_pointer()
-                        .text_size(theme::FONT_SMALL)
+                        .text_size(theme::font_small())
                         .text_color(theme::green_text())
                         .hover(|s| s.bg(theme::raised()))
                         .child(ui::glyph(assets::ICON_PLAY, px(12.), theme::green_text()))
@@ -1134,7 +1180,7 @@ impl EditorPane {
                     .items_center()
                     .gap(px(2.))
                     .p(px(2.))
-                    .rounded(theme::RADIUS)
+                    .rounded(theme::radius())
                     .bg(theme::switcher_bg())
                     .children(MdMode::ALL.map(segment)),
             )
@@ -1186,7 +1232,7 @@ impl EditorPane {
                 Tab::View(ix) => {
                     let view = &self.views[ix];
                     let icon = match &view.icon {
-                        TabIcon::Glyph(path) => ui::glyph(path, theme::ICON_SIZE, theme::muted()).into_any_element(),
+                        TabIcon::Glyph(path) => ui::glyph(path, theme::icon_size(), theme::muted()).into_any_element(),
                         TabIcon::File(name) => ui::file_icon(file_icons::for_file(name)).into_any_element(),
                     };
                     (
@@ -1206,16 +1252,16 @@ impl EditorPane {
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .h(theme::TAB_HEIGHT)
+                .h(theme::tab_height())
                 .pl(px(10.))
                 .pr(px(6.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .text_color(if active { theme::text() } else { theme::text_soft() })
                 .child(icon)
                 .child(div().max_w(px(220.)).truncate().child(title))
-                .when(!repo.is_empty(), |el| el.child(div().text_size(theme::FONT_TINY).text_color(theme::muted()).child(repo)))
+                .when(!repo.is_empty(), |el| el.child(div().text_size(theme::font_tiny()).text_color(theme::muted()).child(repo)))
                 .child(
                     // One 16 px slot: the modified dot, replaced by the close button on hover.
                     ui::clickable(close_id)
@@ -1329,11 +1375,11 @@ impl EditorPane {
                         .items_center()
                         .justify_center()
                         .size(px(24.))
-                        .rounded(theme::RADIUS)
+                        .rounded(theme::radius())
                         .cursor_pointer()
                         .when(self.tab_list_open, |b| b.bg(theme::raised()))
                         .hover(|s| s.bg(theme::raised()))
-                        .child(ui::glyph(assets::ICON_CHEVRON_DOWN, theme::CHEVRON_SIZE, theme::muted()))
+                        .child(ui::glyph(assets::ICON_CHEVRON_DOWN, theme::chevron_size(), theme::muted()))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.tab_list_open = !this.tab_list_open;
                             cx.notify();
@@ -1343,7 +1389,7 @@ impl EditorPane {
         });
 
         div()
-            .h(theme::TAB_BAR_HEIGHT)
+            .h(theme::tab_bar_height())
             .w_full()
             .min_w_0()
             .flex_none()
@@ -1388,7 +1434,7 @@ impl EditorPane {
                 .items_center()
                 .justify_center()
                 .size(px(24.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .cursor_pointer()
                 .when(self.add_menu_open, |b| b.bg(theme::raised()))
                 .hover(|s| s.bg(theme::raised()))
@@ -1425,7 +1471,7 @@ impl EditorPane {
                 .gap(px(12.))
                 .px(px(10.))
                 .py(px(4.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::raised()))
                 .child(div().w(px(170.)).flex().justify_end().text_color(theme::muted()).child(label))
@@ -1622,7 +1668,7 @@ impl EditorPane {
                 Tab::View(ix) => {
                     let view = &self.views[ix];
                     let icon = match &view.icon {
-                        TabIcon::Glyph(path) => ui::glyph(path, theme::ICON_SIZE, theme::muted()).into_any_element(),
+                        TabIcon::Glyph(path) => ui::glyph(path, theme::icon_size(), theme::muted()).into_any_element(),
                         TabIcon::File(name) => ui::file_icon(file_icons::for_file(name)).into_any_element(),
                     };
                     (icon, (view.title)(cx), SharedString::default())

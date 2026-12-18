@@ -23,6 +23,7 @@ mod files_panel;
 mod finish_dialog;
 mod git_log;
 mod git_panel;
+mod image_view;
 mod markdown_preview;
 mod new_ticket_dialog;
 mod new_workspace_dialog;
@@ -42,6 +43,7 @@ mod window_state;
 use gpui_kit::*;
 
 use shell::Shell;
+use crate::theme::px;
 
 // Actions are unit structs. `gpui_kit::actions!` (not gpui's own macro) so that the app only
 // depends on gpui-kit.
@@ -64,7 +66,10 @@ actions!(
         CloneRepository,
         CheckForUpdates,
         NewFile,
-        NewBrowserTab
+        NewBrowserTab,
+        ZoomInterfaceIn,
+        ZoomInterfaceOut,
+        ZoomInterfaceReset
     ]
 );
 
@@ -207,6 +212,11 @@ fn main() {
             KeyBinding::new(key("t"), GitPull, None),
             KeyBinding::new(key(","), OpenSettings, None),
             KeyBinding::new(key("n"), NewFile, None),
+            // Zoom of the whole interface. In the browser panel the same keys zoom the page.
+            KeyBinding::new(key("="), ZoomInterfaceIn, None),
+            KeyBinding::new(key("shift-="), ZoomInterfaceIn, None),
+            KeyBinding::new(key("-"), ZoomInterfaceOut, None),
+            KeyBinding::new(key("0"), ZoomInterfaceReset, None),
         ]);
         // The in-app browser is macOS only.
         #[cfg(target_os = "macos")]
@@ -239,6 +249,9 @@ fn main() {
         cx.on_action(|_: &FocusSearch, cx| with_shell(cx, |shell, window, cx| shell.focus_search(window, cx)));
         cx.on_action(|_: &NewFile, cx| with_shell(cx, |shell, window, cx| shell.new_file(window, cx)));
         cx.on_action(|_: &NewBrowserTab, cx| with_shell(cx, |shell, window, cx| shell.new_browser_tab(window, cx)));
+        cx.on_action(|_: &ZoomInterfaceIn, cx| with_shell(cx, |shell, window, cx| shell.zoom_ui(Some(true), window, cx)));
+        cx.on_action(|_: &ZoomInterfaceOut, cx| with_shell(cx, |shell, window, cx| shell.zoom_ui(Some(false), window, cx)));
+        cx.on_action(|_: &ZoomInterfaceReset, cx| with_shell(cx, |shell, window, cx| shell.zoom_ui(None, window, cx)));
         // Quitting drops unsaved editor tabs, so the shell asks first. Without a window there is
         // nothing to lose.
         cx.on_action(|_: &Quit, cx| {
@@ -278,6 +291,15 @@ fn main() {
                     MenuItem::action("Next Tab", NextTab),
                     MenuItem::separator(),
                     MenuItem::action("Terminal", ToggleTerminal),
+                ],
+            },
+            gpui_kit::Menu {
+                name: "View".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("Zoom In", ZoomInterfaceIn),
+                    MenuItem::action("Zoom Out", ZoomInterfaceOut),
+                    MenuItem::action("Actual Size", ZoomInterfaceReset),
                 ],
             },
             gpui_kit::Menu {
@@ -334,14 +356,15 @@ fn main() {
         .detach_and_log_err(cx);
         // Off until the saved settings are loaded (`Shell::apply_ui_settings`).
         updater::init(cx);
-        // A click on a notification about a Claude session shows that session.
+        // A click on a notification shows the Claude session (or Commit view) it is about.
         let clicks = notifications::init(cx);
         cx.spawn(async move |cx| {
             while let Ok(target) = clicks.recv().await {
                 cx.update(|cx| {
                     cx.activate(true);
-                    with_shell(cx, move |shell, window, cx| {
-                        shell.show_claude_session(&target.dir, target.session, window, cx)
+                    with_shell(cx, move |shell, window, cx| match target.place {
+                        notifications::Place::Session(session) => shell.show_claude_session(&target.dir, session, window, cx),
+                        notifications::Place::Commit => shell.show_ticket_commit(&target.dir, window, cx),
                     });
                 });
             }

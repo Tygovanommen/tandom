@@ -13,6 +13,7 @@ use gpui_kit::*;
 
 use super::rail::small_badge;
 use super::Shell;
+use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
@@ -25,7 +26,7 @@ const MAX_CARDS: usize = 3;
 const MAX_BODY: usize = 600;
 /// A body longer than this may not fit in the card's two lines, so it gets a tooltip.
 const LONG_BODY: usize = 80;
-const CARD_WIDTH: Pixels = px(300.);
+fn card_width() -> Pixels { px(300.) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tone {
@@ -38,6 +39,8 @@ pub(super) enum Tone {
 pub(super) enum CardAction {
     /// Clicking the card shows this Claude session (the card's ticket is its folder).
     Session(u64),
+    /// Clicking the card shows the Commit view of the card's ticket.
+    Commit,
     /// A "Pull with rebase" button, for a repo that could not be fast-forwarded.
     PullRebase(RepoRoot),
 }
@@ -153,6 +156,7 @@ impl Shell {
         };
         match card.action {
             Some(CardAction::Session(session)) => self.show_claude_session(&dir, session, window, cx),
+            Some(CardAction::Commit) => self.show_ticket_commit(&dir, window, cx),
             _ if self.active.as_deref() != Some(dir.as_path()) => self.activate(dir, window, cx),
             _ => {}
         }
@@ -186,7 +190,7 @@ impl Shell {
                 .flex_row()
                 .items_start()
                 .gap(px(10.))
-                .w(CARD_WIDTH)
+                .w(card_width())
                 .px(px(12.))
                 .py(px(9.))
                 .cursor_pointer()
@@ -204,7 +208,7 @@ impl Shell {
                         .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(card.title.clone()))
                         .child(
                             div()
-                                .text_size(theme::FONT_SMALL)
+                                .text_size(theme::font_small())
                                 .text_color(theme::text_soft())
                                 // "workspace · ticket · session" is one line with an ellipsis; what
                                 // git said takes at most two (all of it is in the tooltip).
@@ -244,7 +248,7 @@ impl Shell {
             ui::pop_in(ElementId::NamedInteger("card-pop".into(), id), div().child(surface))
         });
         Some(
-            deferred(div().absolute().top(theme::TITLE_BAR_HEIGHT + px(8.)).right(px(14.)).flex().flex_col().gap(px(8.)).children(cards))
+            deferred(div().absolute().top(theme::title_bar_height() + px(8.)).right(px(14.)).flex().flex_col().gap(px(8.)).children(cards))
                 .with_priority(2),
         )
     }

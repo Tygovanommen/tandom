@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::api::{FileEntry, HIDDEN_NAMES, MAX_TEXT_BYTES};
+use crate::api::{FileEntry, ImageInfo, HIDDEN_NAMES, IMAGE_EXTENSIONS, MAX_TEXT_BYTES};
 
 /// The entries of one folder (not recursive): folders first, then files, each sorted by name
 /// ignoring case. [`HIDDEN_NAMES`] are left out. A symlink to a folder counts as a folder.
@@ -48,6 +48,25 @@ pub fn read_text(path: &Path) -> Result<String, String> {
         return Err(format!("{shown} is a binary file"));
     }
     String::from_utf8(bytes).map_err(|_| format!("{shown} is not a UTF-8 text file"))
+}
+
+/// True when the extension of `path` is one of [`IMAGE_EXTENSIONS`] (any case).
+pub fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| IMAGE_EXTENSIONS.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+}
+
+/// Size on disk and pixel dimensions of an image. Dimensions are read from the header only;
+/// `None` when it is not understood (an SVG without a fixed size, a damaged file).
+pub fn image_info(path: &Path) -> Result<ImageInfo, String> {
+    let shown = path.display();
+    let meta = std::fs::metadata(path).map_err(|e| format!("Could not read {shown}: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("{shown} is a folder"));
+    }
+    let dimensions = imagesize::size(path).ok().map(|size| (size.width, size.height)).filter(|&(w, h)| w > 0 && h > 0);
+    Ok(ImageInfo { dimensions, bytes: meta.len() })
 }
 
 /// Writes a text file, replacing its contents. The text goes to a temp file in the same folder
@@ -327,6 +346,21 @@ mod tests {
         assert!(read_text(&f).unwrap_err().contains("too large"));
         big.set_len(MAX_TEXT_BYTES).unwrap(); // at the limit it is read (and is all NUL bytes)
         assert!(read_text(&f).unwrap_err().contains("binary"));
+    }
+
+    #[test]
+    fn images_are_known_by_extension_and_measured() {
+        assert!(is_image(Path::new("a/logo.PNG")) && is_image(Path::new("icon.svg")) && is_image(Path::new("x.jpeg")));
+        assert!(!is_image(Path::new("a.txt")) && !is_image(Path::new("png")) && !is_image(Path::new("a.pdf")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("dot.gif");
+        // GIF89a header: 3 x 2 pixels
+        fs::write(&f, [b'G', b'I', b'F', b'8', b'9', b'a', 3, 0, 2, 0, 0, 0, 0]).unwrap();
+        assert_eq!(image_info(&f).unwrap(), ImageInfo { dimensions: Some((3, 2)), bytes: 13 });
+        fs::write(&f, b"not a picture").unwrap();
+        assert_eq!(image_info(&f).unwrap().dimensions, None);
+        assert!(image_info(&dir.path().join("gone.png")).unwrap_err().starts_with("Could not read"));
     }
 
     #[test]

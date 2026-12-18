@@ -18,15 +18,18 @@ pub struct Node {
     /// "name", or "a / b / c" for a chain of folders that each hold only the next one.
     pub label: String,
     pub is_dir: bool,
+    /// Ignored by git: shown dimmed, as it never goes into a commit.
+    pub ignored: bool,
 }
 
 /// Reads one folder. Blocking: call it on the background executor. A folder whose only entry
-/// is another folder is joined with it into one row, as IDEs do.
+/// is another folder is joined with it into one row, as IDEs do. Which entries git ignores is
+/// asked with one git call per folder.
 pub fn load_dir(dir: &Path) -> Vec<Node> {
-    api::list_dir(dir)
+    let mut nodes: Vec<Node> = api::list_dir(dir)
         .into_iter()
         .map(|entry| {
-            let mut node = Node { path: entry.path, label: entry.name, is_dir: entry.is_dir };
+            let mut node = Node { path: entry.path, label: entry.name, is_dir: entry.is_dir, ignored: false };
             if node.is_dir {
                 for _ in 0..MAX_CHAIN {
                     let mut inside = api::list_dir(&node.path);
@@ -40,7 +43,19 @@ pub fn load_dir(dir: &Path) -> Vec<Node> {
             }
             node
         })
-        .collect()
+        .collect();
+    // The deepest folder of a chain is asked, so "a / b" is dimmed when "b" is ignored.
+    let relative: Vec<String> = nodes
+        .iter()
+        .filter_map(|node| node.path.strip_prefix(dir).ok().map(|p| p.to_string_lossy().into_owned()))
+        .collect();
+    if relative.len() == nodes.len() && !relative.is_empty() {
+        let ignored = api::git_ignored(dir, &relative);
+        for (node, path) in nodes.iter_mut().zip(&relative) {
+            node.ignored = ignored.contains(path);
+        }
+    }
+    nodes
 }
 
 /// A repo of the ticket: one root of the tree.
@@ -66,6 +81,8 @@ pub struct Row {
     pub depth: usize,
     pub kind: RowKind,
     pub expanded: bool,
+    /// Ignored by git, itself or through a folder above it.
+    pub ignored: bool,
 }
 
 #[derive(Debug, Default)]
@@ -92,29 +109,31 @@ impl TreeModel {
         let mut rows = Vec::new();
         for (ix, root) in self.roots.iter().enumerate() {
             let expanded = self.expanded.contains(&root.dir);
-            rows.push(Row { path: root.dir.clone(), label: root.name.clone(), depth: 0, kind: RowKind::Root(ix), expanded });
+            rows.push(Row { path: root.dir.clone(), label: root.name.clone(), depth: 0, kind: RowKind::Root(ix), expanded, ignored: false });
             if expanded {
-                self.push_children(&root.dir, 1, &mut rows);
+                self.push_children(&root.dir, 1, false, &mut rows);
             }
         }
         rows
     }
 
-    fn push_children(&self, dir: &Path, depth: usize, rows: &mut Vec<Row>) {
+    fn push_children(&self, dir: &Path, depth: usize, ignored: bool, rows: &mut Vec<Row>) {
         let Some(nodes) = self.children.get(dir) else {
             return;
         };
         for node in nodes {
             let expanded = node.is_dir && self.expanded.contains(&node.path);
+            let ignored = ignored || node.ignored;
             rows.push(Row {
                 path: node.path.clone(),
                 label: node.label.clone(),
                 depth,
                 kind: if node.is_dir { RowKind::Dir } else { RowKind::File },
                 expanded,
+                ignored,
             });
             if expanded {
-                self.push_children(&node.path, depth + 1, rows);
+                self.push_children(&node.path, depth + 1, ignored, rows);
             }
         }
     }
@@ -229,7 +248,7 @@ mod tests {
     use tandom_core::api::{FileChange, RepoStatus};
 
     fn node(path: &str, label: &str, is_dir: bool) -> Node {
-        Node { path: PathBuf::from(path), label: label.into(), is_dir }
+        Node { path: PathBuf::from(path), label: label.into(), is_dir, ignored: false }
     }
 
     fn model() -> TreeModel {

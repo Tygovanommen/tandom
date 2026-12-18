@@ -48,6 +48,7 @@ use objc2_web_kit::{
     WKWebsiteDataTypeOfflineWebApplicationCache,
 };
 
+use crate::theme::px;
 use crate::{assets, theme, ui};
 
 actions!(browser, [ZoomIn, ZoomOut, ZoomReset, FindOnPage]);
@@ -61,7 +62,7 @@ const ZOOM_STEPS: &[f64] = &[0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.
 /// Download rows shown at once (most recent first); older ones just fall off.
 const MAX_DOWNLOADS: usize = 5;
 /// Secondary text: hover status, download filenames, notices.
-const SMALL_SIZE: Pixels = px(12.);
+fn small_size() -> Pixels { px(12.) }
 /// The name JS posts link hovers to (`window.webkit.messageHandlers.<name>.postMessage`).
 const HOVER_HANDLER: &str = "tandomHover";
 
@@ -153,6 +154,8 @@ pub struct BrowserPanel {
     /// The webview is mounted (shown in place of the empty state) once a URL has been requested.
     loaded: bool,
     is_loading: bool,
+    /// The reload icon turning while a page loads.
+    spin: ui::Spin,
     /// 0 to 1; shown as a thin bar under the toolbar while `is_loading`.
     progress: f64,
     can_go_back: bool,
@@ -274,6 +277,7 @@ impl BrowserPanel {
             address,
             loaded: false,
             is_loading: false,
+            spin: ui::Spin::default(),
             progress: 0.,
             can_go_back: false,
             can_go_forward: false,
@@ -320,9 +324,33 @@ impl BrowserPanel {
         self.navigate(window, cx);
     }
 
+    /// Shows a local file (a PDF opened from the files panel): WebKit renders it with its own
+    /// viewer.
+    pub fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())).absoluteString() else {
+            return;
+        };
+        self.open_url(&url.to_string(), window, cx);
+    }
+
     fn navigate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.address.read(cx).value().trim().to_string();
         if typed.is_empty() {
+            return;
+        }
+        // A file URL goes through `loadFileURL`: a plain request for one is refused by WebKit.
+        // Read access is limited to that one file.
+        if typed.starts_with("file://") {
+            // SAFETY: see below.
+            unsafe {
+                let Some(url) = NSURL::URLWithString(&NSString::from_str(&typed)) else {
+                    return;
+                };
+                self.webview.loadFileURL_allowingReadAccessToURL(&url, &url);
+            }
+            self.loaded = true;
+            self.error = None;
+            cx.notify();
             return;
         }
         // Local servers rarely have TLS: localhost and plain IP addresses default to http.
@@ -365,6 +393,9 @@ impl BrowserPanel {
     fn reload(&mut self, cx: &mut Context<Self>) {
         // SAFETY: see `navigate`.
         unsafe { self.webview.reload() };
+        // Turns at once, before the next look at the webview says it is loading.
+        self.spin.start();
+        self.spin.stop(cx, |this| &mut this.spin);
         cx.notify();
     }
 
@@ -485,6 +516,11 @@ impl BrowserPanel {
         }
         if self.is_loading != is_loading {
             self.is_loading = is_loading;
+            if is_loading {
+                self.spin.start();
+            } else {
+                self.spin.stop(cx, |this| &mut this.spin);
+            }
             changed = true;
         }
         if (self.progress - progress).abs() > f64::EPSILON {
@@ -754,7 +790,7 @@ impl Render for BrowserPanel {
                 .items_center()
                 .justify_center()
                 .size(px(24.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .map(|b| {
                     if enabled {
                         b.cursor_pointer().hover(|s| s.bg(theme::raised()))
@@ -762,7 +798,7 @@ impl Render for BrowserPanel {
                         b.opacity(0.4)
                     }
                 })
-                .child(ui::glyph(icon, theme::ICON_SIZE, theme::muted()))
+                .child(ui::glyph(icon, theme::icon_size(), theme::muted()))
         };
 
         let zoom_pct = (self.zoom * 100.).round() as i32;
@@ -823,7 +859,19 @@ impl Render for BrowserPanel {
             .child(nav("browser-forward", assets::ICON_ARROW_RIGHT, self.can_go_forward).when(self.can_go_forward, |b| {
                 b.on_click(cx.listener(|this, _, _, cx| this.go_forward(cx)))
             }))
-            .child(nav("browser-reload", assets::ICON_REFRESH, true).on_click(cx.listener(|this, _, _, cx| this.reload(cx))))
+            .child(
+                ui::clickable("browser-reload")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(theme::radius())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .child(self.spin.icon("browser-reload-spin", ui::glyph(assets::ICON_REFRESH, theme::icon_size(), theme::muted()), cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+            )
             .child(div().flex_1().min_w_0().child(Input::new(&self.address).id("browser-address")))
             .when(zoom_pct != 100, |bar| {
                 // only shown off 100%, like Safari and Chrome; a click goes back to 100%
@@ -834,10 +882,10 @@ impl Render for BrowserPanel {
                         .px(px(6.))
                         .flex()
                         .items_center()
-                        .rounded(theme::RADIUS)
+                        .rounded(theme::radius())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::raised()))
-                        .text_size(SMALL_SIZE)
+                        .text_size(small_size())
                         .text_color(theme::muted())
                         .tooltip(|window, cx| Tooltip::new("Reset zoom to 100%").build(window, cx))
                         .child(format!("{zoom_pct}%"))
@@ -845,7 +893,7 @@ impl Render for BrowserPanel {
                 )
             })
             .children(self.cache_notice.as_ref().map(|(text, _)| {
-                div().flex_none().text_size(SMALL_SIZE).text_color(theme::muted()).child(text.clone())
+                div().flex_none().text_size(small_size()).text_color(theme::muted()).child(text.clone())
             }))
             .child(more_menu);
 
@@ -884,13 +932,13 @@ impl Render for BrowserPanel {
                 .items_center()
                 .px_3()
                 .py_2()
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .bg(theme::panel())
                 .border_1()
                 .border_color(theme::red_text())
                 .shadow_md()
-                .child(ui::glyph(assets::ICON_ALERT_TRIANGLE, theme::ICON_SIZE, theme::red_text()))
-                .child(div().flex_1().min_w_0().text_size(SMALL_SIZE).child(message))
+                .child(ui::glyph(assets::ICON_ALERT_TRIANGLE, theme::icon_size(), theme::red_text()))
+                .child(div().flex_1().min_w_0().text_size(small_size()).child(message))
                 .child(
                     ui::small_button("browser-retry", "Try again")
                         .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
@@ -917,7 +965,7 @@ impl Render for BrowserPanel {
                 .bg(theme::panel())
                 .border_1()
                 .border_color(theme::border())
-                .text_size(SMALL_SIZE)
+                .text_size(small_size())
                 .text_color(theme::muted())
                 .truncate()
                 .shadow_md()
@@ -933,14 +981,14 @@ impl Render for BrowserPanel {
                 .items_center()
                 .px_2()
                 .py_1()
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .bg(theme::panel())
                 .border_1()
                 .border_color(theme::border())
                 .shadow_md()
                 .child(div().w(px(160.)).child(Input::new(&self.find_query).id("browser-find-query")))
                 .when(self.find_no_match, |bar| {
-                    bar.child(div().flex_none().text_size(SMALL_SIZE).text_color(theme::red_text()).child("No matches"))
+                    bar.child(div().flex_none().text_size(small_size()).text_color(theme::red_text()).child("No matches"))
                 })
                 .child(nav("browser-find-prev", assets::ICON_CHEVRON_UP, true).on_click(cx.listener(|this, _, _, cx| this.find(true, cx))))
                 .child(nav("browser-find-next", assets::ICON_CHEVRON_DOWN, true).on_click(cx.listener(|this, _, _, cx| this.find(false, cx))))
@@ -978,10 +1026,10 @@ impl Render for BrowserPanel {
                         })
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .child(match icon {
-                            Some(icon) => ui::glyph(icon, theme::ICON_SIZE, color).into_any_element(),
+                            Some(icon) => ui::glyph(icon, theme::icon_size(), color).into_any_element(),
                             None => gpui_kit::component::spinner::Spinner::new().into_any_element(),
                         })
-                        .child(div().flex_1().min_w_0().truncate().text_size(SMALL_SIZE).child(download.filename.clone()))
+                        .child(div().flex_1().min_w_0().truncate().text_size(small_size()).child(download.filename.clone()))
                         .child(
                             nav("browser-download-dismiss", assets::ICON_CLOSE, true)
                                 .size(px(16.))

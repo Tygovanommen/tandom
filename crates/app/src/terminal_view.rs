@@ -16,12 +16,13 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use tandom_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, SelectionKind, Terminal, TerminalEvent, TerminalOptions};
 
+use crate::theme::px;
 use crate::theme;
 
 actions!(terminal, [Copy, Paste, SelectAll, NewTerminalTab, CloseTerminalTab]);
 
 /// Space between the panel's edge and the first cell.
-const PADDING: Pixels = px(8.);
+fn padding_size() -> Pixels { px(8.) }
 /// Line height as a multiple of the font size.
 const LINE_HEIGHT: f32 = 1.3;
 /// Commands queued for a new shell are typed once its line editor is ready (it enables
@@ -325,10 +326,10 @@ impl TerminalView {
                 let font_id = text_system.resolve_font(&measure_font);
                 let cell_width = text_system.advance(font_id, font_size, 'm').map(|size| size.width).unwrap_or(font_size * 0.6);
                 let line_height = (font_size * LINE_HEIGHT).round();
-                let inner = bounds.size.width - PADDING * 2.;
+                let inner = bounds.size.width - padding_size() * 2.;
                 let columns = ((inner / cell_width).floor() as usize).max(2);
-                let lines = (((bounds.size.height - PADDING) / line_height).floor() as usize).max(1);
-                let origin = point(bounds.origin.x + PADDING, bounds.origin.y + PADDING / 2.);
+                let lines = (((bounds.size.height - padding_size()) / line_height).floor() as usize).max(1);
+                let origin = point(bounds.origin.x + padding_size(), bounds.origin.y + padding_size() / 2.);
                 layout_slot.set(Layout { origin, cell_width, line_height, columns, lines });
                 let screen = terminal.map(|terminal| {
                     terminal.resize(columns, lines, f32::from(cell_width), f32::from(line_height));

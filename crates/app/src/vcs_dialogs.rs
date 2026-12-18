@@ -7,6 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, FileChange, Outgoing, UpdateMethod};
 
+use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::shell::change_word;
 use crate::{file_icons, theme, ui};
@@ -57,7 +58,7 @@ fn radio(id: &'static str, on: bool, accent: Hsla, title: &'static str, detail: 
                 .flex()
                 .flex_col()
                 .child(title)
-                .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(detail)),
+                .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(detail)),
         )
 }
 
@@ -71,7 +72,7 @@ impl Render for UpdateDialog {
                 .flex()
                 .gap(px(8.))
                 .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(theme::FONT_SMALL).text_color(theme::text_soft()).child(branch.clone()))
+                .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(theme::font_small()).text_color(theme::text_soft()).child(branch.clone()))
         });
         let content = div()
             .flex()
@@ -84,7 +85,7 @@ impl Render for UpdateDialog {
                 "These branches and their remotes both have new commits, so they can not simply be fast-forwarded."
             }))
             .child(div().flex().flex_col().gap(px(4.)).children(repos))
-            .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child("Update type"))
+            .child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Update type"))
             .child(
                 radio("update-merge", method == UpdateMethod::Merge, accent, "Merge", "Merge the incoming changes into the current branch.")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -99,7 +100,7 @@ impl Render for UpdateDialog {
                         cx.notify();
                     })),
             )
-            .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(
+            .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(
                 "Merge and rebase do not start with uncommitted changes, and a conflict is undone: nothing is lost. \
                  The choice is remembered for next time.",
             ))
@@ -181,7 +182,7 @@ impl Render for PushDialog {
             let head = div().flex().items_center().gap(px(8.)).child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(repo.name.clone()));
             let body: AnyElement = match out {
                 None => div().text_color(theme::muted()).child("Reading…").into_any_element(),
-                Some(Err(message)) => div().text_size(theme::FONT_SMALL).text_color(theme::red_text()).child(message.clone()).into_any_element(),
+                Some(Err(message)) => div().text_size(theme::font_small()).text_color(theme::red_text()).child(message.clone()).into_any_element(),
                 Some(Ok(o)) => div()
                     .flex()
                     .flex_col()
@@ -189,12 +190,12 @@ impl Render for PushDialog {
                     .child(
                         div()
                             .font_family(mono.clone())
-                            .text_size(theme::FONT_SMALL)
+                            .text_size(theme::font_small())
                             .text_color(theme::text_soft())
                             .child(format!("{} → {}{}", o.branch, o.target, if o.new_branch { "  (new)" } else { "" })),
                     )
                     .when(o.commits.is_empty(), |c| {
-                        c.child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(if o.new_branch {
+                        c.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(if o.new_branch {
                             "No new commits; creates the branch on the remote."
                         } else {
                             "Nothing to push."
@@ -205,7 +206,7 @@ impl Render for PushDialog {
                         div()
                             .flex()
                             .gap(px(8.))
-                            .text_size(theme::FONT_SMALL)
+                            .text_size(theme::font_small())
                             .child(div().flex_none().font_family(mono.clone()).text_color(theme::hsla(crate::branch_popup::PULL_BLUE)).child(hash.to_string()))
                             .child(div().min_w_0().truncate().child(subject.to_string()))
                     }))
@@ -229,13 +230,13 @@ impl Render for PushDialog {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .p(px(10.))
-                    .rounded(theme::RADIUS)
+                    .rounded(theme::radius())
                     .bg(theme::input_bg())
                     .border_1()
                     .border_color(theme::border_input())
                     .children(sections),
             )
-            .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child("Never forced: when the remote has new commits the push is refused and nothing changes."))
+            .child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Never forced: when the remote has new commits the push is refused and nothing changes."))
             .child(
                 div()
                     .flex()
@@ -333,7 +334,7 @@ impl Render for CompareDialog {
             .flex_col()
             .gap(px(10.))
             .pt(px(6.))
-            .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(count))
+            .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(count))
             .child(body)
             .child(div().flex().justify_end().child(ui::button("compare-close", "Close", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx))));
         ui::fade_in("compare-dialog", content)

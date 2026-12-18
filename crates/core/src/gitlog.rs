@@ -1,7 +1,7 @@
 //! The Git Log and Git History views: commits with the lanes of a commit graph, the files a
 //! commit changed, and what can be done with a commit (PhpStorm's Log context menu): revert,
-//! cherry-pick, undo the last commit, reset the current branch to it, and get a file as it was
-//! in it.
+//! cherry-pick, undo the last commit, drop a commit, reset the current branch to it, and get a
+//! file as it was in it.
 //!
 //! As in [`crate::gitops`], nothing here forces anything:
 //!
@@ -9,6 +9,7 @@
 //!   revert or cherry-pick is in progress; when they stop on a conflict they are aborted, so the
 //!   checkout is exactly as it was;
 //! - "Undo Commit" only takes back the last commit when it is not pushed, and keeps its changes;
+//! - "Drop Commit" only removes a commit that is not pushed; on a conflict the rebase is aborted;
 //! - [`reset`] with [`ResetMode::Hard`] and [`get_revision`] throw away local changes on purpose.
 //!   The UI must only call them after the user confirmed.
 //!
@@ -445,6 +446,17 @@ pub fn head_commits(repo: &Path, limit: usize) -> HashSet<String> {
     result.stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
 }
 
+/// The commits HEAD reaches that no remote branch has (at most `limit`): the ones that can be
+/// dropped without rewriting shared history.
+pub fn unpushed_commits(repo: &Path, limit: usize) -> HashSet<String> {
+    let max = format!("--max-count={}", limit.max(1));
+    let result = git::run(repo, &["rev-list", &max, "HEAD", "--not", "--remotes"]);
+    if !result.ok() {
+        return HashSet::new();
+    }
+    result.stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+}
+
 /// The hash HEAD points to.
 pub fn head(repo: &Path) -> Option<String> {
     let result = git::run(repo, &["rev-parse", "HEAD"]);
@@ -625,6 +637,56 @@ pub fn undo_commit(repo: &Path) -> GitDone {
         return Err(gitops::failure(&result, "reset --soft HEAD~1", repo));
     }
     Ok(format!("Undid commit {} ({subject}). Its changes are back in your local changes.", short(&hash)))
+}
+
+/// PhpStorm's "Drop Commit": removes `hash` from the current branch and replays the commits
+/// after it (`git rebase --onto <hash>^ <hash>`). Refused for pushed commits, merge commits, the
+/// first commit, commits with a merge after them, and with local changes. When the replay runs
+/// into a conflict the rebase is aborted, so the branch is exactly as it was.
+pub fn drop_commit(repo: &Path, hash: &str) -> GitDone {
+    commit_exists(repo, hash)?;
+    let Some(branch) = gitops::current_branch(repo) else {
+        return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached). Check out a branch first."));
+    };
+    if !git::run(repo, &["merge-base", "--is-ancestor", hash, "HEAD"]).ok() {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{} is not in {branch}, so there is nothing to drop.", short(hash))));
+    }
+    match parent_count(repo, hash) {
+        0 => return Err(GitError::new(GitErrorKind::Invalid, "The first commit of a repository can not be dropped.")),
+        1 => {}
+        _ => return Err(GitError::new(GitErrorKind::Invalid, "Dropping a merge commit is not supported here.")),
+    }
+    let merges_after = git::run(repo, &["rev-list", "--merges", "--count", &format!("{hash}..HEAD")]);
+    if merges_after.out() != "0" {
+        return Err(GitError::new(GitErrorKind::Invalid, "There is a merge commit after this one; dropping it would flatten that merge. Use Revert Commit instead."));
+    }
+    if !git::run(repo, &["branch", "-r", "--contains", hash]).out().is_empty() {
+        return Err(GitError::new(
+            GitErrorKind::Invalid,
+            "This commit is pushed already, so dropping it would rewrite shared history. Use Revert Commit instead (nothing was changed).",
+        ));
+    }
+    refuse_busy(repo, "drop the commit")?;
+    let subject = subject_of(repo, hash);
+    let parent = format!("{hash}^");
+    let result = git::run_timeout(repo, COMMIT_TIMEOUT, &["rebase", "--quiet", "--onto", &parent, hash]);
+    if result.ok() {
+        return Ok(format!("Dropped commit {} ({subject}) from {branch}.", short(hash)));
+    }
+    if gitops::rebase_in_progress(repo) {
+        let aborted = git::run(repo, &["rebase", "--abort"]);
+        if !aborted.ok() {
+            return Err(GitError::new(
+                GitErrorKind::Conflict,
+                format!("Dropping {} stopped and could not be undone ({}). Finish it in a terminal: `git rebase --abort`.", short(hash), aborted.message()),
+            ));
+        }
+        return Err(GitError::new(
+            GitErrorKind::Conflict,
+            format!("Dropping {} ran into conflicts with later commits and was undone; your branch is as it was. Use Revert Commit instead.", short(hash)),
+        ));
+    }
+    Err(gitops::failure(&result, "rebase", repo))
 }
 
 /// PhpStorm's "Get" of a file's history: writes the file as it was in `rev` (where it was called
@@ -879,6 +941,33 @@ mod tests {
         reset(&dir, &a, ResetMode::Hard).unwrap();
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "1\n");
         assert!(undo_commit(&dir).is_err(), "first commit");
+    }
+
+    #[test]
+    fn drop_commit_removes_it_and_keeps_the_rest() {
+        let (_tmp, dir) = repo();
+        commit(&dir, "a.txt", "1\n", "first");
+        let b = commit(&dir, "b.txt", "b\n", "add b");
+        commit(&dir, "c.txt", "c\n", "add c");
+        assert_eq!(unpushed_commits(&dir, 10).len(), 3);
+        assert!(drop_commit(&dir, &b).unwrap().starts_with("Dropped commit"));
+        assert!(!dir.join("b.txt").exists());
+        assert_eq!(fs::read_to_string(dir.join("c.txt")).unwrap(), "c\n");
+        assert_eq!(git(&dir, &["log", "--format=%s"]), "add c\nfirst");
+
+        // A later commit that builds on the dropped one: the rebase is aborted, nothing changes.
+        let d = commit(&dir, "a.txt", "2\n", "two");
+        commit(&dir, "a.txt", "3\n", "three");
+        let before = head(&dir).unwrap();
+        assert_eq!(drop_commit(&dir, &d).unwrap_err().kind, GitErrorKind::Conflict);
+        assert_eq!(head(&dir).unwrap(), before);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "3\n");
+        assert!(!gitops::rebase_in_progress(&dir));
+
+        let first = git(&dir, &["rev-list", "--max-parents=0", "HEAD"]);
+        assert!(drop_commit(&dir, &first).is_err(), "first commit");
+        fs::write(dir.join("a.txt"), "dirty\n").unwrap();
+        assert_eq!(drop_commit(&dir, &d).unwrap_err().kind, GitErrorKind::LocalChanges);
     }
 
     #[test]

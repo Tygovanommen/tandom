@@ -8,6 +8,7 @@ use gpui_kit::*;
 use tandom_core::api::{self, RepoChoice, Ticket, Workspace};
 use tandom_core::{config, git, model};
 
+use crate::theme::px;
 use crate::{theme, ui};
 
 pub enum NewTicketEvent {
@@ -182,7 +183,7 @@ impl NewTicketDialog {
     }
 
     fn label(text: &'static str) -> Div {
-        div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(text)
+        div().text_size(theme::font_small()).text_color(theme::muted()).child(text)
     }
 }
 
@@ -238,7 +239,7 @@ impl Render for NewTicketDialog {
                             }))
                         }),
                 )
-                .child(div().flex_none().text_size(theme::FONT_SMALL).text_color(theme::muted()).child("from"))
+                .child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child("from"))
                 .child(div().flex_1().min_w_0().child(Input::new(&row.base).id(ui::eid("new-ticket-base", ix)).disabled(!row.worktree || busy)))
         });
 
@@ -260,7 +261,7 @@ impl Render for NewTicketDialog {
                     .items_center()
                     .gap(px(8.))
                     .child(Self::label("Branch"))
-                    .child(div().font_family(mono).text_size(theme::FONT_SMALL).text_color(theme::text_soft()).child(branch)),
+                    .child(div().font_family(mono).text_size(theme::font_small()).text_color(theme::text_soft()).child(branch)),
             )
             .child(
                 div()
@@ -272,7 +273,7 @@ impl Render for NewTicketDialog {
                     .when(!single, |col| {
                         col.child(
                             div()
-                                .text_size(theme::FONT_SMALL)
+                                .text_size(theme::font_small())
                                 .text_color(theme::muted())
                                 .child("A repo that is not ticked is shown from main and is not branched."),
                         )
@@ -280,11 +281,11 @@ impl Render for NewTicketDialog {
             )
             .child(match (&self.phase, &problem) {
                 (Phase::Creating, _) => div()
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .text_color(theme::text_soft())
                     .child("Creating worktrees… fetching from the remote can take a moment."),
-                (Phase::Failed(message), _) => div().text_size(theme::FONT_SMALL).text_color(theme::red_text()).child(message.clone()),
-                (_, Some(problem)) => div().text_size(theme::FONT_SMALL).text_color(theme::amber_text()).child(problem.clone()),
+                (Phase::Failed(message), _) => div().text_size(theme::font_small()).text_color(theme::red_text()).child(message.clone()),
+                (_, Some(problem)) => div().text_size(theme::font_small()).text_color(theme::amber_text()).child(problem.clone()),
                 _ => div(),
             })
             .child(

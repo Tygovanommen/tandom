@@ -276,6 +276,11 @@ struct Session {
     /// Counts sends; tells a late answer of an earlier start apart.
     turn: u64,
     turn_started: Option<Instant>,
+    /// The last turn ended while subagents or background commands it started ran on: the shell
+    /// was told to stay quiet. When they have all ended and the turn the CLI then runs on its
+    /// own is done, the shell is told the session finished (the sound and the notification).
+    /// When the user's turn started.
+    quiet_since: Option<Instant>,
     /// The tokens the running turn cost so far (input, output).
     turn_tokens: (u64, u64),
     /// The usage last heard for each message of the running turn, by message id: a later line
@@ -657,6 +662,7 @@ impl ClaudePanel {
             running: false,
             turn: 0,
             turn_started: None,
+            quiet_since: None,
             turn_tokens: (0, 0),
             message_tokens: HashMap::new(),
             turn_first_item: 0,
@@ -1160,6 +1166,7 @@ impl ClaudePanel {
         session.running = true;
         session.turn += 1;
         session.turn_started = Some(Instant::now());
+        session.quiet_since = None;
         session.turn_tokens = (0, 0);
         session.message_tokens.clear();
         session.sent_model = session.info.model.clone();
@@ -1528,6 +1535,7 @@ impl ClaudePanel {
                     } else {
                         // the calls of the background subagents that died with it
                         finish_open_tools(session);
+                        ended = end_quiet(session, false);
                     }
                 }
             }
@@ -1537,7 +1545,9 @@ impl ClaudePanel {
                 if session.running {
                     ended = Some(end_turn(session, &settings, ok, &denied_tools));
                 } else {
+                    // a turn the CLI ran on its own, after a background task ended
                     finish_open_tools(session);
+                    ended = end_quiet(session, ok);
                 }
             }
             ClaudeEvent::Usage { message_id, input, output } => {
@@ -2019,7 +2029,11 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
             attention.get_or_insert(format!("{reason} (permissions: {mode})"));
         }
     }
-    let took = session.turn_started.take().map(|at| at.elapsed()).unwrap_or_default();
+    let started = session.turn_started.take();
+    let took = started.map(|at| at.elapsed()).unwrap_or_default();
+    // background subagents and commands of this turn that run on (the foreground ones ended)
+    let tasks_running = !stopped && session.agents.running().next().is_some();
+    session.quiet_since = if tasks_running { started.or_else(|| Some(Instant::now())) } else { None };
     let (input, output) = std::mem::take(&mut session.turn_tokens);
     session.message_tokens.clear();
     let changed = logic::changed_files(
@@ -2040,6 +2054,8 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
     session.mark = match () {
         _ if attention.is_some() => Some(Mark::Attention),
         _ if stopped => None,
+        // not done yet: the dot comes when the background tasks have ended
+        _ if ok && tasks_running => None,
         _ if ok => Some(Mark::Done),
         _ => Some(Mark::Error),
     };
@@ -2053,8 +2069,38 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
             stopped,
             seconds: logic::turn_seconds(took),
             attention,
+            tasks_running,
         },
     }
+}
+
+/// A turn the CLI ran on its own ended (or the process died) while the session was idle. When
+/// the user's last turn ended with background tasks running and none runs any more, the whole
+/// session is done now: tell the shell, as for a turn that ended.
+fn end_quiet(session: &mut Session, ok: bool) -> Option<TurnEnd> {
+    if session.agents.running().next().is_some() {
+        return None;
+    }
+    let since = session.quiet_since.take()?;
+    let attention = session.attention.take();
+    session.mark = match () {
+        _ if attention.is_some() => Some(Mark::Attention),
+        _ if ok => Some(Mark::Done),
+        _ => Some(Mark::Error),
+    };
+    Some(TurnEnd {
+        files_touched: true,
+        finished: ClaudePanelEvent::TurnFinished {
+            session: session.key,
+            provider: session.info.provider,
+            session_title: tab_title(&session.info).to_string(),
+            ok,
+            stopped: false,
+            seconds: logic::turn_seconds(since.elapsed()),
+            attention,
+            tasks_running: false,
+        },
+    })
 }
 
 /// A turn that ended leaves no tool row spinning: a call without a result did not finish.

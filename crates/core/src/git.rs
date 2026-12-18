@@ -77,6 +77,12 @@ pub fn run_remote(dir: &Path, timeout: Duration, args: &[&str]) -> GitResult {
     }
 }
 
+/// [`run_timeout`] with extra environment variables (`GIT_INDEX_FILE` for a commit made from
+/// an index of its own).
+pub fn run_with_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) -> GitResult {
+    run_env(dir, timeout, args, envs)
+}
+
 fn run_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) -> GitResult {
     let mut cmd = env::command(git_program());
     cmd.current_dir(dir)

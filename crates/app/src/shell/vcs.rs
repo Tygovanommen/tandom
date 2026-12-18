@@ -453,7 +453,7 @@ impl Shell {
         let unsaved = self
             .active_view()
             .map(|view| {
-                view.editor.read(cx).unsaved(cx).iter().filter(|(path, _)| request.repos.iter().any(|(r, _)| path.starts_with(&r.dir))).count()
+                view.editor.read(cx).unsaved(cx).iter().filter(|(path, _)| request.repos.iter().any(|(r, _, _)| path.starts_with(&r.dir))).count()
             })
             .unwrap_or(0);
         if unsaved > 0 {
@@ -468,8 +468,8 @@ impl Shell {
             move || {
                 repos
                     .into_iter()
-                    .map(|(repo, paths)| {
-                        let result = if amend { api::git_amend(&repo.dir, &paths, &message) } else { api::git_commit(&repo.dir, &paths, &message) };
+                    .map(|(repo, paths, partial)| {
+                        let result = api::git_commit_partial(&repo.dir, &paths, &partial, &message, amend);
                         (repo, result)
                     })
                     .collect()

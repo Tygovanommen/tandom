@@ -687,6 +687,14 @@ pub fn git_compare_with(repo_dir: &Path, branch: &str) -> Result<Vec<FileChange>
     crate::gitops::compare_with(repo_dir, branch)
 }
 
+pub use crate::gitops::PartialFile;
+
+/// [`git_commit`] / [`git_amend`] where the files in `partial` only get some of their changes;
+/// see [`crate::gitops::commit_partial`].
+pub fn git_commit_partial(repo_dir: &Path, paths: &[String], partial: &[PartialFile], message: &str, amend: bool) -> Result<String, GitError> {
+    crate::gitops::commit_partial(repo_dir, paths, partial, message, amend)
+}
+
 /// Amends the last commit with `paths` and `message`; refused when it is already pushed.
 pub fn git_amend(repo_dir: &Path, paths: &[String], message: &str) -> Result<String, GitError> {
     crate::gitops::amend(repo_dir, paths, message)

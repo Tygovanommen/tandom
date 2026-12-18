@@ -82,9 +82,9 @@ impl Demo {
                     format!("SessionsChanged active={active:?} {}", list.join(" "))
                 }
                 ClaudePanelEvent::FilesTouched => "FilesTouched".to_string(),
-                ClaudePanelEvent::TurnFinished { session, session_title, provider, ok, stopped, seconds, attention } => {
+                ClaudePanelEvent::TurnFinished { session, session_title, provider, ok, stopped, seconds, attention, tasks_running } => {
                     format!(
-                        "TurnFinished session={session} provider={provider:?} ok={ok} stopped={stopped} seconds={seconds} attention={attention:?} title={session_title:?}"
+                        "TurnFinished session={session} provider={provider:?} ok={ok} stopped={stopped} seconds={seconds} attention={attention:?} tasks_running={tasks_running} title={session_title:?}"
                     )
                 }
                 ClaudePanelEvent::OpenServer(url) => format!("OpenServer {url}"),

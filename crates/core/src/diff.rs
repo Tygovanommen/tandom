@@ -125,9 +125,76 @@ pub fn diff_versions(path: &str, old: Option<&str>, new: Option<&str>) -> FileDi
     out
 }
 
+/// The text of a file with only some of its changes: `old` with every block of `changes`
+/// (from [`diff_versions`] of `old` and `new`) for which `keep` is true taken from `new`. Lines
+/// outside the blocks, line endings included, come from `old`, so a change of only the line
+/// endings is not kept.
+pub fn partial_text(old: &str, new: &str, changes: &[Change], keep: impl Fn(&Change) -> bool) -> String {
+    let old_raw: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_raw: Vec<&str> = new.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(old.len().max(new.len()));
+    let mut push = |lines: &[&str]| {
+        for line in lines {
+            // a line without its line ending (the last one of a file) is followed by more
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+    };
+    let mut at = 0;
+    for change in changes {
+        let start = (change.old_start - 1).min(old_raw.len());
+        push(&old_raw[at.min(start)..start]);
+        if keep(change) {
+            let from = (change.new_start - 1).min(new_raw.len());
+            push(&new_raw[from..(from + change.new_len).min(new_raw.len())]);
+        } else {
+            push(&old_raw[start..(start + change.old_len).min(old_raw.len())]);
+        }
+        at = start + change.old_len;
+    }
+    push(&old_raw[at.min(old_raw.len())..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_text_takes_only_the_kept_blocks() {
+        let (old, new) = ("a\nb\nc\nd\n", "a\nB\nc\nd\ne\n");
+        let d = diff_versions("x", Some(old), Some(new));
+        assert_eq!(d.changes.len(), 2);
+        let with = |keep: [bool; 2]| partial_text(old, new, &d.changes, |c| keep[d.changes.iter().position(|x| x == c).unwrap()]);
+        assert_eq!(with([true, true]), new);
+        assert_eq!(with([false, false]), old);
+        assert_eq!(with([true, false]), "a\nB\nc\nd\n");
+        assert_eq!(with([false, true]), "a\nb\nc\nd\ne\n");
+    }
+
+    #[test]
+    fn partial_text_keeps_line_endings_and_a_missing_last_newline() {
+        // CRLF lines that did not change keep their CRLF
+        let (old, new) = ("a\r\nb\r\n", "a\r\nB\r\nc\r\n");
+        let d = diff_versions("x", Some(old), Some(new));
+        let first = d.changes[0];
+        assert_eq!(partial_text(old, new, &d.changes, |c| *c == first), "a\r\nB\r\nc\r\n");
+        // lines added after a last line without a newline
+        let (old, new) = ("a", "a\nb\n");
+        let d = diff_versions("x", Some(old), Some(new));
+        assert_eq!(partial_text(old, new, &d.changes, |_| true), "a\nb\n");
+        assert_eq!(partial_text(old, new, &d.changes, |_| false), "a");
+        // a new file: everything or nothing
+        let d = diff_versions("x", None, Some("one\ntwo\n"));
+        assert_eq!(partial_text("", "one\ntwo\n", &d.changes, |_| true), "one\ntwo\n");
+        // a deleted block
+        let (old, new) = ("a\nb\nc\n", "a\nc\n");
+        let d = diff_versions("x", Some(old), Some(new));
+        assert_eq!(partial_text(old, new, &d.changes, |_| true), new);
+        assert_eq!(partial_text(old, new, &d.changes, |_| false), old);
+    }
 
     #[test]
     fn identical_versions_have_no_changes_and_no_patch() {

@@ -16,7 +16,7 @@
 //!
 //! All functions block (network, disk): call them from a background thread.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -311,6 +311,202 @@ pub fn last_commit_message(repo: &Path) -> Option<String> {
     Some(result.out()).filter(|m| result.ok() && !m.is_empty())
 }
 
+/// A ticked file of which only some changes go into the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialFile {
+    /// As in `paths` of [`commit_partial`].
+    pub path: String,
+    /// The change blocks (of HEAD against the file on disk, as [`file_diff`] gives them) the
+    /// user left out.
+    pub excluded: Vec<crate::diff::Change>,
+}
+
+/// [`commit`] or [`amend`] in which the files of `partial` (each also in `paths`) only get the
+/// change blocks that are not excluded; the rest stays in the working tree as a local change.
+/// With no `partial` this is just [`commit`] / [`amend`].
+///
+/// The commit is made from an index of its own (HEAD plus the ticked changes, under
+/// `GIT_INDEX_FILE`), so hooks run as usual and whatever else was staged stays staged. After
+/// it, the real index takes the committed version of the committed paths. Refused while a
+/// merge is in progress, and when a partly ticked file changed since its diff was read (the
+/// blocks would no longer be the ones the user chose).
+pub fn commit_partial(repo: &Path, paths: &[String], partial: &[PartialFile], message: &str, amend: bool) -> GitDone {
+    if partial.is_empty() {
+        return if amend { self::amend(repo, paths, message) } else { commit(repo, paths, message) };
+    }
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(GitError::new(GitErrorKind::Invalid, "Write a commit message first."));
+    }
+    let has_head = git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+    if amend && !has_head {
+        return Err(GitError::new(GitErrorKind::Invalid, "There is no commit to amend yet."));
+    }
+    if amend && head_is_pushed(repo) {
+        return Err(GitError::new(
+            GitErrorKind::Invalid,
+            "The last commit is already pushed. Amending it would rewrite pushed history, so make a new commit instead.",
+        ));
+    }
+    if git::run(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok() {
+        return Err(GitError::new(
+            GitErrorKind::Invalid,
+            "A merge is in progress: commit all of its files, or finish the merge first. Parts of files can not be committed during a merge.",
+        ));
+    }
+
+    // The text of each partly ticked file as it goes into the commit; `None`: nothing of it.
+    let mut contents: Vec<(&PartialFile, String)> = Vec::new();
+    for file in partial {
+        if !paths.contains(&file.path) {
+            continue;
+        }
+        let head = file_text(repo, &file.path, &Version::Rev("HEAD".into()))?;
+        let Some(work) = file_text(repo, &file.path, &Version::WorkTree)? else {
+            return Err(GitError::new(GitErrorKind::Invalid, format!("{} is deleted: commit all of it or none of it.", file.path)));
+        };
+        let diff = crate::diff::diff_versions(&file.path, head.as_deref(), Some(&work));
+        if file.excluded.iter().any(|change| !diff.changes.contains(change)) {
+            return Err(GitError::new(
+                GitErrorKind::Invalid,
+                format!("{} changed since you picked its changes. Look at its diff again, then commit.", file.path),
+            ));
+        }
+        if diff.changes.iter().all(|change| file.excluded.contains(change)) {
+            continue;
+        }
+        let text = crate::diff::partial_text(head.as_deref().unwrap_or(""), &work, &diff.changes, |c| !file.excluded.contains(c));
+        contents.push((file, text));
+    }
+    // Files with every change left out are not committed at all.
+    let whole: Vec<String> = paths.iter().filter(|p| !partial.iter().any(|f| &f.path == *p)).cloned().collect();
+    let committed: Vec<String> = whole.iter().cloned().chain(contents.iter().map(|(f, _)| f.path.clone())).collect();
+    if committed.is_empty() {
+        return Err(GitError::new(GitErrorKind::Invalid, "Every change of the ticked files is unticked: there is nothing to commit."));
+    }
+
+    let index = git_path(repo, "tandom-commit-index");
+    let blob = git_path(repo, "tandom-commit-blob");
+    let index_text = index.to_string_lossy().into_owned();
+    let env = [("GIT_INDEX_FILE", index_text.as_str())];
+    let run = |args: &[&str]| git::run_with_env(repo, git::DEFAULT_TIMEOUT, args, &env);
+    let _ = std::fs::remove_file(&index);
+    let result = (|| -> GitDone {
+        if has_head {
+            let read = run(&["read-tree", "HEAD"]);
+            if !read.ok() {
+                return Err(failure(&read, "read-tree", repo));
+            }
+        }
+        // whole files: as `commit` stages them, with the old name of a rename
+        let mut all = whole.clone();
+        for (new, old) in staged_renames(repo) {
+            if whole.contains(&new) && !all.contains(&old) {
+                all.push(old);
+            }
+        }
+        let tracked = run(&[&["--literal-pathspecs", "ls-files", "-z", "--"], refs(&all).as_slice()].concat());
+        let tracked: Vec<&str> = tracked.stdout.split('\0').filter(|p| !p.is_empty()).collect();
+        let to_add: Vec<&str> = all
+            .iter()
+            .map(String::as_str)
+            .filter(|path| {
+                let plain = path.trim_end_matches('/');
+                repo.join(plain).symlink_metadata().is_ok()
+                    || tracked.iter().any(|t| *t == plain || t.strip_prefix(plain).is_some_and(|rest| rest.starts_with('/')))
+            })
+            .collect();
+        if !to_add.is_empty() {
+            let added = run(&[&["--literal-pathspecs", "add", "-A", "--"], to_add.as_slice()].concat());
+            if !added.ok() {
+                return Err(failure(&added, "add", repo));
+            }
+        }
+        // partly ticked files: their own text as a blob, filtered as `git add` would
+        for (file, text) in &contents {
+            std::fs::write(&blob, text).map_err(|e| GitError::new(GitErrorKind::Other, format!("Could not write a temporary file: {e}")))?;
+            let blob_text = blob.to_string_lossy().into_owned();
+            let hashed = git::run(repo, &["hash-object", "-w", &format!("--path={}", file.path), &blob_text]);
+            if !hashed.ok() {
+                return Err(failure(&hashed, "hash-object", repo));
+            }
+            let mode = file_mode(repo, &file.path);
+            let info = format!("{mode},{},{}", hashed.out(), file.path);
+            let updated = run(&["update-index", "--add", "--cacheinfo", &info]);
+            if !updated.ok() {
+                return Err(failure(&updated, "update-index", repo));
+            }
+        }
+        let mut args = vec!["commit"];
+        if amend {
+            args.push("--amend");
+        }
+        args.extend(["-m", message]);
+        let result = git::run_with_env(repo, COMMIT_TIMEOUT, &args, &env);
+        if !result.ok() {
+            return Err(commit_failure(&result, repo));
+        }
+        Ok(String::new())
+    })();
+    let _ = std::fs::remove_file(&index);
+    let _ = std::fs::remove_file(&blob);
+    result?;
+    // The real index: the committed paths as they are in the new HEAD, so what was left out
+    // shows as a change again (and nothing committed shows as staged backwards).
+    let mut reset = vec!["--literal-pathspecs", "reset", "-q", "--"];
+    reset.extend(committed.iter().map(String::as_str));
+    let _ = git::run(repo, &reset);
+    let short = git::run(repo, &["rev-parse", "--short", "HEAD"]).out();
+    let subject = message.lines().next().unwrap_or_default();
+    let parts = if contents.is_empty() { String::new() } else { format!(", {} of them in part", contents.len()) };
+    if amend {
+        return Ok(format!("Amended the last commit ({short}): {subject}"));
+    }
+    Ok(format!("Committed {}{parts} ({short}): {subject}", plural(committed.len() as u32, "file")))
+}
+
+/// A path in the repo's git folder (for a worktree: its own one), absolute.
+fn git_path(repo: &Path, name: &str) -> PathBuf {
+    let found = git::run(repo, &["rev-parse", "--git-path", name]).out();
+    let path = PathBuf::from(found);
+    if path.is_absolute() {
+        path
+    } else {
+        repo.join(path)
+    }
+}
+
+/// The file mode for the index: as in HEAD, else executable or not as on disk.
+fn file_mode(repo: &Path, path: &str) -> String {
+    let listed = git::run(repo, &["--literal-pathspecs", "ls-tree", "HEAD", "--", path]).out();
+    if let Some(mode) = listed.split_whitespace().next().filter(|mode| mode.starts_with("100")) {
+        return mode.to_string();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(repo.join(path)).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0) {
+            return "100755".into();
+        }
+    }
+    "100644".into()
+}
+
+/// The error of a failed `git commit`, in words for the user.
+fn commit_failure(result: &GitResult, repo: &Path) -> GitError {
+    let text = format!("{}\n{}", result.stdout, result.stderr).to_lowercase();
+    if text.contains("nothing to commit") || text.contains("no changes added to commit") || text.contains("nothing added to commit") {
+        return GitError::new(GitErrorKind::Invalid, "There is nothing to commit in the ticked files.");
+    }
+    if text.contains("please tell me who you are") || text.contains("unable to auto-detect email") {
+        return GitError::new(
+            GitErrorKind::Invalid,
+            "git does not know your name and email yet. Run `git config --global user.name \"Your Name\"` and `git config --global user.email you@example.com` in a terminal.",
+        );
+    }
+    failure(result, "commit", repo)
+}
+
 fn commit_inner(repo: &Path, paths: &[String], message: &str, amend: bool) -> GitDone {
     let message = message.trim();
     if message.is_empty() {
@@ -353,17 +549,7 @@ fn commit_inner(repo: &Path, paths: &[String], message: &str, amend: bool) -> Gi
     args.extend(all.iter().map(String::as_str));
     let result = git::run_timeout(repo, COMMIT_TIMEOUT, &args);
     if !result.ok() {
-        let text = format!("{}\n{}", result.stdout, result.stderr).to_lowercase();
-        if text.contains("nothing to commit") || text.contains("no changes added to commit") || text.contains("nothing added to commit") {
-            return Err(GitError::new(GitErrorKind::Invalid, "There is nothing to commit in the ticked files."));
-        }
-        if text.contains("please tell me who you are") || text.contains("unable to auto-detect email") {
-            return Err(GitError::new(
-                GitErrorKind::Invalid,
-                "git does not know your name and email yet. Run `git config --global user.name \"Your Name\"` and `git config --global user.email you@example.com` in a terminal.",
-            ));
-        }
-        return Err(failure(&result, "commit", repo));
+        return Err(commit_failure(&result, repo));
     }
     let short = git::run(repo, &["rev-parse", "--short", "HEAD"]).out();
     let subject = message.lines().next().unwrap_or_default();
@@ -1520,6 +1706,66 @@ mod tests {
         let mut left: Vec<String> = git::run(&work, &["status", "--porcelain"]).stdout.lines().map(String::from).collect();
         left.sort();
         assert_eq!(left, [" M b.txt", "?? other.txt", "A  staged.txt"].map(String::from));
+    }
+
+    #[test]
+    fn partial_commit_takes_only_the_ticked_blocks() {
+        let (_tmp, _origin, work, _other) = fixture();
+        fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+        git(&work, &["commit", "-qam", "eight lines"]);
+        // two blocks far apart in a.txt, a whole change in b.txt, something staged before
+        fs::write(work.join("a.txt"), "ONE\n2\n3\n4\n5\n6\n7\nEIGHT\n").unwrap();
+        fs::write(work.join("b.txt"), "b changed\n").unwrap();
+        fs::write(work.join("staged.txt"), "staged\n").unwrap();
+        git(&work, &["add", "staged.txt"]);
+        let diff = file_diff(&work, "a.txt", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
+        assert_eq!(diff.changes.len(), 2);
+        let partial = [PartialFile { path: "a.txt".into(), excluded: vec![diff.changes[1]] }];
+        let paths = vec!["a.txt".to_string(), "b.txt".to_string()];
+        let done = commit_partial(&work, &paths, &partial, "part", false).unwrap();
+        assert!(done.starts_with("Committed 2 files, 1 of them in part ("), "{done}");
+        assert_eq!(git(&work, &["show", "HEAD:a.txt"]), "ONE\n2\n3\n4\n5\n6\n7\n8");
+        assert_eq!(git(&work, &["show", "HEAD:b.txt"]), "b changed");
+        // the left-out block is a local change again, staged.txt is still staged, the file on
+        // disk is untouched
+        let mut left: Vec<String> = git::run(&work, &["status", "--porcelain"]).stdout.lines().map(String::from).collect();
+        left.sort();
+        assert_eq!(left, [" M a.txt", "A  staged.txt"].map(String::from));
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "ONE\n2\n3\n4\n5\n6\n7\nEIGHT\n");
+        assert!(!git_path(&work, "tandom-commit-index").exists());
+
+        // the rest later; a file changed since its blocks were picked is refused
+        let diff = file_diff(&work, "a.txt", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
+        let stale = [PartialFile { path: "a.txt".into(), excluded: vec![diff.changes[0]] }];
+        fs::write(work.join("a.txt"), "ONE\n2\n3\n4\n5\n6\nseven\nEIGHT\n").unwrap();
+        let err = commit_partial(&work, &["a.txt".into()], &stale, "x", false).unwrap_err();
+        assert!(err.message.contains("changed since you picked"), "{}", err.message);
+        // everything unticked: nothing to commit
+        let diff = file_diff(&work, "a.txt", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
+        let none = [PartialFile { path: "a.txt".into(), excluded: diff.changes.clone() }];
+        assert!(commit_partial(&work, &["a.txt".into()], &none, "x", false).unwrap_err().message.contains("nothing to commit"));
+    }
+
+    #[test]
+    fn partial_commit_of_a_new_file_and_amend() {
+        let (_tmp, _origin, work, _other) = fixture();
+        fs::write(work.join("new.sh"), "echo one\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(work.join("new.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        commit(&work, &["new.sh".into()], "new").unwrap();
+        fs::write(work.join("new.sh"), "echo zero\necho one\necho two\n").unwrap();
+        let diff = file_diff(&work, "new.sh", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
+        assert_eq!(diff.changes.len(), 2);
+        let partial = [PartialFile { path: "new.sh".into(), excluded: vec![diff.changes[0]] }];
+        commit_partial(&work, &["new.sh".into()], &partial, "amended", true).unwrap();
+        assert_eq!(git(&work, &["log", "--format=%s"]), "amended\ninit", "amend replaced the last commit");
+        assert_eq!(git(&work, &["show", "HEAD:new.sh"]), "echo one\necho two");
+        #[cfg(unix)]
+        assert!(git(&work, &["ls-tree", "HEAD", "new.sh"]).starts_with("100755"), "the mode is kept");
+        assert_eq!(git::run(&work, &["status", "--porcelain"]).out(), "M new.sh");
     }
 
     #[test]

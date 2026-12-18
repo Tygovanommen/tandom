@@ -944,6 +944,26 @@ mod tests {
     }
 
     #[test]
+    fn reset_never_touches_untracked_files() {
+        let (_tmp, dir) = repo();
+        let a = commit(&dir, "a.txt", "1\n", "first");
+        commit(&dir, "a.txt", "2\n", "second");
+        fs::write(dir.join("notes.txt"), "mine\n").unwrap();
+        fs::write(dir.join("a.txt"), "3\n").unwrap();
+        // soft and mixed keep the working tree as it is
+        reset(&dir, &a, ResetMode::Soft).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "3\n");
+        git(&dir, &["commit", "-qam", "again"]);
+        fs::write(dir.join("a.txt"), "4\n").unwrap();
+        reset(&dir, &a, ResetMode::Mixed).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "4\n");
+        // hard throws away changes to tracked files only
+        reset(&dir, &a, ResetMode::Hard).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "1\n");
+        assert_eq!(fs::read_to_string(dir.join("notes.txt")).unwrap(), "mine\n");
+    }
+
+    #[test]
     fn drop_commit_removes_it_and_keeps_the_rest() {
         let (_tmp, dir) = repo();
         commit(&dir, "a.txt", "1\n", "first");

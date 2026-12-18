@@ -1,0 +1,387 @@
+//! The subagents of a session, and the card at the bottom right of the conversation that lists
+//! them while they work, as PhpStorm shows its background tasks at the bottom right of the
+//! window. Each row says what the subagent was asked, what it does now, how long it has run and
+//! how many tools it used; a finished one keeps its outcome for [`LINGER`], then leaves. The card
+//! goes when the last one has left. Its header folds it down to one line.
+//!
+//! What a subagent does comes from the CLI's task lines ([`ClaudeEvent::AgentStarted`] and the
+//! rest). A CLI that does not print them still shows its subagents: their `Agent`/`Task` tool
+//! rows that have no result yet (see [`super::ClaudePanel::agent_rows`]). Those miss the ones in
+//! the background, whose tool call returns at once.
+//!
+//! [`ClaudeEvent::AgentStarted`]: tandom_core::api::ClaudeEvent::AgentStarted
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::{h_flex, spinner::Spinner, v_flex, Icon, IconName, Sizable as _};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+use tandom_core::api::AgentOutcome;
+
+use super::tokens::*;
+use super::{logic, motion, popover_surface, ClaudePanel};
+use crate::theme::{self, px};
+
+/// How long a finished subagent stays in the card, with its outcome, before it leaves.
+pub const LINGER: Duration = Duration::from_secs(4);
+
+/// One subagent of a session.
+pub struct AgentRun {
+    /// The CLI's id of it, which its later lines name.
+    pub task_id: String,
+    /// What it was asked, in the words of its tool call.
+    pub description: SharedString,
+    /// Its `subagent_type` ("Explore"), when the call named one.
+    pub kind: Option<SharedString>,
+    /// It runs on after its tool call returned.
+    pub background: bool,
+    /// The id of the `Agent`/`Task` call that started it: the `parent` of the calls it makes.
+    pub tool_use_id: Option<String>,
+    pub started: Instant,
+    /// The step it is on, from its latest progress line.
+    pub activity: Option<SharedString>,
+    pub tool_uses: u64,
+    pub tokens: u64,
+    /// How it ended and when; `None` while it runs.
+    pub ended: Option<(AgentOutcome, Instant)>,
+}
+
+impl AgentRun {
+    /// How long it ran, or has been running.
+    pub fn took(&self) -> Duration {
+        match self.ended {
+            Some((_, at)) => at.saturating_duration_since(self.started),
+            None => self.started.elapsed(),
+        }
+    }
+}
+
+/// The subagents of one session.
+#[derive(Default)]
+pub struct Agents {
+    /// Oldest first.
+    pub runs: Vec<AgentRun>,
+    /// The CLI reported a subagent as a task: from then on the runs are the truth, not the tool
+    /// rows.
+    pub reported: bool,
+}
+
+impl Agents {
+    pub fn started(&mut self, task_id: String, description: String, kind: Option<String>, background: bool, tool_use_id: Option<String>) {
+        self.reported = true;
+        if self.runs.iter().any(|run| run.task_id == task_id) {
+            return;
+        }
+        self.runs.push(AgentRun {
+            task_id,
+            description: description.into(),
+            kind: kind.map(SharedString::from),
+            background,
+            tool_use_id,
+            started: Instant::now(),
+            activity: None,
+            tool_uses: 0,
+            tokens: 0,
+            ended: None,
+        });
+    }
+
+    /// A progress line; an id that never started (a shell of a subagent) is ignored.
+    pub fn progress(&mut self, task_id: &str, activity: Option<String>, tool_uses: Option<u64>, tokens: Option<u64>) {
+        let Some(run) = self.runs.iter_mut().find(|run| run.task_id == task_id && run.ended.is_none()) else {
+            return;
+        };
+        if let Some(activity) = activity {
+            run.activity = Some(activity.into());
+        }
+        run.tool_uses = tool_uses.unwrap_or(run.tool_uses);
+        run.tokens = tokens.unwrap_or(run.tokens);
+    }
+
+    /// A subagent ended. The id of the call that started it, when it was running and that is
+    /// known: its calls that are still open are to be closed.
+    pub fn ended(&mut self, task_id: &str, outcome: AgentOutcome) -> Option<String> {
+        let run = self.runs.iter_mut().find(|run| run.task_id == task_id && run.ended.is_none())?;
+        run.ended = Some((outcome, Instant::now()));
+        run.tool_use_id.clone()
+    }
+
+    /// The turn ended. A subagent in the foreground cannot outlive it, even when the CLI did not
+    /// say how it ended; one in the background goes on.
+    pub fn turn_ended(&mut self, ok: bool) {
+        let now = Instant::now();
+        let outcome = if ok { AgentOutcome::Completed } else { AgentOutcome::Stopped };
+        for run in self.runs.iter_mut().filter(|run| run.ended.is_none() && !run.background) {
+            run.ended = Some((outcome, now));
+        }
+    }
+
+    /// The CLI process is gone (it crashed, or was restarted for new settings): every subagent
+    /// went with it.
+    pub fn process_gone(&mut self) {
+        let now = Instant::now();
+        for run in self.runs.iter_mut().filter(|run| run.ended.is_none()) {
+            run.ended = Some((AgentOutcome::Stopped, now));
+        }
+    }
+
+    pub fn running(&self) -> impl Iterator<Item = &AgentRun> {
+        self.runs.iter().filter(|run| run.ended.is_none())
+    }
+
+    /// Forgets the runs that ended more than [`LINGER`] ago. Whether any went.
+    pub fn prune(&mut self) -> bool {
+        let before = self.runs.len();
+        self.runs.retain(|run| run.ended.is_none_or(|(_, at)| at.elapsed() < LINGER));
+        self.runs.len() != before
+    }
+}
+
+/// What the card lists: a run of the CLI's, or an `Agent` tool row that has no result yet (for a
+/// CLI that does not report tasks).
+pub struct CardRow {
+    pub description: SharedString,
+    pub kind: Option<SharedString>,
+    pub background: bool,
+    pub activity: Option<SharedString>,
+    pub took: Duration,
+    pub tool_uses: u64,
+    pub ended: Option<AgentOutcome>,
+}
+
+impl CardRow {
+    pub fn of(run: &AgentRun) -> Self {
+        CardRow {
+            description: run.description.clone(),
+            kind: run.kind.clone(),
+            background: run.background,
+            activity: run.activity.clone(),
+            took: run.took(),
+            tool_uses: run.tool_uses,
+            ended: run.ended.map(|(outcome, _)| outcome),
+        }
+    }
+}
+
+/// The header's words: "2 subagents running", "1 subagent finished", "1 of 3 subagents failed".
+pub fn card_title(rows: &[CardRow]) -> String {
+    let running = rows.iter().filter(|row| row.ended.is_none()).count();
+    let failed = rows.iter().filter(|row| row.ended == Some(AgentOutcome::Failed)).count();
+    let noun = |n: usize| if n == 1 { "subagent" } else { "subagents" };
+    if running > 0 {
+        return format!("{running} {} running", noun(running));
+    }
+    if failed > 0 {
+        return if failed == rows.len() {
+            format!("{failed} {} failed", noun(failed))
+        } else {
+            format!("{failed} of {} {} failed", rows.len(), noun(rows.len()))
+        };
+    }
+    format!("{} {} finished", rows.len(), noun(rows.len()))
+}
+
+/// The second line of a row: "Explore · background · Reading LoginController.php".
+pub fn row_detail(row: &CardRow) -> String {
+    let state = match row.ended {
+        Some(AgentOutcome::Failed) => Some("failed"),
+        Some(AgentOutcome::Stopped) => Some("stopped"),
+        _ => None,
+    };
+    let activity = row.ended.is_none().then(|| row.activity.as_deref()).flatten();
+    // "general-purpose" is what a subagent is when nothing else was asked for: not worth a word
+    let kind = row.kind.as_deref().filter(|kind| *kind != "general-purpose");
+    [kind, row.background.then_some("background"), state, activity]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Roughly how tall the card is, so that the end of the conversation can scroll out from under
+/// it.
+pub fn card_height(rows: usize, folded: bool) -> Pixels {
+    let shown = if folded { 0 } else { rows.min(MAX_ROWS) };
+    px(46. + shown as f32 * ROW_HEIGHT)
+}
+
+/// Rows past this many scroll.
+const MAX_ROWS: usize = 5;
+const ROW_HEIGHT: f32 = 42.;
+
+impl ClaudePanel {
+    /// The card of the session `key`, at the bottom right of its conversation; `None` while it
+    /// has no subagents.
+    pub(super) fn render_agents_card(&self, key: u64, rows: Vec<CardRow>, accent: Hsla, mono: &SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if rows.is_empty() {
+            return None;
+        }
+        let folded = self.agents_folded;
+        let running = rows.iter().any(|row| row.ended.is_none());
+        let failed = rows.iter().any(|row| row.ended == Some(AgentOutcome::Failed));
+        let marker: AnyElement = if running {
+            let dot = div().flex_none().size(px(6.)).rounded_full().bg(accent);
+            motion::pulse(dot, SharedString::from(format!("claude-agents-dot-{key}")), 0., cx)
+        } else if failed {
+            Icon::new(IconName::Close).xsmall().flex_none().text_color(hex(ERROR_TEXT)).into_any_element()
+        } else {
+            Icon::new(IconName::Check).xsmall().flex_none().text_color(hex(GREEN_TEXT)).into_any_element()
+        };
+        let header = h_flex()
+            .id(SharedString::from(format!("claude-agents-header-{key}")))
+            .flex_none()
+            .gap_2()
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|el| el.bg(hex(CONTROL_BG)))
+            .child(div().w(px(12.)).flex_none().flex().justify_center().child(marker))
+            .child(div().flex_1().min_w_0().truncate().text_color(hex(TEXT_SOFT)).child(card_title(&rows)))
+            .child(
+                Icon::new(if folded { IconName::ChevronUp } else { IconName::ChevronDown })
+                    .xsmall()
+                    .flex_none()
+                    .text_color(theme::muted()),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.agents_folded = !this.agents_folded;
+                cx.notify();
+            }));
+        let list = (!folded).then(|| {
+            let items = rows.iter().enumerate().map(|(ix, row)| render_row(key, ix, row, mono));
+            v_flex()
+                .id(SharedString::from(format!("claude-agents-list-{key}")))
+                .max_h(px(MAX_ROWS as f32 * ROW_HEIGHT))
+                .overflow_y_scroll()
+                .children(items)
+        });
+        let surface = popover_surface("claude-agents", key, v_flex().w_full().gap(px(2.)).child(header).children(list), cx);
+        Some(
+            div()
+                .id(SharedString::from(format!("claude-agents-{key}")))
+                .absolute()
+                .bottom(px(10.))
+                .right(px(16.))
+                .w(px(320.))
+                .max_w(relative(0.9))
+                .occlude()
+                .child(surface)
+                .into_any_element(),
+        )
+    }
+}
+
+fn render_row(key: u64, ix: usize, row: &CardRow, mono: &SharedString) -> AnyElement {
+    let status: AnyElement = match row.ended {
+        None => Spinner::new().xsmall().color(theme::muted()).into_any_element(),
+        Some(AgentOutcome::Completed) => Icon::new(IconName::Check).xsmall().text_color(hex(GREEN_TEXT)).into_any_element(),
+        Some(AgentOutcome::Failed) => Icon::new(IconName::Close).xsmall().text_color(hex(ERROR_TEXT)).into_any_element(),
+        Some(AgentOutcome::Stopped) => Icon::new(IconName::Close).xsmall().text_color(theme::muted()).into_any_element(),
+    };
+    let detail = row_detail(row);
+    let stats = [Some(logic::clock(row.took)), (row.tool_uses > 0).then(|| tools_label(row.tool_uses))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    h_flex()
+        .id(SharedString::from(format!("claude-agent-{key}-{ix}")))
+        .flex_none()
+        .items_start()
+        .gap_2()
+        .h(px(ROW_HEIGHT))
+        .px(px(8.))
+        .py(px(5.))
+        .when(row.ended.is_some(), |el| el.opacity(0.65))
+        .child(div().w(px(12.)).mt(px(2.)).flex_none().flex().justify_center().child(status))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(div().truncate().child(row.description.clone()))
+                .when(!detail.is_empty(), |col| {
+                    col.child(div().truncate().text_size(small_size()).text_color(theme::muted()).child(detail))
+                }),
+        )
+        .child(div().flex_none().mt(px(1.)).font_family(mono.clone()).text_size(small_size()).text_color(theme::muted()).child(stats))
+        .into_any_element()
+}
+
+fn tools_label(count: u64) -> String {
+    if count == 1 { "1 tool".to_string() } else { format!("{count} tools") }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use tandom_core::api::AgentOutcome;
+
+    use super::{card_title, row_detail, Agents, CardRow, LINGER};
+
+    fn row(ended: Option<AgentOutcome>) -> CardRow {
+        CardRow { description: "Find the login form".into(), kind: None, background: false, activity: None, took: Duration::ZERO, tool_uses: 0, ended }
+    }
+
+    #[test]
+    fn a_run_lives_from_start_to_its_end_and_lingers() {
+        let mut agents = Agents::default();
+        agents.started("a1".into(), "Find the login form".into(), Some("Explore".into()), false, None);
+        agents.started("a1".into(), "again".into(), None, false, None);
+        agents.started("a2".into(), "Review the routes".into(), None, true, None);
+        assert!(agents.reported);
+        assert_eq!(agents.runs.len(), 2);
+
+        agents.progress("a1", Some("Reading login.php".into()), Some(3), Some(1200));
+        agents.progress("shell-of-a1", Some("ls".into()), Some(9), None);
+        assert_eq!(agents.runs[0].activity.as_deref(), Some("Reading login.php"));
+        assert_eq!(agents.runs[0].tool_uses, 3);
+
+        agents.ended("a1", AgentOutcome::Completed);
+        assert_eq!(agents.running().count(), 1);
+        // a finished run stays a while, with its outcome
+        assert!(!agents.prune());
+        agents.runs[0].ended = Some((AgentOutcome::Completed, Instant::now() - LINGER));
+        assert!(agents.prune());
+        assert_eq!(agents.runs.len(), 1);
+    }
+
+    #[test]
+    fn the_end_of_a_turn_ends_only_the_foreground() {
+        let mut agents = Agents::default();
+        agents.started("fg".into(), "a".into(), None, false, None);
+        agents.started("bg".into(), "b".into(), None, true, None);
+        agents.turn_ended(false);
+        assert_eq!(agents.runs[0].ended.map(|(o, _)| o), Some(AgentOutcome::Stopped));
+        assert!(agents.runs[1].ended.is_none());
+        agents.process_gone();
+        assert_eq!(agents.runs[1].ended.map(|(o, _)| o), Some(AgentOutcome::Stopped));
+    }
+
+    #[test]
+    fn titles() {
+        assert_eq!(card_title(&[row(None)]), "1 subagent running");
+        assert_eq!(card_title(&[row(None), row(Some(AgentOutcome::Completed))]), "1 subagent running");
+        assert_eq!(card_title(&[row(None), row(None)]), "2 subagents running");
+        assert_eq!(card_title(&[row(Some(AgentOutcome::Completed)), row(Some(AgentOutcome::Completed))]), "2 subagents finished");
+        assert_eq!(card_title(&[row(Some(AgentOutcome::Failed))]), "1 subagent failed");
+        assert_eq!(card_title(&[row(Some(AgentOutcome::Failed)), row(Some(AgentOutcome::Completed))]), "1 of 2 subagents failed");
+    }
+
+    #[test]
+    fn details() {
+        let mut busy = row(None);
+        busy.kind = Some("Explore".into());
+        busy.background = true;
+        busy.activity = Some("Reading login.php".into());
+        assert_eq!(row_detail(&busy), "Explore · background · Reading login.php");
+        // a finished one says how it ended, not what it last did
+        busy.ended = Some(AgentOutcome::Failed);
+        assert_eq!(row_detail(&busy), "Explore · background · failed");
+        assert_eq!(row_detail(&row(Some(AgentOutcome::Completed))), "");
+        let mut plain = row(None);
+        plain.kind = Some("general-purpose".into());
+        assert_eq!(row_detail(&plain), "");
+    }
+}

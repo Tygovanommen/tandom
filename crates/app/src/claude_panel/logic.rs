@@ -65,6 +65,82 @@ impl ToolLine {
     }
 }
 
+/// How a turn left a file, in the Changes card under its answer (the Commit view's words).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Modified,
+    New,
+    Deleted,
+}
+
+impl Change {
+    pub fn word(self) -> &'static str {
+        match self {
+            Change::Modified => "modified",
+            Change::New => "new",
+            Change::Deleted => "deleted",
+        }
+    }
+}
+
+/// A file a turn changed: its full path, where it shows (relative to its repo) and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: PathBuf,
+    /// Relative to its repo, as in the tool rows.
+    pub detail: String,
+    /// The repo's label; empty outside the repos.
+    pub repo: String,
+    pub change: Change,
+}
+
+/// The files the calls in `lines` changed, each once, in the order they were first changed. Pass
+/// only the calls that succeeded. A file made and then edited stays new; one deleted at the end
+/// is deleted; one deleted and made again is modified.
+pub fn changed_files<'a>(lines: impl IntoIterator<Item = &'a ToolLine>) -> Vec<ChangedFile> {
+    let mut files: Vec<ChangedFile> = Vec::new();
+    for line in lines {
+        let Some(path) = line.path.as_ref() else {
+            continue;
+        };
+        let change = match (line.kind, line.verb.as_str()) {
+            (_, "Delete") => Change::Deleted,
+            (ToolKind::Edit, _) => Change::Modified,
+            (ToolKind::Create, _) => Change::New,
+            (ToolKind::Other, _) => continue,
+        };
+        match files.iter_mut().find(|file| &file.path == path) {
+            Some(file) => {
+                file.change = match (file.change, change) {
+                    (Change::New, Change::Modified) => Change::New,
+                    (Change::Deleted, Change::New | Change::Modified) => Change::Modified,
+                    (_, later) => later,
+                };
+            }
+            None => files.push(ChangedFile { path: path.clone(), detail: line.detail.clone(), repo: line.repo.clone(), change }),
+        }
+    }
+    files
+}
+
+/// The title of the Changes card: "3 files changed in 2 repos".
+pub fn changes_title(files: &[ChangedFile]) -> String {
+    let count = if files.len() == 1 { "1 file changed".to_string() } else { format!("{} files changed", files.len()) };
+    let mut repos: Vec<&str> = files.iter().map(|file| file.repo.as_str()).filter(|repo| !repo.is_empty()).collect();
+    repos.sort_unstable();
+    repos.dedup();
+    if repos.len() > 1 { format!("{count} in {} repos", repos.len()) } else { count }
+}
+
+/// "backend", "backend and frontend", "api, web and docs": the repos a session can edit.
+pub fn repo_list(names: &[String]) -> String {
+    match names {
+        [] => "all of its repos".to_string(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// A file the image viewer can show, by its extension.
 pub fn is_image(path: &Path) -> bool {
     let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -564,6 +640,46 @@ mod tests {
         CODEX_DEFAULT_MODEL_HINT, DEFAULT_MODEL_HINT,
     };
     use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
+    use super::{changed_files, changes_title, repo_list, Change};
+
+    #[test]
+    fn a_turn_lists_each_changed_file_once() {
+        let roots = vec![(PathBuf::from("/t/backend"), "backend".to_string()), (PathBuf::from("/t/frontend"), "frontend".to_string())];
+        let lines = [
+            tool_line("Read", "/t/backend/routes/api.php", &roots),
+            tool_line("Edit", "/t/backend/app/Login.php", &roots),
+            tool_line("Write", "/t/frontend/pages/login.vue", &roots),
+            tool_line("Edit", "/t/frontend/pages/login.vue", &roots),
+            tool_line("Edit", "/t/backend/app/Login.php", &roots),
+            tool_line("Bash", "php artisan test", &roots),
+            tool_line("Delete", "/t/backend/old.php", &roots),
+        ];
+        let files = changed_files(&lines);
+        let got: Vec<(&str, &str, Change)> = files.iter().map(|f| (f.detail.as_str(), f.repo.as_str(), f.change)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("app/Login.php", "backend", Change::Modified),
+                ("pages/login.vue", "frontend", Change::New),
+                ("old.php", "backend", Change::Deleted),
+            ]
+        );
+        assert_eq!(changes_title(&files), "3 files changed in 2 repos");
+        assert_eq!(changes_title(&files[..1]), "1 file changed");
+        // deleted and written again: it was there before, so it is modified
+        let again = [tool_line("Delete", "/t/backend/a.php", &roots), tool_line("Write", "/t/backend/a.php", &roots)];
+        assert_eq!(changed_files(&again)[0].change, Change::Modified);
+        // a path the tool gave relative (no full path) can not be opened, so it is left out
+        assert!(changed_files(&[tool_line("Edit", "relative.php", &roots)]).is_empty());
+    }
+
+    #[test]
+    fn repos_read_as_a_list() {
+        assert_eq!(repo_list(&[]), "all of its repos");
+        assert_eq!(repo_list(&["backend".into()]), "backend");
+        assert_eq!(repo_list(&["backend".into(), "frontend".into()]), "backend and frontend");
+        assert_eq!(repo_list(&["api".into(), "web".into(), "docs".into()]), "api, web and docs");
+    }
 
     #[test]
     fn token_counts_are_short() {

@@ -89,6 +89,8 @@ impl Demo {
                 ClaudePanelEvent::OpenServer(url) => format!("OpenServer {url}"),
                 ClaudePanelEvent::OpenLink(url) => format!("OpenLink {url}"),
                 ClaudePanelEvent::Hide => "Hide".to_string(),
+                ClaudePanelEvent::ShowChange(path) => format!("ShowChange {}", path.display()),
+                ClaudePanelEvent::ShowCommit => "ShowCommit".to_string(),
             };
             eprintln!("EVENT {line}");
             this.last_event = line.chars().take(48).collect::<String>().into();

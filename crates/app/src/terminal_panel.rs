@@ -18,6 +18,8 @@ use crate::{assets, theme, ui};
 pub enum TerminalPanelEvent {
     /// The hide button, or the last tab closed: the shell hides the panel.
     Hide,
+    /// A web address was Cmd+clicked in a terminal.
+    OpenLink(String),
 }
 
 struct TerminalTab {
@@ -85,6 +87,7 @@ impl TerminalPanel {
                 }
             }
             TerminalViewEvent::Exited { quick_failure: true } => {}
+            TerminalViewEvent::OpenLink(url) => cx.emit(TerminalPanelEvent::OpenLink(url.clone())),
         });
         self.tabs.push(TerminalTab { view: view.clone(), label: label.into(), dir: cwd, base, _subscription: subscription });
         self.active = self.tabs.len() - 1;

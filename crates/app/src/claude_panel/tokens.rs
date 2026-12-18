@@ -31,6 +31,10 @@ pub fn ui_size() -> Pixels { px(13.) } // theme::font_size()
 pub fn small_size() -> Pixels { px(12.) } // theme::font_small()
 pub fn row_size() -> Pixels { px(26.) } // theme::tab_height(): session tabs and header buttons
 pub fn control_size() -> Pixels { px(24.) } // none yet: buttons in the input box, attachment chips
+/// A row of a run of tool calls, its top border included.
+pub fn tool_row_height() -> Pixels { px(28.) }
+/// How many of its latest calls a run shows while it goes on by itself.
+pub const LIVE_TOOL_ROWS: usize = 6;
 pub fn session_tab_max() -> Pixels { px(150.) }
 /// How far a chevron at the side of the session tabs scrolls them.
 pub fn tab_scroll_step() -> Pixels { px(120.) }
@@ -43,8 +47,12 @@ pub fn composer_narrow() -> Pixels { px(330.) }
 pub const HOVER_TIME: Duration = Duration::from_millis(120);
 /// Popovers, new messages and tool rows fading and rising in; the tab underline sliding.
 pub const ENTER_TIME: Duration = Duration::from_millis(160);
+/// A run of tool calls folding open or shut, and its latest calls sliding up as more come in.
+pub const FOLD_TIME: Duration = Duration::from_millis(200);
 /// One beat of the "Claude is working" dots.
 pub const PULSE_TIME: Duration = Duration::from_millis(1200);
+/// One breath of the input's accent border while a turn runs.
+pub const RING_TIME: Duration = Duration::from_millis(2400);
 /// How far a popover rises while it fades in.
 pub fn popover_rise() -> Pixels { px(6.) }
 /// How far a new message or tool row rises while it fades in.

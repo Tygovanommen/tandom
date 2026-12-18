@@ -11,6 +11,8 @@
 //! instead of the `claude` on the PATH (`scripts/fake-claude.sh` is a scripted stand-in);
 //! `WS_CODEX_CLI` does the same for `codex`.
 
+#[path = "claude_panel/agents.rs"]
+mod agents;
 #[path = "claude_panel/logic.rs"]
 pub(crate) mod logic;
 #[path = "claude_panel/motion.rs"]
@@ -43,10 +45,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use tandom_core::api::{
-    self, ClaudeEvent, ClaudeOptions, ClaudeSession, ClaudeSettings, ModelChoice, PastSession, Provider, RateWindow,
+    self, AgentOutcome, ClaudeEvent, ClaudeOptions, ClaudeSession, ClaudeSettings, ModelChoice, PastSession, Provider, RateWindow,
     SessionInfo, TranscriptItem,
 };
-use tandom_core::dev_server;
+use tandom_core::{dev_server, weblinks};
 
 use crate::theme::px;
 use crate::claude_contract::{AgentTask, ClaudePanelEvent, PanelContext};
@@ -107,6 +109,8 @@ enum Item {
     Note(SharedString),
     /// The end of a turn: how long it took and the tokens it cost.
     Summary { took: Duration, input: u64, output: u64 },
+    /// The files a turn changed, under its answer: each opens its diff, Commit… the Commit view.
+    Changes(Vec<logic::ChangedFile>),
 }
 
 /// A run of tool calls with no text in between. Two or more fold behind one header line that
@@ -134,8 +138,10 @@ impl ToolGroup {
         self.rows.iter().any(|row| row.ok.is_none())
     }
 
+    /// Open while its calls run (so the work shows as it happens), folded once they are done,
+    /// unless the user clicked the header.
     fn is_open(&self) -> bool {
-        self.rows.iter().any(|row| row.pending_permission.is_some()) || self.open.unwrap_or(false)
+        self.rows.iter().any(|row| row.pending_permission.is_some()) || self.open.unwrap_or_else(|| self.running())
     }
 
     /// How long it ran, or has been running.
@@ -149,6 +155,22 @@ fn push_tool_row(items: &mut Vec<Item>, row: ToolRow) {
     match items.last_mut() {
         Some(Item::Tools(group)) if group.took.is_none() => group.rows.push(row),
         _ => items.push(Item::Tools(ToolGroup::new(row))),
+    }
+}
+
+/// A live call: one of a subagent goes with the run that holds the call that started it, even
+/// when that run closed (text came, or the turn ended while the subagent works on in the
+/// background); any other call goes as [`push_tool_row`] puts it.
+fn push_call_row(items: &mut Vec<Item>, row: ToolRow) {
+    let holder = row.parent.as_deref().and_then(|parent| {
+        items.iter_mut().rev().find_map(|item| match item {
+            Item::Tools(group) if group.rows.iter().any(|r| r.id.as_deref() == Some(parent)) => Some(group),
+            _ => None,
+        })
+    });
+    match holder {
+        Some(group) => group.rows.push(row),
+        None => push_tool_row(items, row),
     }
 }
 
@@ -182,6 +204,11 @@ struct ToolRow {
     started: Instant,
     /// Its result shows what a command printed, so a server it announces counts.
     shows_output: bool,
+    /// The CLI's id of the call, which its result names; `None` for Codex and the history.
+    id: Option<String>,
+    /// The id of the `Agent`/`Task` call whose subagent made this call; `None` for the
+    /// conversation's own calls.
+    parent: Option<String>,
 }
 
 /// A tool call waiting for the user to allow or deny it ([`ClaudeEvent::PermissionRequest`]),
@@ -292,6 +319,8 @@ struct Session {
     /// A session that came from the saved state or the history and whose earlier messages were
     /// not looked up yet.
     needs_transcript: bool,
+    /// Its subagents, for the card at the bottom right of the conversation.
+    agents: agents::Agents,
     _input_events: Subscription,
 }
 
@@ -310,6 +339,8 @@ pub struct ClaudePanel {
     agent_models: Vec<(Provider, Vec<ModelChoice>)>,
     history: Vec<PastSession>,
     history_loaded: bool,
+    /// The history is being read for the starters of an empty session.
+    history_loading: bool,
     history_open: bool,
     /// Whether the pointer is over the panel: the hide button fades in while it is.
     hovered: bool,
@@ -341,6 +372,8 @@ pub struct ClaudePanel {
     wide: bool,
     /// A task redraws the panel every second while a turn runs, so that its clocks move.
     ticking: bool,
+    /// The subagents card was folded down to its header.
+    agents_folded: bool,
 }
 
 impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
@@ -368,6 +401,7 @@ impl ClaudePanel {
             agent_models: Vec::new(),
             history: Vec::new(),
             history_loaded: false,
+            history_loading: false,
             history_open: false,
             hovered: false,
             model_open: false,
@@ -386,6 +420,7 @@ impl ClaudePanel {
             composer_width: Rc::new(Cell::new(px(0.))),
             wide: false,
             ticking: false,
+            agents_folded: false,
             ctx,
         };
         for info in panel.ctx.sessions.clone() {
@@ -495,14 +530,46 @@ impl ClaudePanel {
     pub fn running_agent_tasks(&self) -> Vec<AgentTask> {
         self.sessions
             .iter()
-            .flat_map(|session| session.items.iter())
+            .flat_map(|session| -> Vec<AgentTask> {
+                if session.agents.reported {
+                    let runs = session.agents.running();
+                    runs.map(|run| AgentTask { label: run.description.to_string(), started: run.started }).collect()
+                } else {
+                    Self::agent_rows(session).map(|row| AgentTask { label: row.line.detail.clone(), started: row.started }).collect()
+                }
+            })
+            .collect()
+    }
+
+    /// The `Agent`/`Task` tool rows of `session` that have no result yet: its subagents, for a
+    /// CLI that does not report them as tasks (see the `agents` module).
+    fn agent_rows(session: &Session) -> impl Iterator<Item = &ToolRow> {
+        session
+            .items
+            .iter()
             .filter_map(|item| match item {
                 Item::Tools(group) => Some(group.rows.iter()),
                 _ => None,
             })
             .flatten()
             .filter(|row| row.ok.is_none() && row.line.verb == "Agent")
-            .map(|row| AgentTask { label: row.line.detail.clone(), started: row.started })
+    }
+
+    /// What the subagents card of `session` lists.
+    fn agent_card_rows(session: &Session) -> Vec<agents::CardRow> {
+        if session.agents.reported {
+            return session.agents.runs.iter().map(agents::CardRow::of).collect();
+        }
+        Self::agent_rows(session)
+            .map(|row| agents::CardRow {
+                description: row.line.detail.clone().into(),
+                kind: None,
+                background: false,
+                activity: None,
+                took: row.started.elapsed(),
+                tool_uses: 0,
+                ended: None,
+            })
             .collect()
     }
 
@@ -569,6 +636,7 @@ impl ClaudePanel {
         Session {
             key,
             needs_transcript: info.id.is_some(),
+            agents: agents::Agents::default(),
             info,
             items: Vec::new(),
             input,
@@ -816,7 +884,7 @@ impl ClaudePanel {
                             earlier.push(Item::User { text: text.into(), attachments: Vec::new() })
                         }
                         TranscriptItem::Assistant(text) => {
-                            earlier.push(Item::Assistant(cx.new(|cx| TextViewState::markdown(&text, cx))))
+                            earlier.push(Item::Assistant(cx.new(|cx| TextViewState::markdown(&weblinks::linkify_markdown(&text), cx))))
                         }
                         TranscriptItem::Tool { name, summary, ok } => {
                             let line = logic::tool_line(&name, &summary, &roots);
@@ -830,6 +898,8 @@ impl ClaudePanel {
                                 fail_reason: None,
                                 started: Instant::now(),
                                 shows_output: false,
+                                id: None,
+                                parent: None,
                             };
                             push_tool_row(&mut earlier, row);
                         }
@@ -1127,6 +1197,10 @@ impl ClaudePanel {
             return;
         };
         let old = session.claude.take();
+        if old.is_some() {
+            // the new process starts without the old one's subagents
+            session.agents.process_gone();
+        }
         session.stale = false;
         let turn = session.turn;
         let (tx, rx) = async_channel::unbounded::<ClaudeEvent>();
@@ -1293,6 +1367,9 @@ impl ClaudePanel {
                 if session.server_command {
                     server = dev_server::local_url(&text);
                 }
+                // the deltas showed the text as it came; the complete text also links the
+                // addresses GFM leaves as text (`localhost:5173`, an address in backticks)
+                let text = weblinks::linkify_markdown(&text);
                 match session.streaming.take() {
                     Some(block) => block.update(cx, |state, cx| state.set_text(&text, cx)),
                     None => {
@@ -1301,7 +1378,7 @@ impl ClaudePanel {
                     }
                 }
             }
-            ClaudeEvent::ToolUse { name, summary } => {
+            ClaudeEvent::ToolUse { name, summary, id, parent } => {
                 session.streaming = None;
                 session.used_tools = true;
                 if name == "Bash" && dev_server::starts_server(&summary) {
@@ -1319,8 +1396,10 @@ impl ClaudePanel {
                     fail_reason: None,
                     started: Instant::now(),
                     shows_output,
+                    id,
+                    parent,
                 };
-                push_tool_row(&mut session.items, row);
+                push_call_row(&mut session.items, row);
             }
             ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input } => {
                 session.streaming = None;
@@ -1345,6 +1424,8 @@ impl ClaudePanel {
                             fail_reason: None,
                             started: Instant::now(),
                             shows_output,
+                            id: None,
+                            parent: None,
                         };
                         push_tool_row(&mut session.items, row);
                     }
@@ -1352,10 +1433,16 @@ impl ClaudePanel {
                 // Claude cannot go on without the user: say so at once, not only at turn's end.
                 session.mark = Some(Mark::Attention);
             }
-            ClaudeEvent::ToolResult { ok, server_url, reason } => {
-                // for the latest call that has no result yet
+            ClaudeEvent::ToolResult { ok, server_url, reason, id } => {
+                // for the call it names; else (Codex, or a call whose ToolUse never came) the
+                // latest one without an id that has no result yet
+                let named = id.as_deref().is_some_and(|id| {
+                    session.items.iter().any(|item| matches!(item, Item::Tools(group) if group.rows.iter().any(|row| row.ok.is_none() && row.id.as_deref() == Some(id))))
+                });
                 let open = session.items.iter_mut().rev().find_map(|item| match item {
-                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| row.ok.is_none()),
+                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| {
+                        row.ok.is_none() && if named { row.id == id } else { row.id.is_none() || id.is_none() }
+                    }),
                     _ => None,
                 });
                 if let Some(row) = open {
@@ -1377,15 +1464,20 @@ impl ClaudePanel {
                 // new process that resumes the conversation.
                 let died = session.claude.as_ref().is_some_and(|claude| claude.has_exited());
                 if died {
+                    session.agents.process_gone();
                     let dead = session.claude.take();
                     cx.background_spawn(async move { drop(dead) }).detach();
                     if session.running {
                         ended = Some(end_turn(session, &settings, false, &[]));
+                    } else {
+                        // the calls of the background subagents that died with it
+                        finish_open_tools(session);
                     }
                 }
             }
             ClaudeEvent::Done { ok, denied_tools, .. } => {
                 session.streaming = None;
+                session.agents.turn_ended(ok);
                 if session.running {
                     ended = Some(end_turn(session, &settings, ok, &denied_tools));
                 } else {
@@ -1417,6 +1509,17 @@ impl ClaudePanel {
                 match usage.windows.iter_mut().find(|(id, _)| *id == model) {
                     Some(known) => known.1 = tokens,
                     None => usage.windows.push((model, tokens)),
+                }
+            }
+            ClaudeEvent::AgentStarted { task_id, description, kind, background, tool_use_id } => {
+                session.agents.started(task_id, description, kind, background, tool_use_id);
+            }
+            ClaudeEvent::AgentProgress { task_id, activity, tool_uses, tokens } => {
+                session.agents.progress(&task_id, activity, tool_uses, tokens);
+            }
+            ClaudeEvent::AgentEnded { task_id, outcome } => {
+                if let Some(call) = session.agents.ended(&task_id, outcome) {
+                    finish_agent_tools(session, &call, outcome == AgentOutcome::Completed);
                 }
             }
             ClaudeEvent::RateLimits(windows) => {
@@ -1706,7 +1809,7 @@ impl ClaudePanel {
     /// While a turn runs anywhere in the panel, redraws it every second: the clocks of the
     /// running turn and of its open run of calls move, which no animation asks frames for.
     fn keep_ticking(&mut self, cx: &mut Context<Self>) {
-        if self.ticking || !self.sessions.iter().any(|session| session.running) {
+        if self.ticking || !self.needs_ticks() {
             return;
         }
         self.ticking = true;
@@ -1714,7 +1817,11 @@ impl ClaudePanel {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let go_on = this
                 .update(cx, |this, cx| {
-                    let running = this.sessions.iter().any(|session| session.running);
+                    // finished subagents leave the card after a while
+                    for session in &mut this.sessions {
+                        session.agents.prune();
+                    }
+                    let running = this.needs_ticks();
                     if running {
                         cx.notify();
                     } else {
@@ -1728,6 +1835,12 @@ impl ClaudePanel {
             }
         })
         .detach();
+    }
+
+    /// A turn runs, or a subagent (perhaps one in the background, after its turn ended) is
+    /// listed in a card: something has a clock that moves.
+    fn needs_ticks(&self) -> bool {
+        self.sessions.iter().any(|session| session.running || !session.agents.runs.is_empty())
     }
 
     fn open_picker(&mut self, picker: Picker, open: bool, cx: &mut Context<Self>) {
@@ -1846,6 +1959,20 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
     let took = session.turn_started.take().map(|at| at.elapsed()).unwrap_or_default();
     let (input, output) = std::mem::take(&mut session.turn_tokens);
     session.message_tokens.clear();
+    let changed = logic::changed_files(
+        session
+            .items
+            .iter()
+            .skip(session.turn_first_item)
+            .filter_map(|item| match item {
+                Item::Tools(group) => Some(group.rows.iter().filter(|row| row.ok == Some(true)).map(|row| &row.line)),
+                _ => None,
+            })
+            .flatten(),
+    );
+    if !changed.is_empty() {
+        session.items.push(Item::Changes(changed));
+    }
     session.items.push(Item::Summary { took, input, output });
     session.mark = match () {
         _ if attention.is_some() => Some(Mark::Attention),
@@ -1868,13 +1995,33 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
 }
 
 /// A turn that ended leaves no tool row spinning: a call without a result did not finish.
+/// Except the calls of a subagent that runs on in the background: their results come later,
+/// and [`finish_agent_tools`] closes what is left of them when it ends.
 fn finish_open_tools(session: &mut Session) {
     close_tool_group(&mut session.items);
+    let live: Vec<String> = session.agents.running().filter(|run| run.background).filter_map(|run| run.tool_use_id.clone()).collect();
     for item in &mut session.items {
         if let Item::Tools(group) = item {
             for row in group.rows.iter_mut().filter(|row| row.ok.is_none()) {
+                if row.parent.as_ref().is_some_and(|parent| live.contains(parent)) {
+                    continue;
+                }
                 row.ok = Some(false);
                 // The turn is over; a reply would reach nobody.
+                row.pending_permission = None;
+            }
+        }
+    }
+}
+
+/// The subagent started by call `call` ended: its calls that are still open get `ok`. The CLI
+/// does not always print a background subagent's last lines after the turn is over, so a
+/// subagent that completed is taken to have finished them.
+fn finish_agent_tools(session: &mut Session, call: &str, ok: bool) {
+    for item in &mut session.items {
+        if let Item::Tools(group) = item {
+            for row in group.rows.iter_mut().filter(|row| row.ok.is_none() && row.parent.as_deref() == Some(call)) {
+                row.ok = Some(ok);
                 row.pending_permission = None;
             }
         }
@@ -1936,12 +2083,19 @@ impl Render for ClaudePanel {
         if self.active >= self.sessions.len() {
             self.active = self.sessions.len().saturating_sub(1);
         }
-        let conversation = self.render_conversation(accent, cx);
+        let empty = self.sessions.get(self.active).is_some_and(|session| session.items.is_empty() && !session.running);
         let input = self.render_input(accent, window, cx);
-        let (conversation, input) = if self.wide {
-            (centered_column(conversation, true), centered_column(input, false))
+        let (conversation, input) = if self.wide && empty {
+            // Agentic mode with nothing said yet: the input sits in the middle, between the
+            // welcome and the starters, as a chat app's new conversation.
+            (centered_column(self.render_empty(Some(input), cx), true), None)
         } else {
-            (conversation, input)
+            let conversation = self.render_conversation(accent, window, cx);
+            if self.wide {
+                (centered_column(conversation, true), Some(centered_column(input, false)))
+            } else {
+                (conversation, Some(input))
+            }
         };
         v_flex()
             .id("claude-panel")
@@ -1975,7 +2129,7 @@ impl Render for ClaudePanel {
             .child(self.render_header(window, cx))
             .child(self.render_tabs(accent, window, cx))
             .child(conversation)
-            .child(input)
+            .children(input)
             .children(self.render_image_preview(window, cx))
     }
 }
@@ -2380,7 +2534,125 @@ impl ClaudePanel {
         cx.notify();
     }
 
-    fn render_conversation(&mut self, accent: Hsla, cx: &mut Context<Self>) -> AnyElement {
+    /// A session with nothing said yet: who answers and what it can reach, then a few prompts to
+    /// start from and the latest earlier session of this ticket to resume. `input`, in agentic
+    /// mode, goes between the two.
+    fn render_empty(&mut self, input: Option<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+        let Some(session) = self.sessions.get(self.active) else {
+            return div().flex_1().into_any_element();
+        };
+        let key = session.key;
+        let provider = session.info.provider;
+        let name = provider.name();
+        if !self.history_loaded && !self.history_loading {
+            self.history_loading = true;
+            let cwd = self.ctx.ticket_dir.clone();
+            cx.spawn(async move |this, cx| {
+                let found = cx.background_spawn(async move { api::list_past_sessions(&cwd) }).await;
+                this.update(cx, |this, cx| {
+                    this.history = found;
+                    this.history_loaded = true;
+                    this.history_loading = false;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        let repos = logic::repo_list(&self.ctx.repo_names);
+        let hero = v_flex()
+            .items_center()
+            .gap(px(6.))
+            .text_center()
+            .child(provider_mark(provider, px(22.)))
+            .child(div().mt(px(4.)).font_weight(FontWeight::SEMIBOLD).child(format!("Ask {name} about this ticket")))
+            .child(div().text_size(small_size()).text_color(theme::muted()).child(format!(
+                "It works in the ticket folder and can read and edit {repos}. Switch between Claude and Codex with the button under the input."
+            )));
+
+        let explain: SharedString = if self.ctx.repo_names.len() > 1 {
+            format!("Explain how {repos} fit together: how they talk to each other and where the main parts live.").into()
+        } else {
+            "Explain how this code is organised and where the main parts live.".into()
+        };
+        let mut starters: Vec<AnyElement> = Vec::new();
+        let row = |id: SharedString, icon: &'static str, label: SharedString, hint: Option<String>| {
+            h_flex()
+                .id(id)
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(8.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|row| row.bg(hex(HOVER)))
+                .child(ui::glyph(icon, px(14.), theme::muted()))
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .children(hint.map(|hint| div().flex_none().text_size(small_size()).text_color(theme::muted()).child(hint)))
+        };
+        let prompts: [(&'static str, &'static str, SharedString); 3] = [
+            (
+                assets::ICON_SEARCH,
+                "Review the changes on this branch",
+                "Review the changes on this ticket's branch in every repo and point out anything risky.".into(),
+            ),
+            (assets::ICON_CHECK, "Run the tests and fix what fails", "Run the tests of every repo in this ticket and fix what fails.".into()),
+            (assets::ICON_FOLDER, "Explain how the code fits together", explain),
+        ];
+        for (ix, (icon, label, prompt)) in prompts.into_iter().enumerate() {
+            starters.push(
+                row(SharedString::from(format!("claude-starter-{ix}")), icon, label.into(), None)
+                    .on_click(cx.listener(move |this, _, window, cx| this.use_starter(key, prompt.clone(), window, cx)))
+                    .test_support()
+                    .into_any_element(),
+            );
+        }
+        let latest = self
+            .history
+            .iter()
+            .find(|past| !self.sessions.iter().any(|open| open.info.id.as_deref() == Some(past.id.as_str())))
+            .cloned();
+        if let Some(past) = latest {
+            let label = format!("Resume \u{201c}{}\u{201d}", past.title);
+            let hint = logic::ago(now_unix(), past.modified_unix);
+            starters.push(
+                row("claude-starter-resume".into(), assets::ICON_HISTORY, label.into(), Some(hint))
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_past(past.clone(), window, cx)))
+                    .test_support()
+                    .into_any_element(),
+            );
+        }
+        let starters = v_flex()
+            .gap(px(4.))
+            // in line with the input above it, which keeps its own side margins
+            .when(input.is_some(), |starters| starters.mx_2())
+            .child(div().px(px(8.)).text_size(small_size()).text_color(theme::muted()).child("Start with"))
+            .child(v_flex().p(px(4.)).border_1().border_color(theme::border()).rounded(px(6.)).children(starters));
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .px_4()
+            .child(v_flex().w_full().max_w(px(560.)).gap(px(18.)).child(hero).children(input).child(starters))
+            .into_any_element()
+    }
+
+    /// A starter of an empty session was clicked: its prompt goes into the input, to edit or send.
+    fn use_starter(&mut self, key: u64, prompt: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let end = prompt.len();
+        session.input.update(cx, |input, cx| {
+            input.set_value(prompt, window, cx);
+            input.focus(window, cx);
+            input.set_selected_range(end..end, cx);
+        });
+        cx.notify();
+    }
+
+    fn render_conversation(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let Some(session) = self.sessions.get_mut(self.active) else {
             return div().flex_1().into_any_element();
@@ -2396,27 +2668,12 @@ impl ClaudePanel {
         let key = session.key;
         let name = session.info.provider.name();
         if session.items.is_empty() && !session.running {
-            return v_flex()
-                .flex_1()
-                .min_h_0()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .px_6()
-                .text_color(theme::muted())
-                .child(div().text_color(hex(TEXT_SOFT)).child(format!("Ask {name} about this ticket")))
-                .child(
-                    div()
-                        .text_size(small_size())
-                        .text_center()
-                        .child("It works in the ticket folder and can read and edit all of its repos. Switch between Claude and Codex with the button at the bottom left."),
-                )
-                .into_any_element();
+            return self.render_empty(None, cx);
         }
         let panel = cx.entity().downgrade();
         let mut items = Vec::with_capacity(session.items.len());
         for (ix, item) in session.items.iter().enumerate() {
-            items.push(render_item(key, ix, item, &mono, accent, &panel, cx));
+            items.push(render_item(key, ix, item, &mono, accent, &panel, window, cx));
         }
         let running = session.running.then(|| {
             let label =
@@ -2437,6 +2694,8 @@ impl ClaudePanel {
                 .child(label)
                 .when(!stats.is_empty(), |line| line.child(div().text_color(theme::muted()).font_family(mono.clone()).child(stats)))
         });
+        let card_rows = Self::agent_card_rows(session);
+        let card_room = (!card_rows.is_empty()).then(|| agents::card_height(card_rows.len(), self.agents_folded));
         let view = cx.entity().downgrade();
         let scroll = session.scroll.clone();
         let chat = div()
@@ -2454,8 +2713,12 @@ impl ClaudePanel {
                 })
                 .ok();
             })
-            .child(v_flex().p_3().pr(px(16.)).gap(px(10.)).children(items).children(running));
-        div().flex_1().min_h_0().relative().child(chat).vertical_scrollbar(&scroll).into_any_element()
+            .child(v_flex().p_3().pr(px(16.)).gap(px(10.)).children(items).children(running).when_some(card_room, |list, room| {
+                // the end of the conversation can scroll out from under the card
+                list.child(div().flex_none().h(room))
+            }));
+        let card = self.render_agents_card(key, card_rows, accent, &mono, cx);
+        div().flex_1().min_h_0().relative().child(chat).vertical_scrollbar(&scroll).children(card).into_any_element()
     }
 
     fn render_input(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2778,7 +3041,8 @@ impl ClaudePanel {
             .mx_2()
             .mb_2()
             .border_1()
-            .border_color(hex(INPUT_BORDER))
+            // While a turn runs the border takes the workspace accent (and breathes, below).
+            .border_color(if session.running { accent } else { hex(INPUT_BORDER) })
             .rounded(px(8.))
             .bg(hex(INPUT_BG))
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(accent))
@@ -2820,9 +3084,22 @@ impl ClaudePanel {
                     .child(action)
                     .child(self.measure_composer(cx)),
             );
+        let card = if session.running && !motion::reduced(cx) {
+            card.with_animation(
+                ("claude-composer-ring", key as usize),
+                Animation::new(RING_TIME).repeat().with_max_fps(30.),
+                move |card, t| {
+                    let wave = 0.5 - 0.5 * (t * std::f32::consts::TAU).cos();
+                    card.border_color(accent.opacity(0.4 + 0.6 * wave))
+                },
+            )
+            .into_any_element()
+        } else {
+            card.into_any_element()
+        };
         match queue {
             Some(queue) => v_flex().flex_none().child(queue).child(card).into_any_element(),
-            None => card.into_any_element(),
+            None => card,
         }
     }
 
@@ -3230,7 +3507,8 @@ fn render_item(
     mono: &SharedString,
     accent: Hsla,
     panel: &WeakEntity<ClaudePanel>,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let item_id = |part: &str| SharedString::from(format!("claude-item-{key}-{ix}{part}"));
     let element = match item {
@@ -3292,14 +3570,34 @@ fn render_item(
             // one call shows as it is; a run of them folds behind a header
             let folds = rows.len() > 1;
             let open = !folds || group.is_open();
-            let header = folds.then(|| tool_group_header(key, ix, group, mono, accent, panel, cx));
-            return v_flex()
-                .border_1()
-                .border_color(theme::border())
-                .rounded(px(6.))
-                .text_size(small_size())
-                .children(header)
-                .when(open, |list| list.children(rows.iter().enumerate().map(|(row_ix, row)| {
+            let header = folds.then(|| tool_group_header(key, ix, group, mono, accent, panel, window, cx));
+            // While a run goes on by itself (not opened by a click) only its latest calls show:
+            // a long run, as a subagent's, then keeps its height instead of pushing the
+            // conversation down with every call, and its rows slide up as calls come in. Folded,
+            // the rows stay at that tail, so a run that folds once it is done only shrinks.
+            let tail = rows.len().saturating_sub(LIVE_TOOL_ROWS);
+            let live = folds && group.running() && group.open.is_none();
+            let (shown, hidden) = match () {
+                _ if !open => (0, tail),
+                _ if live => (rows.len() - tail, tail),
+                _ => (rows.len(), 0),
+            };
+            let fold_key = format!("claude-group-{key}-{ix}");
+            let height = motion::ease_fold(&fold_key, "height", tool_row_height() * shown as f32, window, cx);
+            let offset = motion::ease_fold(&fold_key, "offset", tool_row_height() * hidden as f32, window, cx);
+            // Only the call that runs now is lit (a subagent's own call, not the Agent call
+            // waiting on it); the light moves along with it.
+            let lit_row = rows.iter().rposition(|row| row.ok.is_none() && row.pending_permission.is_none());
+            let mut lines = Vec::new();
+            // rows are drawn while open or still folding shut
+            if open || height > px(0.5) {
+                for (row_ix, row) in rows.iter().enumerate() {
+                    let lit = if lit_row == Some(row_ix) { hex(HOVER) } else { motion::clear(hex(HOVER)) };
+                    let lit = motion::ease_colour(&format!("claude-tool-{key}-{ix}-{row_ix}"), "lit", lit, window, cx);
+                    lines.push((row_ix, row, lit));
+                }
+            }
+            let lines = lines.into_iter().map(|(row_ix, row, lit)| {
                     let failed = row.ok == Some(false);
                     let verb_colour = match row.line.kind {
                         _ if row.pending_permission.is_some() || row.declined => hex(AMBER_TEXT),
@@ -3375,8 +3673,10 @@ fn render_item(
                         .id(SharedString::from(format!("claude-tool-{key}-{ix}-{row_ix}")))
                         .gap_2()
                         .px(px(10.))
-                        .h(px(28.))
+                        .h(tool_row_height())
                         .when(row_ix > 0 || folds, |el| el.border_t_1().border_color(theme::border()))
+                        // the call that runs now is lit, so the eye finds it in a long list
+                        .bg(lit)
                         .child(
                             div()
                                 .flex_none()
@@ -3414,8 +3714,103 @@ fn render_item(
                         item_rise(),
                         cx,
                     )
-                })))
+                });
+            let lines: Vec<AnyElement> = lines.collect();
+            return v_flex()
+                .border_1()
+                .border_color(theme::border())
+                .rounded(px(6.))
+                // the lit row of the running call keeps to the rounded corners
+                .overflow_hidden()
+                .text_size(small_size())
+                .children(header)
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .h(height)
+                        .overflow_hidden()
+                        .when(!lines.is_empty(), |window| {
+                            window.child(v_flex().absolute().left_0().right_0().top(-offset).children(lines))
+                        }),
+                )
                 .into_any_element();
+        }
+        Item::Changes(files) => {
+            // The Commit view's rows: the name coloured by how it changed, its folder small and
+            // muted, the repo and the change on the right. A click shows the file's diff.
+            let rows = files.iter().enumerate().map(|(row_ix, file)| {
+                let (dir, name) = match file.detail.rsplit_once('/') {
+                    Some((dir, name)) => (dir.to_string(), name.to_string()),
+                    None => (String::new(), file.detail.clone()),
+                };
+                let colour = match file.change {
+                    logic::Change::Modified => hex(AMBER_TEXT),
+                    logic::Change::New => hex(GREEN_TEXT),
+                    logic::Change::Deleted => hex(ERROR_TEXT),
+                };
+                let side = if file.repo.is_empty() {
+                    file.change.word().to_string()
+                } else {
+                    format!("{} · {}", file.repo, file.change.word())
+                };
+                let path = file.path.clone();
+                let panel = panel.clone();
+                h_flex()
+                    .id(SharedString::from(format!("claude-change-{key}-{ix}-{row_ix}")))
+                    .h(px(26.))
+                    .px(px(6.))
+                    .gap(px(6.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|row| row.bg(hex(HOVER)))
+                    .child(ui::file_icon(file_icons::for_file(&name)))
+                    .child(div().flex_none().max_w(relative(0.6)).truncate().text_color(colour).child(name))
+                    .child(div().flex_1().min_w_0().truncate().text_size(theme::font_tiny()).text_color(theme::muted()).child(dir))
+                    .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(side))
+                    .tooltip(tip(format!("Show the changes of {}", file.detail)))
+                    .on_click(move |_, _, cx| {
+                        let path = path.clone();
+                        panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::ShowChange(path))).ok();
+                    })
+                    .test_support()
+            });
+            let commit_panel = panel.clone();
+            let lit = Hsla { l: (accent.l + 0.06).clamp(0., 1.), ..accent };
+            let commit = h_flex()
+                .id(SharedString::from(format!("claude-changes-commit-{key}-{ix}")))
+                .flex_none()
+                .h(control_size())
+                .px(px(10.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .bg(accent)
+                .hover(|button| button.bg(lit))
+                .text_color(hex(ON_ACCENT))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Commit…")
+                .on_click(move |_, _, cx| {
+                    commit_panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::ShowCommit)).ok();
+                })
+                .test_support();
+            v_flex()
+                .border_1()
+                .border_color(theme::border())
+                .rounded(px(6.))
+                .child(
+                    h_flex()
+                        .h(px(34.))
+                        .pl(px(10.))
+                        .pr(px(5.))
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(theme::border())
+                        .child(ui::glyph(assets::ICON_CHECK, px(14.), hex(GREEN_TEXT)))
+                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(logic::changes_title(files)))
+                        .child(commit),
+                )
+                .child(v_flex().p(px(4.)).text_size(small_size()).children(rows))
+                .into_any_element()
         }
         Item::Summary { took, input, output } => {
             let mut line = format!("This reply took {}", logic::clock(*took));
@@ -3471,9 +3866,11 @@ fn tool_group_header(
     mono: &SharedString,
     accent: Hsla,
     panel: &WeakEntity<ClaudePanel>,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let open = group.is_open();
+    let turn = motion::ease_fold(&format!("claude-group-{key}-{ix}"), "chevron", if open { 1f32 } else { 0. }, window, cx);
     let running = group.running();
     let count = group.rows.len();
     let failed = group.rows.iter().filter(|row| row.ok == Some(false)).count();
@@ -3486,8 +3883,14 @@ fn tool_group_header(
         status = status.child(
             div().flex_none().text_color(if asking { hex(AMBER_TEXT) } else { hex(TEXT_SOFT) }).child(label),
         );
-        // the call that runs now
-        if let Some(row) = group.rows.iter().rev().find(|row| row.ok.is_none()) {
+        // The call that asks, else the first that still runs: the Agent call while its
+        // subagent works, so the header holds still and its rows show the subagent's calls.
+        let current = group
+            .rows
+            .iter()
+            .find(|row| row.pending_permission.is_some())
+            .or_else(|| group.rows.iter().find(|row| row.ok.is_none()));
+        if let Some(row) = current {
             status = status
                 .child(div().flex_none().text_color(theme::muted()).child(SharedString::from(row.line.verb.clone())))
                 .child(
@@ -3526,8 +3929,9 @@ fn tool_group_header(
         .rounded(px(6.))
         .hover(|el| el.bg(hex(HOVER)))
         .child(
-            Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+            Icon::new(IconName::ChevronRight)
                 .xsmall()
+                .rotate(radians(turn * std::f32::consts::FRAC_PI_2))
                 .flex_none()
                 .text_color(theme::muted()),
         )

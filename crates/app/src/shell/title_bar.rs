@@ -6,6 +6,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Menu, Shell};
+use crate::theme::px;
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
 
@@ -33,9 +34,9 @@ impl Shell {
         let ticket = self.active_ticket().filter(|_| !folder).map(|t| t.name.clone());
 
         let switcher = |id: &'static str, rest: Hsla, hover: Hsla| {
-            ui::fade(id, rest, hover).flex().flex_none().items_center().h(px(28.)).rounded(theme::RADIUS).cursor_pointer()
+            ui::fade(id, rest, hover).flex().flex_none().items_center().h(px(28.)).rounded(theme::radius()).cursor_pointer()
         };
-        let chevron = || ui::glyph(assets::ICON_CHEVRON_DOWN, theme::CHEVRON_SIZE, theme::muted());
+        let chevron = || ui::glyph(assets::ICON_CHEVRON_DOWN, theme::chevron_size(), theme::muted());
         let toggle = |id: &'static str, icon: &'static str| {
             ui::clickable(id)
                 .flex()
@@ -43,16 +44,16 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .size(px(26.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::raised()))
-                .child(ui::glyph(icon, theme::ICON_SIZE, theme::muted()))
+                .child(ui::glyph(icon, theme::icon_size(), theme::muted()))
         };
 
         div()
             .id("title-bar")
             .relative()
-            .h(theme::TITLE_BAR_HEIGHT)
+            .h(theme::title_bar_height())
             .flex_none()
             // Windows and Linux: the bar is a caption area for the system (drag, and on Windows
             // the double click that maximises). On macOS the regions below do both themselves.
@@ -65,13 +66,13 @@ impl Shell {
                     .items_center()
                     .pr(px(10.))
                     // The room for the traffic lights on macOS; it drags and zooms like the rest.
-                    .child(self.title_region("title-bar-left", cx).w(theme::TITLE_BAR_LEFT).h_full().flex_none())
+                    .child(self.title_region("title-bar-left", cx).w(theme::title_bar_left()).h_full().flex_none())
                     .child(
                         div()
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(theme::GAP)
+                            .gap(theme::gap())
                             // Always there, also with no workspace open: its menu lists every
                             // workspace, then New workspace, Open folder and Clone repository.
                             .child(
@@ -120,9 +121,9 @@ impl Shell {
                     )
                     // The empty stretch between the two groups: a double
                     // click zooms the window, and on macOS it moves it.
-                    .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::GAP).h_full())
+                    .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::gap()).h_full())
                     .child({
-                        let right = div().flex().flex_none().items_center().gap(theme::GAP);
+                        let right = div().flex().flex_none().items_center().gap(theme::gap());
                         let right = right.when(self.active_view().is_some(), |right| {
                             right.child(
                                 toggle("toggle-agentic-mode", assets::ICON_SPARKLES)
@@ -178,7 +179,7 @@ impl Shell {
                             .gap(px(6.))
                             .h(px(28.))
                             .px(px(8.))
-                            .rounded(theme::RADIUS)
+                            .rounded(theme::radius())
                             .cursor_pointer()
                             .when_some(branch_tip, |b, tip| b.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
                             .child(ui::glyph(assets::ICON_GIT_BRANCH, px(14.), theme::muted()))
@@ -194,7 +195,7 @@ impl Shell {
                                         .when(outgoing > 0, |d| d.child(ui::glyph(assets::ICON_PUSH, px(13.), theme::green_text()))),
                                 )
                             })
-                            .child(ui::glyph(assets::ICON_CHEVRON_DOWN, theme::CHEVRON_SIZE, theme::muted()))
+                            .child(ui::glyph(assets::ICON_CHEVRON_DOWN, theme::chevron_size(), theme::muted()))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_branch_popup(window, cx))),
                     )
                     .when_some(self.vcs.branch_popup.clone().filter(|_| open), |anchor, popup| {
@@ -284,7 +285,7 @@ impl Shell {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(theme::FONT_SMALL)
+                        .text_size(theme::font_small())
                         .text_color(if selected { theme::white() } else { theme::text_soft() })
                         .child(match (running, summary) {
                             _ if self.unread.contains(&ticket.dir) => "Claude finished".to_string(),

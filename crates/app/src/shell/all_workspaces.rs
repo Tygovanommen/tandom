@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use super::title_bar::badge;
 use super::Shell;
+use crate::theme::px;
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
 
@@ -147,7 +148,7 @@ impl Shell {
                     .h(px(28.))
                     .mb(px(6.))
                     .px(px(8.))
-                    .rounded(theme::RADIUS)
+                    .rounded(theme::radius())
                     .bg(theme::input_bg())
                     .border_1()
                     .border_color(theme::border_input())
@@ -157,7 +158,7 @@ impl Shell {
                             Input::new(&self.all_search).id("all-ws-search").appearance(false).bordered(false).focus_bordered(false),
                         ),
                     )
-                    .child(div().flex_none().text_size(theme::FONT_TINY).text_color(theme::muted()).child(
+                    .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(
                         if count == total { format!("{total}") } else { format!("{count} of {total}") },
                     )),
             )
@@ -206,8 +207,8 @@ impl Shell {
         deferred(
             div()
                 .absolute()
-                .left(theme::TITLE_BAR_LEFT)
-                .top(theme::TITLE_BAR_HEIGHT)
+                .left(theme::title_bar_left())
+                .top(theme::title_bar_height())
                 .child(ui::pop_in("all-workspaces-menu", surface)),
         )
         .with_priority(1)

@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api;
 
+use crate::theme::px;
 use crate::{theme, ui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,9 +111,9 @@ impl Render for NameDialog {
             .pt(px(6.))
             .gap(px(12.))
             .child(Input::new(&self.input).id("new-entry-input").disabled(busy))
-            .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).truncate().child(format!("In {}", self.dir.display())))
+            .child(div().text_size(theme::font_small()).text_color(theme::muted()).truncate().child(format!("In {}", self.dir.display())))
             .when_some(self.error.clone(), |col, error| {
-                col.child(div().id("new-entry-error").text_size(theme::FONT_SMALL).text_color(theme::red_text()).child(error))
+                col.child(div().id("new-entry-error").text_size(theme::font_small()).text_color(theme::red_text()).child(error))
             })
             .child(
                 div()

@@ -11,6 +11,7 @@ use gpui_kit::base::motion::{transition, Transition};
 use gpui_kit::*;
 
 use super::tokens::{ENTER_TIME, HOVER_TIME, PULSE_TIME};
+use crate::theme::px;
 
 /// Set by the shell to turn the panel's animations off: `cx.set_global(ReduceMotion(true))`.
 /// Absent means `false`. Read on every render, so a change shows with the next redraw
@@ -129,7 +130,7 @@ where
     let rise = f32::from(rise);
     element
         .with_animation(id, Animation::new(ENTER_TIME).with_easing(ease_out), move |element, t| {
-            element.opacity(t).top(px(rise * (1. - t)))
+            element.opacity(t).top(crate::theme::raw_px(rise * (1. - t)))
         })
         .into_any_element()
 }
@@ -146,7 +147,7 @@ where
     let rise = f32::from(rise);
     surface
         .with_animation(id, Animation::new(ENTER_TIME).with_easing(ease_out), move |surface, t| {
-            surface.opacity(t).top(px(rise * (1. - t))).shadow(popover_shadow(t * t * t))
+            surface.opacity(t).top(crate::theme::raw_px(rise * (1. - t))).shadow(popover_shadow(t * t * t))
         })
         .into_any_element()
 }

@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::markdown::{self, FencedBlock};
 
+use crate::theme::px;
 use crate::{assets, theme, ui};
 
 /// How long typing must pause before the preview is parsed again.
@@ -160,9 +161,9 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                     .gap(px(4.))
                     .h(px(22.))
                     .px(px(6.))
-                    .rounded(theme::RADIUS_ROW)
+                    .rounded(theme::radius_row())
                     .cursor_pointer()
-                    .text_size(theme::FONT_TINY)
+                    .text_size(theme::font_tiny())
                     .text_color(theme::text_soft())
                     .hover(|s| s.bg(theme::border_input()).text_color(theme::text()))
             };
@@ -170,7 +171,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .when(!lang.is_empty(), |row| row.child(div().px(px(4.)).text_size(theme::FONT_TINY).text_color(theme::muted()).child(lang.clone())))
+                .when(!lang.is_empty(), |row| row.child(div().px(px(4.)).text_size(theme::font_tiny()).text_color(theme::muted()).child(lang.clone())))
                 .child({
                     // Keyed by file and block, so blocks (and the same block in other tabs) each
                     // keep their own; an unmatched block falls back to its place in the text.

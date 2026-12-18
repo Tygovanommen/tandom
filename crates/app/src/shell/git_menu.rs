@@ -11,6 +11,7 @@ use tandom_core::api::{self, GitError, GitErrorKind};
 
 use super::cards::{CardAction, Tone};
 use super::{ahead_of, Menu, Shell};
+use crate::theme::px;
 use crate::branch_dialog::{BranchDialog, BranchEvent, BranchMode};
 use crate::file_tree::RepoRoot;
 use crate::{file_icons, theme, ui};
@@ -248,7 +249,7 @@ impl Shell {
                     .pb(px(6.))
                     .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(repo.name.clone()))
                     .child(
-                        div().flex_1().min_w_0().truncate().font_family(mono).text_size(theme::FONT_TINY).text_color(theme::text_soft()).child(branch),
+                        div().flex_1().min_w_0().truncate().font_family(mono).text_size(theme::font_tiny()).text_color(theme::text_soft()).child(branch),
                     ),
             )
             .child(
@@ -306,7 +307,7 @@ impl Shell {
             let row = if openable { ui::menu_row(ui::eid("change-item", ix), false) } else { ui::menu_row_disabled(ui::eid("change-item", ix)).opacity(0.7) };
             row.map(|row| {
                 if folder {
-                    row.child(ui::glyph(file_icons::for_folder(false), theme::ICON_SIZE, theme::muted()))
+                    row.child(ui::glyph(file_icons::for_folder(false), theme::icon_size(), theme::muted()))
                 } else {
                     row.child(ui::file_icon(file_icons::for_file(&name)))
                 }

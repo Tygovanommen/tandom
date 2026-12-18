@@ -5,8 +5,8 @@
 //! its diff in the editor's diff preview tab; double-clicking opens it in a tab of its own.
 //!
 //! The right-click menu of a commit has PhpStorm's actions: Copy Revision Number, Checkout
-//! Revision, New Branch, Compare with Local, Cherry-Pick, Revert Commit, Undo Commit, Reset
-//! Current Branch to Here and (in a file's history) Get This Revision. The view only asks; the
+//! Revision, New Branch, Compare with Local, Cherry-Pick, Revert Commit, Undo Commit, Drop
+//! Commit, Reset Current Branch to Here and (in a file's history) Get This Revision. The view only asks; the
 //! shell confirms the risky ones and runs them (`shell/git_log_actions.rs`), then calls
 //! [`GitLogView::reload`].
 
@@ -22,6 +22,7 @@ use gpui_kit::*;
 use gpui_kit::component::WindowExt as _;
 use tandom_core::gitlog::{self, CommitDetails, CommitFile, GraphRow, LogCommit, LogQuery, RefKind, ResetMode};
 
+use crate::theme::px;
 use crate::diff_view::DiffSource;
 use crate::file_tree::RepoRoot;
 use crate::{assets, file_icons, theme, ui};
@@ -32,10 +33,10 @@ const PAGE: usize = 1000;
 const LANE: f32 = 12.;
 /// Room left of the first lane.
 const GRAPH_PAD: f32 = 6.;
-const ROW_HEIGHT: Pixels = px(24.);
-const AUTHOR_WIDTH: Pixels = px(150.);
-const DATE_WIDTH: Pixels = px(130.);
-const SIDE_WIDTH: Pixels = px(440.);
+fn row_height() -> Pixels { px(24.) }
+fn author_width() -> Pixels { px(150.) }
+fn date_width() -> Pixels { px(130.) }
+fn side_width() -> Pixels { px(440.) }
 
 /// What a log tab shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +65,8 @@ pub enum LogAction {
     Revert { hash: String },
     /// The last commit (not pushed): back into local changes.
     UndoCommit,
+    /// Remove a commit that is not pushed from the current branch.
+    Drop { hash: String, subject: String },
     Reset { hash: String, subject: String },
     /// Write the file as it was in `hash` (called `rev_path` there) over `target`.
     GetRevision { hash: String, rev_path: String, target: String },
@@ -87,6 +90,8 @@ struct LogData {
     graph: Vec<GraphRow>,
     /// Commits HEAD reaches (revert: in it; cherry-pick: not in it).
     in_head: HashSet<String>,
+    /// Commits HEAD reaches that no remote branch has (drop: only these).
+    unpushed: HashSet<String>,
     head: Option<String>,
     /// Today's and yesterday's date, for "Today 14:02".
     days: Option<(String, String)>,
@@ -106,6 +111,8 @@ pub struct GitLogView {
     limit: usize,
     data: Rc<LogData>,
     loading: bool,
+    /// The Refresh icon turning while the commits are read.
+    spin: ui::Spin,
     error: Option<SharedString>,
     generation: usize,
     filter_input: Entity<InputState>,
@@ -146,6 +153,7 @@ impl GitLogView {
             limit: PAGE,
             data: Rc::default(),
             loading: true,
+            spin: ui::Spin::default(),
             error: None,
             generation: 0,
             filter_input,
@@ -183,6 +191,7 @@ impl GitLogView {
         self.generation += 1;
         let generation = self.generation;
         self.loading = true;
+        self.spin.start();
         let dir = self.target.repo.dir.clone();
         let query = LogQuery { path: self.target.path.clone(), follow: self.target.is_file, all_branches: self.all_branches, limit: self.limit };
         cx.spawn(async move |this, cx| {
@@ -191,10 +200,11 @@ impl GitLogView {
                     let commits = gitlog::log(&dir, &query)?;
                     let graph = if query.follow { Vec::new() } else { gitlog::graph(&commits) };
                     let in_head = gitlog::head_commits(&dir, query.limit * 4);
+                    let unpushed = gitlog::unpushed_commits(&dir, query.limit * 4);
                     let head = gitlog::head(&dir);
                     let days = gitlog::local_days(commits.first());
                     let more = commits.len() >= query.limit;
-                    Ok::<_, tandom_core::gitops::GitError>(LogData { commits, graph, in_head, head, days, more })
+                    Ok::<_, tandom_core::gitops::GitError>(LogData { commits, graph, in_head, unpushed, head, days, more })
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -202,6 +212,7 @@ impl GitLogView {
                     return;
                 }
                 this.loading = false;
+                this.spin.stop(cx, |this| &mut this.spin);
                 match read {
                     Ok(data) => {
                         this.error = None;
@@ -364,8 +375,8 @@ impl GitLogView {
                 .items_center()
                 .h(px(22.))
                 .px(px(8.))
-                .rounded(theme::RADIUS_ROW)
-                .text_size(theme::FONT_SMALL)
+                .rounded(theme::radius_row())
+                .text_size(theme::font_small())
                 .cursor_pointer()
                 .when(on, |s| s.bg(theme::raised()).text_color(theme::text()))
                 .when(!on, |s| s.text_color(theme::muted()).hover(|s| s.text_color(theme::text())))
@@ -390,7 +401,7 @@ impl GitLogView {
                     .min_w(px(140.))
                     .h(px(26.))
                     .px(px(8.))
-                    .rounded(theme::RADIUS)
+                    .rounded(theme::radius())
                     .bg(theme::input_bg())
                     .border_1()
                     .border_color(theme::border_input())
@@ -404,13 +415,13 @@ impl GitLogView {
                     .items_center()
                     .gap(px(2.))
                     .p(px(2.))
-                    .rounded(theme::RADIUS)
+                    .rounded(theme::radius())
                     .bg(theme::input_bg())
                     .child(segment("git-log-all", "All branches", self.all_branches).on_click(cx.listener(|this, _, _, cx| this.set_all_branches(true, cx))))
                     .child(segment("git-log-head", "Current branch", !self.all_branches).on_click(cx.listener(|this, _, _, cx| this.set_all_branches(false, cx)))),
             )
-            .child(div().flex_1().min_w_0().truncate().text_align(TextAlign::Right).text_size(theme::FONT_SMALL).text_color(theme::muted()).child(place))
-            .child(div().flex_none().whitespace_nowrap().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(count))
+            .child(div().flex_1().min_w_0().truncate().text_align(TextAlign::Right).text_size(theme::font_small()).text_color(theme::muted()).child(place))
+            .child(div().flex_none().whitespace_nowrap().text_size(theme::font_small()).text_color(theme::muted()).child(count))
             .child(
                 ui::clickable("git-log-refresh")
                     .flex()
@@ -418,11 +429,11 @@ impl GitLogView {
                     .items_center()
                     .justify_center()
                     .size(px(26.))
-                    .rounded(theme::RADIUS)
+                    .rounded(theme::radius())
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::raised()))
                     .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
-                    .child(ui::glyph(assets::ICON_RELOAD, px(14.), theme::text_soft()))
+                    .child(self.spin.icon("git-log-refresh-spin", ui::glyph(assets::ICON_RELOAD, px(14.), theme::text_soft()), cx))
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
     }
@@ -436,11 +447,11 @@ impl GitLogView {
             .px(px(8.))
             .border_b_1()
             .border_color(theme::border())
-            .text_size(theme::FONT_TINY)
+            .text_size(theme::font_tiny())
             .text_color(theme::muted())
             .child(div().flex_1().pl(px(4.)).child("Commit"))
-            .child(div().w(AUTHOR_WIDTH).flex_none().child("Author"))
-            .child(div().w(DATE_WIDTH).flex_none().child("Date"));
+            .child(div().w(author_width()).flex_none().child("Author"))
+            .child(div().w(date_width()).flex_none().child("Date"));
         if let Some(error) = &self.error {
             return div().flex_1().flex().flex_col().child(header).child(message(error.clone())).into_any_element();
         }
@@ -488,7 +499,7 @@ impl GitLogView {
                                     let Some(&ix) = visible.get(row) else {
                                         let view = view.clone();
                                         return div()
-                                            .h(ROW_HEIGHT)
+                                            .h(row_height())
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -518,7 +529,7 @@ impl GitLogView {
     }
 
     fn render_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let side = div().id("git-log-side").w(SIDE_WIDTH).flex_none().flex().flex_col().border_l_1().border_color(theme::border());
+        let side = div().id("git-log-side").w(side_width()).flex_none().flex().flex_col().border_l_1().border_color(theme::border());
         let Some(commit) = self.selected_commit().cloned() else {
             return side.child(message("Select a commit to see its changes.".into()));
         };
@@ -538,17 +549,17 @@ impl GitLogView {
         let rows = file_tree(files, &self.folded);
         let selected_file = self.selected_file.clone();
         let rendered = rows.into_iter().enumerate().map(|(ix, row)| {
-            let indent = px(4.) + theme::TREE_INDENT * row.depth as f32;
+            let indent = px(4.) + theme::tree_indent() * row.depth as f32;
             let base = |selected: bool| {
                 if selected { ui::fade(ui::eid("git-log-file", ix), theme::selected(), theme::selected()) } else { ui::fade_row(ui::eid("git-log-file", ix), theme::hover()) }
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .h(theme::TREE_ROW_HEIGHT)
+                    .h(theme::tree_row_height())
                     .pl(indent)
                     .pr(px(8.))
-                    .rounded(theme::RADIUS_ROW)
+                    .rounded(theme::radius_row())
                     .cursor_pointer()
                     .whitespace_nowrap()
             };
@@ -556,8 +567,8 @@ impl GitLogView {
                 FileRowKind::Folder { key, label, count, open } => {
                     let toggle_view = view.clone();
                     base(false)
-                        .child(ui::glyph(if open { assets::ICON_CHEVRON_DOWN } else { assets::ICON_CHEVRON_RIGHT }, theme::CHEVRON_SIZE, theme::muted()))
-                        .child(ui::glyph(file_icons::for_folder(open), theme::ICON_SIZE, theme::muted()))
+                        .child(ui::glyph(if open { assets::ICON_CHEVRON_DOWN } else { assets::ICON_CHEVRON_RIGHT }, theme::chevron_size(), theme::muted()))
+                        .child(ui::glyph(file_icons::for_folder(open), theme::icon_size(), theme::muted()))
                         .when(!label.is_empty(), |r| r.child(div().min_w_0().truncate().child(label)))
                         .child(div().flex_none().text_color(theme::muted()).child(if count == 1 { "1 file".to_string() } else { format!("{count} files") }))
                         .on_click(move |_, _, cx| {
@@ -581,7 +592,7 @@ impl GitLogView {
                     let renamed = file.old_path.as_ref().map(|old| format!("← {}", old.rsplit('/').next().unwrap_or(old)));
                     let (click_view, menu_view, click_file, menu_file) = (view.clone(), view.clone(), file.clone(), file.clone());
                     base(selected)
-                        .child(div().w(theme::CHEVRON_SIZE).flex_none())
+                        .child(div().w(theme::chevron_size()).flex_none())
                         .child(ui::file_icon(file_icons::for_file(&name)))
                         .child(
                             div()
@@ -677,7 +688,7 @@ impl GitLogView {
                     .flex_wrap()
                     .items_center()
                     .gap_x(px(6.))
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .text_color(theme::muted())
                     .child(
                         ui::clickable("git-log-copy-hash")
@@ -699,8 +710,8 @@ impl GitLogView {
                     .child(format!("<{}>", details.email))
                     .child(format!("on {}", date(&details.author_date))),
             )
-            .when_some(committed, |d, text| d.child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(text)))
-            .when_some(in_branches, |d, text| d.child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).whitespace_normal().child(text)))
+            .when_some(committed, |d, text| d.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(text)))
+            .when_some(in_branches, |d, text| d.child(div().text_size(theme::font_small()).text_color(theme::muted()).whitespace_normal().child(text)))
     }
 
     fn render_menu(&self, menu: &LogMenu, cx: &mut Context<Self>) -> impl IntoElement {
@@ -775,8 +786,33 @@ impl GitLogView {
                     let h = hash.clone();
                     rows.push(item("log-revert", "Revert Commit".into(), cx, Box::new(move |this, cx| this.act(LogAction::Revert { hash: h.clone() }, cx))).into_any_element());
                 }
-                if is_head && !commit.is_merge() && !commit.parents.is_empty() {
+                let unpushed = self.data.unpushed.contains(&commit.hash);
+                if !is_head {
+                    rows.push(disabled("log-undo", "Undo Commit", "not the last commit").into_any_element());
+                } else if commit.is_merge() || commit.parents.is_empty() {
+                    rows.push(disabled("log-undo", "Undo Commit", if commit.is_merge() { "merge commit" } else { "first commit" }).into_any_element());
+                } else if !unpushed {
+                    rows.push(disabled("log-undo", "Undo Commit", "pushed").into_any_element());
+                } else {
                     rows.push(item("log-undo", "Undo Commit".into(), cx, Box::new(move |this, cx| this.act(LogAction::UndoCommit, cx))).into_any_element());
+                }
+                let drop_blocked = if !in_head {
+                    Some("not in current branch")
+                } else if !unpushed {
+                    Some("pushed")
+                } else if commit.is_merge() {
+                    Some("merge commit")
+                } else if commit.parents.is_empty() {
+                    Some("first commit")
+                } else {
+                    None
+                };
+                match drop_blocked {
+                    Some(why) => rows.push(disabled("log-drop", "Drop Commit", why).into_any_element()),
+                    None => {
+                        let (h, s) = (hash.clone(), subject.clone());
+                        rows.push(item("log-drop", "Drop Commit…".into(), cx, Box::new(move |this, cx| this.act(LogAction::Drop { hash: h.clone(), subject: s.clone() }, cx))).into_any_element());
+                    }
                 }
                 if is_head {
                     rows.push(disabled("log-reset", "Reset Current Branch to Here…", "already here").into_any_element());
@@ -950,7 +986,7 @@ fn ref_labels(refs: &[gitlog::RefLabel]) -> Vec<(String, RefKind)> {
 
 /// A grey line in the middle of an empty area.
 fn message(text: SharedString) -> Div {
-    div().flex_1().flex().items_center().justify_center().p(px(24.)).text_color(theme::muted()).text_size(theme::FONT_SMALL).child(text)
+    div().flex_1().flex().items_center().justify_center().p(px(24.)).text_color(theme::muted()).text_size(theme::font_small()).child(text)
 }
 
 fn short_text(text: &str, max: usize) -> String {
@@ -1026,7 +1062,7 @@ fn commit_row(
             .max_w(px(200.))
             .items_center()
             .gap(px(4.))
-            .text_size(theme::FONT_SMALL)
+            .text_size(theme::font_small())
             .text_color(if selected { theme::white() } else { fg })
             .when(matches!(kind, RefKind::Local { current: true }), |d| d.font_weight(FontWeight::SEMIBOLD))
             .when_some(icon, |d, icon| d.child(ui::glyph(icon, px(12.), if selected { theme::white() } else { fg }).flex_none()))
@@ -1036,7 +1072,7 @@ fn commit_row(
     if selected { ui::fade(ui::eid("git-log-row", row), theme::selected(), theme::selected()) } else { ui::fade_row(ui::eid("git-log-row", row), theme::hover()) }
         .flex()
         .items_center()
-        .h(ROW_HEIGHT)
+        .h(row_height())
         .w_full()
         .px(px(4.))
         .whitespace_nowrap()
@@ -1063,16 +1099,16 @@ fn commit_row(
                         .min_w_0()
                         .overflow_hidden()
                         .children(labels)
-                        .when(hidden > 0, |d| d.child(div().flex_none().text_size(theme::FONT_TINY).text_color(theme::muted()).child(format!("+{hidden}")))),
+                        .when(hidden > 0, |d| d.child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(format!("+{hidden}")))),
                 ),
         )
-        .child(div().w(AUTHOR_WIDTH).flex_none().pl(px(10.)).truncate().text_color(if selected { text } else { theme::muted() }).child(commit.author.clone()))
+        .child(div().w(author_width()).flex_none().pl(px(10.)).truncate().text_color(if selected { text } else { theme::muted() }).child(commit.author.clone()))
         .child(
             div()
-                .w(DATE_WIDTH)
+                .w(date_width())
                 .flex_none()
                 .truncate()
-                .text_size(theme::FONT_SMALL)
+                .text_size(theme::font_small())
                 .text_color(if selected { text } else { theme::muted() })
                 .child(pretty_date(&commit.date, days)),
         )
@@ -1131,7 +1167,7 @@ impl Render for GitLogView {
             .flex()
             .flex_col()
             .bg(theme::panel())
-            .text_size(theme::FONT_SIZE)
+            .text_size(theme::font_size())
             .text_color(theme::text())
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().flex().child(self.render_list(cx)).child(self.render_side(cx)))
@@ -1177,7 +1213,7 @@ impl Render for ResetDialog {
                 .flex()
                 .gap(px(10.))
                 .p(px(8.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .cursor_pointer()
                 .border_1()
                 .border_color(if on { accent } else { theme::border_input() })
@@ -1205,7 +1241,7 @@ impl Render for ResetDialog {
                         .gap(px(2.))
                         .whitespace_normal()
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(if danger { theme::red_text() } else { theme::text() }).child(name))
-                        .child(div().text_size(theme::FONT_SMALL).text_color(theme::text_soft()).child(text)),
+                        .child(div().text_size(theme::font_small()).text_color(theme::text_soft()).child(text)),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.mode = mode;

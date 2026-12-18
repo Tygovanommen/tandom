@@ -48,6 +48,7 @@ use tandom_core::api::{ClaudeConnection, ClaudeSettings, SessionInfo};
 
 use claude_contract::{ClaudePanelEvent, PanelContext};
 use claude_panel::ClaudePanel;
+use crate::theme::px;
 
 struct Demo {
     panel: Entity<ClaudePanel>,

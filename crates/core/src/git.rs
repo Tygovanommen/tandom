@@ -121,6 +121,21 @@ pub fn run(dir: &Path, args: &[&str]) -> GitResult {
     run_timeout(dir, DEFAULT_TIMEOUT, args)
 }
 
+/// Which of `paths` (relative to `dir`, as given) git ignores; a path inside an ignored folder
+/// counts too, a tracked file never does. Empty outside a checkout or when git fails.
+pub fn ignored(dir: &Path, paths: &[String]) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    // In chunks, so a huge folder stays under the limit of a command line.
+    for chunk in paths.chunks(500) {
+        let mut args = vec!["-c", "core.quotePath=false", "check-ignore", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        // Exit code 1 means "none of them"; anything else without output is an error.
+        let result = run(dir, &args);
+        out.extend(result.stdout.lines().filter(|line| !line.is_empty()).map(str::to_string));
+    }
+    out
+}
+
 /// A folder that is a checkout: has a `.git` folder (clone) or `.git` file (worktree).
 pub fn is_git_dir(dir: &Path) -> bool {
     dir.is_dir() && dir.join(".git").exists()
@@ -292,6 +307,27 @@ pub fn list_branches(repo: &Path) -> Result<Branches, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignored_reports_ignored_paths_and_their_contents_but_not_tracked_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(run(dir, &["init", "-q"]).ok());
+        std::fs::write(dir.join(".gitignore"), "build/\n*.log\n").unwrap();
+        std::fs::create_dir_all(dir.join("build/out")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for file in ["src/a.log", "src/b.rs", "kept.log"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        assert!(run(dir, &["add", "-f", "kept.log"]).ok());
+        let paths: Vec<String> = ["build", "build/out", "src", "src/a.log", "src/b.rs", "kept.log"].map(String::from).into();
+        let mut ignored: Vec<String> = ignored(dir, &paths).into_iter().collect();
+        ignored.sort();
+        assert_eq!(ignored, ["build", "build/out", "src/a.log"]);
+        // Outside a checkout nothing is ignored.
+        let plain = tempfile::tempdir().unwrap();
+        assert!(super::ignored(plain.path(), &["x".to_string()]).is_empty());
+    }
 
     #[test]
     fn parses_branch_headers_and_changes() {

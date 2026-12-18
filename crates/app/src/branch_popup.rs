@@ -3,8 +3,8 @@
 //! - a search field ("Search for branches and actions") with the Fetch button next to it;
 //! - the actions: Update Project…, Commit…, Push…, then New Branch… and Checkout Tag or
 //!   Revision…;
-//! - per repo the "Local" and "Remote" nodes, which open and close like folders. Local says
-//!   which branch is checked out; Remote is closed whenever the popup opens. Below them branches
+//! - per repo the "Local" and "Remote" nodes, which open and close like folders. Remote is closed
+//!   whenever the popup opens. Below them branches
 //!   are a tree grouped by the parts of their names (`feature/` is a folder, remote branches sit
 //!   under `origin`); folders start collapsed unless they hold the current branch, and searching
 //!   opens them all. Local folders keep what was opened or closed ([`TreeState`]);
@@ -30,6 +30,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, BranchOverview, GitPrefs};
 
+use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::collapse::{self, Disclosure};
 use crate::{assets, theme, ui};
@@ -71,18 +72,18 @@ pub enum BranchPopupEvent {
     Close,
 }
 
-const ROW: Pixels = px(28.);
+fn row_height() -> Pixels { px(28.) }
 /// Item numbers given to the rows of a closing folder while they fade, so their ids and clicks
 /// do not clash with the items of the list.
 const GHOST_ROWS: usize = 1 << 20;
-const HEADER: Pixels = px(24.);
+fn header_height() -> Pixels { px(24.) }
 /// [`ui::menu_separator`]: one pixel and 6 above and below.
-const SEPARATOR: Pixels = px(13.);
-const WIDTH: Pixels = px(380.);
+fn separator_height() -> Pixels { px(13.) }
+fn popup_width() -> Pixels { px(380.) }
 /// Room above the list: the search field and the popup's padding.
-const LIST_TOP: Pixels = px(48.);
+fn list_top() -> Pixels { px(48.) }
 /// The indent of one level of the branch tree.
-const INDENT: Pixels = px(16.);
+fn indent_step() -> Pixels { px(16.) }
 
 /// PhpStorm's blue of "Update Project" and incoming commits.
 pub const PULL_BLUE: u32 = 0x5c9df0;
@@ -174,8 +175,7 @@ enum Item {
     Header(String),
     /// A node of the tree: a section ("Local", `path` empty) or a folder (`path` is `feature`
     /// or `origin/feature`).
-    /// `hint`: muted text at the right end (the checked-out branch, on "Local").
-    Group { repo: usize, section: Section, path: String, label: String, hint: Option<String>, depth: usize, expanded: bool },
+    Group { repo: usize, section: Section, path: String, label: String, depth: usize, expanded: bool },
     Branch(BranchRow),
     Note(String),
 }
@@ -187,9 +187,9 @@ impl Item {
 
     fn height(&self) -> Pixels {
         match self {
-            Item::Header(_) => HEADER,
-            Item::Separator => SEPARATOR,
-            _ => ROW,
+            Item::Header(_) => header_height(),
+            Item::Separator => separator_height(),
+            _ => row_height(),
         }
     }
 
@@ -372,11 +372,7 @@ impl BranchPopup {
             let current = overview.current.clone();
             let section_node = |items: &mut Vec<Item>, section: Section| {
                 let expanded = searching || self.is_expanded(ix, section, "", section == Section::Local);
-                let hint = match section {
-                    Section::Local => Some(current.clone().unwrap_or_else(|| "detached HEAD".into())),
-                    Section::Remote => None,
-                };
-                items.push(Item::Group { repo: ix, section, path: String::new(), label: header(section), hint, depth: 0, expanded });
+                items.push(Item::Group { repo: ix, section, path: String::new(), label: header(section), depth: 0, expanded });
                 expanded
             };
             let local_row = |section: Section, name: &str| {
@@ -464,7 +460,7 @@ impl BranchPopup {
             let path = format!("{prefix}{folder}");
             let default = section == Section::Local && children.iter().any(|leaf| leaf.row.current);
             let expanded = searching || self.is_expanded(repo, section, &path, default);
-            items.push(Item::Group { repo, section, path: path.clone(), label: folder, hint: None, depth, expanded });
+            items.push(Item::Group { repo, section, path: path.clone(), label: folder, depth, expanded });
             if expanded {
                 self.push_tree(items, repo, section, &format!("{path}/"), children, depth + 1, searching);
             }
@@ -727,26 +723,26 @@ impl BranchPopup {
     /// Where the submenu of `item` starts, from the top of the popup.
     fn submenu_top(&self, item: usize) -> Pixels {
         let above: Pixels = self.items.iter().take(item).map(Item::height).fold(px(0.), |a, b| a + b);
-        LIST_TOP + above + self.scroll.offset().y - px(6.)
+        list_top() + above + self.scroll.offset().y - px(6.)
     }
 
     fn render_item(&self, ix: usize, item: &Item, accent: Hsla, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.selected == Some(ix);
         let open = self.submenu.map(|(i, _)| i) == Some(ix);
-        let indent = |depth: usize| px(8.) + INDENT * depth as f32;
+        let indent = |depth: usize| px(8.) + indent_step() * depth as f32;
         match item {
             Item::Header(text) => div()
-                .h(HEADER)
+                .h(header_height())
                 .flex()
                 .items_end()
                 .px(px(8.))
                 .pb(px(3.))
-                .text_size(theme::FONT_TINY)
+                .text_size(theme::font_tiny())
                 .text_color(theme::muted())
                 .child(text.clone())
                 .into_any_element(),
             Item::Separator => ui::menu_separator().into_any_element(),
-            Item::Note(text) => div().h(ROW).flex().items_center().px(px(8.)).text_size(theme::FONT_SMALL).text_color(theme::muted()).child(text.clone()).into_any_element(),
+            Item::Note(text) => div().h(row_height()).flex().items_center().px(px(8.)).text_size(theme::font_small()).text_color(theme::muted()).child(text.clone()).into_any_element(),
             Item::Top(top) => {
                 let top = *top;
                 let (icon, colour) = match top {
@@ -771,7 +767,7 @@ impl BranchPopup {
                     .on_click(cx.listener(move |this, _, _, cx| this.click_item(ix, cx)))
                     .into_any_element()
             }
-            Item::Group { label, depth, expanded, path, hint, .. } => ui::menu_row(ui::eid("branch-group", ix), selected)
+            Item::Group { label, depth, expanded, path, .. } => ui::menu_row(ui::eid("branch-group", ix), selected)
                 .pl(indent(*depth))
                 .child(collapse::chevron(
                     ElementId::Name(format!("branch-chevron:{}", item.key().unwrap_or_default()).into()),
@@ -780,23 +776,10 @@ impl BranchPopup {
                 ))
                 .when(path.is_empty(), |row| {
                     // A section ("Local", "api · Remote"): no folder icon, the muted text of a heading.
-                    row.text_size(theme::FONT_SMALL).when(!selected, |row| row.text_color(theme::muted()))
+                    row.text_size(theme::font_small()).when(!selected, |row| row.text_color(theme::muted()))
                 })
                 .when(!path.is_empty(), |row| row.child(ui::glyph(assets::ICON_FOLDER, px(14.), if selected { theme::white() } else { theme::muted() })))
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                .when_some(hint.clone(), |row, hint| {
-                    row.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .max_w(px(200.))
-                            .items_center()
-                            .gap(px(4.))
-                            .text_color(if selected { theme::white() } else { accent })
-                            .child(ui::glyph(assets::ICON_TAG, px(11.), if selected { theme::white() } else { accent }))
-                            .child(div().min_w_0().truncate().child(hint)),
-                    )
-                })
                 .on_click(cx.listener(move |this, _, _, cx| this.click_item(ix, cx)))
                 .into_any_element(),
             Item::Branch(row) => {
@@ -855,11 +838,11 @@ impl BranchPopup {
                             .child(row.label.clone()),
                     )
                     .when_some(row.upstream.clone(), |el, upstream| {
-                        el.child(div().flex_none().max_w(px(150.)).truncate().text_size(theme::FONT_SMALL).text_color(soft).child(upstream))
+                        el.child(div().flex_none().max_w(px(150.)).truncate().text_size(theme::font_small()).text_color(soft).child(upstream))
                     })
                     .when(row.behind > 0, |el| el.child(count(assets::ICON_PULL, row.behind, if lit { theme::white() } else { theme::hsla(PULL_BLUE) })))
                     .when(row.ahead > 0, |el| el.child(count(assets::ICON_PUSH, row.ahead, if lit { theme::white() } else { theme::green_text() })))
-                    .child(ui::glyph(assets::ICON_CHEVRON_RIGHT, theme::CHEVRON_SIZE, soft))
+                    .child(ui::glyph(assets::ICON_CHEVRON_RIGHT, theme::chevron_size(), soft))
                     .on_click(cx.listener(move |this, _, _, cx| this.click_item(ix, cx)))
                     .into_any_element()
             }
@@ -899,7 +882,7 @@ fn count(icon: &'static str, n: u32, colour: Hsla) -> Div {
         .flex_none()
         .items_center()
         .gap(px(1.))
-        .text_size(theme::FONT_TINY)
+        .text_size(theme::font_tiny())
         .text_color(colour)
         .child(ui::glyph(icon, px(11.), colour))
         .child(n.to_string())
@@ -938,7 +921,7 @@ impl Render for BranchPopup {
             .items_center()
             .justify_center()
             .size(px(28.))
-            .rounded(theme::RADIUS)
+            .rounded(theme::radius())
             .when(!fetching, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())))
             .when(fetching, |b| b.opacity(0.5))
             .tooltip(move |window, cx| Tooltip::new(if fetching { "Fetching…" } else { "Fetch" }).build(window, cx))
@@ -952,7 +935,7 @@ impl Render for BranchPopup {
             .child(
                 ui::popup()
                     .id("branch-popup")
-                    .w(WIDTH)
+                    .w(popup_width())
                     .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                         this.move_selection(false, cx);
                         cx.stop_propagation();
@@ -994,7 +977,7 @@ impl Render for BranchPopup {
                                     .gap(px(6.))
                                     .h(px(30.))
                                     .px(px(8.))
-                                    .rounded(theme::RADIUS)
+                                    .rounded(theme::radius())
                                     .bg(theme::input_bg())
                                     .border_1()
                                     .border_color(theme::border_input())

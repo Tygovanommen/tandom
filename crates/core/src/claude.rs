@@ -300,6 +300,10 @@ fn parse_assistant(value: &Value, from_subagent: bool) -> Vec<ClaudeEvent> {
             _ => {}
         }
     }
+    if let Some((input, output)) = message_usage(value.get("message").and_then(|m| m.get("usage"))) {
+        let message_id = value.get("message").and_then(|m| str_field(m, "id")).filter(|id| !id.is_empty()).map(String::from);
+        events.push(ClaudeEvent::Usage { message_id, input, output });
+    }
     if !from_subagent {
         if let Some(tokens) = context_tokens(value.get("message").and_then(|m| m.get("usage"))) {
             let model = value.get("message").and_then(|m| str_field(m, "model")).map(str::trim).filter(|m| !m.is_empty());
@@ -319,6 +323,19 @@ fn context_tokens(usage: Option<&Value>) -> Option<u64> {
         .map(field)
         .fold(0u64, u64::saturating_add);
     (total > 0).then_some(total)
+}
+
+/// A message's `usage` as (input, output): the input counts new tokens, those written to the
+/// cache and those read from it. `None` when there is no usage or it adds up to 0.
+fn message_usage(usage: Option<&Value>) -> Option<(u64, u64)> {
+    let usage = usage?;
+    let field = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let input = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+        .into_iter()
+        .map(field)
+        .fold(0u64, u64::saturating_add);
+    let output = field("output_tokens");
+    (input > 0 || output > 0).then_some((input, output))
 }
 
 /// The windows of a `rate_limit_event`. Checked against the CLI (v2.1.332, 2026-12-17):
@@ -1875,24 +1892,33 @@ mod tests {
         // as the CLI (v2.1.332) prints it: cache reads and writes count, subagents do not
         let usage = r#""usage":{"input_tokens":2,"cache_creation_input_tokens":7114,"cache_read_input_tokens":15493,"output_tokens":4,"service_tier":"standard"}"#;
         let main = format!(
-            r#"{{"type":"assistant","message":{{"model":"claude-haiku-5-5","role":"assistant","content":[{{"type":"text","text":"Hi"}}],{usage}}},"parent_tool_use_id":null}}"#
+            r#"{{"type":"assistant","message":{{"id":"msg_1","model":"claude-haiku-5-5","role":"assistant","content":[{{"type":"text","text":"Hi"}}],{usage}}},"parent_tool_use_id":null}}"#
         );
+        let cost = ClaudeEvent::Usage { message_id: Some("msg_1".into()), input: 22_609, output: 4 };
         assert_eq!(
             parse_line(&main),
             vec![
                 ClaudeEvent::Text("Hi".into()),
+                cost.clone(),
                 ClaudeEvent::ContextUsed { model: Some("claude-haiku-5-5".into()), tokens: 22_613 },
             ]
         );
+        // a subagent's message costs tokens too, but is not in the conversation's context
         let sub = main.replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"toolu_1""#);
-        assert_eq!(parse_line(&sub), vec![]);
+        assert_eq!(parse_line(&sub), vec![cost]);
         // no usage, an empty one, or one of the wrong type: nothing
         for usage in [r#""usage":{}"#, r#""usage":{"input_tokens":0}"#, r#""usage":{"input_tokens":"many"}"#, r#""usage":null"#] {
             let line = format!(r#"{{"type":"assistant","message":{{"content":[],{usage}}},"parent_tool_use_id":null}}"#);
             assert_eq!(parse_line(&line), vec![], "{usage}");
         }
         let no_model = r#"{"type":"assistant","message":{"content":[],"usage":{"input_tokens":10}},"parent_tool_use_id":null}"#;
-        assert_eq!(parse_line(no_model), vec![ClaudeEvent::ContextUsed { model: None, tokens: 10 }]);
+        assert_eq!(
+            parse_line(no_model),
+            vec![
+                ClaudeEvent::Usage { message_id: None, input: 10, output: 0 },
+                ClaudeEvent::ContextUsed { model: None, tokens: 10 },
+            ]
+        );
     }
 
     #[test]

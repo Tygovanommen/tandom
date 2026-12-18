@@ -5,6 +5,7 @@
 //! right-clicking it offers to close the workspace.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -13,14 +14,17 @@ use tandom_core::api::Workspace;
 use super::title_bar::badge;
 use super::{BottomTool, Menu, Shell};
 use gpui_kit::component::tooltip::Tooltip;
+use crate::theme::px;
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
 
 /// Room above the first badge and below the last one (the bottom fade covers it).
-const RAIL_PAD_TOP: Pixels = px(6.);
-const RAIL_PAD_BOTTOM: Pixels = px(28.);
+fn rail_pad_top() -> Pixels { px(6.) }
+fn rail_pad_bottom() -> Pixels { px(28.) }
 /// How many tickets a hover card lists before it says "+N more".
 const CARD_TICKETS: usize = 8;
+/// How long the badge of a closed workspace takes to shrink away.
+pub(super) const CLOSE_BADGE: Duration = Duration::from_millis(200);
 
 impl Shell {
     /// Indexes into `workspaces` of the workspaces on the rail, top to bottom. Folders that are
@@ -73,7 +77,7 @@ impl Shell {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(theme::RAIL_BADGE)
+                .size(theme::rail_badge())
                 .rounded(px(7.))
                 .cursor_pointer()
                 .text_color(accent.badge_fg())
@@ -119,7 +123,38 @@ impl Shell {
                         this.toggle_files_panel(window, cx);
                     }
                 }))
+                .into_any_element()
         });
+        let mut badges: Vec<AnyElement> = badges.collect();
+        // Closed workspaces shrink away in their old places; the badges below slide up as the
+        // closing one and the gap under it fold to nothing.
+        let mut closing: Vec<&super::ClosingBadge> = self.rail_closing.iter().collect();
+        closing.sort_by_key(|closing| closing.rail);
+        for closing in closing {
+            let accent = closing.accent;
+            let ghost = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .size(theme::rail_badge())
+                .rounded(px(7.))
+                .bg(accent.badge_bg())
+                .text_color(accent.badge_fg())
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(ui::initials(&closing.name))
+                .with_animation(
+                    ui::eid("rail-closing", closing.id),
+                    Animation::new(CLOSE_BADGE).with_easing(ease_in_out),
+                    |ghost, t| {
+                        let left = 1. - t;
+                        ghost.size(theme::rail_badge() * left).rounded(px(7.) * left).mb(-theme::rail_gap() * t).opacity(left)
+                    },
+                );
+            badges.insert(closing.rail.min(badges.len()), ghost.into_any_element());
+        }
 
         // The fades say "there is more": at the bottom while badges are hidden below, at the top
         // once the list is scrolled.
@@ -145,7 +180,7 @@ impl Shell {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(theme::RAIL_BADGE)
+                .size(theme::rail_badge())
                 .rounded(px(7.))
                 .cursor_pointer()
                 .active(|s| s.opacity(0.8))
@@ -154,7 +189,7 @@ impl Shell {
 
         div()
             .id("rail")
-            .w(theme::RAIL_WIDTH)
+            .w(theme::rail_width())
             .h_full()
             .flex()
             .flex_none()
@@ -174,9 +209,9 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(theme::RAIL_GAP)
-                            .pt(RAIL_PAD_TOP)
-                            .pb(RAIL_PAD_BOTTOM)
+                            .gap(theme::rail_gap())
+                            .pt(rail_pad_top())
+                            .pb(rail_pad_bottom())
                             .overflow_y_scroll()
                             .track_scroll(&self.rail_scroll)
                             // The fades depend on the scroll position.
@@ -189,15 +224,10 @@ impl Shell {
                     .when(offset < px(-1.), |list| list.child(fade(true, px(24.))))
                     .when(max > px(0.) && offset > -max + px(1.), |list| list.child(fade(false, px(36.)))),
             )
-            .child(
-                tool("rail-new-workspace", "icons/plus.svg")
-                    .mt(px(4.))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
-            )
             // PhpStorm keeps the Terminal tool window button at the bottom left.
             .child(
                 tool("toggle-terminal-panel", assets::ICON_TERMINAL)
-                    .mt(px(2.))
+                    .mt(px(4.))
                     .when(self.state.terminal_open && self.bottom == BottomTool::Terminal, |b| b.bg(theme::raised()))
                     .tooltip(|window, cx| Tooltip::new("Terminal").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal_panel(window, cx))),
@@ -224,8 +254,8 @@ impl Shell {
             return None;
         }
         let ws = self.workspaces.get(*self.rail_workspaces().get(rail)?)?;
-        let step = theme::RAIL_BADGE + theme::RAIL_GAP;
-        let top = (theme::TITLE_BAR_HEIGHT + RAIL_PAD_TOP + step * rail as f32 + self.rail_scroll.offset().y).max(theme::TITLE_BAR_HEIGHT);
+        let step = theme::rail_badge() + theme::rail_gap();
+        let top = (theme::title_bar_height() + rail_pad_top() + step * rail as f32 + self.rail_scroll.offset().y).max(theme::title_bar_height());
 
         let shown = ws.tickets.iter().take(CARD_TICKETS);
         let rows = shown.map(|ticket| {
@@ -238,7 +268,7 @@ impl Shell {
                 .flex()
                 .justify_between()
                 .gap(px(12.))
-                .text_size(theme::FONT_SMALL)
+                .text_size(theme::font_small())
                 .child(div().min_w_0().truncate().child(ticket.name.clone()))
                 .child(div().flex_none().text_color(colour).child(label))
         });
@@ -259,20 +289,20 @@ impl Shell {
                     .gap(px(8.))
                     .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(ws.name.clone()))
                     .when(self.workspace_unread(ws), |head| {
-                        head.child(div().flex_none().text_size(theme::FONT_SMALL).text_color(theme::accent()).child("Claude finished"))
+                        head.child(div().flex_none().text_size(theme::font_small()).text_color(theme::accent()).child("Claude finished"))
                     }),
             )
             .children(rows)
             .when(more > 0, |card| {
-                card.child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(format!("+{more} more")))
+                card.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!("+{more} more")))
             })
             // A plain folder's one repo is the folder itself.
-            .when(!ws.folder, |card| card.child(div().text_size(theme::FONT_SMALL).text_color(theme::text_soft()).child(repos.join(", "))));
+            .when(!ws.folder, |card| card.child(div().text_size(theme::font_small()).text_color(theme::text_soft()).child(repos.join(", "))));
         Some(
             deferred(
                 div()
                     .absolute()
-                    .left(theme::GAP + theme::RAIL_WIDTH + px(4.))
+                    .left(theme::gap() + theme::rail_width() + px(4.))
                     .top(top)
                     .child(ui::pop_in(ui::eid("rail-card-pop", rail), div().child(card))),
             )

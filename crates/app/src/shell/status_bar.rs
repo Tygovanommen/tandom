@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{ahead_of, Menu, Shell};
+use crate::theme::px;
 use crate::{theme, ui};
 
 /// "45s", "1m 21s": how long a background task has been running.
@@ -91,7 +92,7 @@ impl Shell {
         let tasks = self.background_tasks(cx);
         div()
             .id("status-bar")
-            .h(theme::STATUS_BAR_HEIGHT)
+            .h(theme::status_bar_height())
             .flex()
             .flex_none()
             .items_center()
@@ -100,7 +101,7 @@ impl Shell {
             // From the window edge, under the rail, as PhpStorm: the rail ends above the bar.
             .pl(px(6.))
             .pr(px(12.))
-            .text_size(theme::FONT_SMALL)
+            .text_size(theme::font_small())
             .text_color(theme::muted())
             .whitespace_nowrap()
             .children(repo_items)
@@ -143,7 +144,7 @@ impl Shell {
                     .gap(px(6.))
                     .h(px(20.))
                     .px(px(8.))
-                    .rounded(theme::RADIUS)
+                    .rounded(theme::radius())
                     .cursor_pointer()
                     .when(open, |d| d.bg(theme::switcher_bg()))
                     .hover(|s| s.bg(theme::switcher_bg()))
@@ -165,7 +166,7 @@ impl Shell {
                         .gap(px(8.))
                         .px(px(8.))
                         .py(px(6.))
-                        .rounded(theme::RADIUS_ROW)
+                        .rounded(theme::radius_row())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::border_input()))
                         .child(div().mt(px(2.)).child(Spinner::new().xsmall().color(theme::muted())))
@@ -180,7 +181,7 @@ impl Shell {
                                     div()
                                         .flex()
                                         .gap(px(6.))
-                                        .text_size(theme::FONT_TINY)
+                                        .text_size(theme::font_tiny())
                                         .text_color(theme::muted())
                                         .child(task.ticket_name)
                                         .child(elapsed_label(task.started)),
@@ -192,7 +193,7 @@ impl Shell {
                     deferred(
                         div()
                             .absolute()
-                            .bottom(theme::STATUS_BAR_HEIGHT + px(4.))
+                            .bottom(theme::status_bar_height() + px(4.))
                             .right_0()
                             .child(
                                 surface.child(

@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ChangeKind, DiffChange, Version};
 
+use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::{assets, theme, ui};
 
@@ -138,6 +139,8 @@ pub struct DiffView {
     /// The path as the diff component knows it (for decorations).
     file_path: SharedString,
     loading: bool,
+    /// The Refresh icon turning while the diff is read again.
+    spin: ui::Spin,
     /// Why there is nothing to show: an error, or "no differences".
     message: Option<SharedString>,
     mode: DiffMode,
@@ -163,6 +166,7 @@ impl DiffView {
             deleted: 0,
             file_path: SharedString::default(),
             loading: true,
+            spin: ui::Spin::default(),
             message: None,
             mode,
             folded: false,
@@ -204,6 +208,8 @@ impl DiffView {
     /// Reads both versions again (after a save, a rollback, a pull).
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let source = self.source.clone();
+        self.spin.start();
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -212,6 +218,7 @@ impl DiffView {
                 .await;
             this.update(cx, |this, cx| {
                 this.loading = false;
+                this.spin.stop(cx, |this| &mut this.spin);
                 match result {
                     Err(error) => {
                         this.message = Some(error.message.into());
@@ -317,7 +324,7 @@ impl DiffView {
             .px(px(8.))
             .border_b_1()
             .border_color(theme::border())
-            .text_size(theme::FONT_SMALL)
+            .text_size(theme::font_small())
             .child(
                 tool("diff-prev", assets::ICON_ARROW_UP, "Previous difference (Shift+F7)", false, !has_changes)
                     .when(has_changes, |b| b.on_click(cx.listener(|this, _, window, cx| this.step(false, window, cx)))),
@@ -347,7 +354,10 @@ impl DiffView {
                     cx.emit(DiffViewEvent::OpenFile(this.source.abs_path()));
                 })))
             })
-            .child(tool("diff-reload", assets::ICON_RELOAD, "Refresh", false, false).on_click(cx.listener(|this, _, _, cx| this.reload(cx))))
+            .child(
+                tool_with("diff-reload", self.spin.icon("diff-reload-spin", tool_glyph(assets::ICON_RELOAD, false), cx), "Refresh", false, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+            )
             .child(div().ml(px(8.)).flex_none().text_color(theme::muted()).child(summary))
             .child(div().flex_1())
             .child(
@@ -371,7 +381,7 @@ impl DiffView {
             .h(px(24.))
             .border_b_1()
             .border_color(theme::border())
-            .text_size(theme::FONT_TINY)
+            .text_size(theme::font_tiny())
             .text_color(theme::muted())
             .map(|row| {
                 if self.mode == DiffMode::Split {
@@ -385,18 +395,26 @@ impl DiffView {
 
 /// A square toolbar button with a tooltip; `on` draws it pressed.
 fn tool(id: &'static str, icon: &'static str, tip: &'static str, on: bool, disabled: bool) -> impl ui::Clickable {
+    tool_with(id, tool_glyph(icon, on).into_any_element(), tip, on, disabled)
+}
+
+fn tool_glyph(icon: &'static str, on: bool) -> Svg {
+    ui::glyph(icon, px(15.), if on { theme::text() } else { theme::text_soft() })
+}
+
+fn tool_with(id: &'static str, icon: AnyElement, tip: &'static str, on: bool, disabled: bool) -> impl ui::Clickable {
     ui::clickable(id)
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
         .size(px(26.))
-        .rounded(theme::RADIUS)
+        .rounded(theme::radius())
         .when(on, |b| b.bg(theme::raised()))
         .when(!disabled, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())))
         .when(disabled, |b| b.opacity(0.4))
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-        .child(ui::glyph(icon, px(15.), if on { theme::text() } else { theme::text_soft() }))
+        .child(icon)
 }
 
 impl Render for DiffView {

@@ -26,6 +26,7 @@ use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
 
+use crate::theme::px;
 use crate::claude_contract::{ClaudePanelEvent, PanelContext};
 use crate::collapse::{PanelSlide, SidePanel};
 use crate::claude_panel::ClaudePanel;
@@ -70,6 +71,17 @@ struct TicketView {
     /// The Git Log and Git History tabs of the ticket. Shown in the terminal's place.
     git: Entity<GitPanel>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The badge of a workspace that was just closed: drawn at its old place on the rail while it
+/// shrinks away, so the badges below slide up instead of jumping.
+struct ClosingBadge {
+    /// Unique per close: the animation's id.
+    id: usize,
+    /// Where it was among the rail's badges.
+    rail: usize,
+    name: String,
+    accent: WorkspaceAccent,
 }
 
 /// Which panel the bottom of the window shows: the terminal or the Git panel, never both.
@@ -192,6 +204,10 @@ pub struct Shell {
     rail_scroll: ScrollHandle,
     /// The rail position of the badge under the mouse.
     rail_hover: Option<usize>,
+    /// Badges of workspaces just closed, shrinking away where they were on the rail.
+    rail_closing: Vec<ClosingBadge>,
+    /// Counts closes, so that each closing badge plays its own animation.
+    rail_closes: usize,
     /// The search box and selection of the workspace switcher's list.
     all_search: Entity<InputState>,
     all_selected: usize,
@@ -283,6 +299,8 @@ impl Shell {
             unread: HashSet::new(),
             rail_scroll: ScrollHandle::new(),
             rail_hover: None,
+            rail_closing: Vec::new(),
+            rail_closes: 0,
             all_search,
             all_selected: 0,
             all_scroll: UniformListScrollHandle::new(),
@@ -613,8 +631,27 @@ impl Shell {
             return;
         };
         let root = ws.root.clone();
+        let name = ws.name.clone();
         let dirs: Vec<PathBuf> = ws.tickets.iter().map(|t| t.dir.clone()).collect();
         let was_active = self.active.as_ref().is_some_and(|active| dirs.contains(active));
+        // Its badge shrinks away in its place while the next workspace takes over.
+        let on_rail = self.rail_workspaces().iter().position(|ix| *ix == ws_ix);
+        if let Some(rail) = on_rail.filter(|_| !cx.reduce_motion()) {
+            let id = self.rail_closes;
+            self.rail_closes += 1;
+            // Badges closed earlier that sit lower now count from one place higher.
+            let rail = rail + self.rail_closing.iter().filter(|closing| closing.rail <= rail).count();
+            self.rail_closing.push(ClosingBadge { id, rail, name, accent: WorkspaceAccent::for_index(ws_ix) });
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(rail::CLOSE_BADGE).await;
+                this.update(cx, |this, cx| {
+                    this.rail_closing.retain(|closing| closing.id != id);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
         for dir in &dirs {
             self.remember_ui(dir, cx);
             self.views.remove(dir);
@@ -867,6 +904,7 @@ impl Shell {
             FilesEvent::Commit(request) => self.commit_from_panel(request.clone(), window, cx),
             FilesEvent::Rollback(files) => self.request_rollback(files.clone(), window, cx),
             FilesEvent::RefreshGit => self.refresh_git(window, cx),
+            FilesEvent::CommitMessageGenerated(result) => self.commit_message_generated(dir, result.clone(), window, cx),
             FilesEvent::Hide => {
                 if !self.state.files_collapsed {
                     self.toggle_files_panel(window, cx);
@@ -1083,7 +1121,7 @@ impl Shell {
                 badge: self.badge_for(dir),
                 title: title.to_string().into(),
                 body: body.into(),
-                target: crate::notifications::Target { dir: dir.to_path_buf(), session },
+                target: crate::notifications::Target { dir: dir.to_path_buf(), place: crate::notifications::Place::Session(session) },
                 sticky,
             };
             let display = window.display(cx).map(|display| display.id());
@@ -1140,9 +1178,9 @@ impl Shell {
 
     // ----- settings ------------------------------------------------------------------------
 
-    /// Pushes the saved settings into the running app: editor font size and reduced motion.
+    /// Pushes the saved settings into the running app: zoom, editor font size and reduced motion.
     fn apply_ui_settings(&mut self, cx: &mut Context<Self>) {
-        theme::set_editor_font_size(self.state.ui.font_size(), cx);
+        theme::set_ui_zoom(self.state.ui.zoom(), self.state.ui.font_size(), cx);
         cx.set_reduce_motion(self.state.ui.reduce_motion);
         crate::updater::set_enabled(self.state.ui.check_updates, cx);
     }
@@ -1165,9 +1203,20 @@ impl Shell {
         // `on_ok` false: Enter in the folder field applies the folder, it does not close the dialog.
         // No padding, title or close button: the dialog draws its own tree, page and footer.
         window.open_dialog(cx, move |d, _, _| {
-            d.w(crate::settings_dialog::WIDTH).p_0().close_button(false).centered().on_ok(|_, _, _| false).child(dialog.clone())
+            d.w(crate::settings_dialog::dialog_width()).p_0().close_button(false).centered().on_ok(|_, _, _| false).child(dialog.clone())
         });
         cx.notify();
+    }
+
+    /// Zoom In (`Some(true)`), Zoom Out (`Some(false)`) or Actual Size (`None`) of the whole
+    /// interface: the View menu and Cmd+= / Cmd+- / Cmd+0. The Settings dialog, if open, follows.
+    pub fn zoom_ui(&mut self, step: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut settings = self.state.ui.clone();
+        settings.ui_zoom = step.map_or(UiSettings::DEFAULT_ZOOM, |up| settings.zoom_step(up));
+        if let Some(dialog) = self.settings_dialog.as_ref().and_then(WeakEntity::upgrade) {
+            dialog.update(cx, |dialog, cx| dialog.set_zoom(settings.ui_zoom, cx));
+        }
+        self.set_ui_settings(settings, window, cx);
     }
 
     fn set_ui_settings(&mut self, settings: UiSettings, window: &Window, cx: &mut Context<Self>) {
@@ -1180,8 +1229,12 @@ impl Shell {
             self.state.agentic_mode = settings.default_agentic_mode;
             self.claude_session_seen(window, cx);
         }
+        let zoom_ratio = settings.zoom() / self.state.ui.zoom();
         self.state.ui = settings;
         self.apply_ui_settings(cx);
+        if zoom_ratio != 1. {
+            self.rescale_side_panels(zoom_ratio, window);
+        }
         self.save_state(cx);
         cx.notify();
     }
@@ -1503,7 +1556,7 @@ impl Shell {
         if self.state.terminal_height() < GIT_PANEL_HEIGHT {
             self.state.terminal_height = GIT_PANEL_HEIGHT;
             if self.state.terminal_open {
-                let size = px(GIT_PANEL_HEIGHT) + theme::GAP / 2.;
+                let size = px(GIT_PANEL_HEIGHT) + theme::gap() / 2.;
                 self.rows.update(cx, |rows, cx| rows.resize_panel(1, size, window, cx));
             }
             self.save_state(cx);
@@ -1566,8 +1619,8 @@ impl Shell {
         let Some(bottom) = rows.read(cx).sizes().get(1).copied() else {
             return;
         };
-        // The panel holds half a gap above the island.
-        let height = f32::from(bottom - theme::GAP / 2.);
+        // The panel holds half a gap above the island. Stored at 100% zoom.
+        let height = f32::from(bottom - theme::gap() / 2.) / theme::zoom();
         if (height - self.state.terminal_height).abs() >= 1. {
             self.state.terminal_height = height.round();
             self.save_state(cx);
@@ -1906,6 +1959,21 @@ impl Shell {
         }
     }
 
+    /// The zoom changed by `ratio`: the files, Claude and terminal panels grow or shrink along
+    /// with their contents (the splits keep pixel sizes, which do not follow the zoom).
+    fn rescale_side_panels(&self, ratio: f32, window: &Window) {
+        let splits = [(self.work_columns.clone(), 0), (self.columns.clone(), 1), (self.rows.clone(), 1)];
+        window.on_next_frame(move |window, cx| {
+            for (split, ix) in splits {
+                split.update(cx, |split, cx| {
+                    if let Some(&size) = split.sizes().get(ix) {
+                        split.resize_panel(ix, size * ratio, window, cx);
+                    }
+                });
+            }
+        });
+    }
+
     /// Tells a split the size of a panel that has just slid fully open, on the next frame (when
     /// it has been laid out at that size). See `collapse::SidePanel`.
     fn settle_panel(&self, side: Side, size: Pixels, window: &mut Window, cx: &mut Context<Self>) {
@@ -1932,9 +2000,10 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::apply_rem_size(window);
         // The panels sit 6 px apart; each half of a gap belongs to a panel so the
         // (invisible) resize handle is in the middle of it.
-        let half = theme::GAP / 2.;
+        let half = theme::gap() / 2.;
         // How far each side panel is open; they slide in and out (`collapse.rs`).
         let slides = if self.active_view().is_some() {
             let files = self.files_slide.frame("files-panel-slide", !self.state.files_collapsed, px(270.) + half, window, cx);
@@ -1970,12 +2039,12 @@ impl Render for Shell {
                 let browser_open = view.editor.read(cx).browser_tab_open();
                 #[cfg(not(target_os = "macos"))]
                 let browser_open = false;
-                let island = || div().size_full().bg(theme::panel()).rounded(theme::RADIUS_PANEL).overflow_hidden();
+                let island = || div().size_full().bg(theme::panel()).rounded(theme::radius_panel()).overflow_hidden();
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .gap(theme::GAP)
+                    .gap(theme::gap())
                     .when(browser_open, |row| {
                         row.child(div().flex_1().min_w(px(360.)).h_full().child(island().child(view.editor.clone())))
                     })
@@ -1984,16 +2053,18 @@ impl Render for Shell {
             }
             Some((view, (files, claude, terminal))) => {
                 view.claude.update(cx, |panel, cx| panel.set_wide(false, cx));
-                let island = || div().size_full().bg(theme::panel()).rounded(theme::RADIUS_PANEL).overflow_hidden();
+                let island = || div().size_full().bg(theme::panel()).rounded(theme::radius_panel()).overflow_hidden();
                 // The appearance paints an empty element: returning `None` would fall back to
                 // base's built-in hairline. The drag band itself stays.
                 let no_handle = || std::rc::Rc::new(|_: &_, _: &mut Window, _: &mut App| Some(div().into_any_element()));
                 // Files | editor | Claude, with the terminal under all three at the full width.
+                // Files is fixed: resizing Claude (or the window) gives or takes the width from
+                // the editor alone, and only its own handle changes it.
                 let work_columns = h_resizable("work-columns")
                     .with_state(&self.work_columns)
                     .with_handle_appearance(no_handle())
                     .child(
-                        slid(resizable_panel().size(px(270.) + half), &files, px(180.))
+                        slid(resizable_panel().size(px(270.) + half).fixed(), &files, px(180.))
                             .ml(files.margin())
                             .child(div().relative().size_full().pr(half).child(island().child(view.files.clone())).child(files.measure(false))),
                     )
@@ -2043,7 +2114,7 @@ impl Render for Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(theme::RADIUS_PANEL)
+                .rounded(theme::radius_panel())
                 .bg(theme::panel())
                 .text_color(theme::muted())
                 .child(if !self.loaded {
@@ -2068,7 +2139,7 @@ impl Render for Shell {
             .bg(theme::ground())
             .text_color(theme::text())
             .font_family(cx.theme().font_family.clone())
-            .text_size(theme::FONT_SIZE)
+            .text_size(theme::font_size())
             .line_height(px(18.))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && this.menu.is_some() {
@@ -2082,8 +2153,8 @@ impl Render for Shell {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .gap(theme::GAP)
-                    .px(theme::GAP)
+                    .gap(theme::gap())
+                    .px(theme::gap())
                     .child(self.render_rail(cx))
                     .child(body),
             )

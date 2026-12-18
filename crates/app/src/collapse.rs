@@ -74,7 +74,7 @@ impl RenderOnce for Chevron {
         let turn = openness(self.id, self.open, window, cx);
         svg()
             .path(assets::ICON_CHEVRON_RIGHT)
-            .size(theme::CHEVRON_SIZE)
+            .size(theme::chevron_size())
             .flex_none()
             .text_color(self.color)
             .with_transformation(Transformation::rotate(radians(turn * FRAC_PI_2)))
@@ -185,8 +185,9 @@ impl<R> DisclosureFrame<R> {
             return div().w_full().h(height).opacity(t).child(row).into_any_element();
         }
         if ix > at + added {
-            let slide = (-(self.delta as f32) * f32::from(height)).clamp(-MAX_SLIDE, MAX_SLIDE) * (1. - t);
-            return div().relative().top(px(slide)).w_full().h(height).bg(cover).child(row).into_any_element();
+            let max = MAX_SLIDE * theme::zoom();
+            let slide = (-(self.delta as f32) * f32::from(height)).clamp(-max, max) * (1. - t);
+            return div().relative().top(theme::raw_px(slide)).w_full().h(height).bg(cover).child(row).into_any_element();
         }
         row
     }

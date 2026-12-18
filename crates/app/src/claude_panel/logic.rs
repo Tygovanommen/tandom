@@ -54,6 +54,21 @@ pub struct ToolLine {
     pub repo: String,
     /// `detail` is the path of a file (it gets a file-type icon).
     pub is_file: bool,
+    /// The file's full path, when the tool named an absolute one.
+    pub path: Option<PathBuf>,
+}
+
+impl ToolLine {
+    /// The picture this row's tool read or wrote, when it is one: clicking the row shows it.
+    pub fn image(&self) -> Option<&Path> {
+        self.path.as_deref().filter(|path| is_image(path))
+    }
+}
+
+/// A file the image viewer can show, by its extension.
+pub fn is_image(path: &Path) -> bool {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg")
 }
 
 /// Turns a tool name and its one-line summary into a row. `roots` are the folders paths are
@@ -73,7 +88,8 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
     let has_path = matches!(name, "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Delete");
     let (detail, repo) =
         if has_path { relative_to_roots(summary, roots) } else { (summary.to_string(), String::new()) };
-    ToolLine { kind, verb: verb.to_string(), detail, repo, is_file: has_path && !summary.trim().is_empty() }
+    let path = Some(PathBuf::from(summary.trim())).filter(|path| has_path && path.is_absolute());
+    ToolLine { kind, verb: verb.to_string(), detail, repo, is_file: has_path && !summary.trim().is_empty(), path }
 }
 
 /// `path` relative to the longest root that contains it, with that root's label.
@@ -428,6 +444,19 @@ pub fn compact_tokens(tokens: u64) -> String {
     }
 }
 
+/// A duration as a clock, rounded down to the second: "0:07", "1:05", "1:02:09".
+pub fn clock(took: Duration) -> String {
+    let secs = took.as_secs();
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// What tokens a turn or a run of calls cost: "923.3k in / 1.1k out"; `None` when nothing
+/// was reported.
+pub fn tokens_line(input: u64, output: u64) -> Option<String> {
+    (input > 0 || output > 0).then(|| format!("{} in / {} out", compact_tokens(input), compact_tokens(output)))
+}
+
 /// The context window of `model` among the ones the CLI reported (full model id to tokens).
 /// The ids are compared without bracketed tags ("claude-opus-5-5[1m]" is "claude-opus-5-5"),
 /// and when several match the largest window counts.
@@ -531,7 +560,7 @@ mod tests {
     use super::{
         ago, denied_reason, effort_hint, effort_label, effort_short, friendly_model, login_needed, model_label,
         pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
-        sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind,
+        sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
         CODEX_DEFAULT_MODEL_HINT, DEFAULT_MODEL_HINT,
     };
     use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
@@ -652,6 +681,17 @@ mod tests {
     }
 
     #[test]
+    fn rows_of_pictures_can_show_them() {
+        let shot = tool_line("Read", "/tmp/shot.PNG", &roots());
+        assert_eq!(shot.image(), Some(Path::new("/tmp/shot.PNG")));
+        assert_eq!(tool_line("Write", "/p/acme/T-1/backend/logo.svg", &roots()).image(), Some(Path::new("/p/acme/T-1/backend/logo.svg")));
+        // not a picture, not a file, or no full path to find it by
+        assert_eq!(tool_line("Read", "/p/acme/T-1/NOTES.md", &roots()).image(), None);
+        assert_eq!(tool_line("Bash", "open /tmp/shot.png", &roots()).image(), None);
+        assert_eq!(tool_line("Read", "shot.png", &roots()).image(), None);
+    }
+
+    #[test]
     fn pasted_text_that_is_only_paths() {
         let exists = |path: &Path| ["/real/a.php", "/real/b c.png"].iter().any(|real| path == Path::new(real));
         assert_eq!(
@@ -765,6 +805,17 @@ mod tests {
         assert_eq!(turn_seconds(Duration::from_millis(1499)), 1);
         assert_eq!(turn_seconds(Duration::from_millis(1500)), 2);
         assert_eq!(turn_seconds(Duration::from_secs(75)), 75);
+    }
+
+    #[test]
+    fn clocks_and_token_lines() {
+        assert_eq!(clock(Duration::from_millis(7_900)), "0:07");
+        assert_eq!(clock(Duration::from_secs(65)), "1:05");
+        assert_eq!(clock(Duration::from_secs(3_729)), "1:02:09");
+        assert_eq!(tokens_line(0, 0), None);
+        assert_eq!(tokens_line(923_300, 1_100).as_deref(), Some("923k in / 1.1k out"));
+        assert_eq!(tokens_line(22_613, 4).as_deref(), Some("22.6k in / 4 out"));
+        assert_eq!(tokens_line(12, 0).as_deref(), Some("12 in / 0 out"));
     }
 
     #[test]

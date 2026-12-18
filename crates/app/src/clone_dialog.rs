@@ -17,9 +17,10 @@ use gpui_kit::*;
 use tandom_core::api::{self, Account, Forge, NewRepo, Protocol, RemoteInfo, RemoteRepo, RepoSource, Workspace};
 use tandom_core::model;
 
+use crate::theme::px;
 use crate::{assets, theme, ui};
 
-const LIST_ROW: Pixels = px(30.);
+fn list_row() -> Pixels { px(30.) }
 const LIST_ROWS: usize = 8;
 
 pub enum CloneEvent {
@@ -545,7 +546,7 @@ impl CloneDialog {
     }
 
     fn label(text: impl Into<SharedString>) -> Div {
-        div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(text.into())
+        div().text_size(theme::font_small()).text_color(theme::muted()).child(text.into())
     }
 
     fn radio(id: &'static str, on: bool, disabled: bool, accent: Hsla, title: &'static str) -> impl ui::Clickable {
@@ -579,8 +580,8 @@ impl CloneDialog {
             .items_center()
             .h(px(22.))
             .px(px(10.))
-            .rounded(theme::RADIUS_ROW)
-            .text_size(theme::FONT_SMALL)
+            .rounded(theme::radius_row())
+            .text_size(theme::font_small())
             .cursor_pointer()
             .text_color(if on { theme::white() } else { theme::text_soft() })
             .child(label)
@@ -640,14 +641,14 @@ impl CloneDialog {
                             .when(can_test, |b| b.on_click(cx.listener(|this, _, window, cx| this.test_url(window, cx)))),
                     ),
             )
-            .when_some(result, |col, (text, colour)| col.child(div().id("clone-test-result").text_size(theme::FONT_SMALL).text_color(colour).child(text)))
+            .when_some(result, |col, (text, colour)| col.child(div().id("clone-test-result").text_size(theme::font_small()).text_color(colour).child(text)))
             .child(
                 div()
                     .mt(px(6.))
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .text_color(theme::muted())
                     .child("Works with any git server:")
                     .child("  https://gitlab.example.com/team/app.git")
@@ -677,7 +678,7 @@ impl CloneDialog {
             .child(div().w(px(200.)).child(Input::new(&pane.host).id(ui::eid("clone-host", forge as usize)).disabled(busy)))
             .child(
                 ui::small_button(ui::eid("clone-refresh", forge as usize), "Refresh")
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .when(!can_refresh, |b| b.opacity(0.45))
                     .when(can_refresh, |b| b.on_click(cx.listener(move |this, _, window, cx| this.load(forge, window, cx)))),
             )
@@ -699,12 +700,12 @@ impl CloneDialog {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .h(LIST_ROW * LIST_ROWS as f32 + px(36.))
+                .h(list_row() * LIST_ROWS as f32 + px(36.))
                 .p(px(12.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .border_1()
                 .border_color(theme::border_input())
-                .text_size(theme::FONT_SMALL)
+                .text_size(theme::font_small())
                 .children(lines.into_iter().map(|(text, colour)| div().text_color(colour).child(text)))
         };
         let mono = cx.theme().mono_font_family.clone();
@@ -720,7 +721,7 @@ impl CloneDialog {
                         .min_w_0()
                         .px(px(8.))
                         .py(px(4.))
-                        .rounded(theme::RADIUS_ROW)
+                        .rounded(theme::radius_row())
                         .bg(theme::input_bg())
                         .font_family(mono.clone())
                         .text_color(theme::text())
@@ -775,7 +776,7 @@ impl CloneDialog {
                             let click_name = name.clone();
                             let row = ui::menu_row(ui::eid("clone-repo", ix), selected)
                                 .w_full()
-                                .h(LIST_ROW)
+                                .h(list_row())
                                 .child(div().flex_none().max_w(px(260.)).truncate().child(name))
                                 .when(private, |row| {
                                     row.child(ui::glyph(assets::ICON_LOCK, px(11.), if selected { theme::white() } else { theme::muted() }))
@@ -785,19 +786,19 @@ impl CloneDialog {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(theme::FONT_SMALL)
+                                        .text_size(theme::font_small())
                                         .text_color(if selected { theme::white() } else { theme::muted() })
                                         .child(description),
                                 )
                                 .on_click(move |_, window, cx| {
                                     view.update(cx, |this, cx| this.choose(forge, click_name.clone(), window, cx));
                                 });
-                            div().w_full().h(LIST_ROW).pr(px(10.)).child(row)
+                            div().w_full().h(list_row()).pr(px(10.)).child(row)
                         })
                         .collect::<Vec<_>>()
                 })
                 .track_scroll(&pane.scroll)
-                .h(LIST_ROW * LIST_ROWS as f32);
+                .h(list_row() * LIST_ROWS as f32);
                 let total = repos.len();
                 div()
                     .flex()
@@ -817,7 +818,7 @@ impl CloneDialog {
                     )
                     .child(if count == 0 {
                         div()
-                            .h(LIST_ROW * LIST_ROWS as f32)
+                            .h(list_row() * LIST_ROWS as f32)
                             .p(px(12.))
                             .text_color(theme::muted())
                             .child(if total == 0 { "This account has no repositories." } else { "No repository matches." })
@@ -852,8 +853,8 @@ impl CloneDialog {
                 .items_center()
                 .h(px(24.))
                 .px(px(10.))
-                .rounded(theme::RADIUS_ROW)
-                .text_size(theme::FONT_SMALL)
+                .rounded(theme::radius_row())
+                .text_size(theme::font_small())
                 .text_color(if on { theme::white() } else { theme::text_soft() })
                 .cursor_pointer()
                 .child(name)
@@ -908,7 +909,7 @@ impl CloneDialog {
                             .min_h(px(28.))
                             .flex()
                             .items_center()
-                            .text_size(theme::FONT_SMALL)
+                            .text_size(theme::font_small())
                             .text_color(theme::muted())
                             .child("No workspace with several repos. A one-repo workspace has its repo in main/ itself.")
                             .into_any_element()
@@ -940,7 +941,7 @@ impl CloneDialog {
                             .min_w_0()
                             .truncate()
                             .font_family(mono)
-                            .text_size(theme::FONT_SMALL)
+                            .text_size(theme::font_small())
                             .text_color(theme::text_soft())
                             .child(where_to.display().to_string()),
                     ),
@@ -1003,15 +1004,15 @@ impl Render for CloneDialog {
                 div()
                     .flex()
                     .gap(px(12.))
-                    .min_h(LIST_ROW * LIST_ROWS as f32 + px(80.))
+                    .min_h(list_row() * LIST_ROWS as f32 + px(80.))
                     .child(self.render_nav(cx))
                     .child(div().flex_1().min_w_0().child(pane)),
             )
             .child(self.render_destination(accent, cx))
             .child(match (&self.phase, &problem) {
-                (Phase::Cloning(step), _) => div().id("clone-progress").text_size(theme::FONT_SMALL).text_color(theme::text_soft()).truncate().child(step.clone()),
-                (Phase::Failed(message), _) => div().id("clone-error").text_size(theme::FONT_SMALL).text_color(theme::red_text()).child(message.clone()),
-                (_, Some(problem)) => div().id("clone-problem").text_size(theme::FONT_SMALL).text_color(theme::amber_text()).child(problem.clone()),
+                (Phase::Cloning(step), _) => div().id("clone-progress").text_size(theme::font_small()).text_color(theme::text_soft()).truncate().child(step.clone()),
+                (Phase::Failed(message), _) => div().id("clone-error").text_size(theme::font_small()).text_color(theme::red_text()).child(message.clone()),
+                (_, Some(problem)) => div().id("clone-problem").text_size(theme::font_small()).text_color(theme::amber_text()).child(problem.clone()),
                 _ => div().id("clone-status"),
             })
             .child(

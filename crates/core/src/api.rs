@@ -165,6 +165,13 @@ pub fn list_dir(path: &Path) -> Vec<FileEntry> {
     crate::files::list_dir(path)
 }
 
+/// Which of `paths` (relative to `dir`) are ignored by git (`.gitignore`, `info/exclude`, the
+/// global excludes); inside an ignored folder counts too, tracked files never do. Runs git;
+/// empty outside a checkout.
+pub fn git_ignored(dir: &Path, paths: &[String]) -> std::collections::HashSet<String> {
+    crate::git::ignored(dir, paths)
+}
+
 /// Files larger than this are not opened in the editor.
 pub const MAX_TEXT_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -172,6 +179,28 @@ pub const MAX_TEXT_BYTES: u64 = 5 * 1024 * 1024;
 /// files over [`MAX_TEXT_BYTES`].
 pub fn read_text(path: &Path) -> Result<String, String> {
     crate::files::read_text(path)
+}
+
+/// File extensions (lower case) shown as a picture instead of as text.
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg"];
+
+/// True when `path` is a picture the editor shows as an image (by its extension).
+pub fn is_image(path: &Path) -> bool {
+    crate::files::is_image(path)
+}
+
+/// What the image viewer shows under a picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// Width and height in pixels; `None` when the header could not be read.
+    pub dimensions: Option<(usize, usize)>,
+    pub bytes: u64,
+}
+
+/// Size on disk and pixel dimensions of an image file. Errors (as a message for the user) when
+/// the file can not be read.
+pub fn image_info(path: &Path) -> Result<ImageInfo, String> {
+    crate::files::image_info(path)
 }
 
 /// Writes a text file, replacing its contents in one step (a crash never leaves half a file).
@@ -742,6 +771,11 @@ pub fn git_rollback(repo_dir: &Path, paths: &[String]) -> Result<String, GitErro
     crate::gitops::rollback(repo_dir, paths)
 }
 
+/// Adds a new file or folder to the repo's `.gitignore` (PhpStorm's "Add to .gitignore").
+pub fn git_ignore(repo_dir: &Path, path: &str) -> Result<String, GitError> {
+    crate::gitops::ignore(repo_dir, path)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Notifications
 // ---------------------------------------------------------------------------------------------
@@ -916,6 +950,13 @@ pub enum ClaudeEvent {
     /// (match it with [`ContextWindow`](ClaudeEvent::ContextWindow)). Sent with every message of
     /// the main conversation, not for subagents.
     ContextUsed { model: Option<String>, tokens: u64 },
+    /// The tokens one API message cost: `input` counts everything read (new, written to the
+    /// cache, read from the cache), `output` what was written. For Claude, sent with every
+    /// assistant line, subagents' too; the CLI prints one line per content block of a message,
+    /// each with that message's usage so far, so a line with the `message_id` of the previous
+    /// one replaces it rather than adding to it. For Codex, sent once per turn (with no id),
+    /// just before its `Done`.
+    Usage { message_id: Option<String>, input: u64, output: u64 },
     /// How many tokens fit in the context of `model` (full id), from the CLI's per-model usage
     /// at the end of a turn (`modelUsage[..].contextWindow`). One per model the turn used, before
     /// its `Done`.
@@ -1417,6 +1458,9 @@ pub struct UiSettings {
     /// Font size of the code editor in pixels ([`UiSettings::MIN_FONT_SIZE`] to
     /// [`UiSettings::MAX_FONT_SIZE`]; use [`UiSettings::font_size`], which clamps).
     pub editor_font_size: f32,
+    /// Zoom of the whole interface in percent: text, rows, icons and spacing
+    /// ([`UiSettings::MIN_ZOOM`] to [`UiSettings::MAX_ZOOM`]; use [`UiSettings::zoom`], which clamps).
+    pub ui_zoom: f32,
     /// Show a card inside the window when Claude finishes or needs the user.
     pub notify_in_app: bool,
     /// Show a notification of the operating system when the window is not active.
@@ -1436,6 +1480,11 @@ impl UiSettings {
     pub const MIN_FONT_SIZE: f32 = 9.0;
     pub const MAX_FONT_SIZE: f32 = 28.0;
     pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+    pub const MIN_ZOOM: f32 = 80.0;
+    pub const MAX_ZOOM: f32 = 200.0;
+    pub const DEFAULT_ZOOM: f32 = 100.0;
+    /// The steps of Zoom In and Zoom Out, in percent.
+    pub const ZOOM_STEPS: [f32; 10] = [80.0, 90.0, 100.0, 110.0, 125.0, 140.0, 150.0, 165.0, 180.0, 200.0];
 
     /// The editor font size, within the allowed range whatever the file said.
     pub fn font_size(&self) -> f32 {
@@ -1445,12 +1494,33 @@ impl UiSettings {
             Self::DEFAULT_FONT_SIZE
         }
     }
+
+    /// The interface zoom in percent, within the allowed range whatever the file said.
+    pub fn zoom(&self) -> f32 {
+        if self.ui_zoom.is_finite() {
+            self.ui_zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        } else {
+            Self::DEFAULT_ZOOM
+        }
+    }
+
+    /// The zoom step after the current zoom (`up`) or before it; the same zoom at the ends.
+    pub fn zoom_step(&self, up: bool) -> f32 {
+        let zoom = self.zoom();
+        let next = if up {
+            Self::ZOOM_STEPS.iter().copied().find(|&step| step > zoom + 0.01)
+        } else {
+            Self::ZOOM_STEPS.iter().rev().copied().find(|&step| step < zoom - 0.01)
+        };
+        next.unwrap_or(zoom)
+    }
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
         UiSettings {
             editor_font_size: Self::DEFAULT_FONT_SIZE,
+            ui_zoom: Self::DEFAULT_ZOOM,
             notify_in_app: true,
             notify_native: true,
             reduce_motion: false,

@@ -216,7 +216,7 @@ pub fn pull(repo: &Path, rebase: bool) -> GitDone {
     })
 }
 
-fn rebase_in_progress(repo: &Path) -> bool {
+pub(crate) fn rebase_in_progress(repo: &Path) -> bool {
     ["rebase-merge", "rebase-apply"].iter().any(|name| {
         let dir = git::run(repo, &["rev-parse", "--git-path", name]);
         dir.ok() && repo.join(dir.out()).exists()
@@ -1094,6 +1094,33 @@ pub enum Version {
 }
 
 /// A path inside the repository that can not leave it: relative, no `..`, not empty.
+/// PhpStorm's "Add to .gitignore" of a new file: appends `/<path>` (anchored at the repo root)
+/// to the repo's `.gitignore`, which is made when missing. A line that is there already is not
+/// added twice.
+pub fn ignore(repo: &Path, path: &str) -> GitDone {
+    if !inside(path) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is not a path inside the repository.")));
+    }
+    let line = format!("/{path}");
+    let file = repo.join(".gitignore");
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(GitError::new(GitErrorKind::Other, format!("Could not read .gitignore: {e}"))),
+    };
+    if text.lines().any(|l| l.trim() == line || l.trim() == line.trim_end_matches('/')) {
+        return Ok(format!("{path} is in .gitignore already."));
+    }
+    let mut out = text;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&line);
+    out.push('\n');
+    std::fs::write(&file, out).map_err(|e| GitError::new(GitErrorKind::Other, format!("Could not write .gitignore: {e}")))?;
+    Ok(format!("Added {path} to .gitignore."))
+}
+
 pub(crate) fn inside(path: &str) -> bool {
     let plain = path.trim_end_matches('/');
     !plain.is_empty() && Path::new(plain).components().all(|c| matches!(c, Component::Normal(_)))
@@ -1749,6 +1776,22 @@ mod tests {
         git(&work, &["switch", "-q", "-c", "feature/z"]);
         let out = outgoing(&work).unwrap();
         assert_eq!((out.target.as_str(), out.new_branch, out.commits.len()), ("origin/feature/z", true, 1));
+    }
+
+    #[test]
+    fn ignore_appends_to_gitignore_once() {
+        let (_tmp, _origin, work, _other) = fixture();
+        fs::write(work.join("new.txt"), "new\n").unwrap();
+        fs::create_dir(work.join("build")).unwrap();
+        fs::write(work.join("build/out.o"), "o").unwrap();
+        fs::write(work.join(".gitignore"), "*.log").unwrap();
+        ignore(&work, "new.txt").unwrap();
+        ignore(&work, "build/").unwrap();
+        assert!(ignore(&work, "new.txt").unwrap().contains("already"));
+        assert!(ignore(&work, "../x").is_err());
+        assert_eq!(fs::read_to_string(work.join(".gitignore")).unwrap(), "*.log\n/new.txt\n/build/\n");
+        let status = git::RepoStatus::read(&work);
+        assert!(status.files.iter().all(|f| f.path != "new.txt" && f.path != "build/"), "{:?}", status.files);
     }
 
     #[test]

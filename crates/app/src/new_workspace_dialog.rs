@@ -15,6 +15,7 @@ use gpui_kit::*;
 use tandom_core::api::{self, NewRepo, RepoKind, RepoSource, Workspace};
 use tandom_core::model;
 
+use crate::theme::px;
 use crate::{assets, theme, ui};
 
 pub enum NewWorkspaceEvent {
@@ -479,7 +480,7 @@ impl NewWorkspaceDialog {
     }
 
     fn label(text: &'static str) -> Div {
-        div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(text)
+        div().text_size(theme::font_small()).text_color(theme::muted()).child(text)
     }
 
     /// A square icon button for inside a repo row.
@@ -490,14 +491,14 @@ impl NewWorkspaceDialog {
             .items_center()
             .justify_center()
             .size(px(28.))
-            .rounded(theme::RADIUS)
+            .rounded(theme::radius())
             .map(|b| if disabled { b.opacity(0.45) } else { b.cursor_pointer().active(|s| s.opacity(0.82)) })
             .child(ui::glyph(icon, px(14.), theme::text_soft()))
     }
 
     /// The note under a repo row, indented to start under the source field.
     fn note(text: String, colour: Hsla) -> Div {
-        div().pl(px(136.)).text_size(theme::FONT_TINY).text_color(colour).truncate().child(text)
+        div().pl(px(136.)).text_size(theme::font_tiny()).text_color(colour).truncate().child(text)
     }
 
     /// The rows of the repos the edited workspace already has.
@@ -713,7 +714,7 @@ impl Render for NewWorkspaceDialog {
                                 .min_w_0()
                                 .truncate()
                                 .font_family(mono)
-                                .text_size(theme::FONT_SMALL)
+                                .text_size(theme::font_small())
                                 .text_color(theme::text_soft())
                                 .child(where_to.display().to_string()),
                         ),
@@ -736,8 +737,8 @@ impl Render for NewWorkspaceDialog {
                                 .gap(px(6.))
                                 .h(px(26.))
                                 .px(px(8.))
-                                .rounded(theme::RADIUS_ROW)
-                                .text_size(theme::FONT_SMALL)
+                                .rounded(theme::radius_row())
+                                .text_size(theme::font_small())
                                 .text_color(theme::text_soft())
                                 .map(|b| if busy { b.opacity(0.45) } else { b.cursor_pointer() })
                                 .child(ui::glyph(assets::ICON_PLUS, px(13.), theme::text_soft()))
@@ -747,24 +748,24 @@ impl Render for NewWorkspaceDialog {
                                 }),
                         ),
                     )
-                    .child(div().text_size(theme::FONT_SMALL).text_color(theme::muted()).child(hint)),
+                    .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(hint)),
             )
             .child(match (&self.phase, &problem) {
                 (Phase::Creating(step), _) => div()
                     .id("new-ws-progress")
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .text_color(theme::text_soft())
                     .child(step.clone()),
                 (Phase::Failed(message), _) => div()
                     .id("new-ws-error")
                     .max_h(px(160.))
                     .overflow_y_scroll()
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .text_color(theme::red_text())
                     .child(message.clone()),
                 (_, Some(problem)) => div()
                     .id("new-ws-problem")
-                    .text_size(theme::FONT_SMALL)
+                    .text_size(theme::font_small())
                     .text_color(theme::amber_text())
                     .child(problem.clone()),
                 _ => div().id("new-ws-status"),

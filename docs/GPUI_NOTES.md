@@ -193,7 +193,7 @@ impl Render for Spike {
             .bg(theme::background())
             .text_color(theme::text())
             .font_family(cx.theme().font_family.clone())
-            .text_size(theme::FONT_SIZE)
+            .text_size(theme::font_size())
             .key_context("Workspaces")
             .on_action(cx.listener(Self::save))
             .child(self.render_top_bar(cx))
@@ -385,7 +385,8 @@ brings draggable tabs we do not want. Dock was not tried.
 Two layers:
 
 1. Our tokens: `theme::BACKGROUND` etc. (hex constants) and `theme::background()` etc. (`Hsla`), plus
-   `RADIUS`, `FONT_SIZE`, `MONO_FONT_SIZE`, `BAR_HEIGHT`. Use these on our own elements.
+   sizes as functions: `radius()`, `font_size()`, `mono_font_size()`, `bar_height()`. Use these on
+   our own elements. They are functions because they follow the interface zoom (below).
 2. The library theme (a GPUI global): `theme::apply(cx)` switches it to dark and overwrites its
    colour slots with our tokens, so buttons, inputs, tabs, tree rows, dialogs, scrollbars and the
    editor follow. Read it with `cx.theme()` (`use gpui_kit::component::ActiveTheme as _;`), e.g.
@@ -1283,3 +1284,18 @@ On a 2-core Linux machine, debug profile with `debug = 0`, measured:
 
 The debug binary is about 200 MB. A release build was not tried.
 
+
+## Interface zoom
+
+Settings → Appearance → Zoom (80–200%, View menu, Cmd+= / Cmd+- / Cmd+0) scales the whole app.
+GPUI has no window zoom (its scale factor override is test-only), so the app does it itself:
+
+- `theme::px` multiplies by the zoom; every view does `use crate::theme::px;`, which shadows the
+  glob-imported GPUI `px`. Sizes are therefore functions, never `const X: Pixels = px(..)` (a const
+  can not call it, and would not follow a change anyway).
+- `theme::raw_px` is GPUI's `px`, for values that are already zoomed (measured bounds, scroll
+  deltas, animation offsets taken from a zoomed size) or must not zoom (window positions in
+  `window_state.rs`).
+- Library components size in rems: `theme::apply_rem_size(window)` in each window's root render.
+- Stored pixel sizes are kept at 100% (the terminal height is divided by the zoom when saved), and
+  the resizable splits are rescaled when the zoom changes (`Shell::rescale_side_panels`).

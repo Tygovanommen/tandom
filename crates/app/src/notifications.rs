@@ -1,8 +1,8 @@
 //! Tandom's own desktop notification, as the Claude Code GUI plugin for PhpStorm does it: a small
 //! card in a window of its own at the top right of the screen (where macOS shows its own), above
 //! every other app and on every Space, that does not take the focus. It says which Claude session finished or needs the
-//! user while Tandom is in the background; clicking it brings Tandom to the front with that
-//! ticket and session.
+//! user, or that Claude wrote a commit message, while Tandom is in the background; clicking it
+//! brings Tandom to the front with that ticket and session (or its Commit view).
 //!
 //! The operating system's notifications are not used: macOS only shows them for a signed app
 //! bundle the user allowed, so they stayed away for `cargo run`, and even when allowed they did
@@ -18,16 +18,25 @@ use std::time::Duration;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::theme::px;
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
 
-/// The Claude session a notification is about.
+/// What a notification is about: where a click on it goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     /// The ticket folder.
     pub dir: PathBuf,
-    /// The session's key in the ticket's Claude panel.
-    pub session: u64,
+    pub place: Place,
+}
+
+/// The part of the ticket a notification shows when clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// A Claude session: its key in the ticket's Claude panel.
+    Session(u64),
+    /// The Commit view, whose message Claude wrote.
+    Commit,
 }
 
 /// What a notification shows.
@@ -45,11 +54,11 @@ pub struct Notice {
 
 /// How long a notification that is not sticky stays (the plugin's 10 s).
 const SHOW_FOR: Duration = Duration::from_secs(10);
-/// The window's size: the card plus room for its shadow.
-const WIDTH: Pixels = px(380.);
-const HEIGHT: Pixels = px(84.);
-/// The distance to the edges of the screen's usable area (below the menu bar).
-const MARGIN: Pixels = px(10.);
+/// The window's size at 100% zoom: the card plus room for its shadow.
+const WIDTH: Pixels = gpui_kit::px(380.);
+const HEIGHT: Pixels = gpui_kit::px(84.);
+/// The distance to the edges of the screen's usable area (below the menu bar). Not zoomed.
+const MARGIN: Pixels = gpui_kit::px(10.);
 
 /// The notification on screen and where clicks go.
 struct Notifier {
@@ -161,7 +170,7 @@ pub fn close(cx: &mut App) {
 
 /// The top right corner of the usable area of `display` (or the primary display).
 fn bounds(display: Option<DisplayId>, cx: &App) -> Bounds<Pixels> {
-    let size = size(WIDTH, HEIGHT);
+    let size = size(WIDTH * theme::zoom(), HEIGHT * theme::zoom());
     let Some(display) = display.and_then(|id| cx.find_display(id)).or_else(|| cx.primary_display()) else {
         return Bounds { origin: point(px(0.), px(0.)), size };
     };
@@ -185,7 +194,8 @@ struct Toast {
 }
 
 impl Render for Toast {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::apply_rem_size(window);
         let notice = &self.notice;
         let card = ui::popup_surface()
             .id("desktop-notification")
@@ -214,7 +224,7 @@ impl Render for Toast {
                     .gap(px(2.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(notice.title.clone()))
                     .child(
-                        div().text_size(theme::FONT_SMALL).text_color(theme::text_soft()).line_clamp(2).child(notice.body.clone()),
+                        div().text_size(theme::font_small()).text_color(theme::text_soft()).line_clamp(2).child(notice.body.clone()),
                     ),
             )
             .child(

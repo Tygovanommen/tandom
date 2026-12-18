@@ -17,6 +17,7 @@ use gpui_kit::*;
 use tandom_core::api::{self, FileChange, RepoStatus};
 use tandom_core::search;
 
+use crate::theme::px;
 use crate::collapse::{self, Disclosure};
 use crate::commit_panel::{CommitPanel, CommitPanelEvent, CommitRequest};
 use crate::file_menu::{self, NameDialog, NameEvent, NewKind};
@@ -45,6 +46,8 @@ pub enum FilesEvent {
     Rollback(Vec<(RepoRoot, Vec<FileChange>)>),
     /// From the Commit view: read git state again.
     RefreshGit,
+    /// From the Commit view: Claude finished writing the commit message (`Err`: why not).
+    CommitMessageGenerated(Result<(), String>),
     /// The collapse button right of the switch: hide the panel.
     Hide,
     /// "Add to Claude" in the tree's menu: attach these files or folders to the Claude input.
@@ -125,7 +128,7 @@ impl FilesPanel {
                 }
                 _ => {}
             }),
-            cx.subscribe(&commit, |_, _, event: &CommitPanelEvent, cx| {
+            cx.subscribe_in(&commit, window, |this, _, event: &CommitPanelEvent, window, cx| {
                 cx.emit(match event {
                     CommitPanelEvent::OpenDiff { repo, file } => {
                         FilesEvent::OpenDiff { repo: repo.clone(), file: file.clone() }
@@ -133,6 +136,12 @@ impl FilesPanel {
                     CommitPanelEvent::Commit(request) => FilesEvent::Commit(request.clone()),
                     CommitPanelEvent::Rollback(files) => FilesEvent::Rollback(files.clone()),
                     CommitPanelEvent::Refresh => FilesEvent::RefreshGit,
+                    CommitPanelEvent::MessageGenerated(result) => FilesEvent::CommitMessageGenerated(result.clone()),
+                    CommitPanelEvent::OpenFile(path) => FilesEvent::Open { path: path.clone(), at: None },
+                    CommitPanelEvent::ShowGitLog(target) => FilesEvent::ShowGitLog(target.clone()),
+                    CommitPanelEvent::AddToClaude(paths) => FilesEvent::AddToClaude(paths.clone()),
+                    CommitPanelEvent::Delete(path) => return this.request_delete(path.clone(), window, cx),
+                    CommitPanelEvent::Ignore { repo, path } => return this.ignore(repo.dir.clone(), path.clone(), window, cx),
                 })
             }),
             // The changed-file count on the switch follows the panel.
@@ -248,6 +257,7 @@ impl FilesPanel {
 
     /// Git state per repo, in the order of the roots.
     pub fn set_statuses(&mut self, statuses: Vec<Option<RepoStatus>>, cx: &mut Context<Self>) {
+        self.commit.update(cx, |commit, cx| commit.git_read(cx));
         if statuses == self.statuses {
             return;
         }
@@ -424,6 +434,22 @@ impl FilesPanel {
         });
     }
 
+    /// "Add to .gitignore" of a new file in the Commit view; git state is read again after.
+    fn ignore(&mut self, repo: PathBuf, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { api::git_ignore(&repo, &path) }).await;
+            this.update_in(cx, |this, window, cx| {
+                this.show_new(None, cx);
+                cx.emit(FilesEvent::RefreshGit);
+                if let Err(error) = result {
+                    window.push_notification(Notification::error(error.message), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move { file_menu::move_to_trash(&path) }).await;
@@ -445,6 +471,11 @@ impl FilesPanel {
         self.view = LeftView::Commit;
         self.commit.update(cx, |commit, cx| commit.focus_message(window, cx));
         cx.notify();
+    }
+
+    /// The Commit view is the one shown.
+    pub fn showing_commit(&self) -> bool {
+        self.view == LeftView::Commit
     }
 
     /// The shell's answer to [`FilesEvent::Commit`].
@@ -475,7 +506,7 @@ impl FilesPanel {
                 .gap(px(5.))
                 .h(px(24.))
                 .px(px(10.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .cursor_pointer()
                 .text_color(if active { theme::text() } else { theme::muted() })
                 .when(active, |t| t.bg(theme::raised()).font_weight(FontWeight::SEMIBOLD))
@@ -490,7 +521,7 @@ impl FilesPanel {
             .gap(px(2.))
             .px(px(8.))
             .pt(px(8.))
-            .text_size(theme::FONT_SMALL)
+            .text_size(theme::font_small())
             .child(tab("left-view-project", "Project", LeftView::Project, cx))
             .child(tab("left-view-commit", "Commit", LeftView::Commit, cx).when(count > 0, |t| {
                 t.child(
@@ -498,7 +529,7 @@ impl FilesPanel {
                         .px(px(5.))
                         .rounded(px(7.))
                         .bg(theme::border_input())
-                        .text_size(theme::FONT_TINY)
+                        .text_size(theme::font_tiny())
                         .text_color(theme::text_soft())
                         .child(count.to_string()),
                 )
@@ -511,10 +542,10 @@ impl FilesPanel {
                     .items_center()
                     .justify_center()
                     .size(px(24.))
-                    .rounded(theme::RADIUS)
+                    .rounded(theme::radius())
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::hover()))
-                    .child(ui::glyph(assets::ICON_PANEL_LEFT_CLOSE, theme::ICON_SIZE, theme::muted()))
+                    .child(ui::glyph(assets::ICON_PANEL_LEFT_CLOSE, theme::icon_size(), theme::muted()))
                     .tooltip(|window, cx| Tooltip::new("Hide").build(window, cx))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FilesEvent::Hide))),
                 reveal,
@@ -639,7 +670,7 @@ impl FilesPanel {
             .px(px(8.))
             .pt(px(8.))
             .pb(px(6.));
-        let height = SEARCH_CLOSED_GAP + (SEARCH_BOX_HEIGHT - SEARCH_CLOSED_GAP) * t;
+        let height = search_closed_gap() + (search_box_height() - search_closed_gap()) * t;
         div().flex_none().h(height).overflow_hidden().when(t > 0., |slot| slot.child(field.child(
             div()
                 .id("search-box")
@@ -649,7 +680,7 @@ impl FilesPanel {
                 .h(px(28.))
                 .pl(px(8.))
                 .pr(px(8.))
-                .rounded(theme::RADIUS)
+                .rounded(theme::radius())
                 .bg(theme::input_bg())
                 .border_1()
                 .border_color(theme::border_input())
@@ -680,7 +711,7 @@ impl FilesPanel {
                 .child(
                     div()
                         .flex_none()
-                        .text_size(theme::FONT_TINY)
+                        .text_size(theme::font_tiny())
                         .text_color(theme::muted())
                         .child(ui::search_shortcut()),
                 ),
@@ -721,9 +752,11 @@ impl FilesPanel {
                                 None => None,
                             },
                             _ => None,
-                        };
+                        }
+                        // Ignored by git: dimmed, as it never goes into a commit.
+                        .or(row.ignored.then(theme::muted));
                         let chevron = match row.kind {
-                            RowKind::File => div().w(theme::CHEVRON_SIZE).flex_none().into_any_element(),
+                            RowKind::File => div().w(theme::chevron_size()).flex_none().into_any_element(),
                             _ => collapse::chevron(
                                 ElementId::Name(format!("tree-chevron:{}", row.path.display()).into()),
                                 row.expanded,
@@ -735,15 +768,16 @@ impl FilesPanel {
                         // files get their type icon.
                         let icon = match row.kind {
                             RowKind::Root(_) => {
-                                ui::glyph(file_icons::for_folder(row.expanded), theme::ICON_SIZE, accent)
+                                ui::glyph(file_icons::for_folder(row.expanded), theme::icon_size(), accent)
                                     .into_any_element()
                             }
                             RowKind::Dir => {
-                                ui::glyph(file_icons::for_folder(row.expanded), theme::ICON_SIZE, theme::muted())
+                                ui::glyph(file_icons::for_folder(row.expanded), theme::icon_size(), theme::muted())
                                     .into_any_element()
                             }
                             RowKind::File => ui::file_icon(file_icons::for_file(&row.label)).into_any_element(),
                         };
+                        let icon = div().flex_none().flex().when(row.ignored, |icon| icon.opacity(0.5)).child(icon);
                         let path = row.path.clone();
                         let kind = row.kind;
                         let click_view = view.clone();
@@ -758,11 +792,11 @@ impl FilesPanel {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .h(theme::TREE_ROW_HEIGHT)
+                        .h(theme::tree_row_height())
                         .w_full()
-                        .pl(px(6.) + theme::TREE_INDENT * row.depth as f32)
+                        .pl(px(6.) + theme::tree_indent() * row.depth as f32)
                         .pr(px(8.))
-                        .rounded(theme::RADIUS_ROW)
+                        .rounded(theme::radius_row())
                         .whitespace_nowrap();
                         let line = line
                             .child(chevron)
@@ -797,12 +831,12 @@ impl FilesPanel {
                                         .flex_wrap()
                                         .flex_1()
                                         .min_w_0()
-                                        .h(theme::TREE_ROW_HEIGHT)
+                                        .h(theme::tree_row_height())
                                         .overflow_hidden()
                                         .gap_x(px(6.))
                                         .child(
                                             div()
-                                                .h(theme::TREE_ROW_HEIGHT)
+                                                .h(theme::tree_row_height())
                                                 .flex()
                                                 .items_center()
                                                 .flex_shrink(1.)
@@ -813,16 +847,16 @@ impl FilesPanel {
                                         )
                                         .child(
                                             div()
-                                                .h(theme::TREE_ROW_HEIGHT)
+                                                .h(theme::tree_row_height())
                                                 .flex()
                                                 .items_center()
                                                 .justify_end()
                                                 .flex_grow(1.)
                                                 .flex_shrink(1.)
                                                 .flex_basis(px(0.))
-                                                .min_w(theme::BRANCH_MIN_WIDTH)
+                                                .min_w(theme::branch_min_width())
                                                 .font_family(mono.clone())
-                                                .text_size(theme::FONT_TINY)
+                                                .text_size(theme::font_tiny())
                                                 .text_color(theme::muted())
                                                 .child(
                                                     div()
@@ -870,14 +904,14 @@ impl FilesPanel {
                         };
                         // The list gives each row its full width; the 6 px at the sides
                         // are padding of this wrapper, not margin of the row.
-                        div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line).into_any_element()
+                        div().w_full().h(theme::tree_row_height()).px(px(6.)).child(line).into_any_element()
                     };
                     range
                         .map(|ix| match &disclosure {
                             Some(frame) => frame.uniform_row(
                                 ix,
                                 draw(ix, &rows[ix]),
-                                theme::TREE_ROW_HEIGHT,
+                                theme::tree_row_height(),
                                 theme::panel(),
                                 |n, row| draw(GHOST_ROWS + n, row),
                             ),
@@ -909,9 +943,9 @@ impl FilesPanel {
                             let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_));
                             let view = view.clone();
                             let line = ui::clickable(ui::eid("result", ix))
-                                .h(theme::TREE_ROW_HEIGHT)
+                                .h(theme::tree_row_height())
                                 .w_full()
-                                .rounded(theme::RADIUS_ROW)
+                                .rounded(theme::radius_row())
                                 .flex()
                                 .flex_col()
                                 .justify_center()
@@ -930,7 +964,7 @@ impl FilesPanel {
                                         view.update(cx, |this, cx| this.open_result(ix, window, cx));
                                     })
                                 });
-                            div().w_full().h(theme::TREE_ROW_HEIGHT).px(px(6.)).child(line)
+                            div().w_full().h(theme::tree_row_height()).px(px(6.)).child(line)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -1049,7 +1083,7 @@ impl FilesPanel {
                         .gap(px(6.))
                         .px(px(8.))
                         .pb(px(4.))
-                        .text_size(theme::FONT_TINY)
+                        .text_size(theme::font_tiny())
                         .text_color(theme::muted())
                         .child(ui::glyph(assets::ICON_GIT, px(12.), theme::muted()))
                         .child(format!("Git · {}", root.name))
@@ -1152,10 +1186,10 @@ fn relative(path: &Path, root: &Path) -> Option<String> {
 }
 
 /// The search box's full height: its 28 px field and the padding around it.
-const SEARCH_BOX_HEIGHT: Pixels = px(8. + 28. + 6.);
+fn search_box_height() -> Pixels { px(8. + 28. + 6.) }
 
 /// The room between the Project | Commit switch and the tree while the search box is shut.
-const SEARCH_CLOSED_GAP: Pixels = px(8.);
+fn search_closed_gap() -> Pixels { px(8.) }
 
 impl Render for FilesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

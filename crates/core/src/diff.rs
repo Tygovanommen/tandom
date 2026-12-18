@@ -127,40 +127,123 @@ pub fn diff_versions(path: &str, old: Option<&str>, new: Option<&str>) -> FileDi
 
 /// The text of a file with only some of its changes: `old` with every block of `changes`
 /// (from [`diff_versions`] of `old` and `new`) for which `keep` is true taken from `new`. Lines
-/// outside the blocks, line endings included, come from `old`, so a change of only the line
-/// endings is not kept.
+/// outside the blocks come from `old`; lines taken from `new` get `old`'s line endings, so the
+/// result has one style (a change of only the line endings is not kept). Whether the text ends
+/// with a line ending follows `new` when the last line is not in a left-out block.
 pub fn partial_text(old: &str, new: &str, changes: &[Change], keep: impl Fn(&Change) -> bool) -> String {
-    let old_raw: Vec<&str> = old.split_inclusive('\n').collect();
-    let new_raw: Vec<&str> = new.split_inclusive('\n').collect();
-    let mut out = String::with_capacity(old.len().max(new.len()));
-    let mut push = |lines: &[&str]| {
-        for line in lines {
-            // a line without its line ending (the last one of a file) is followed by more
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
+    let blocks: Vec<(usize, usize, usize, usize, bool)> =
+        changes.iter().map(|c| (c.old_start, c.old_len, c.new_start, c.new_len, keep(c))).collect();
+    merge(old, new, &blocks, true)
+}
+
+/// `new` with the blocks of `changes` (from [`diff_versions`] of `old` and `new`) for which
+/// `revert` is true put back as `old` has them: what "Revert change" writes to disk. Everything
+/// else, line endings included, stays as in `new`.
+pub fn reverted_text(old: &str, new: &str, changes: &[Change], revert: impl Fn(&Change) -> bool) -> String {
+    let blocks: Vec<(usize, usize, usize, usize, bool)> =
+        changes.iter().map(|c| (c.new_start, c.new_len, c.old_start, c.old_len, revert(c))).collect();
+    merge(new, old, &blocks, false)
+}
+
+/// `base` with some blocks taken from `other`. A block is (start in base, length in base, start
+/// in other, length in other, take it); starts are 1-based as in [`Change`]. `final_from_other`:
+/// whether the text ends with a line ending follows `other` (else `base`, as it is).
+fn merge(base: &str, other: &str, blocks: &[(usize, usize, usize, usize, bool)], final_from_other: bool) -> String {
+    let base_raw: Vec<&str> = base.split_inclusive('\n').collect();
+    let other_raw: Vec<&str> = other.split_inclusive('\n').collect();
+    let ending = if base_raw.first().is_some_and(|line| line.ends_with("\r\n")) || (base.is_empty() && other.contains("\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut out = String::with_capacity(base.len().max(other.len()));
+    // (text without its line ending, whether it had one)
+    let mut push = |line: &str, own_ending: bool| {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(ending);
+        }
+        let had = line.ends_with('\n');
+        let text = line.strip_suffix('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).unwrap_or(line);
+        out.push_str(text);
+        if had {
+            if own_ending {
+                out.push_str(&line[text.len()..]);
+            } else {
+                out.push_str(ending);
             }
-            out.push_str(line);
         }
     };
     let mut at = 0;
-    for change in changes {
-        let start = (change.old_start - 1).min(old_raw.len());
-        push(&old_raw[at.min(start)..start]);
-        if keep(change) {
-            let from = (change.new_start - 1).min(new_raw.len());
-            push(&new_raw[from..(from + change.new_len).min(new_raw.len())]);
-        } else {
-            push(&old_raw[start..(start + change.old_len).min(old_raw.len())]);
+    let mut tail_from_other = false;
+    for &(start, len, other_start, other_len, take) in blocks {
+        let start = (start - 1).min(base_raw.len());
+        for line in &base_raw[at.min(start)..start] {
+            push(line, true);
         }
-        at = start + change.old_len;
+        let end = (start + len).min(base_raw.len());
+        if take {
+            let from = (other_start - 1).min(other_raw.len());
+            let to = (from + other_len).min(other_raw.len());
+            for line in &other_raw[from..to] {
+                push(line, false);
+            }
+            tail_from_other = to == other_raw.len() && end == base_raw.len();
+        } else {
+            for line in &base_raw[start..end] {
+                push(line, true);
+            }
+            tail_from_other = false;
+        }
+        at = end;
     }
-    push(&old_raw[at.min(old_raw.len())..]);
+    let rest = &base_raw[at.min(base_raw.len())..];
+    for line in rest {
+        push(line, true);
+    }
+    // The diff compares lines without their endings, so a final line ending added or removed is
+    // no block: when the last line is the same on both sides, `other`'s choice holds.
+    if final_from_other && (!rest.is_empty() || tail_from_other || base_raw.is_empty()) {
+        let wants = other.ends_with('\n');
+        if wants && !out.is_empty() && !out.ends_with('\n') && !rest.is_empty() {
+            out.push_str(ending);
+        } else if !wants && !rest.is_empty() && out.ends_with('\n') && !other.is_empty() {
+            let cut = if out.ends_with("\r\n") { 2 } else { 1 };
+            out.truncate(out.len() - cut);
+        }
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverted_text_keeps_the_files_own_line_endings() {
+        // HEAD's blob has LF, the file on disk CRLF (core.autocrlf): untouched lines stay CRLF
+        let (old, new) = ("a\nb\nx\nc\n", "a\r\nB\r\nx\r\nC\r\n");
+        let d = diff_versions("x", Some(old), Some(new));
+        assert_eq!(d.changes.len(), 2);
+        let first = d.changes[0];
+        assert_eq!(reverted_text(old, new, &d.changes, |c| *c == first), "a\r\nb\r\nx\r\nC\r\n");
+        assert_eq!(reverted_text(old, new, &d.changes, |_| false), new);
+        // reverting everything gives HEAD's lines in the file's style
+        assert_eq!(reverted_text(old, new, &d.changes, |_| true), "a\r\nb\r\nx\r\nc\r\n");
+        // a missing final newline on disk stays missing
+        let (old, new) = ("a\nb\n", "A\nb");
+        let d = diff_versions("x", Some(old), Some(new));
+        assert_eq!(reverted_text(old, new, &d.changes, |_| true), "a\nb");
+    }
+
+    #[test]
+    fn partial_text_follows_a_final_newline_that_was_added() {
+        let (old, new) = ("a\nb", "A\nb\n");
+        let d = diff_versions("x", Some(old), Some(new));
+        assert_eq!(partial_text(old, new, &d.changes, |_| true), new);
+        let (old, new) = ("a\nb\n", "A\nb");
+        let d = diff_versions("x", Some(old), Some(new));
+        assert_eq!(partial_text(old, new, &d.changes, |_| true), new);
+    }
 
     #[test]
     fn partial_text_takes_only_the_kept_blocks() {

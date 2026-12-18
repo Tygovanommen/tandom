@@ -410,10 +410,9 @@ impl DiffView {
         out
     }
 
-    /// Whether the changes get check boxes: local changes of a file that is still there, with
-    /// more than one change (one change is the whole file, ticked in the Commit view).
+    /// Whether the changes get check boxes: local changes of a file that is still there.
     fn pick_changes(&self) -> bool {
-        self.source.is_local() && !self.right_missing && self.changes.len() > 1 && self.message.is_none()
+        self.source.is_local() && !self.right_missing && !self.changes.is_empty() && self.message.is_none()
     }
 
     /// A check box at the first line of each change: on the new side, or the old side for
@@ -651,12 +650,12 @@ impl Render for DiffView {
                         };
                         let change = changes.get(ix).copied();
                         let ticked = change.is_some_and(|change| !hunk_choices::is_excluded(&file, &change, cx));
-                        let file = file.clone();
+                        let (file, all) = (file.clone(), changes.clone());
                         hunk_box(marker.id().clone(), ticked, accent)
                             .tooltip(|window, cx| Tooltip::new("Include this change in the commit").build(window, cx))
                             .on_click(move |_, _, cx| {
                                 if let Some(change) = change {
-                                    hunk_choices::toggle(&file, change, cx);
+                                    hunk_choices::toggle(&file, change, &all, cx);
                                 }
                             })
                     });

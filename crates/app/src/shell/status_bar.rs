@@ -60,6 +60,19 @@ impl Shell {
                     (s.branch.clone().unwrap_or_else(|| "detached".into()), state, s.changed > 0 || ahead > 0)
                 }
             };
+            // A folder that is not a git repo has no git menu: just its name and that.
+            if status.is_some_and(|s| s.error.is_some()) {
+                return div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(20.))
+                    .px(px(6.))
+                    .child(div().text_color(theme::text()).child(repo.name))
+                    .child(branch)
+                    .into_any_element();
+            }
             // Each repo is a button that opens its git menu above the bar.
             let open = self.menu == Some(Menu::Git(ix)) || self.menu == Some(Menu::Changes(ix));
             let button = if open {
@@ -88,6 +101,7 @@ impl Shell {
                 )
                 .when(self.menu == Some(Menu::Git(ix)), |anchor| anchor.child(self.render_git_menu(ix, cx)))
                 .when(self.menu == Some(Menu::Changes(ix)), |anchor| anchor.child(self.render_changes_menu(ix, cx)))
+                .into_any_element()
             })
             .collect();
         let tasks = self.background_tasks(cx);

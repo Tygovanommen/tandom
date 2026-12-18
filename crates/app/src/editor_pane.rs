@@ -119,6 +119,8 @@ struct OpenFile {
 
 pub struct EditorPane {
     repos: Vec<RepoRoot>,
+    /// Some repo is a git repo (a plain folder may not be): the empty editor offers Commit.
+    has_git: bool,
     tabs: Vec<OpenFile>,
     views: Vec<ViewTab>,
     active: Option<Tab>,
@@ -163,9 +165,17 @@ const UNDERLINE_SLIDE: Duration = Duration::from_millis(180);
 impl EventEmitter<EditorEvent> for EditorPane {}
 
 impl EditorPane {
+    pub fn set_has_git(&mut self, has_git: bool, cx: &mut Context<Self>) {
+        if self.has_git != has_git {
+            self.has_git = has_git;
+            cx.notify();
+        }
+    }
+
     pub fn new(repos: Vec<RepoRoot>) -> Self {
         EditorPane {
             repos,
+            has_git: true,
             tabs: Vec::new(),
             views: Vec::new(),
             active: None,
@@ -1468,7 +1478,9 @@ impl EditorPane {
             if cfg!(target_os = "macos") { "⌥F12".into() } else { "Alt+F12".into() },
             Box::new(crate::ToggleTerminal),
         ));
-        rows.push(("editor-empty-commit", "Commit", ui::shortcut("K"), Box::new(crate::GitCommit)));
+        if self.has_git {
+            rows.push(("editor-empty-commit", "Commit", ui::shortcut("K"), Box::new(crate::GitCommit)));
+        }
         let rows = rows.into_iter().map(|(id, label, keys, action)| {
             ui::clickable(id)
                 .flex()

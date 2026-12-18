@@ -41,11 +41,6 @@ fn extra_dirs() -> Vec<PathBuf> {
         out.push(home.join(".local/bin"));
         out.push(home.join(".claude/local"));
         out.push(home.join(".npm-global/bin"));
-        if cfg!(windows) {
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                out.push(PathBuf::from(appdata).join("npm"));
-            }
-        }
     }
     if cfg!(target_os = "macos") {
         out.push("/opt/homebrew/bin".into());
@@ -92,16 +87,7 @@ fn shell_path() -> Option<OsString> {
 
 /// Full path of a program on the PATH above, e.g. `find("claude")`.
 pub fn find(name: &str) -> Option<PathBuf> {
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
-    for dir in std::env::split_paths(path()) {
-        for ext in exts {
-            let candidate = dir.join(format!("{name}{ext}"));
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    std::env::split_paths(path()).map(|dir| dir.join(name)).find(|candidate| is_executable(candidate))
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -116,28 +102,9 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-/// A Command for `program` with our PATH, and no console window popping up on Windows.
+/// A Command for `program` with our PATH.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    let program = program.as_ref();
-    // .cmd/.bat shims (npm installs claude as claude.cmd on Windows) must run through cmd.exe
-    let is_script = cfg!(windows)
-        && Path::new(program)
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-            .unwrap_or(false);
-    let mut cmd = if is_script {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(program);
-        c
-    } else {
-        Command::new(program)
-    };
+    let mut cmd = Command::new(program);
     cmd.env("PATH", path());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     cmd
 }

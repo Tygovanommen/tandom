@@ -841,12 +841,11 @@ under Xvfb unless a line says otherwise.
   nothing sets it from the operating system (no platform code calls it). The app sets it from the
   "Reduce motion" switch in settings (`Shell::apply_ui_settings`).
 - **Title bar double click.** `window.titlebar_double_click()` does what the macOS setting says
-  (zoom, minimise or nothing); `window.zoom_window()` toggles maximise on X11 and maximises on
-  Windows. On macOS a window with `WindowOptions::app_owns_titlebar_drag: true` gets neither
+  (zoom, minimise or nothing); `window.zoom_window()` toggles maximise on X11. On macOS a window with `WindowOptions::app_owns_titlebar_drag: true` gets neither
   dragging nor the double click from AppKit, so the app does both: `window.start_window_move()`
   on the first mouse move with the left button down, and `click_count() == 2` on the same region
   (this is what the library's own `TitleBar` does). **Not run on a Mac.** `WindowControlArea::Drag`
-  is ignored on macOS (no hit test callback); it is still set for Windows and Linux. Under Xvfb
+  is ignored on macOS (no hit test callback); it is still set for Linux. Under Xvfb
   there is no window manager, so maximising can not be seen here either.
 - **Enter closes a library dialog.** A `Dialog` handles the `Confirm` action (Enter) by closing,
   also while a text field inside has focus and its own Enter handling. `.on_ok(|_, _, _| false)`
@@ -938,7 +937,7 @@ under Xvfb unless a line says otherwise.
 | `git_branches(repo_dir) -> Result<BranchList, GitError>` | `BranchList { current, local, remote_only }`. |
 | `git_create_branch(repo_dir, name)`, `git_switch_branch(repo_dir, name)` | `git switch -c` / `git switch`; git's refusal (local changes) comes back as `GitErrorKind::LocalChanges`. |
 | `GitError { kind, message }`, `GitErrorKind` | `CannotFastForward`, `Credentials` (message ends with a "run it once in a terminal" hint), `NoUpstream`, `LocalChanges`, `Conflict`, `Rejected`, `Invalid`, `Other`. |
-| `notify_native(title, body)` | *instant*. macOS `osascript`, Windows tray balloon, Linux `notify-send`; nothing when none works. |
+| `notify_native(title, body)` | *instant*. macOS `osascript`, Linux `notify-send`; nothing when none works. |
 | `AppState.ui: UiSettings { editor_font_size, notify_in_app, notify_native, reduce_motion }` | Defaults 13, on, on, off; `ui.font_size()` clamps to 9..28. A missing or malformed `ui` loads as the default. |
 | `AppState.rail: Vec<PathBuf>` | Workspace folders on the rail, newest first. Saved, but the rail is per session: the shell clears it at start and adds the workspace it shows. |
 
@@ -1025,7 +1024,7 @@ on macOS with the driver.
 
 | Core item | What it is |
 |---|---|
-| `terminal::Terminal::start(TerminalOptions { cwd, program, columns, lines, palette }, on_event)` | `program: None` = `$SHELL -l` (PowerShell on Windows). Env: `TERM=xterm-256color`, `COLORTERM`, `TERM_PROGRAM=Tandom`, PATH from `env::path()`, `LANG` when unset. |
+| `terminal::Terminal::start(TerminalOptions { cwd, program, columns, lines, palette }, on_event)` | `program: None` = `$SHELL -l`. Env: `TERM=xterm-256color`, `COLORTERM`, `TERM_PROGRAM=Tandom`, PATH from `env::path()`, `LANG` when unset. |
 | `terminal::key_bytes`, `paste_bytes`, `run_bytes` | Pure input encoding (tested). |
 | `markdown::fenced_blocks(text) -> Vec<FencedBlock>` | `lang`, `code`, `start..end` bytes, `line`, `heading`. |
 | `markdown::is_runnable(lang)`, `markdown::commands(lang, code)` | Only `bash sh zsh shell console`; `console` keeps the `$ ` lines without the prompt. |
@@ -1109,7 +1108,7 @@ driver's own `screenshot <file>`, which works on macOS).
 | `git_pull_into_current(repo, origin/x, rebase)` | Fetches that one branch, then `git_merge` / `git_rebase_onto` with their guards. |
 | `git_rollback(repo, paths)` | **Destroys local changes** after the UI confirmed: tracked files back to HEAD (index and disk), files not in HEAD unstaged and deleted (links removed, never followed), staged renames undone. The whole call is refused when a path is outside the repo, not changed, or conflicted. |
 
-## macOS and Windows (for CI; nothing here was run on either)
+## macOS (for CI)
 
 - Use the current stable Rust toolchain (see "Rust toolchain"). If stable still lacks the two std
   features, the fallback is a nightly pinned by date, as gpui-kit does for its wasm job
@@ -1120,12 +1119,7 @@ driver's own `screenshot <file>`, which works on macOS).
   window but has no Dock icon/name; ship a `.app` bundle with an `Info.plist` (e.g. `cargo-bundle`
   or a small script) in step 5. Bind `cmd-q`, and add an app menu with `cx.set_menus` (see
   `skills/gpui-kit/references/gpui/action.md`, "Menu Bar Shortcuts") or Cmd+Q/Cmd+C have no menu items.
-- **Windows**: MSVC toolchain plus the Windows SDK: gpui's D3D11 renderer build script runs
-  `fxc.exe` to compile shaders (`GPUI_FXC_PATH` overrides the lookup). GitHub's `windows-latest`
-  image has both. `main.rs` already has `windows_subsystem = "windows"` for release builds (no
-  console window). The driver's screenshots do not work on Windows.
-- Both: the app must be launched from `tandom_core::env` for PATH handling (already in core); long
-  paths and symlinks on Windows are core concerns, not GPUI ones.
+- The app must be launched from `tandom_core::env` for PATH handling (already in core).
 - Linux CI (if wanted for tests): the apt line above, then `cargo test -p tandom_core`; UI tests can
   use `#[gpui_kit::test]` with the `test-support` feature (headless, no display needed; not tried).
 

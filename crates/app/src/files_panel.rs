@@ -328,7 +328,17 @@ impl FilesPanel {
                 .filter_map(|(root, status)| Some((root.dir.as_path(), status.as_ref()?))),
         ));
         self.statuses = statuses;
+        // A folder that turned out not to be a git repo has no Commit view to stay on.
+        if !self.has_git() {
+            self.view = LeftView::Project;
+        }
         cx.notify();
+    }
+
+    /// Whether any root is (or may still turn out to be) a git repo. Until a root's state is
+    /// read it counts as one, so the Commit tab does not blink in for the usual case.
+    fn has_git(&self) -> bool {
+        self.statuses.iter().any(|status| status.as_ref().is_none_or(|status| status.error.is_none()))
     }
 
     /// Marks the file shown in the editor and makes sure its row can be seen.
@@ -752,6 +762,9 @@ impl FilesPanel {
 
     /// Shows the Commit view and puts the cursor in its message (Cmd+K).
     pub fn show_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_git() {
+            return;
+        }
         self.view = LeftView::Commit;
         self.commit.update(cx, |commit, cx| commit.focus_message(window, cx));
         cx.notify();
@@ -807,7 +820,8 @@ impl FilesPanel {
             .pt(px(8.))
             .text_size(theme::font_small())
             .child(tab("left-view-project", "Project", LeftView::Project, cx))
-            .child(tab("left-view-commit", "Commit", LeftView::Commit, cx).when(count > 0, |t| {
+            // Outside git there is nothing to commit: no Commit tab.
+            .when(self.has_git(), |bar| bar.child(tab("left-view-commit", "Commit", LeftView::Commit, cx).when(count > 0, |t| {
                 t.child(
                     div()
                         .px(px(5.))
@@ -817,7 +831,7 @@ impl FilesPanel {
                         .text_color(theme::text_soft())
                         .child(count.to_string()),
                 )
-            }))
+            })))
             .child(div().flex_1())
             .child(collapse::revealed(
                 ui::clickable("files-hide")

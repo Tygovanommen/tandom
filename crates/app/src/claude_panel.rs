@@ -381,6 +381,8 @@ pub struct ClaudePanel {
     /// sidebar. It drops its own card (background, rounding) so it blends with the app behind it,
     /// and centres the conversation and input in a readable column, like a regular chat screen.
     wide: bool,
+    /// The ticket has a git repo (a plain folder may not): only then is there a branch to review.
+    has_git: bool,
     /// A task redraws the panel every second while a turn runs, so that its clocks move.
     ticking: bool,
     /// The subagents card was folded down to its header.
@@ -430,6 +432,7 @@ impl ClaudePanel {
             tabs_scrolled_to: None,
             composer_width: Rc::new(Cell::new(px(0.))),
             wide: false,
+            has_git: true,
             ticking: false,
             agents_folded: false,
             ctx,
@@ -497,6 +500,13 @@ impl ClaudePanel {
 
     /// The shell calls this every render with whether agentic mode is on, so the panel always
     /// matches regardless of when the mode was toggled or the ticket switched.
+    pub fn set_has_git(&mut self, has_git: bool, cx: &mut Context<Self>) {
+        if self.has_git != has_git {
+            self.has_git = has_git;
+            cx.notify();
+        }
+    }
+
     pub fn set_wide(&mut self, wide: bool, cx: &mut Context<Self>) {
         if self.wide != wide {
             self.wide = wide;
@@ -2722,7 +2732,8 @@ impl ClaudePanel {
             (assets::ICON_CHECK, "Run the tests and fix what fails", "Run the tests of every repo in this ticket and fix what fails.".into()),
             (assets::ICON_FOLDER, "Explain how the code fits together", explain),
         ];
-        for (ix, (icon, label, prompt)) in prompts.into_iter().enumerate() {
+        // Outside git there is no branch to review. The ids stay put so tests keep finding them.
+        for (ix, (icon, label, prompt)) in prompts.into_iter().enumerate().filter(|(ix, _)| self.has_git || *ix != 0) {
             starters.push(
                 row(SharedString::from(format!("claude-starter-{ix}")), icon, label.into(), None)
                     .on_click(cx.listener(move |this, _, window, cx| this.use_starter(key, prompt.clone(), window, cx)))

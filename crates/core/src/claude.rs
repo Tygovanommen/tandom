@@ -87,8 +87,7 @@
 //! `Done { ok: false, .. }`. If no result arrives within [`INTERRUPT_GRACE`], the process is
 //! stopped (SIGTERM, then kill) and `Done { ok: false, cost_usd: None }` is emitted; the next
 //! [`Session::send`] starts a new process with `--resume <last session id>`. SIGINT is the other
-//! documented way to end a turn; it is not used because it needs a libc call on Unix and has no
-//! equivalent for a piped child on Windows.
+//! documented way to end a turn; it is not used because it needs a libc call.
 //!
 //! # Model
 //!
@@ -1612,17 +1611,7 @@ pub(crate) fn terminate(mut child: Child) {
             return;
         }
     }
-    #[cfg(windows)]
-    {
-        // /T: the whole tree. `claude.cmd` runs under cmd.exe, and killing only that leaves node.
-        let _ = crate::env::command("taskkill")
-            .args(["/PID", &pid, "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     let _ = pid;
     let _ = child.kill();
     let _ = child.wait();

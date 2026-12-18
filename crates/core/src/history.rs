@@ -6,7 +6,7 @@
 //!   `~/.claude/projects/`, named after the directory's absolute path with `/` replaced by `-`
 //!   (`/home/claude` is `-home-claude`).
 //! - NOT verified (no transcript existed on that machine, and none of this is documented):
-//!   that other characters of the path (`.`, `_`, spaces, `\` and `:` on Windows) also become
+//!   that other characters of the path (`.`, `_`, spaces) also become
 //!   `-`; that each conversation is `<session id>.jsonl` directly in that folder; that a prompt
 //!   is a line `{"type":"user","message":{"role":"user","content": <string or blocks>}}` with
 //!   optional `isMeta` / `isSidechain` flags; and that `CLAUDE_CONFIG_DIR` moves `~/.claude`.

@@ -26,9 +26,9 @@ It is a small native app written in Rust with [GPUI](https://gpui.rs). It is not
 a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy work.
 
 > [!NOTE]
-> macOS is the main platform; the Windows build is less tested. When something goes wrong,
-> *Settings → About → Copy diagnostics* puts your version, system and the end of the log on the
-> clipboard: paste it into an [issue](https://github.com/Tygovanommen/tandom/issues).
+> Tandom is made for macOS; it also builds on Linux, without a packaged release. When something
+> goes wrong, *Settings → About → Copy diagnostics* puts your version, system and the end of the
+> log on the clipboard: paste it into an [issue](https://github.com/Tygovanommen/tandom/issues).
 
 ## Features
 
@@ -102,17 +102,12 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 
 ## Download
 
-Every [release](https://github.com/Tygovanommen/tandom/releases) has:
+Every [release](https://github.com/Tygovanommen/tandom/releases) has `Tandom-macos-arm64.dmg`,
+for Macs with Apple silicon.
 
-| File | System |
-|---|---|
-| `Tandom-macos-arm64.dmg` | macOS, Apple silicon |
-| `Tandom-windows-x64.exe` | Windows, x64 |
-
-On macOS, open the disk image and drag Tandom to Applications. The app is not notarized by Apple,
-so macOS blocks the first start of a downloaded copy: right-click Tandom in Applications and choose
-**Open**, or run `xattr -dr com.apple.quarantine /Applications/Tandom.app` once. On Windows,
-SmartScreen warns about the unsigned executable in the same way.
+Open the disk image and drag Tandom to Applications. The app is not notarized by Apple, so macOS
+blocks the first start of a downloaded copy: right-click Tandom in Applications and choose
+**Open**, or run `xattr -dr com.apple.quarantine /Applications/Tandom.app` once.
 
 **Updates.** Tandom looks for a newer release at start and every few hours (Settings → Check for
 updates, or *Tandom → Check for Updates…* in the menu bar). A new version shows a notification:
@@ -147,19 +142,6 @@ open /Applications/Tandom.app
 
 To update later: `git pull`, then the last four commands again. To try it without installing:
 `cargo run --release -p tandom --bin tandom`.
-
-### Windows
-
-Also needs the Visual Studio C++ build tools with a Windows SDK.
-
-```powershell
-git clone https://github.com/Tygovanommen/tandom.git
-cd tandom
-cargo build --release -p tandom --bin tandom
-.\target\release\tandom.exe
-```
-
-Symlinks for Herd/Valet need Developer Mode on Windows; without it they are skipped with a warning.
 
 ### Linux
 
@@ -214,8 +196,8 @@ changes.
 | `Cmd/Ctrl+W` | Close editor tab |
 | `Ctrl+Tab` | Next editor tab |
 | `Alt+F12` or `` Ctrl+` `` | Open, focus or hide the terminal |
-| `Cmd+C` / `Cmd+V` in the terminal | Copy the selection / paste (`Ctrl+Shift+C` / `Ctrl+Shift+V` on Windows and Linux) |
-| `Cmd+T` / `Cmd+W` in the terminal | New / close terminal tab (`Ctrl+Shift+T` / `Ctrl+Shift+W` on Windows and Linux) |
+| `Cmd+C` / `Cmd+V` in the terminal | Copy the selection / paste (`Ctrl+Shift+C` / `Ctrl+Shift+V` on Linux) |
+| `Cmd+T` / `Cmd+W` in the terminal | New / close terminal tab (`Ctrl+Shift+T` / `Ctrl+Shift+W` on Linux) |
 | `Enter` / `Shift+Enter` | Send to Claude / new line |
 | `Cmd/Ctrl+K` | Commit view (changed files, message) |
 | `Cmd/Ctrl+Shift+K` | Push… (what goes where, per repo) |
@@ -234,7 +216,7 @@ changes.
   file) are removed with the folder; the Finish dialog lists the ones that differ from `main/`
   first.
 - **The app is unsigned.** A build you make yourself opens normally. A downloaded build is stopped
-  by Gatekeeper or SmartScreen until signing is set up (see [Download](#download)).
+  by Gatekeeper until signing is set up (see [Download](#download)).
 
 ## Not there yet
 
@@ -260,8 +242,8 @@ scripts/verify-ui.sh                                   # Linux: drives the real 
 scripts/release.sh 1.0.0    # sets the version, commits, tags v1.0.0 and offers to push
 ```
 
-Pushing the tag makes CI (`.github/workflows/build.yml`) build the macOS and Windows files and
-publish them as a GitHub release, where the in-app updater finds them. When CI can not run, build
+Pushing the tag makes CI (`.github/workflows/build.yml`) build the macOS disk image and
+publish it as a GitHub release, where the in-app updater finds it. When CI can not run, build
 the macOS disk image from the tag yourself and publish it by hand; the updater looks for an asset
 named exactly `Tandom-macos-arm64.dmg`:
 

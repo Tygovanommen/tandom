@@ -61,8 +61,6 @@ pub fn asset_name() -> Option<&'static str> {
         Some("Tandom-macos-arm64.dmg")
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         Some("Tandom-macos-x64.dmg")
-    } else if cfg!(all(windows, target_arch = "x86_64")) {
-        Some("Tandom-windows-x64.exe")
     } else {
         None
     }
@@ -250,7 +248,7 @@ fn unpack(file: &Path, _dir: &Path) -> Result<PathBuf, String> {
     Ok(file.to_path_buf())
 }
 
-/// The installed app this process runs from: the `.app` bundle on macOS, the `.exe` elsewhere.
+/// The installed app this process runs from: the `.app` bundle on macOS, the binary elsewhere.
 /// `None` for a build that is not installed (`cargo run`, anything under a `target` folder).
 pub fn installed_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -297,8 +295,6 @@ pub fn install(prepared: &Path) -> Result<PathBuf, String> {
         let _ = run(Path::new("/usr/bin/xattr"), [OsStr::new("-dr"), OsStr::new("com.apple.quarantine"), target.as_os_str()], LOCAL_TIMEOUT);
         remove_any(&old);
     }
-    // On Windows the running .exe can be renamed but not deleted: `cleanup` removes it at the
-    // next start.
     Ok(target)
 }
 
@@ -314,23 +310,9 @@ pub fn cleanup() {
 /// Starts `app` once this process has exited (call right before quitting).
 pub fn relaunch_after_exit(app: &Path) -> Result<(), String> {
     let pid = std::process::id().to_string();
-    let mut command = if cfg!(windows) {
-        let path = app.to_string_lossy().replace('\'', "''");
-        let mut c = env::command("powershell");
-        c.args([
-            "-NoProfile",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &format!("Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Process -FilePath '{path}'"),
-        ]);
-        c
-    } else {
-        let mut c = std::process::Command::new("/bin/sh");
-        c.args(["-c", r#"while kill -0 "$0" 2>/dev/null; do sleep 0.1; done; open "$1""#, &pid]).arg(app);
-        c
-    };
-    command
+    std::process::Command::new("/bin/sh")
+        .args(["-c", r#"while kill -0 "$0" 2>/dev/null; do sleep 0.1; done; open "$1""#, &pid])
+        .arg(app)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -435,7 +417,7 @@ mod tests {
             "tag_name": "v0.2.0",
             "html_url": "https://github.com/o/r/releases/tag/v0.2.0",
             "assets": [
-                {"name": "Tandom-windows-x64.exe", "browser_download_url": "https://x/win", "size": 10},
+                {"name": "Tandom-macos-x64.dmg", "browser_download_url": "https://x/x64", "size": 10},
                 {"name": "Tandom-macos-arm64.dmg", "browser_download_url": "https://x/arm", "size": 20}
             ]
         }"#;

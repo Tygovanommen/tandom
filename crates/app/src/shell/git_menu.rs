@@ -71,18 +71,34 @@ impl Shell {
         self.active_ticket().map(Self::repo_roots).unwrap_or_default()
     }
 
+    /// Whether the active ticket has a git repo: false with nothing open, or for a plain
+    /// folder that is not one. A repo whose state is not read yet counts, so the git buttons
+    /// do not blink in after opening a ticket.
+    pub(super) fn has_git_repo(&self) -> bool {
+        self.active_repos().iter().any(|repo| self.statuses.get(&repo.dir).is_none_or(|status| status.error.is_none()))
+    }
+
     /// Cmd+K, as in PhpStorm: the Commit tool window (the Commit view of the left panel).
     pub fn commit_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_git_repo() {
+            return;
+        }
         self.show_commit_view(window, cx);
     }
 
     /// Cmd+Shift+K, as in PhpStorm: the Push dialog for the ticket's repos.
     pub fn push_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_git_repo() {
+            return;
+        }
         self.open_push_dialog(window, cx);
     }
 
     /// Cmd+T, as in PhpStorm: Update Project for the ticket's repos.
     pub fn pull_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_git_repo() {
+            return;
+        }
         self.open_update_project(window, cx);
     }
 

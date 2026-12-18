@@ -1007,7 +1007,6 @@ fn descendants(pid: u32) -> Vec<u32> {
     }
     #[cfg(not(unix))]
     {
-        // `taskkill /T` already ends the whole tree
         let _ = pid;
         Vec::new()
     }
@@ -1065,7 +1064,7 @@ fn alive(pid: u32) -> bool {
 }
 
 /// Sends a signal (`INT`, `TERM`, `KILL`) to a process. False when that is not possible here (then the
-/// caller kills it). On Windows the process tree is ended at once.
+/// caller kills it).
 fn signal(pid: u32, name: &str) -> bool {
     #[cfg(unix)]
     {
@@ -1077,18 +1076,7 @@ fn signal(pid: u32, name: &str) -> bool {
             .status()
             .is_ok_and(|status| status.success())
     }
-    #[cfg(windows)]
-    {
-        let _ = name;
-        let _ = crate::env::command("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        false
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         let _ = (pid, name);
         false

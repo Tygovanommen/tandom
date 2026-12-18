@@ -798,7 +798,7 @@ pub fn git_ignore(repo_dir: &Path, path: &str) -> Result<String, GitError> {
 // Notifications
 // ---------------------------------------------------------------------------------------------
 
-/// Shows a notification of the operating system (macOS `osascript`, Windows tray balloon, Linux
+/// Shows a notification of the operating system (macOS `osascript`, Linux
 /// `notify-send`) without waiting for it. Never fails: without a notifier nothing is shown.
 pub fn notify_native(title: &str, body: &str) {
     crate::notify::send(title, body)

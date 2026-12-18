@@ -3,7 +3,6 @@
 //!
 //! - macOS: `afplay` with a system sound file (`Glass.aiff` when Claude is done, `Funk.aiff`
 //!   when it needs the user).
-//! - Windows: PowerShell playing a system sound (`Asterisk` / `Question`), with no window.
 //! - Linux: `canberra-gtk-play` with a sound-theme id, else `paplay` with a freedesktop sound
 //!   file. Often neither is installed; then nothing is heard.
 //!
@@ -24,21 +23,13 @@ pub enum Sound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
     MacOs,
-    Windows,
     Linux,
 }
 
 impl Os {
-    /// The system this program was built for; anything that is not macOS or Windows counts as
-    /// Linux.
+    /// The system this program was built for; anything that is not macOS counts as Linux.
     pub fn current() -> Os {
-        if cfg!(target_os = "macos") {
-            Os::MacOs
-        } else if cfg!(windows) {
-            Os::Windows
-        } else {
-            Os::Linux
-        }
+        if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux }
     }
 }
 
@@ -56,17 +47,6 @@ pub fn command_for(os: Os, sound: Sound) -> Vec<PlayCommand> {
     match (os, sound) {
         (Os::MacOs, Sound::Done) => vec![command("afplay", &["/System/Library/Sounds/Glass.aiff"])],
         (Os::MacOs, Sound::Question) => vec![command("afplay", &["/System/Library/Sounds/Funk.aiff"])],
-        (Os::Windows, sound) => {
-            // Play() returns before the sound is over, hence the short sleep.
-            let script = match sound {
-                Sound::Done => "[System.Media.SystemSounds]::Asterisk.Play(); Start-Sleep -Milliseconds 1500",
-                Sound::Question => "[System.Media.SystemSounds]::Question.Play(); Start-Sleep -Milliseconds 1500",
-            };
-            vec![command(
-                "powershell",
-                &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
-            )]
-        }
         (Os::Linux, Sound::Done) => vec![
             command("canberra-gtk-play", &["-i", "complete"]),
             command("paplay", &["/usr/share/sounds/freedesktop/stereo/complete.oga"]),
@@ -110,17 +90,6 @@ mod tests {
         assert_eq!(done, [PlayCommand { program: "afplay", args: vec!["/System/Library/Sounds/Glass.aiff"] }]);
         let question = command_for(Os::MacOs, Sound::Question);
         assert_eq!(question[0].args, ["/System/Library/Sounds/Funk.aiff"]);
-    }
-
-    #[test]
-    fn windows_uses_a_hidden_powershell() {
-        for (sound, name) in [(Sound::Done, "Asterisk"), (Sound::Question, "Question")] {
-            let commands = command_for(Os::Windows, sound);
-            assert_eq!(commands.len(), 1);
-            assert_eq!(commands[0].program, "powershell");
-            assert_eq!(commands[0].args[..5], ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command"]);
-            assert!(commands[0].args[5].starts_with(&format!("[System.Media.SystemSounds]::{name}.Play()")));
-        }
     }
 
     #[test]

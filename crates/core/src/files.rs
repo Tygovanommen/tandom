@@ -230,7 +230,9 @@ pub fn language_for(path: &Path) -> &'static str {
         "json" => "json",
         "md" => "markdown",
         "css" | "scss" => "css",
-        "html" | "htm" | "vue" => "html",
+        "html" | "htm" => "html",
+        // the app registers "vue" on top of the HTML grammar (`crates/app/src/vue.rs`)
+        "vue" => "vue",
         _ => "text",
     }
 }
@@ -451,7 +453,7 @@ mod tests {
             ("a.scss", "css"),
             ("a.html", "html"),
             ("a.htm", "html"),
-            ("App.vue", "html"),
+            ("App.vue", "vue"),
             ("Makefile", "text"),
             (".env", "text"),
             ("a.rs", "text"),

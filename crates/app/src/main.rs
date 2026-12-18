@@ -40,6 +40,7 @@ mod ui;
 mod ui_state;
 mod updater;
 mod vcs_dialogs;
+mod vue;
 mod window_state;
 
 use gpui_kit::*;
@@ -189,6 +190,7 @@ fn main() {
         // Must come first: registers the component library (theme, inputs, dialogs, ...).
         gpui_kit::init(cx);
         theme::apply(cx);
+        vue::register();
 
         // Cmd on macOS, Ctrl elsewhere. ("secondary-s" is NOT accepted by KeyBinding::new: it panics.)
         // The bindings have no key context, so they work whatever has focus; the handlers

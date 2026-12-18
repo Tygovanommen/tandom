@@ -1,6 +1,6 @@
-//! The subagents of a session, and the card at the bottom right of the conversation that lists
-//! them while they work, as PhpStorm shows its background tasks at the bottom right of the
-//! window. Each row says what the subagent was asked, what it does now, how long it has run and
+//! The subagents and background commands of a session, and the card at the bottom right of the
+//! conversation that lists them while they work, as PhpStorm shows its background tasks at the
+//! bottom right of the window. Each row says what the subagent was asked, what it does now, how long it has run and
 //! how many tools it used; a finished one keeps its outcome for [`LINGER`], then leaves. The card
 //! goes when the last one has left. Its header folds it down to one line.
 //!
@@ -9,7 +9,12 @@
 //! rows that have no result yet (see [`super::ClaudePanel::agent_rows`]). Those miss the ones in
 //! the background, whose tool call returns at once.
 //!
+//! A background command (a `Bash` call with `run_in_background`, such as a build or a dev
+//! server) is a row as well, from [`ClaudeEvent::CommandStarted`]: what it was described as and
+//! how long it has run. Unlike a subagent it has no steps or tool count.
+//!
 //! [`ClaudeEvent::AgentStarted`]: tandom_core::api::ClaudeEvent::AgentStarted
+//! [`ClaudeEvent::CommandStarted`]: tandom_core::api::ClaudeEvent::CommandStarted
 
 use std::time::{Duration, Instant};
 
@@ -24,7 +29,7 @@ use crate::theme::{self, px};
 /// How long a finished subagent stays in the card, with its outcome, before it leaves.
 pub const LINGER: Duration = Duration::from_secs(4);
 
-/// One subagent of a session.
+/// One subagent or background command of a session.
 pub struct AgentRun {
     /// The CLI's id of it, which its later lines name.
     pub task_id: String,
@@ -34,6 +39,8 @@ pub struct AgentRun {
     pub kind: Option<SharedString>,
     /// It runs on after its tool call returned.
     pub background: bool,
+    /// A background shell command, not a subagent.
+    pub shell: bool,
     /// The id of the `Agent`/`Task` call that started it: the `parent` of the calls it makes.
     pub tool_use_id: Option<String>,
     pub started: Instant,
@@ -55,13 +62,13 @@ impl AgentRun {
     }
 }
 
-/// The subagents of one session.
+/// The subagents and background commands of one session.
 #[derive(Default)]
 pub struct Agents {
     /// Oldest first.
     pub runs: Vec<AgentRun>,
     /// The CLI reported a subagent as a task: from then on the runs are the truth, not the tool
-    /// rows.
+    /// rows. Background commands do not count: they never had a tool row to stand in for them.
     pub reported: bool,
 }
 
@@ -76,6 +83,7 @@ impl Agents {
             description: description.into(),
             kind: kind.map(SharedString::from),
             background,
+            shell: false,
             tool_use_id,
             started: Instant::now(),
             activity: None,
@@ -83,6 +91,31 @@ impl Agents {
             tokens: 0,
             ended: None,
         });
+    }
+
+    /// A shell command started in the background.
+    pub fn command_started(&mut self, task_id: String, description: String) {
+        if self.runs.iter().any(|run| run.task_id == task_id) {
+            return;
+        }
+        self.runs.push(AgentRun {
+            task_id,
+            description: description.into(),
+            kind: None,
+            background: true,
+            shell: true,
+            tool_use_id: None,
+            started: Instant::now(),
+            activity: None,
+            tool_uses: 0,
+            tokens: 0,
+            ended: None,
+        });
+    }
+
+    /// The background commands; for a CLI that does not report subagents, the only runs.
+    pub fn commands(&self) -> impl Iterator<Item = &AgentRun> {
+        self.runs.iter().filter(|run| run.shell)
     }
 
     /// A progress line; an id that never started (a shell of a subagent) is ignored.
@@ -116,7 +149,7 @@ impl Agents {
     }
 
     /// The CLI process is gone (it crashed, or was restarted for new settings): every subagent
-    /// went with it.
+    /// and background command went with it.
     pub fn process_gone(&mut self) {
         let now = Instant::now();
         for run in self.runs.iter_mut().filter(|run| run.ended.is_none()) {
@@ -142,6 +175,8 @@ pub struct CardRow {
     pub description: SharedString,
     pub kind: Option<SharedString>,
     pub background: bool,
+    /// A background command, not a subagent.
+    pub shell: bool,
     pub activity: Option<SharedString>,
     pub took: Duration,
     pub tool_uses: u64,
@@ -154,6 +189,7 @@ impl CardRow {
             description: run.description.clone(),
             kind: run.kind.clone(),
             background: run.background,
+            shell: run.shell,
             activity: run.activity.clone(),
             took: run.took(),
             tool_uses: run.tool_uses,
@@ -162,11 +198,20 @@ impl CardRow {
     }
 }
 
-/// The header's words: "2 subagents running", "1 subagent finished", "1 of 3 subagents failed".
+/// The header's words: "2 subagents running", "1 subagent finished", "1 of 3 subagents failed";
+/// "1 background command running" when only commands are listed, "2 tasks running" for both.
 pub fn card_title(rows: &[CardRow]) -> String {
     let running = rows.iter().filter(|row| row.ended.is_none()).count();
     let failed = rows.iter().filter(|row| row.ended == Some(AgentOutcome::Failed)).count();
-    let noun = |n: usize| if n == 1 { "subagent" } else { "subagents" };
+    let shells = rows.iter().filter(|row| row.shell).count();
+    let (one, many) = if shells == 0 {
+        ("subagent", "subagents")
+    } else if shells == rows.len() {
+        ("background command", "background commands")
+    } else {
+        ("task", "tasks")
+    };
+    let noun = |n: usize| if n == 1 { one } else { many };
     if running > 0 {
         return format!("{running} {} running", noun(running));
     }
@@ -180,13 +225,17 @@ pub fn card_title(rows: &[CardRow]) -> String {
     format!("{} {} finished", rows.len(), noun(rows.len()))
 }
 
-/// The second line of a row: "Explore · background · Reading LoginController.php".
+/// The second line of a row: "Explore · background · Reading LoginController.php", or
+/// "background command" (with "failed" or "stopped" once it ended that way).
 pub fn row_detail(row: &CardRow) -> String {
     let state = match row.ended {
         Some(AgentOutcome::Failed) => Some("failed"),
         Some(AgentOutcome::Stopped) => Some("stopped"),
         _ => None,
     };
+    if row.shell {
+        return ["background command"].into_iter().chain(state).collect::<Vec<_>>().join(" · ");
+    }
     let activity = row.ended.is_none().then(|| row.activity.as_deref()).flatten();
     // "general-purpose" is what a subagent is when nothing else was asked for: not worth a word
     let kind = row.kind.as_deref().filter(|kind| *kind != "general-purpose");
@@ -321,7 +370,11 @@ mod tests {
     use super::{card_title, row_detail, Agents, CardRow, LINGER};
 
     fn row(ended: Option<AgentOutcome>) -> CardRow {
-        CardRow { description: "Find the login form".into(), kind: None, background: false, activity: None, took: Duration::ZERO, tool_uses: 0, ended }
+        CardRow { description: "Find the login form".into(), kind: None, background: false, shell: false, activity: None, took: Duration::ZERO, tool_uses: 0, ended }
+    }
+
+    fn command(ended: Option<AgentOutcome>) -> CardRow {
+        CardRow { description: "Build the release app".into(), background: true, shell: true, ..row(ended) }
     }
 
     #[test]
@@ -360,6 +413,21 @@ mod tests {
     }
 
     #[test]
+    fn background_commands_are_runs_too() {
+        let mut agents = Agents::default();
+        agents.command_started("b1".into(), "Build the release app".into());
+        agents.command_started("b1".into(), "again".into());
+        // not a sign that the CLI reports subagents: their tool rows still count
+        assert!(!agents.reported);
+        assert_eq!(agents.commands().count(), 1);
+        // a command in the background outlives the turn, not the process
+        agents.turn_ended(true);
+        assert_eq!(agents.running().count(), 1);
+        assert_eq!(agents.ended("b1", AgentOutcome::Failed), None);
+        assert_eq!(agents.runs[0].ended.map(|(o, _)| o), Some(AgentOutcome::Failed));
+    }
+
+    #[test]
     fn titles() {
         assert_eq!(card_title(&[row(None)]), "1 subagent running");
         assert_eq!(card_title(&[row(None), row(Some(AgentOutcome::Completed))]), "1 subagent running");
@@ -367,6 +435,10 @@ mod tests {
         assert_eq!(card_title(&[row(Some(AgentOutcome::Completed)), row(Some(AgentOutcome::Completed))]), "2 subagents finished");
         assert_eq!(card_title(&[row(Some(AgentOutcome::Failed))]), "1 subagent failed");
         assert_eq!(card_title(&[row(Some(AgentOutcome::Failed)), row(Some(AgentOutcome::Completed))]), "1 of 2 subagents failed");
+        assert_eq!(card_title(&[command(None)]), "1 background command running");
+        assert_eq!(card_title(&[command(Some(AgentOutcome::Completed))]), "1 background command finished");
+        assert_eq!(card_title(&[command(None), row(None)]), "2 tasks running");
+        assert_eq!(card_title(&[command(Some(AgentOutcome::Failed)), row(Some(AgentOutcome::Completed))]), "1 of 2 tasks failed");
     }
 
     #[test]
@@ -383,5 +455,8 @@ mod tests {
         let mut plain = row(None);
         plain.kind = Some("general-purpose".into());
         assert_eq!(row_detail(&plain), "");
+        assert_eq!(row_detail(&command(None)), "background command");
+        assert_eq!(row_detail(&command(Some(AgentOutcome::Completed))), "background command");
+        assert_eq!(row_detail(&command(Some(AgentOutcome::Failed))), "background command · failed");
     }
 }

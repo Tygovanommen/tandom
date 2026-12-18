@@ -141,17 +141,13 @@ impl Shell {
                 cx.stop_propagation();
             }))
             .child(
-                div()
+                ui::well()
                     .flex()
                     .items_center()
                     .gap(px(2.))
                     .h(px(28.))
                     .mb(px(6.))
                     .px(px(8.))
-                    .rounded(theme::radius())
-                    .bg(theme::input_bg())
-                    .border_1()
-                    .border_color(theme::border_input())
                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                     .child(
                         div().flex_1().min_w_0().child(

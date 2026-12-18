@@ -1,0 +1,698 @@
+//! A conversation's state: [`Session`] with its [`Item`]s, runs of tool calls ([`ToolGroup`],
+//! [`ToolRow`]), queued prompts and attachments; how the CLI's events change it
+//! ([`ClaudePanel::on_claude_event`]) and how a turn ends ([`end_turn`]).
+
+use super::*;
+
+/// One thing shown in a conversation.
+pub(super) enum Item {
+    User {
+        text: SharedString,
+        attachments: Vec<SharedString>,
+    },
+    /// A text block of the answer, rendered as Markdown. The entity is updated while it streams.
+    Assistant(Entity<TextViewState>),
+    /// Consecutive tool calls, shown as one group that folds open.
+    Tools(ToolGroup),
+    Error(SharedString),
+    /// A quiet line: "Stopped", "Resumed", denied tools.
+    Note(SharedString),
+    /// The end of a turn: how long it took and the tokens it cost.
+    Summary { took: Duration, input: u64, output: u64 },
+    /// The files a turn changed, under its answer: each opens its diff, Commit… the Commit view.
+    Changes(Vec<logic::ChangedFile>),
+}
+
+/// A run of tool calls with no text in between. Two or more fold behind one header line that
+/// says what runs now, how long the run took and what it cost; a click opens it.
+pub(super) struct ToolGroup {
+    pub(super) rows: Vec<ToolRow>,
+    pub(super) started: Instant,
+    /// How long the run took, once text or the end of the turn closed it; `None` while open.
+    /// `Duration::ZERO` for a run from an earlier session's history: its time is not known.
+    pub(super) took: Option<Duration>,
+    /// The tokens of the messages that asked for these calls.
+    pub(super) input: u64,
+    pub(super) output: u64,
+    /// The user clicked the header: `Some(open)`. `None` is closed. A call waiting for Allow or
+    /// Deny opens it regardless.
+    pub(super) open: Option<bool>,
+}
+
+impl ToolGroup {
+    pub(super) fn new(row: ToolRow) -> Self {
+        ToolGroup { rows: vec![row], started: Instant::now(), took: None, input: 0, output: 0, open: None }
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.rows.iter().any(|row| row.ok.is_none())
+    }
+
+    /// Folded unless the user clicked the header: it does not open and shut by itself as calls
+    /// come and go (the header says it runs, and what). A call waiting for Allow or Deny opens it.
+    pub(super) fn is_open(&self) -> bool {
+        self.rows.iter().any(|row| row.pending_permission.is_some()) || self.open.unwrap_or(false)
+    }
+
+    /// How long it ran, or has been running.
+    pub(super) fn elapsed(&self) -> Duration {
+        self.took.unwrap_or_else(|| self.started.elapsed())
+    }
+}
+
+/// Adds `row` to the run of calls at the end of `items`, or starts a run.
+pub(super) fn push_tool_row(items: &mut Vec<Item>, row: ToolRow) {
+    match items.last_mut() {
+        Some(Item::Tools(group)) if group.took.is_none() => group.rows.push(row),
+        _ => items.push(Item::Tools(ToolGroup::new(row))),
+    }
+}
+
+/// A live call: one of a subagent goes with the run that holds the call that started it, even
+/// when that run closed (text came, or the turn ended while the subagent works on in the
+/// background); any other call goes as [`push_tool_row`] puts it.
+pub(super) fn push_call_row(items: &mut Vec<Item>, row: ToolRow) {
+    let holder = row.parent.as_deref().and_then(|parent| {
+        items.iter_mut().rev().find_map(|item| match item {
+            Item::Tools(group) if group.rows.iter().any(|r| r.id.as_deref() == Some(parent)) => Some(group),
+            _ => None,
+        })
+    });
+    match holder {
+        Some(group) => group.rows.push(row),
+        None => push_tool_row(items, row),
+    }
+}
+
+/// Text came, or the turn ended: the run of calls that was open has taken its time.
+pub(super) fn close_tool_group(items: &mut [Item]) {
+    if let Some(Item::Tools(group)) = items.iter_mut().rev().find(|item| matches!(item, Item::Tools(_))) {
+        if group.took.is_none() {
+            group.took = Some(group.started.elapsed());
+        }
+    }
+}
+
+pub(super) struct ToolRow {
+    /// The CLI's name of the tool ("Bash"), to match it with the tools a turn was denied.
+    pub(super) name: String,
+    pub(super) line: ToolLine,
+    /// `None` while it runs.
+    pub(super) ok: Option<bool>,
+    /// It did not run because the permissions did not allow it, with nobody ever asked (a hard
+    /// rule denied it, or it timed out unanswered). Distinct from `declined`: the user never saw
+    /// this one.
+    pub(super) denied: bool,
+    /// Claude asked whether it may run this; waiting for the user to click Allow or Deny.
+    pub(super) pending_permission: Option<PendingPermission>,
+    /// The user clicked Deny on this call's permission prompt, or skipped its questions.
+    pub(super) declined: bool,
+    /// Its questions wait for the user (the session's [`questions::Asking`]).
+    pub(super) asking: bool,
+    /// Why it failed, one line, when `ok` is `Some(false)` and the CLI said why (not a permission
+    /// denial, shown instead by `denied`/`declined`); `None` otherwise.
+    pub(super) fail_reason: Option<String>,
+    /// When the call started; only meaningful while `ok` is `None`.
+    pub(super) started: Instant,
+    /// Its result shows what a command printed, so a server it announces counts.
+    pub(super) shows_output: bool,
+    /// The CLI's id of the call, which its result names; `None` for Codex and the history.
+    pub(super) id: Option<String>,
+    /// The id of the `Agent`/`Task` call whose subagent made this call; `None` for the
+    /// conversation's own calls.
+    pub(super) parent: Option<String>,
+}
+
+/// A tool call waiting for the user to allow or deny it ([`ClaudeEvent::PermissionRequest`]),
+/// kept on its [`ToolRow`] until answered.
+pub(super) struct PendingPermission {
+    pub(super) request_id: String,
+    pub(super) input: serde_json::Value,
+}
+
+/// An attachment waiting in the input box.
+#[derive(Clone)]
+pub(super) struct Pending {
+    pub(super) name: SharedString,
+    pub(super) attachment: api::Attachment,
+    /// The picture, for the chip of an image.
+    pub(super) thumbnail: Option<Arc<Image>>,
+    pub(super) is_dir: bool,
+}
+
+/// A prompt sent while a turn ran. It waits above the input and goes out by itself when the
+/// turn ends well; until then it can be edited, removed, or sent at once (which stops the turn).
+pub(super) struct Queued {
+    /// Stable for the life of the panel; used in element ids.
+    pub(super) id: u64,
+    /// What will be sent. The input below only differs from it while it is being edited.
+    pub(super) text: String,
+    pub(super) attachments: Vec<Pending>,
+    pub(super) input: Entity<TextareaState>,
+    /// Being edited: it is not sent, and a turn that ends waits for it while it is first.
+    pub(super) editing: bool,
+    pub(super) _input_events: Subscription,
+}
+
+/// What the dot on a session tab says about a turn that ended while the tab was not in view.
+/// Cleared when the session is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mark {
+    /// Claude finished: green.
+    Done,
+    /// Claude cannot go on without the user (denied tool, login): amber.
+    Attention,
+    /// The turn ended with an error: red.
+    Error,
+}
+
+/// One conversation: a session tab.
+pub(super) struct Session {
+    /// Stable for the life of the panel; used in element ids.
+    pub(super) key: u64,
+    pub(super) info: SessionInfo,
+    pub(super) items: Vec<Item>,
+    pub(super) input: Entity<TextareaState>,
+    pub(super) attachments: Vec<Pending>,
+    /// The CLI process of this conversation; started on the first send.
+    pub(super) claude: Option<Arc<ClaudeSession>>,
+    /// The settings changed since `claude` was started: start a new process before the next turn.
+    pub(super) stale: bool,
+    /// Reads the events of `claude`. Replaced (and so cancelled) with it.
+    pub(super) events: Option<Task<()>>,
+    pub(super) running: bool,
+    /// Counts sends; tells a late answer of an earlier start apart.
+    pub(super) turn: u64,
+    pub(super) turn_started: Option<Instant>,
+    /// The last turn ended while subagents or background commands it started ran on: the shell
+    /// was told to stay quiet. When they have all ended and the turn the CLI then runs on its
+    /// own is done, the shell is told the session finished (the sound and the notification).
+    /// When the user's turn started.
+    pub(super) quiet_since: Option<Instant>,
+    /// The tokens the running turn cost so far (input, output).
+    pub(super) turn_tokens: (u64, u64),
+    /// The usage last heard for each message of the running turn, by message id: a later line
+    /// of the same message replaces it.
+    pub(super) message_tokens: HashMap<String, (u64, u64)>,
+    /// Where in `items` the running turn starts (its user message).
+    pub(super) turn_first_item: usize,
+    /// The model the running turn was sent with; `None` is the CLI's default.
+    pub(super) sent_model: Option<String>,
+    /// The permission mode the running turn was sent with.
+    pub(super) sent_mode: String,
+    /// What the running turn was started with, until the CLI has taken it: put back into the
+    /// input when the CLI could not be started.
+    pub(super) unsent: Option<(String, Vec<Pending>)>,
+    /// Prompts sent while a turn ran, first sent first.
+    pub(super) queue: Vec<Queued>,
+    /// The last turn was stopped or failed: the queue waits until a prompt is sent by hand (or
+    /// "Send now" is clicked) and that turn ends well.
+    pub(super) queue_paused: bool,
+    /// "Send now" was clicked on a queued prompt: it goes out as soon as the turn has stopped.
+    pub(super) send_next: bool,
+    /// The queue's list, which scrolls once it is long.
+    pub(super) queue_scroll: ScrollHandle,
+    /// Why Claude cannot go on without the user (the CLI is not logged in); told to the shell
+    /// when the turn ends.
+    pub(super) attention: Option<String>,
+    pub(super) used_tools: bool,
+    /// The running turn ran a command that starts a dev server: a local address in Claude's
+    /// answer is that server.
+    pub(super) server_command: bool,
+    /// The dev servers the running turn opened in a browser tab, so each opens once.
+    pub(super) servers_opened: Vec<String>,
+    pub(super) stop_requested: bool,
+    /// The dot on the tab for a turn that ended unseen.
+    pub(super) mark: Option<Mark>,
+    /// The text block that is being streamed.
+    pub(super) streaming: Option<Entity<TextViewState>>,
+    /// How full the context is; `None` until Claude answered in this window.
+    pub(super) context: Option<ContextFill>,
+    pub(super) scroll: ScrollHandle,
+    /// Keep the end of the conversation in view. The wheel turns it off when the user scrolls
+    /// away from the end and on again when they scroll back to it.
+    pub(super) follow: bool,
+    /// A session that came from the saved state or the history and whose earlier messages were
+    /// not looked up yet.
+    pub(super) needs_transcript: bool,
+    /// Its subagents, for the card at the bottom right of the conversation.
+    pub(super) agents: agents::Agents,
+    /// Questions Claude waits on, for the card above the input.
+    pub(super) asking: Option<questions::Asking>,
+    pub(super) _input_events: Subscription,
+}
+
+impl ClaudePanel {
+    pub(super) fn on_claude_event(&mut self, key: u64, event: ClaudeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let roots = self.roots();
+        let settings = self.settings.clone();
+        let shown = self.sessions.get(self.active).is_some_and(|session| session.key == key);
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let mut sessions_changed = false;
+        let mut ended: Option<TurnEnd> = None;
+        // A dev server Claude started, to open in a browser tab.
+        let mut server: Option<String> = None;
+        // Web pages a command opened through Tandom's `open`, for browser tabs.
+        let mut opened: Vec<String> = Vec::new();
+        match event {
+            ClaudeEvent::SessionStarted { session_id, model } => {
+                if session.info.id.as_deref() != Some(session_id.as_str()) {
+                    session.info.id = Some(session_id);
+                    sessions_changed = true;
+                }
+                // What "Default" stands for: only a turn sent without a chosen model tells.
+                if model.is_some() && session.sent_model.is_none() && session.info.resolved_model != model {
+                    session.info.resolved_model = model;
+                    sessions_changed = true;
+                }
+            }
+            // The replace rule: deltas build up one block, the complete text replaces it.
+            ClaudeEvent::TextDelta(text) => {
+                let block = match &session.streaming {
+                    Some(block) => block.clone(),
+                    None => {
+                        close_tool_group(&mut session.items);
+                        let block = cx.new(|cx| TextViewState::markdown("", cx));
+                        session.items.push(Item::Assistant(block.clone()));
+                        session.streaming = Some(block.clone());
+                        block
+                    }
+                };
+                block.update(cx, |state, cx| state.push_str(&text, cx));
+            }
+            ClaudeEvent::Text(text) => {
+                if session.server_command {
+                    server = dev_server::local_url(&text);
+                }
+                // the deltas showed the text as it came; the complete text also links the
+                // addresses GFM leaves as text (`localhost:5173`, an address in backticks)
+                let text = weblinks::linkify_markdown(&text);
+                match session.streaming.take() {
+                    Some(block) => block.update(cx, |state, cx| state.set_text(&text, cx)),
+                    None => {
+                        close_tool_group(&mut session.items);
+                        session.items.push(Item::Assistant(cx.new(|cx| TextViewState::markdown(&text, cx))));
+                    }
+                }
+            }
+            ClaudeEvent::ToolUse { name, summary, id, parent } => {
+                session.streaming = None;
+                session.used_tools = true;
+                if name == "Bash" && dev_server::starts_server(&summary) {
+                    session.server_command = true;
+                }
+                let shows_output = dev_server::shows_command_output(&name, &summary);
+                let line = logic::tool_line(&name, &summary, &roots);
+                let row = ToolRow {
+                    name,
+                    line,
+                    ok: None,
+                    denied: false,
+                    pending_permission: None,
+                    declined: false,
+                    asking: false,
+                    fail_reason: None,
+                    started: Instant::now(),
+                    shows_output,
+                    id,
+                    parent,
+                };
+                push_call_row(&mut session.items, row);
+            }
+            ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input } => {
+                session.streaming = None;
+                // the row of the call that asked, if its ToolUse already arrived (the expected
+                // order); else a safety net so the ask is not silently lost
+                let open = session.items.iter_mut().rev().find_map(|item| match item {
+                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| row.ok.is_none()),
+                    _ => None,
+                });
+                match open {
+                    Some(row) => row.pending_permission = Some(PendingPermission { request_id, input }),
+                    None => {
+                        let shows_output = dev_server::shows_command_output(&tool_name, &summary);
+                        let line = logic::tool_line(&tool_name, &summary, &roots);
+                        let row = ToolRow {
+                            name: tool_name,
+                            line,
+                            ok: None,
+                            denied: false,
+                            pending_permission: Some(PendingPermission { request_id, input }),
+                            declined: false,
+                            asking: false,
+                            fail_reason: None,
+                            started: Instant::now(),
+                            shows_output,
+                            id: None,
+                            parent: None,
+                        };
+                        push_tool_row(&mut session.items, row);
+                    }
+                }
+                // Claude cannot go on without the user: say so at once, not only at turn's end.
+                session.mark = Some(Mark::Attention);
+            }
+            ClaudeEvent::Questions { request_id, questions, input } => {
+                session.streaming = None;
+                // the AskUserQuestion row, if its ToolUse already arrived (the expected order)
+                let open = session.items.iter_mut().rev().find_map(|item| match item {
+                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| row.ok.is_none() && row.name == "AskUserQuestion"),
+                    _ => None,
+                });
+                match open {
+                    Some(row) => row.asking = true,
+                    None => {
+                        let line = logic::tool_line("AskUserQuestion", &questions[0].question, &roots);
+                        let row = ToolRow {
+                            name: "AskUserQuestion".into(),
+                            line,
+                            ok: None,
+                            denied: false,
+                            pending_permission: None,
+                            declined: false,
+                            asking: true,
+                            fail_reason: None,
+                            started: Instant::now(),
+                            shows_output: false,
+                            id: None,
+                            parent: None,
+                        };
+                        push_tool_row(&mut session.items, row);
+                    }
+                }
+                let asking = questions::Asking::new(key, request_id, questions, input, window, cx);
+                // take the keys at once, unless the user is in the middle of typing a message
+                if shown && session.input.read(cx).value().is_empty() {
+                    asking.focus(window, cx);
+                }
+                session.asking = Some(asking);
+                session.mark = Some(Mark::Attention);
+            }
+            ClaudeEvent::ToolResult { ok, server_url, reason, id } => {
+                // for the call it names; else (Codex, or a call whose ToolUse never came) the
+                // latest one without an id that has no result yet
+                let named = id.as_deref().is_some_and(|id| {
+                    session.items.iter().any(|item| matches!(item, Item::Tools(group) if group.rows.iter().any(|row| row.ok.is_none() && row.id.as_deref() == Some(id))))
+                });
+                let open = session.items.iter_mut().rev().find_map(|item| match item {
+                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| {
+                        row.ok.is_none() && if named { row.id == id } else { row.id.is_none() || id.is_none() }
+                    }),
+                    _ => None,
+                });
+                if let Some(row) = open {
+                    row.ok = Some(ok);
+                    row.pending_permission = None;
+                    // the CLI gave up on the questions (or they were answered): the card goes
+                    if std::mem::take(&mut row.asking) {
+                        session.asking = None;
+                    }
+                    row.fail_reason = reason;
+                    if row.shows_output {
+                        server = server_url;
+                    }
+                }
+            }
+            ClaudeEvent::Error(message) => {
+                session.streaming = None;
+                if logic::login_needed(&message) {
+                    session.attention = Some(logic::login_reason(session.info.provider).to_string());
+                }
+                session.items.push(Item::Error(message.into()));
+                // No Done follows when the process died: unlock here, the next send starts a
+                // new process that resumes the conversation.
+                let died = session.claude.as_ref().is_some_and(|claude| claude.has_exited());
+                if died {
+                    session.agents.process_gone();
+                    let dead = session.claude.take();
+                    cx.background_spawn(async move { drop(dead) }).detach();
+                    if session.running {
+                        ended = Some(end_turn(session, &settings, false, &[]));
+                    } else {
+                        // the calls of the background subagents that died with it
+                        finish_open_tools(session);
+                        ended = end_quiet(session, false);
+                    }
+                }
+            }
+            ClaudeEvent::Done { ok, denied_tools, .. } => {
+                session.streaming = None;
+                session.agents.turn_ended(ok);
+                if session.running {
+                    ended = Some(end_turn(session, &settings, ok, &denied_tools));
+                } else {
+                    // a turn the CLI ran on its own, after a background task ended
+                    finish_open_tools(session);
+                    ended = end_quiet(session, ok);
+                }
+            }
+            ClaudeEvent::Usage { message_id, input, output } => {
+                // a later line of the same message counts instead of the earlier one
+                let before = match message_id {
+                    Some(id) => session.message_tokens.insert(id, (input, output)).unwrap_or((0, 0)),
+                    None => (0, 0),
+                };
+                let (more_in, more_out) = (input.saturating_sub(before.0), output.saturating_sub(before.1));
+                session.turn_tokens.0 += more_in;
+                session.turn_tokens.1 += more_out;
+                // the message that asked for the calls of the open run
+                if let Some(Item::Tools(group)) = session.items.last_mut() {
+                    if group.took.is_none() {
+                        group.input += more_in;
+                        group.output += more_out;
+                    }
+                }
+            }
+            ClaudeEvent::ContextUsed { model, tokens } => {
+                session.context = Some(ContextFill { model, tokens });
+            }
+            ClaudeEvent::ContextWindow { model, tokens } => {
+                let usage = cx.default_global::<ClaudeUsage>();
+                match usage.windows.iter_mut().find(|(id, _)| *id == model) {
+                    Some(known) => known.1 = tokens,
+                    None => usage.windows.push((model, tokens)),
+                }
+            }
+            ClaudeEvent::AgentStarted { task_id, description, kind, background, tool_use_id } => {
+                session.agents.started(task_id, description, kind, background, tool_use_id);
+            }
+            ClaudeEvent::CommandStarted { task_id, description } => {
+                session.agents.command_started(task_id, description);
+            }
+            ClaudeEvent::AgentProgress { task_id, activity, tool_uses, tokens } => {
+                session.agents.progress(&task_id, activity, tool_uses, tokens);
+            }
+            ClaudeEvent::AgentEnded { task_id, outcome } => {
+                if let Some(call) = session.agents.ended(&task_id, outcome) {
+                    finish_agent_tools(session, &call, outcome == AgentOutcome::Completed);
+                }
+            }
+            ClaudeEvent::OpenUrl(url) => opened.push(url),
+            ClaudeEvent::RateLimits(windows) => {
+                let usage = cx.default_global::<ClaudeUsage>();
+                // a later event may name fewer windows: keep the others
+                for window in windows {
+                    match usage.limits.iter_mut().find(|known| known.kind == window.kind) {
+                        Some(known) => *known = window,
+                        None => usage.limits.push(window),
+                    }
+                }
+                let rank = |kind: &str| match kind {
+                    "five_hour" => 0,
+                    "seven_day" => 1,
+                    _ => 2,
+                };
+                usage.limits.sort_by_key(|w| rank(&w.kind));
+                usage.limits_at = now_unix();
+            }
+        }
+        if let Some(url) = server {
+            self.open_server(key, url, cx);
+        }
+        for url in opened {
+            cx.emit(ClaudePanelEvent::OpenLink(url));
+        }
+        if sessions_changed {
+            self.emit_sessions(cx);
+        }
+        if let Some(end) = ended {
+            self.emit_turn_end(end, cx);
+            self.send_from_queue(key, window, cx);
+        }
+        cx.notify();
+    }
+}
+
+/// What the shell is told when a turn ends.
+pub(super) struct TurnEnd {
+    pub(super) files_touched: bool,
+    /// `ClaudePanelEvent::TurnFinished`.
+    pub(super) finished: ClaudePanelEvent,
+}
+
+/// Ends the running turn of `session`: unlocks it, closes its tool rows, adds the notes about a
+/// stop and about denied tools, puts the dot on its tab and says what to tell the shell (which
+/// plays the sound: it knows whether the session is in view). `ok` is what the CLI said about the turn; `denied_tools` the tools it was refused.
+pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_tools: &[String]) -> TurnEnd {
+    session.running = false;
+    session.streaming = None;
+    session.unsent = None;
+    finish_open_tools(session);
+    let stopped = std::mem::take(&mut session.stop_requested);
+    // The queue goes on after a turn that ended well, or after a stop for "Send now"; else it
+    // waits, so that prompts meant to follow up on this turn are not sent after a failure.
+    session.queue_paused = !std::mem::take(&mut session.send_next) && (stopped || !ok);
+    if stopped {
+        session.items.push(Item::Note("Stopped.".into()));
+    }
+    let mut attention = session.attention.take();
+    if !denied_tools.is_empty() {
+        // The rows of this turn that failed because they were not allowed say so — except the
+        // ones the user already answered interactively (declined): those already explain
+        // themselves, and skipping them keeps the generic note below for only the calls that
+        // were refused with nobody ever asked.
+        let mut unexplained: Vec<String> = Vec::new();
+        for item in session.items.iter_mut().skip(session.turn_first_item) {
+            if let Item::Tools(group) = item {
+                for row in group.rows.iter_mut().filter(|row| row.ok == Some(false) && denied_tools.contains(&row.name)) {
+                    if row.declined {
+                        continue;
+                    }
+                    row.denied = true;
+                    if !unexplained.contains(&row.name) {
+                        unexplained.push(row.name.clone());
+                    }
+                }
+            }
+        }
+        if !unexplained.is_empty() {
+            // the mode the turn was sent with
+            let provider = session.info.provider;
+            let mode = if session.sent_mode.is_empty() {
+                logic::session_permission_mode(provider, session.info.permission_mode.as_deref(), settings).to_string()
+            } else {
+                session.sent_mode.clone()
+            };
+            let mode = logic::permission_label(&mode);
+            let reason = logic::denied_reason(provider, &unexplained);
+            session.items.push(Item::Note(
+                format!(
+                    "{reason}, and nothing answered before the turn ended. To allow it next time, open the permissions button under the input, or change the default in Settings (the gear, bottom left)."
+                )
+                .into(),
+            ));
+            attention.get_or_insert(format!("{reason} (permissions: {mode})"));
+        }
+    }
+    let started = session.turn_started.take();
+    let took = started.map(|at| at.elapsed()).unwrap_or_default();
+    // background subagents and commands of this turn that run on (the foreground ones ended)
+    let tasks_running = !stopped && session.agents.running().next().is_some();
+    session.quiet_since = if tasks_running { started.or_else(|| Some(Instant::now())) } else { None };
+    let (input, output) = std::mem::take(&mut session.turn_tokens);
+    session.message_tokens.clear();
+    let changed = logic::changed_files(
+        session
+            .items
+            .iter()
+            .skip(session.turn_first_item)
+            .filter_map(|item| match item {
+                Item::Tools(group) => Some(group.rows.iter().filter(|row| row.ok == Some(true)).map(|row| &row.line)),
+                _ => None,
+            })
+            .flatten(),
+    );
+    if !changed.is_empty() {
+        session.items.push(Item::Changes(changed));
+    }
+    session.items.push(Item::Summary { took, input, output });
+    session.mark = match () {
+        _ if attention.is_some() => Some(Mark::Attention),
+        _ if stopped => None,
+        // not done yet: the dot comes when the background tasks have ended
+        _ if ok && tasks_running => None,
+        _ if ok => Some(Mark::Done),
+        _ => Some(Mark::Error),
+    };
+    TurnEnd {
+        files_touched: session.used_tools,
+        finished: ClaudePanelEvent::TurnFinished {
+            session: session.key,
+            provider: session.info.provider,
+            session_title: tab_title(&session.info).to_string(),
+            ok: ok && !stopped,
+            stopped,
+            seconds: logic::turn_seconds(took),
+            attention,
+            tasks_running,
+        },
+    }
+}
+
+/// A turn the CLI ran on its own ended (or the process died) while the session was idle. When
+/// the user's last turn ended with background tasks running and none runs any more, the whole
+/// session is done now: tell the shell, as for a turn that ended.
+pub(super) fn end_quiet(session: &mut Session, ok: bool) -> Option<TurnEnd> {
+    if session.agents.running().next().is_some() {
+        return None;
+    }
+    let since = session.quiet_since.take()?;
+    let attention = session.attention.take();
+    session.mark = match () {
+        _ if attention.is_some() => Some(Mark::Attention),
+        _ if ok => Some(Mark::Done),
+        _ => Some(Mark::Error),
+    };
+    Some(TurnEnd {
+        files_touched: true,
+        finished: ClaudePanelEvent::TurnFinished {
+            session: session.key,
+            provider: session.info.provider,
+            session_title: tab_title(&session.info).to_string(),
+            ok,
+            stopped: false,
+            seconds: logic::turn_seconds(since.elapsed()),
+            attention,
+            tasks_running: false,
+        },
+    })
+}
+
+/// A turn that ended leaves no tool row spinning: a call without a result did not finish.
+/// Except the calls of a subagent that runs on in the background: their results come later,
+/// and [`finish_agent_tools`] closes what is left of them when it ends.
+pub(super) fn finish_open_tools(session: &mut Session) {
+    close_tool_group(&mut session.items);
+    // a reply to the questions would reach nobody either
+    session.asking = None;
+    let live: Vec<String> = session.agents.running().filter(|run| run.background).filter_map(|run| run.tool_use_id.clone()).collect();
+    for item in &mut session.items {
+        if let Item::Tools(group) = item {
+            for row in group.rows.iter_mut().filter(|row| row.ok.is_none()) {
+                if row.parent.as_ref().is_some_and(|parent| live.contains(parent)) {
+                    continue;
+                }
+                row.ok = Some(false);
+                // The turn is over; a reply would reach nobody.
+                row.pending_permission = None;
+                row.asking = false;
+            }
+        }
+    }
+}
+
+/// The subagent started by call `call` ended: its calls that are still open get `ok`. The CLI
+/// does not always print a background subagent's last lines after the turn is over, so a
+/// subagent that completed is taken to have finished them.
+pub(super) fn finish_agent_tools(session: &mut Session, call: &str, ok: bool) {
+    for item in &mut session.items {
+        if let Item::Tools(group) = item {
+            for row in group.rows.iter_mut().filter(|row| row.ok.is_none() && row.parent.as_deref() == Some(call)) {
+                row.ok = Some(ok);
+                row.pending_permission = None;
+            }
+        }
+    }
+}

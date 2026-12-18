@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::git::{self, GitResult, FETCH_TIMEOUT};
+use crate::git::{self, current_branch, GitResult, FETCH_TIMEOUT};
 
 /// Hooks (formatters, tests) can make a commit slow.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -132,11 +132,6 @@ pub(crate) fn failure(result: &GitResult, command: &str, repo: &Path) -> GitErro
     GitError::new(kind, message)
 }
 
-pub(crate) fn current_branch(repo: &Path) -> Option<String> {
-    let result = git::run(repo, &["branch", "--show-current"]);
-    Some(result.out()).filter(|name| result.ok() && !name.is_empty())
-}
-
 fn upstream(repo: &Path) -> Option<String> {
     let result = git::run(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
     Some(result.out()).filter(|name| result.ok() && !name.is_empty())
@@ -180,34 +175,33 @@ pub fn fetch(repo: &Path) -> GitDone {
 /// the result is [`GitErrorKind::Conflict`]. git itself refuses to rebase with uncommitted
 /// changes ([`GitErrorKind::LocalChanges`]).
 pub fn pull(repo: &Path, rebase: bool) -> GitDone {
-    let before = git::run(repo, &["rev-parse", "HEAD"]).out();
     let args: &[&str] = if rebase { &["pull", "--rebase"] } else { &["pull", "--ff-only"] };
-    let result = git::run_timeout(repo, FETCH_TIMEOUT, args);
-    if !result.ok() {
-        let mut error = failure(&result, if rebase { "pull --rebase" } else { "pull" }, repo);
-        if rebase && rebase_in_progress(repo) {
-            let aborted = git::run(repo, &["rebase", "--abort"]);
-            error = if aborted.ok() {
-                GitError::new(
-                    GitErrorKind::Conflict,
-                    "The rebase ran into conflicts and was undone; your branch is as it was. Pull and solve the conflicts in a terminal or your IDE.",
-                )
-            } else {
-                GitError::new(
-                    GitErrorKind::Conflict,
-                    format!("The rebase ran into conflicts and could not be undone ({}). Finish it in a terminal: `git rebase --continue` or `git rebase --abort`.", aborted.message()),
-                )
-            };
-        } else if error.kind == GitErrorKind::CannotFastForward {
-            error.message =
-                "Your branch and the remote both have new commits, so it can not be fast-forwarded. Nothing was changed.".to_string();
+    // without --rebase nothing can stop half-way
+    let stopped: fn(&Path) -> bool = if rebase { rebase_in_progress } else { |_| false };
+    let (before, after) = match run_undoable(repo, FETCH_TIMEOUT, args, "rebase", stopped) {
+        Undoable::Done { before, after } if before == after => return Ok("Already up to date.".to_string()),
+        Undoable::Done { before, after } => (before.unwrap_or_default(), after.unwrap_or_default()),
+        Undoable::Stopped { undone: Ok(()), .. } => {
+            return Err(GitError::new(
+                GitErrorKind::Conflict,
+                "The rebase ran into conflicts and was undone; your branch is as it was. Pull and solve the conflicts in a terminal or your IDE.",
+            ));
         }
-        return Err(error);
-    }
-    let after = git::run(repo, &["rev-parse", "HEAD"]).out();
-    if before == after {
-        return Ok("Already up to date.".to_string());
-    }
+        Undoable::Stopped { undone: Err(message), .. } => {
+            return Err(GitError::new(
+                GitErrorKind::Conflict,
+                format!("The rebase ran into conflicts and could not be undone ({message}). Finish it in a terminal: `git rebase --continue` or `git rebase --abort`."),
+            ));
+        }
+        Undoable::Failed { result, .. } => {
+            let mut error = failure(&result, if rebase { "pull --rebase" } else { "pull" }, repo);
+            if error.kind == GitErrorKind::CannotFastForward {
+                error.message =
+                    "Your branch and the remote both have new commits, so it can not be fast-forwarded. Nothing was changed.".to_string();
+            }
+            return Err(error);
+        }
+    };
     let pulled = count(repo, &format!("{before}..{after}")).unwrap_or(0);
     Ok(if rebase {
         format!("Pulled with rebase ({}).", plural(pulled, "new commit"))
@@ -287,7 +281,7 @@ pub fn commit(repo: &Path, paths: &[String], message: &str) -> GitDone {
 /// Refused ([`GitErrorKind::Invalid`]) when the last commit is already on a remote: amending it
 /// would make the next push be rejected, and this app never forces a push.
 pub fn amend(repo: &Path, paths: &[String], message: &str) -> GitDone {
-    if !git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok() {
+    if !git::ref_ok(repo, "HEAD") {
         return Err(GitError::new(GitErrorKind::Invalid, "There is no commit to amend yet."));
     }
     if head_is_pushed(repo) {
@@ -349,7 +343,7 @@ pub fn commit_partial(repo: &Path, paths: &[String], partial: &[PartialFile], me
     if message.is_empty() {
         return Err(GitError::new(GitErrorKind::Invalid, "Write a commit message first."));
     }
-    let has_head = git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+    let has_head = git::ref_ok(repo, "HEAD");
     if amend && !has_head {
         return Err(GitError::new(GitErrorKind::Invalid, "There is no commit to amend yet."));
     }
@@ -359,7 +353,7 @@ pub fn commit_partial(repo: &Path, paths: &[String], partial: &[PartialFile], me
             "The last commit is already pushed. Amending it would rewrite pushed history, so make a new commit instead.",
         ));
     }
-    if git::run(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok() {
+    if git::ref_ok(repo, "MERGE_HEAD") {
         return Err(GitError::new(
             GitErrorKind::Invalid,
             "A merge is in progress: commit all of its files, or finish the merge first. Parts of files can not be committed during a merge.",
@@ -521,12 +515,9 @@ fn file_mode(repo: &Path, path: &str) -> String {
     if let Some(mode) = listed.split_whitespace().next().filter(|mode| mode.starts_with("100")) {
         return mode.to_string();
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(repo.join(path)).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0) {
-            return "100755".into();
-        }
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::metadata(repo.join(path)).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0) {
+        return "100755".into();
     }
     "100644".into()
 }
@@ -630,17 +621,19 @@ pub struct BranchList {
     pub remote_only: Vec<String>,
 }
 
+/// The current branch, the local branches and the branches that only exist on a remote.
 pub fn branches(repo: &Path) -> Result<BranchList, GitError> {
-    let all = git::list_branches(repo).map_err(|message| GitError::new(GitErrorKind::Other, message))?;
-    let mut remote_only: Vec<String> = all
+    let overview = branch_overview(repo)?;
+    let local: Vec<String> = overview.local.into_iter().map(|branch| branch.name).collect();
+    let mut remote_only: Vec<String> = overview
         .remote
         .iter()
         .filter_map(|name| name.split_once('/').map(|(_, branch)| branch.to_string()))
-        .filter(|branch| !all.local.contains(branch))
+        .filter(|branch| !local.contains(branch))
         .collect();
     remote_only.sort_by_key(|name| name.to_lowercase());
     remote_only.dedup();
-    Ok(BranchList { current: current_branch(repo), local: all.local, remote_only })
+    Ok(BranchList { current: overview.current, local, remote_only })
 }
 
 fn valid_branch_name(repo: &Path, name: &str) -> Result<(), GitError> {
@@ -710,6 +703,7 @@ pub struct BranchOverview {
     pub remote: Vec<String>,
 }
 
+/// Every local branch (with upstream and ahead/behind) and remote branch, for the branches popup.
 pub fn branch_overview(repo: &Path) -> Result<BranchOverview, GitError> {
     let result = git::run(
         repo,
@@ -750,7 +744,7 @@ pub(crate) fn existing_ref(repo: &Path, name: &str) -> Result<(), GitError> {
     if name.is_empty() || name.starts_with('-') {
         return Err(GitError::new(GitErrorKind::Invalid, "Choose a branch."));
     }
-    if !git::run(repo, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]).ok() {
+    if !git::ref_ok(repo, &format!("{name}^{{commit}}")) {
         return Err(GitError::new(GitErrorKind::Invalid, format!("There is no branch {name}.")));
     }
     Ok(())
@@ -807,7 +801,7 @@ fn has_tracked_changes(repo: &Path) -> bool {
 }
 
 fn merge_in_progress(repo: &Path) -> bool {
-    git::run(repo, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok()
+    git::ref_ok(repo, "MERGE_HEAD")
 }
 
 pub(crate) fn refuse_local_changes(repo: &Path, what: &str) -> Result<(), GitError> {
@@ -823,62 +817,59 @@ pub(crate) fn refuse_local_changes(repo: &Path, what: &str) -> Result<(), GitErr
     Ok(())
 }
 
-/// `git merge` of `target` into the current branch. On a conflict the merge is aborted
-/// (`git merge --abort`; safe, as the work tree had no changes) and the result is
-/// [`GitErrorKind::Conflict`].
-fn run_merge(repo: &Path, target: &str, shown: &str) -> GitDone {
-    let before = git::run(repo, &["rev-parse", "HEAD"]).out();
-    let result = git::run_timeout(repo, COMMIT_TIMEOUT, &["merge", "--no-edit", target]);
-    if !result.ok() {
-        if merge_in_progress(repo) {
-            let aborted = git::run(repo, &["merge", "--abort"]);
-            return Err(if aborted.ok() {
-                GitError::new(
-                    GitErrorKind::Conflict,
-                    format!("Merging {shown} ran into conflicts and was undone; your branch is as it was. Merge and solve the conflicts in a terminal or your IDE."),
-                )
-            } else {
-                GitError::new(
-                    GitErrorKind::Conflict,
-                    format!("Merging {shown} ran into conflicts and could not be undone ({}). Finish it in a terminal: `git merge --abort`.", aborted.message()),
-                )
-            });
-        }
-        return Err(failure(&result, "merge", repo));
-    }
-    let after = git::run(repo, &["rev-parse", "HEAD"]).out();
-    if before == after {
-        return Ok("Already up to date.".to_string());
-    }
-    Ok(format!("Merged {shown}."))
+/// What became of a git command that can stop half-way on a conflict (merge, rebase, revert,
+/// cherry-pick); see [`run_undoable`].
+pub(crate) enum Undoable {
+    /// It worked. HEAD before and after it.
+    Done { before: Option<String>, after: Option<String> },
+    /// It stopped half-way and was aborted: `Ok` when that put everything back, else what git
+    /// said. `output` is what the command printed (stderr, then stdout).
+    Stopped { undone: Result<(), String>, output: String },
+    /// It failed without stopping half-way. `moved`: HEAD is no longer where it was.
+    Failed { result: GitResult, moved: bool },
 }
 
-/// `git rebase <target>`. A conflict aborts the rebase ([`GitErrorKind::Conflict`]).
-fn run_rebase(repo: &Path, target: &str, shown: &str) -> GitDone {
-    let before = git::run(repo, &["rev-parse", "HEAD"]).out();
-    let result = git::run_timeout(repo, COMMIT_TIMEOUT, &["rebase", target]);
-    if !result.ok() {
-        if rebase_in_progress(repo) {
-            let aborted = git::run(repo, &["rebase", "--abort"]);
-            return Err(if aborted.ok() {
-                GitError::new(
-                    GitErrorKind::Conflict,
-                    format!("Rebasing onto {shown} ran into conflicts and was undone; your branch is as it was. Rebase and solve the conflicts in a terminal or your IDE."),
-                )
-            } else {
-                GitError::new(
-                    GitErrorKind::Conflict,
-                    format!("Rebasing onto {shown} ran into conflicts and could not be undone ({}). Finish it in a terminal: `git rebase --abort`.", aborted.message()),
-                )
-            });
-        }
-        return Err(failure(&result, "rebase", repo));
+/// Runs `git <args>`; when it fails and `stopped` says it stopped half-way (a conflict), runs
+/// `git <abort> --abort`, which puts the branch and the work tree back as they were.
+pub(crate) fn run_undoable(repo: &Path, timeout: Duration, args: &[&str], abort: &str, stopped: fn(&Path) -> bool) -> Undoable {
+    let before = git::head(repo);
+    let result = git::run_timeout(repo, timeout, args);
+    if !result.ok() && stopped(repo) {
+        let output = format!("{}\n{}", result.stderr, result.stdout);
+        let aborted = git::run(repo, &[abort, "--abort"]);
+        return Undoable::Stopped { undone: if aborted.ok() { Ok(()) } else { Err(aborted.message()) }, output };
     }
-    let after = git::run(repo, &["rev-parse", "HEAD"]).out();
-    if before == after {
-        return Ok("Already up to date.".to_string());
+    let after = git::head(repo);
+    if result.ok() {
+        Undoable::Done { before, after }
+    } else {
+        Undoable::Failed { result, moved: after != before }
     }
-    Ok(format!("Rebased onto {shown}."))
+}
+
+/// `git merge` of `target` into the current branch, or with `rebase` `git rebase <target>`. On a
+/// conflict it is aborted (safe, as the work tree had no changes) and the result is
+/// [`GitErrorKind::Conflict`].
+fn run_merge_or_rebase(repo: &Path, rebase: bool, target: &str, shown: &str) -> GitDone {
+    let (command, args, doing, again, done): (&str, &[&str], _, _, _) = if rebase {
+        ("rebase", &["rebase", target], format!("Rebasing onto {shown}"), "Rebase", format!("Rebased onto {shown}."))
+    } else {
+        ("merge", &["merge", "--no-edit", target], format!("Merging {shown}"), "Merge", format!("Merged {shown}."))
+    };
+    let stopped: fn(&Path) -> bool = if rebase { rebase_in_progress } else { merge_in_progress };
+    match run_undoable(repo, COMMIT_TIMEOUT, args, command, stopped) {
+        Undoable::Done { before, after } if before == after => Ok("Already up to date.".to_string()),
+        Undoable::Done { .. } => Ok(done),
+        Undoable::Stopped { undone: Ok(()), .. } => Err(GitError::new(
+            GitErrorKind::Conflict,
+            format!("{doing} ran into conflicts and was undone; your branch is as it was. {again} and solve the conflicts in a terminal or your IDE."),
+        )),
+        Undoable::Stopped { undone: Err(message), .. } => Err(GitError::new(
+            GitErrorKind::Conflict,
+            format!("{doing} ran into conflicts and could not be undone ({message}). Finish it in a terminal: `git {command} --abort`."),
+        )),
+        Undoable::Failed { result, .. } => Err(failure(&result, command, repo)),
+    }
 }
 
 /// "Merge 'x' into 'current'": refuses with uncommitted changes, aborts on a conflict.
@@ -891,7 +882,7 @@ pub fn merge_branch(repo: &Path, branch: &str) -> GitDone {
         return Err(GitError::new(GitErrorKind::Invalid, "A branch can not be merged into itself."));
     }
     refuse_local_changes(repo, "merge")?;
-    run_merge(repo, branch, branch).map(|done| if done.starts_with("Merged") { format!("Merged {branch} into {current}.") } else { done })
+    run_merge_or_rebase(repo, false, branch, branch).map(|done| if done.starts_with("Merged") { format!("Merged {branch} into {current}.") } else { done })
 }
 
 /// "Rebase 'current' onto 'x'": refuses with uncommitted changes, aborts on a conflict.
@@ -904,7 +895,7 @@ pub fn rebase_onto(repo: &Path, branch: &str) -> GitDone {
         return Err(GitError::new(GitErrorKind::Invalid, "A branch can not be rebased onto itself."));
     }
     refuse_local_changes(repo, "rebase")?;
-    run_rebase(repo, branch, branch).map(|done| if done.starts_with("Rebased") { format!("Rebased {current} onto {branch}.") } else { done })
+    run_merge_or_rebase(repo, true, branch, branch).map(|done| if done.starts_with("Rebased") { format!("Rebased {current} onto {branch}.") } else { done })
 }
 
 /// How Update Project brings in commits when both sides have new ones.
@@ -979,9 +970,9 @@ fn update_with(repo: &Path, method: Option<UpdateMethod>) -> GitDone {
     };
     refuse_local_changes(repo, what)?;
     match method {
-        UpdateMethod::Merge => run_merge(repo, "@{upstream}", &upstream).map(|_| format!("Merged {} from {upstream}.", plural(behind, "commit"))),
+        UpdateMethod::Merge => run_merge_or_rebase(repo, false, "@{upstream}", &upstream).map(|_| format!("Merged {} from {upstream}.", plural(behind, "commit"))),
         UpdateMethod::Rebase => {
-            run_rebase(repo, "@{upstream}", &upstream).map(|_| format!("Rebased {branch} onto {upstream} ({}).", plural(behind, "new commit")))
+            run_merge_or_rebase(repo, true, "@{upstream}", &upstream).map(|_| format!("Rebased {branch} onto {upstream} ({}).", plural(behind, "new commit")))
         }
     }
 }
@@ -998,6 +989,7 @@ pub struct Outgoing {
     pub commits: Vec<String>,
 }
 
+/// What a push of the current branch would send, for the Push dialog.
 pub fn outgoing(repo: &Path) -> Result<Outgoing, GitError> {
     outgoing_of(repo, None)
 }
@@ -1136,23 +1128,21 @@ pub fn checkout_and_rebase(repo: &Path, branch: &str) -> GitDone {
         return Err(GitError::new(GitErrorKind::Invalid, format!("{local} is the current branch.")));
     }
     let before = git::run(repo, &["rev-parse", &format!("refs/heads/{local}")]).out();
-    let result = git::run_timeout(repo, COMMIT_TIMEOUT, &["rebase", &current, &local]);
-    if !result.ok() {
-        if rebase_in_progress(repo) {
-            let aborted = git::run(repo, &["rebase", "--abort"]);
-            return Err(if aborted.ok() {
-                GitError::new(
-                    GitErrorKind::Conflict,
-                    format!("Rebasing {local} onto {current} ran into conflicts and was undone; {local} is as it was and is checked out. Rebase and solve the conflicts in a terminal or your IDE."),
-                )
-            } else {
-                GitError::new(
-                    GitErrorKind::Conflict,
-                    format!("Rebasing {local} onto {current} ran into conflicts and could not be undone ({}). Finish it in a terminal: `git rebase --abort`.", aborted.message()),
-                )
-            });
+    match run_undoable(repo, COMMIT_TIMEOUT, &["rebase", &current, &local], "rebase", rebase_in_progress) {
+        Undoable::Done { .. } => {}
+        Undoable::Stopped { undone: Ok(()), .. } => {
+            return Err(GitError::new(
+                GitErrorKind::Conflict,
+                format!("Rebasing {local} onto {current} ran into conflicts and was undone; {local} is as it was and is checked out. Rebase and solve the conflicts in a terminal or your IDE."),
+            ));
         }
-        return Err(failure(&result, "rebase", repo));
+        Undoable::Stopped { undone: Err(message), .. } => {
+            return Err(GitError::new(
+                GitErrorKind::Conflict,
+                format!("Rebasing {local} onto {current} ran into conflicts and could not be undone ({message}). Finish it in a terminal: `git rebase --abort`."),
+            ));
+        }
+        Undoable::Failed { result, .. } => return Err(failure(&result, "rebase", repo)),
     }
     let after = git::run(repo, &["rev-parse", "HEAD"]).out();
     Ok(if before == after {
@@ -1291,7 +1281,7 @@ pub fn checkout_revision(repo: &Path, rev: &str) -> GitDone {
     if rev.is_empty() || rev.starts_with('-') {
         return Err(GitError::new(GitErrorKind::Invalid, "Enter a branch, tag or commit hash."));
     }
-    if !git::run(repo, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).ok() {
+    if !git::ref_ok(repo, &format!("{rev}^{{commit}}")) {
         return Err(GitError::new(GitErrorKind::Invalid, format!("There is no branch, tag or commit {rev}.")));
     }
     let result = git::run(repo, &["switch", "--detach", rev]);
@@ -1456,7 +1446,7 @@ pub fn rollback(repo: &Path, paths: &[String]) -> GitDone {
         changes.push(change.clone());
     }
     let renames = staged_renames(repo);
-    let has_head = git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+    let has_head = git::ref_ok(repo, "HEAD");
     let in_head = |path: &str| has_head && git::run(repo, &["cat-file", "-e", &format!("HEAD:{path}")]).ok();
     let restore = |path: &str| -> Result<(), GitError> {
         let result = git::run(repo, &["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", path]);
@@ -1553,11 +1543,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let r = git::run(dir, args);
-        assert!(r.ok(), "git {args:?}: {}", r.message());
-        r.out()
-    }
+    use crate::test_support::{commit_all, git, init_repo};
 
     fn identity(dir: &Path) {
         git(dir, &["config", "user.name", "t"]);
@@ -1573,13 +1559,10 @@ mod tests {
         fs::create_dir_all(&origin).unwrap();
         git(&origin, &["init", "-q", "--bare", "-b", "main"]);
         let work = root.join("work");
-        fs::create_dir_all(&work).unwrap();
-        git(&work, &["init", "-q", "-b", "main"]);
-        identity(&work);
+        init_repo(&work, "main");
         fs::write(work.join("a.txt"), "a\n").unwrap();
         fs::write(work.join("b.txt"), "b\n").unwrap();
-        git(&work, &["add", "."]);
-        git(&work, &["commit", "-q", "-m", "init"]);
+        commit_all(&work, "init");
         git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
         git(&work, &["push", "-q", "-u", "origin", "main"]);
         let other = root.join("other");
@@ -1795,11 +1778,8 @@ mod tests {
     fn partial_commit_of_a_new_file_and_amend() {
         let (_tmp, _origin, work, _other) = fixture();
         fs::write(work.join("new.sh"), "echo one\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(work.join("new.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(work.join("new.sh"), fs::Permissions::from_mode(0o755)).unwrap();
         commit(&work, &["new.sh".into()], "new").unwrap();
         fs::write(work.join("new.sh"), "echo zero\necho one\necho two\n").unwrap();
         let diff = file_diff(&work, "new.sh", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
@@ -1808,7 +1788,6 @@ mod tests {
         commit_partial(&work, &["new.sh".into()], &partial, "amended", true).unwrap();
         assert_eq!(git(&work, &["log", "--format=%s"]), "amended\ninit", "amend replaced the last commit");
         assert_eq!(git(&work, &["show", "HEAD:new.sh"]), "echo one\necho two");
-        #[cfg(unix)]
         assert!(git(&work, &["ls-tree", "HEAD", "new.sh"]).starts_with("100755"), "the mode is kept");
         assert_eq!(git::run(&work, &["status", "--porcelain"]).out(), "M new.sh");
     }
@@ -2169,7 +2148,6 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("precious.txt"), "keep me\n").unwrap();
         fs::create_dir_all(work.join("linkdir")).unwrap();
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, work.join("linkdir/to-outside")).unwrap();
         rollback(&work, &["linkdir/".to_string()]).unwrap();
         assert!(!work.join("linkdir").exists());

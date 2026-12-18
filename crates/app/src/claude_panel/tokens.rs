@@ -1,36 +1,21 @@
-//! Every colour, size and duration the Claude panel uses that `theme.rs` does not hand out as a
-//! function. They live here, in one place, so that the shell's theme can absorb them: each line
-//! names the `theme.rs` constant it equals today, or says that there is none yet.
+//! The colours, sizes and durations only the Claude panel uses. Everything the rest of the app
+//! shares (text, borders, input background, status colours, font sizes) comes from `theme.rs`.
 
 use std::time::Duration;
 
 use gpui_kit::{rgb, Hsla, Pixels};
 use crate::theme::px;
 
-pub const INPUT_BG: u32 = 0x17181a; // theme::INPUT_BG
-pub const INPUT_BORDER: u32 = 0x393b40; // theme::BORDER_INPUT
-pub const POPOVER_BORDER: u32 = 0x43454a; // theme::BORDER_POPOVER
-pub const CONTROL_BG: u32 = 0x393b40; // none yet: a button or hovered row on a raised surface
-pub const CONTROL_PRESSED: u32 = 0x43454a; // none yet: the same while pressed
-pub const HOVER: u32 = 0x26282c; // theme::HOVER
-pub const PRESSED: u32 = 0x303236; // none yet: a ghost button or row on the panel while pressed
-pub const TEXT_SOFT: u32 = 0xb4b8bf; // theme::TEXT_SOFT
-pub const ON_ACCENT: u32 = 0x1a1305; // theme::ON_ACCENT
-pub const AMBER_TEXT: u32 = 0xf0b95a; // theme::AMBER_TEXT (modified; a denied tool)
-pub const GREEN_TEXT: u32 = 0x73bd79; // theme::GREEN_TEXT (added)
-pub const ERROR_TEXT: u32 = 0xf08a8a; // close to theme::RED_TEXT (0xf08a80); not in the brief
-pub const ERROR_BG: u32 = 0x3a2224; // none yet: error row background
-pub const ERROR_BORDER: u32 = 0x6b3338; // none yet: error row border
-/// The status dots on the session tabs (PhpStorm's tool window tab dots).
-pub const STATUS_RUNNING: u32 = 0x3574f0; // none yet: PhpStorm's blue
-pub const STATUS_DONE: u32 = 0x57a55a; // theme::GREEN
-pub const STATUS_ATTENTION: u32 = 0xe2a53a; // theme::AMBER
-pub const STATUS_ERROR: u32 = 0xd9695f; // theme::RED
+pub const CONTROL_BG: u32 = 0x393b40; // a button or hovered row on a raised surface (the value of theme::BORDER_INPUT)
+pub const CONTROL_PRESSED: u32 = 0x43454a; // the same while pressed (the value of theme::BORDER_POPOVER)
+pub const PRESSED: u32 = 0x303236; // a ghost button or row on the panel while pressed
+pub const ERROR_BG: u32 = 0x3a2224; // error row background
+pub const ERROR_BORDER: u32 = 0x6b3338; // error row border
+/// The running dot on the session tabs (PhpStorm's tool window tab dots); done, attention and
+/// error use `theme::GREEN`, `theme::AMBER` and `theme::RED`.
+pub const STATUS_RUNNING: u32 = 0x3574f0; // PhpStorm's blue
 
-pub fn ui_size() -> Pixels { px(13.) } // theme::font_size()
-pub fn small_size() -> Pixels { px(12.) } // theme::font_small()
-pub fn row_size() -> Pixels { px(26.) } // theme::tab_height(): session tabs and header buttons
-pub fn control_size() -> Pixels { px(24.) } // none yet: buttons in the input box, attachment chips
+pub fn control_size() -> Pixels { px(24.) } // buttons in the input box, attachment chips
 /// A row of a run of tool calls, its top border included.
 pub fn tool_row_height() -> Pixels { px(28.) }
 /// How many of its latest calls a run shows while it goes on by itself.

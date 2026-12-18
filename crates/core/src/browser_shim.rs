@@ -82,13 +82,10 @@ fn install() -> Option<PathBuf> {
         std::fs::create_dir_all(&dir).ok()?;
         crate::files::write_text(&script, OPEN_SCRIPT).ok()?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&script).ok()?.permissions().mode();
-        if mode & 0o111 == 0 {
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).ok()?;
-        }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&script).ok()?.permissions().mode();
+    if mode & 0o111 == 0 {
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).ok()?;
     }
     Some(dir)
 }
@@ -155,7 +152,6 @@ mod tests {
         assert!(!env_file_text(dir, Some(&dir.join("env.sh"))).contains(". "));
     }
 
-    #[cfg(unix)]
     #[test]
     fn sourcing_the_env_file_twice_adds_the_folder_once() {
         let dir = Path::new("/x/it's dir");
@@ -164,7 +160,6 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "/x/it's dir:/usr/bin:/bin");
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_script_prints_web_addresses_and_leaves_the_rest() {
         let dir = std::env::temp_dir().join(format!("tandom-shim-{}", std::process::id()));

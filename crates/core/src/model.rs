@@ -1,22 +1,79 @@
 //! Name rules and workspace discovery.
 //!
-//! The data types (Workspace, Ticket, TicketRepo) live in [`crate::api`]. Discovery only looks at
-//! the file system (no git commands), so it is fast enough to run on every refresh.
+//! The data types: [`Workspace`], [`Ticket`], [`TicketRepo`]. Discovery only looks at the file
+//! system (no git commands), so it is fast enough to run on every refresh.
 //!
 //! Layout, shared with the PhpStorm plugin:
 //! `<ws>/.workspace.json`, `<ws>/main/<repo>/` (real clones) and `<ws>/<ticket>/<repo>/` (worktrees).
 //! When `main/` is itself a git checkout the workspace has one repo, living in `main/`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use serde::Serialize;
 
-use crate::api::{RepoKind, Ticket, TicketRepo, Workspace};
 use crate::config::{WorkspaceConfig, FILE_NAME};
 use crate::git::is_git_dir;
 
 pub const MAIN: &str = "main";
+
+/// A folder with a `.workspace.json`, e.g. `~/PhpstormProjects/acme`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Workspace {
+    /// Name from the config, else the folder name.
+    pub name: String,
+    /// The workspace folder.
+    pub root: PathBuf,
+    /// True when `main/` is itself the clone (one repo, no sub-folders per repo).
+    pub single_repo: bool,
+    /// A plain folder opened with "Open folder…" ([`load_folder`]): no `.workspace.json`, no
+    /// tickets. Its one ticket is the folder itself (`is_main`, named after the folder) with one
+    /// repo, the folder, which need not be a git checkout. Also `single_repo`.
+    pub folder: bool,
+    /// `main` first, then ticket folders sorted by name.
+    pub tickets: Vec<Ticket>,
+}
+
+/// One folder in a workspace: `main` or a ticket such as `LOGIN-42`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Ticket {
+    /// Folder name: "main" or the ticket folder.
+    pub name: String,
+    /// `<workspace>/<name>`. This is the cwd for Claude.
+    pub dir: PathBuf,
+    /// True for the `main` folder, which holds the real clones and is never finished or deleted.
+    pub is_main: bool,
+    /// The repos of the workspace, in config order. In a single-repo workspace: one entry whose
+    /// `dir` equals the ticket `dir`.
+    pub repos: Vec<TicketRepo>,
+}
+
+/// One repo inside a ticket folder.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TicketRepo {
+    /// Repo name from the config, e.g. "backend".
+    pub name: String,
+    /// `<ticket>/<repo>` (or the ticket folder itself in a single-repo workspace).
+    pub dir: PathBuf,
+    pub kind: RepoKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RepoKind {
+    /// A real clone (`.git` is a folder). What `main` holds.
+    Clone,
+    /// A git worktree of the clone in `main` (`.git` is a file).
+    Worktree,
+    /// The ticket has no checkout of its own for this repo, so the clone in `main` is shown:
+    /// `TicketRepo::dir` is `main/<repo>`. Nothing exists on disk in the ticket folder for it
+    /// (a link `<ticket>/<repo>` that leads to `main/<repo>` is also reported like this).
+    /// It is not branched for the ticket, and finishing the ticket does not touch it.
+    Attached,
+    /// In the config, but there is no checkout in this ticket nor in `main`. Also a
+    /// `<ticket>/<repo>` that is a link to anything other than `main/<repo>`.
+    Missing,
+}
 
 /// True if `name` is safe to use as a folder name for a repo or ticket:
 /// `[A-Za-z0-9][A-Za-z0-9._-]*`, and never "." or "..".
@@ -34,6 +91,55 @@ pub fn is_valid_ticket_key(key: &str) -> bool {
 /// The folder a ticket key gets: '/' becomes '-'.
 pub fn ticket_folder_name(key: &str) -> String {
     key.replace('/', "-")
+}
+
+/// Why `name` (trimmed by the caller) can not be a new workspace's name, as the dialogs say it:
+/// it is empty, not a valid folder name ([`is_valid_name`]), or one of `taken` (workspace names
+/// and folder names; case does not count, as on macOS).
+pub fn check_workspace_name<'a>(name: &str, taken: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Give the workspace a name.".into());
+    }
+    if !is_valid_name(name) {
+        return Err("Workspace name: use letters, digits, '-', '_' and '.', for example acme.".into());
+    }
+    if taken.into_iter().any(|t| t.eq_ignore_ascii_case(name)) {
+        return Err(format!("A workspace called {name} already exists. Choose another name."));
+    }
+    Ok(())
+}
+
+/// Why `name` (trimmed by the caller) can not be a repo's name: empty, or not a valid folder name.
+pub fn check_repo_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Give the repo a name.".into());
+    }
+    if !is_valid_name(name) {
+        return Err(format!("Repo name {name}: use letters, digits, '-', '_' and '.'."));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{check_repo_name, check_workspace_name};
+
+    #[test]
+    fn workspace_names_must_be_folder_names_that_are_not_taken() {
+        assert!(check_workspace_name("acme", ["shop"]).is_ok());
+        assert_eq!(check_workspace_name("", []), Err("Give the workspace a name.".to_string()));
+        assert!(check_workspace_name("a b", []).unwrap_err().starts_with("Workspace name: use letters"));
+        assert!(check_workspace_name("..", []).is_err());
+        assert_eq!(check_workspace_name("Shop", ["shop"]), Err("A workspace called Shop already exists. Choose another name.".to_string()));
+    }
+
+    #[test]
+    fn repo_names_must_be_folder_names() {
+        assert!(check_repo_name("api.v2_x-y").is_ok());
+        assert_eq!(check_repo_name(""), Err("Give the repo a name.".to_string()));
+        assert_eq!(check_repo_name("-api"), Err("Repo name -api: use letters, digits, '-', '_' and '.'.".to_string()));
+        assert!(check_repo_name("a/b").is_err());
+    }
 }
 
 /// Every workspace directly under `projects_dir`, sorted by name ignoring case.
@@ -119,7 +225,7 @@ fn multi_repos(config_repos: &[String], main: &Path, dir: &Path, is_main: bool) 
         .map(|name| {
             let here = dir.join(&name);
             let in_main = main.join(&name);
-            let (dir, kind) = if !is_main && is_symlink(&here) {
+            let (dir, kind) = if !is_main && here.is_symlink() {
                 // A link is never a checkout of this ticket (finishing treats it as a leftover).
                 // One that leads to the clone in main shows that clone; anything else is nothing.
                 if is_git_dir(&in_main) && same_dir(&here, &in_main) {
@@ -137,10 +243,6 @@ fn multi_repos(config_repos: &[String], main: &Path, dir: &Path, is_main: bool) 
             TicketRepo { name, dir, kind }
         })
         .collect()
-}
-
-fn is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)
 }
 
 /// True when both paths exist and lead to the same folder once links are followed.
@@ -179,16 +281,12 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn git(dir: &Path, args: &[&str]) {
-        let r = crate::git::run(dir, args);
-        assert!(r.ok(), "git {args:?}: {}", r.message());
-    }
+    use crate::test_support::{git, init_repo};
 
     /// A real repo with one commit.
     fn repo(dir: &Path) {
-        fs::create_dir_all(dir).unwrap();
-        git(dir, &["init", "-q"]);
-        git(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        init_repo(dir, "main");
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
     }
 
     fn worktree(clone: &Path, target: &Path, branch: &str) {
@@ -268,7 +366,6 @@ mod tests {
         assert_eq!(b7.repos[2].dir, ws.join("b-7/gone"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_linked_repo_is_never_a_worktree() {
         use std::os::unix::fs::symlink;

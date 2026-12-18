@@ -17,12 +17,72 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::api::{FinishResult, Problem, ProblemKind, RepoChoice, RepoKind, Ticket, TicketRepo, Workspace};
+use serde::Serialize;
+
 use crate::config::{self, WorkspaceConfig, DEFAULT_COPY, FILE_NAME};
 use crate::copy::{self, exists_no_follow};
+use crate::fsutil::{exists_ignore_case, is_empty_dir, is_real_dir};
 use crate::git::{self, RepoStatus};
 use crate::links::{self, normalize, LinkScope};
-use crate::model::{is_valid_name, is_valid_ticket_key, ticket_folder_name, MAIN};
+use crate::model::{is_valid_name, is_valid_ticket_key, ticket_folder_name, RepoKind, Ticket, TicketRepo, Workspace, MAIN};
+
+/// What to do with one repo when creating a ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoChoice {
+    /// Repo name from the workspace config.
+    pub repo: String,
+    /// True: create a worktree on the ticket branch in `<ticket>/<repo>`. False: nothing is
+    /// created on disk for this repo; the ticket then shows the clone in `main`
+    /// ([`RepoKind::Attached`]). Leaving the repo out of the list does the same.
+    pub worktree: bool,
+    /// Branch to start from: a plain name (the local branch, else origin's) or a full ref
+    /// (`refs/heads/develop`, `refs/remotes/origin/develop`). `None` uses the repo's configured
+    /// base branch, else its default branch.
+    pub base_branch: Option<String>,
+}
+
+/// Something that would be lost, or needs a decision, when a ticket is finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Problem {
+    /// Repo name; empty when the problem is about the ticket folder itself.
+    pub repo: String,
+    pub kind: ProblemKind,
+    /// A sentence for the user, e.g. "3 changed files are not committed".
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ProblemKind {
+    /// Modified, staged or untracked files.
+    Uncommitted,
+    /// Commits that are on no remote.
+    Unpushed,
+    /// Files in the ticket folder that belong to no repo.
+    Leftover,
+    /// Files git ignores (a `.env` edited in the ticket, a local database) that finishing deletes
+    /// with the worktree. Only those that are not the same in `main`, so copies of `.env`,
+    /// `vendor/` and `node_modules/` that were never changed are left out.
+    Ignored,
+    /// The check itself failed (git error).
+    Error,
+}
+
+/// What [`finish_ticket`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FinishResult {
+    /// True when the ticket folder is gone. False: the ticket is partly finished, see `kept`.
+    pub removed: bool,
+    /// Branches that were deleted because they were fully merged, as "repo: branch".
+    pub deleted_branches: Vec<String>,
+    /// Things that are still there, one sentence each: a worktree git would not remove, a
+    /// branch that is not merged, the folder because it holds other files, a link or config
+    /// entry that could not be removed. Can be non-empty when `removed` is true (for example
+    /// "kept branch ... (not fully merged)").
+    pub kept: Vec<String>,
+    /// Everything that was done or not done, in order, one line each (the lines of `kept` are
+    /// among them), e.g. "backend: worktree removed". For a details view.
+    pub messages: Vec<String>,
+}
 
 // ---------------------------------------------------------------------------------------------
 // Progress
@@ -124,39 +184,14 @@ impl Ctx {
     }
 }
 
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).map(|m| m.file_type().is_dir()).unwrap_or(false)
-}
-
 /// A real folder (not a link to one) whose `.git` is a file: a git worktree, never a clone.
 pub(crate) fn is_worktree_dir(dir: &Path) -> bool {
     is_real_dir(dir) && fs::symlink_metadata(dir.join(".git")).map(|m| m.file_type().is_file()).unwrap_or(false)
 }
 
-fn is_empty_dir(dir: &Path) -> bool {
-    is_real_dir(dir) && fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(false)
-}
-
-/// True if `parent` has an entry called `name` in any letter case (macOS would treat
-/// `login-42` and `LOGIN-42` as the same folder).
-fn exists_ignore_case(parent: &Path, name: &str) -> bool {
-    let wanted = name.to_lowercase();
-    match fs::read_dir(parent) {
-        Ok(entries) => entries.flatten().any(|e| e.file_name().to_string_lossy().to_lowercase() == wanted),
-        Err(_) => false,
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Create
 // ---------------------------------------------------------------------------------------------
-
-/// Creates ticket folder `key` in `ws` with a worktree per chosen repo, on `branch`.
-/// Warnings (a repo that failed while another worked, a file that could not be copied, a link
-/// that could not be made) are dropped here; [`crate::api::create_ticket`] returns them.
-pub fn create_ticket(ws: &Workspace, key: &str, branch: &str, choices: &[RepoChoice]) -> Result<Ticket, String> {
-    create_ticket_logged(ws, key, branch, choices, &mut NoLog)
-}
 
 /// Creates `<workspace>/<folder>/` with a worktree per chosen repo (`RepoChoice::worktree`), copies
 /// the configured files from main, links the worktrees next to the workspace and saves the branch
@@ -217,25 +252,6 @@ pub fn create_ticket_logged(
     Ok(ticket_on_disk(&ctx, &folder))
 }
 
-/// Adds a worktree for `repo` to ticket folder `ticket` (also used to extend a ticket later).
-///
-/// `base_branch` is a full ref (`refs/heads/develop`, `refs/remotes/origin/develop`), a plain name
-/// (the local branch first, then origin's), or `None` for the repo's configured or default branch.
-pub fn add_worktree(
-    ws: &Workspace,
-    ticket: &str,
-    repo: &str,
-    branch: &str,
-    base_branch: Option<&str>,
-    log: &mut dyn Log,
-) -> Result<(), String> {
-    if !is_valid_name(ticket) || ticket.eq_ignore_ascii_case(MAIN) {
-        return Err(format!("Invalid ticket name: {ticket}"));
-    }
-    let ctx = load_ctx(&ws.root)?;
-    add_worktree_in(&ctx, ticket, repo, branch.trim(), base_branch, log)
-}
-
 /// Loads the workspace at `root` as it is on disk now. Whether it is a single-repo workspace is
 /// read from disk too (`main/` is a checkout), not taken from a possibly stale [`Workspace`]:
 /// a wrong flag would point at the wrong folders.
@@ -249,6 +265,10 @@ fn load_ctx(root: &Path) -> Result<Ctx, String> {
     Ok(Ctx { root, single_repo, cfg })
 }
 
+/// Adds a worktree for `repo` to ticket folder `ticket`.
+///
+/// `base_branch` is a full ref (`refs/heads/develop`, `refs/remotes/origin/develop`), a plain name
+/// (the local branch first, then origin's), or `None` for the repo's configured or default branch.
 fn add_worktree_in(
     ctx: &Ctx,
     ticket: &str,
@@ -535,12 +555,6 @@ pub fn protection(ws_root: &Path, name: &str, dir: &Path) -> Option<String> {
         return Some(format!("{} is a workspace, not a ticket folder", dir.display()));
     }
     None
-}
-
-/// True for folders that must never be finished; see [`protection`]. The workspace is the folder
-/// the ticket's folder is in.
-pub fn is_protected(ticket: &Ticket) -> bool {
-    finish_ctx(ticket).is_err()
 }
 
 /// The workspace a ticket is in (its folder's parent), after checking that it may be finished.
@@ -905,27 +919,12 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let r = git::run(dir, args);
-        assert!(r.ok(), "git {args:?} in {}: {}", dir.display(), r.message());
-        r.out()
-    }
-
-    fn write(path: &Path, text: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
-
-    fn commit_all(dir: &Path, message: &str) {
-        git(dir, &["add", "-A"]);
-        git(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message]);
-    }
+    use crate::test_support::{commit_all, git, init_repo, write};
 
     /// A local bare repo with one commit on `branch`: the "origin".
     fn bare_repo(tmp: &Path, name: &str, branch: &str) -> PathBuf {
         let seed = tmp.join(format!("{name}-seed"));
-        fs::create_dir_all(&seed).unwrap();
-        git(&seed, &["init", "-q", "-b", branch]);
+        init_repo(&seed, branch);
         write(&seed.join(".gitignore"), ".env\n.env.local\nvendor/\nnode_modules/\n");
         write(&seed.join("README.md"), &format!("# {name}\n"));
         commit_all(&seed, "init");
@@ -1002,6 +1001,10 @@ mod tests {
         Fx { _tmp: tmp, parent, root, ws }
     }
 
+    fn create_ticket(ws: &Workspace, key: &str, branch: &str, choices: &[RepoChoice]) -> Result<Ticket, String> {
+        create_ticket_logged(ws, key, branch, choices, &mut NoLog)
+    }
+
     fn pick(repo: &str) -> RepoChoice {
         RepoChoice { repo: repo.into(), worktree: true, base_branch: None }
     }
@@ -1012,10 +1015,6 @@ mod tests {
 
     fn skip(repo: &str) -> RepoChoice {
         RepoChoice { repo: repo.into(), worktree: false, base_branch: None }
-    }
-
-    fn is_link(path: &Path) -> bool {
-        fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)
     }
 
     // ------------------------------------------------------------------------------- create
@@ -1054,9 +1053,9 @@ mod tests {
         assert_eq!(cfg["repos"]["backend"]["baseBranch"], "develop");
         // linked next to the workspace
         let link = fx.parent.join("acme-login-42-backend");
-        assert!(is_link(&link));
+        assert!(link.is_symlink());
         assert_eq!(links::resolve(&link).unwrap(), t.dir.join("backend"));
-        assert!(is_link(&fx.parent.join("acme-login-42-frontend")));
+        assert!(fx.parent.join("acme-login-42-frontend").is_symlink());
         assert!(check_before_finish(&t).is_empty(), "{:?}", check_before_finish(&t));
     }
 
@@ -1075,14 +1074,14 @@ mod tests {
         assert_eq!((fe.kind, fe.dir.clone()), (RepoKind::Attached, fx.main("frontend")));
 
         // later the frontend joins the ticket
-        add_worktree(&fx.ws, &t.name, "frontend", "feature/LOGIN-42/login-form", None, &mut NoLog).unwrap();
+        let ctx = load_ctx(&fx.ws.root).unwrap();
+        add_worktree_in(&ctx, &t.name, "frontend", "feature/LOGIN-42/login-form", None, &mut NoLog).unwrap();
         assert_eq!(git(&t.dir.join("frontend"), &["branch", "--show-current"]), "feature/LOGIN-42/login-form");
-        assert!(is_link(&fx.parent.join("acme-login-42-login-form-frontend")));
+        assert!(fx.parent.join("acme-login-42-login-form-frontend").is_symlink());
         // but not twice, and never into main
-        assert!(add_worktree(&fx.ws, &t.name, "frontend", "feature/other", None, &mut NoLog).is_err());
-        assert!(add_worktree(&fx.ws, "main", "frontend", "feature/other", None, &mut NoLog).is_err());
-        assert!(add_worktree(&fx.ws, "../x", "frontend", "feature/other", None, &mut NoLog).is_err());
-        assert!(add_worktree(&fx.ws, &t.name, "../frontend", "feature/other", None, &mut NoLog).is_err());
+        assert!(add_worktree_in(&ctx, &t.name, "frontend", "feature/other", None, &mut NoLog).is_err());
+        assert!(add_worktree_in(&ctx, "main", "frontend", "feature/other", None, &mut NoLog).is_err());
+        assert!(add_worktree_in(&ctx, &t.name, "../frontend", "feature/other", None, &mut NoLog).is_err());
     }
 
     #[test]
@@ -1174,11 +1173,8 @@ mod tests {
         let fe = fx.main("frontend"); // no list: the default one
         write(&fe.join(".env.local"), "X=1\n");
         write(&fe.join("node_modules/x.js"), "x\n");
-        #[cfg(unix)]
-        {
-            fs::create_dir_all(fe.join("node_modules/.bin")).unwrap();
-            std::os::unix::fs::symlink("../x.js", fe.join("node_modules/.bin/x")).unwrap();
-        }
+        fs::create_dir_all(fe.join("node_modules/.bin")).unwrap();
+        std::os::unix::fs::symlink("../x.js", fe.join("node_modules/.bin/x")).unwrap();
 
         let mut log = CollectLog::default();
         let t = create_ticket_logged(&fx.ws, "C-1", "feature/C-1", &[pick("backend"), pick("frontend")], &mut log).unwrap();
@@ -1189,8 +1185,7 @@ mod tests {
         assert!(!t.dir.join("outside.txt").exists(), "an entry with .. is skipped");
         assert_eq!(fs::read_to_string(t.dir.join("frontend/.env.local")).unwrap(), "X=1\n");
         assert!(t.dir.join("frontend/node_modules/x.js").is_file());
-        #[cfg(unix)]
-        assert!(is_link(&t.dir.join("frontend/node_modules/.bin/x")), "node_modules symlink kept");
+        assert!(t.dir.join("frontend/node_modules/.bin/x").is_symlink(), "node_modules symlink kept");
         // copies are ignored files: the worktrees are clean
         assert!(check_before_finish(&t).is_empty(), "{:?}", check_before_finish(&t));
         // main's files are still there
@@ -1404,7 +1399,7 @@ mod tests {
         assert!(t.dir.join("backend/.git").is_file() && t.dir.join("backend/new.txt").is_file());
         assert!(t.dir.join("frontend/scratch.txt").is_file());
         assert!(t.dir.join(".idea/misc.xml").is_file());
-        assert!(is_link(&fx.parent.join("acme-login-42-backend")) && is_link(&fx.parent.join("acme-login-42-frontend")));
+        assert!(fx.parent.join("acme-login-42-backend").is_symlink() && fx.parent.join("acme-login-42-frontend").is_symlink());
         for repo in ["backend", "frontend"] {
             assert!(git::ref_exists(&fx.main(repo), "refs/heads/feature/LOGIN-42"), "{repo} branch kept");
             assert!(git(&fx.main(repo), &["worktree", "list"]).contains("LOGIN-42"), "{repo} worktree registered");
@@ -1504,16 +1499,13 @@ mod tests {
             ticket("LOGIN-42", fx.root.join("LOGIN-42"), true),
         ];
         // a link to main under a ticket's name is not a ticket
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&main_dir, fx.root.join("ALIAS-1")).unwrap();
-            refused.push(ticket("ALIAS-1", fx.root.join("ALIAS-1"), false));
-        }
+        std::os::unix::fs::symlink(&main_dir, fx.root.join("ALIAS-1")).unwrap();
+        refused.push(ticket("ALIAS-1", fx.root.join("ALIAS-1"), false));
         for t in &mut refused {
             for force in [false, true] {
                 assert!(finish_ticket(t, force, true).is_err(), "{} at {} finished", t.name, t.dir.display());
             }
-            assert!(is_protected(t));
+            assert!(finish_ctx(t).is_err());
         }
         for repo in ["backend", "frontend"] {
             assert!(fx.main(repo).join(".git").is_dir() && fx.main(repo).join("README.md").is_file(), "main/{repo} intact");
@@ -1560,7 +1552,7 @@ mod tests {
         for t in &refused {
             assert!(finish_ticket(t, true, true).is_err(), "{} at {} finished", t.name, t.dir.display());
             assert!(finish_ticket(t, false, false).is_err());
-            assert!(is_protected(t));
+            assert!(finish_ctx(t).is_err());
             assert!(check_before_finish(t).iter().all(|p| p.kind == ProblemKind::Error));
             assert!(!check_before_finish(t).is_empty());
         }
@@ -1569,7 +1561,7 @@ mod tests {
         assert!(fx.root.join("deep/er/.idea/misc.xml").is_file());
         assert!(nested.join("new.txt").is_file() && nested.join(".git").is_file());
         assert!(fx.root.join(FILE_NAME).is_file() && fx.main("backend").join(".git").is_dir());
-        assert!(!is_protected(&t), "the real ticket may be finished");
+        assert!(!finish_ctx(&t).is_err(), "the real ticket may be finished");
 
         // the rule itself, with the workspace given
         let root = fx.root.as_path();
@@ -1583,7 +1575,6 @@ mod tests {
         assert!(protection(&outside, "x", &outside.join("x")).unwrap().contains("not a workspace"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_link_to_main_inside_a_ticket_is_not_a_worktree() {
         use std::os::unix::fs::symlink;
@@ -1607,7 +1598,7 @@ mod tests {
         let done = finish_ticket(&t, true, true).unwrap();
         assert!(!done.removed, "{done:?}");
         assert!(!exists_no_follow(&t.dir.join("backend")), "the real worktree is removed");
-        assert!(is_link(&t.dir.join("frontend")), "the link is left alone");
+        assert!(t.dir.join("frontend").is_symlink(), "the link is left alone");
         assert!(stray.join("precious.txt").is_file() && stray.join(".git").is_dir(), "the clone is left alone");
         let fe = fx.main("frontend");
         assert!(fe.join(".idea/misc.xml").is_file(), "git clean did not run in main");
@@ -1615,7 +1606,6 @@ mod tests {
         assert_eq!(git(&fe, &["branch", "--show-current"]), "main");
     }
 
-    #[cfg(unix)]
     #[test]
     fn finish_removes_only_its_own_links() {
         use std::os::unix::fs::symlink;
@@ -1626,16 +1616,16 @@ mod tests {
         let mut log = CollectLog::default();
         let t = create_ticket_logged(&fx.ws, "T-1", "feature/T-1", &[pick("backend"), pick("frontend")], &mut log).unwrap();
         assert!(log.warnings.iter().any(|w| w.contains("acme-t-1-frontend") && w.contains("already exists")), "{:?}", log.warnings);
-        assert!(!is_link(&taken) && taken.join("mine.txt").is_file(), "existing folder untouched");
+        assert!(!taken.is_symlink() && taken.join("mine.txt").is_file(), "existing folder untouched");
         // the backend link now points somewhere else
         let link = fx.parent.join("acme-t-1-backend");
-        assert!(is_link(&link));
+        assert!(link.is_symlink());
         fs::remove_file(&link).unwrap();
         symlink(&taken, &link).unwrap();
 
         let done = finish_ticket(&t, true, false).unwrap();
         assert!(done.removed, "{done:?}");
-        assert!(is_link(&link), "foreign link kept");
+        assert!(link.is_symlink(), "foreign link kept");
         assert!(taken.join("mine.txt").is_file(), "user's folder still untouched");
     }
 
@@ -1653,7 +1643,7 @@ mod tests {
         assert!(!exists_no_follow(&t.dir.join("frontend")), "the other one was removed");
         assert!(t.dir.is_dir());
         assert_eq!(fx.config()["tickets"]["LOGIN-42"]["branch"], "feature/LOGIN-42");
-        assert!(is_link(&fx.parent.join("acme-login-42-backend")));
+        assert!(fx.parent.join("acme-login-42-backend").is_symlink());
     }
 
     // ------------------------------------------------------------------------------- review
@@ -1753,7 +1743,6 @@ mod tests {
         assert_eq!(git(&tools.join("lib"), &["status", "--porcelain"]), "?? wip.txt");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_stale_ticket_whose_folder_was_replaced_is_refused() {
         use std::os::unix::fs::symlink;

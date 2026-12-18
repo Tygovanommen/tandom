@@ -84,6 +84,21 @@ pub enum EditorEvent {
     RunInTerminal { cwd: PathBuf, title: String, commands: String },
 }
 
+/// When a file was last changed and how long it is: a refresh that finds the same skips reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+impl FileStamp {
+    /// `None` when the file is not there (or the system has no modification times).
+    pub fn of(path: &Path) -> Option<FileStamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileStamp { modified: meta.modified().ok()?, len: meta.len() })
+    }
+}
+
 /// What the status bar and title bar show about the active tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveFile {
@@ -106,6 +121,8 @@ struct OpenFile {
     /// The text as last read from or written to disk. Saving first checks that the file still
     /// holds it, so changes another program made meanwhile are not replaced unseen.
     on_disk: String,
+    /// The file when `on_disk` was read; `None` until then and after a save (the next refresh reads it).
+    stamp: Option<FileStamp>,
     /// The text is still being read from disk.
     loading: bool,
     /// Why the file could not be read.
@@ -163,6 +180,15 @@ const CLOSED_HISTORY: usize = 30;
 const UNDERLINE_SLIDE: Duration = Duration::from_millis(180);
 
 impl EventEmitter<EditorEvent> for EditorPane {}
+
+/// Only one of the pane's menus is open at a time: closing closes whichever it is.
+impl ui::MenuOwner for EditorPane {
+    fn close_menu(&mut self) {
+        self.add_menu_open = false;
+        self.tab_menu = None;
+        self.text_menu = None;
+    }
+}
 
 impl EditorPane {
     pub fn set_has_git(&mut self, has_git: bool, cx: &mut Context<Self>) {
@@ -305,6 +331,7 @@ impl EditorPane {
             editor,
             modified: false,
             on_disk: String::new(),
+            stamp: None,
             loading: true,
             error: None,
             jump,
@@ -316,7 +343,12 @@ impl EditorPane {
 
         cx.spawn_in(window, async move |this, cx| {
             let read_path = path.clone();
-            let result = cx.background_spawn(async move { api::read_text(&read_path) }).await;
+            let (result, stamp) = cx.background_spawn(async move {
+                // Before reading: a write in between is seen by the next refresh.
+                let stamp = FileStamp::of(&read_path);
+                (api::read_text(&read_path), stamp)
+            })
+            .await;
             this.update_in(cx, |this, window, cx| {
                 let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) else {
                     return;
@@ -324,6 +356,7 @@ impl EditorPane {
                 match result {
                     Ok(text) => {
                         tab.on_disk = text.clone();
+                        tab.stamp = stamp;
                         if let Some(doc) = tab.markdown.as_mut() {
                             doc.set_text(&text, cx);
                         }
@@ -435,6 +468,7 @@ impl EditorPane {
                             let still_modified = this.tabs[ix].editor.read(cx).value().as_ref() != written.as_str();
                             this.tabs[ix].modified = still_modified;
                             this.tabs[ix].on_disk = written;
+                            this.tabs[ix].stamp = None;
                             if close_after && !still_modified {
                                 this.remove(ix, window, cx);
                             }
@@ -460,39 +494,19 @@ impl EditorPane {
         let name = tab.name.clone();
         let path = path.to_path_buf();
         let pane = cx.entity();
-        window.open_dialog(cx, move |dialog, _window, _cx| {
-            let (pane, path) = (pane.clone(), path.clone());
-            dialog.title("File changed on disk").w(px(460.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(div().text_color(theme::text_soft()).child(format!(
-                        "{name} was changed by another program after it was opened here. Nothing was saved. \
-                         Overwriting replaces those changes with the text in this tab."
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                ui::button("save-conflict-cancel", "Cancel", ui::ButtonKind::Secondary, false)
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(ui::button("save-conflict-overwrite", "Overwrite", ui::ButtonKind::Danger, false).on_click(
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    pane.update(cx, |pane, cx| {
-                                        if let Some(ix) = pane.tabs.iter().position(|t| t.path == path) {
-                                            pane.save(ix, close_after, true, window, cx);
-                                        }
-                                    });
-                                },
-                            )),
-                    ),
-            )
-        });
+        let text = format!(
+            "{name} was changed by another program after it was opened here. Nothing was saved. \
+             Overwriting replaces those changes with the text in this tab."
+        );
+        ui::confirm("File changed on disk", text, "save-conflict-cancel")
+            .action("save-conflict-overwrite", "Overwrite", ui::ButtonKind::Danger, move |window, cx| {
+                pane.update(cx, |pane, cx| {
+                    if let Some(ix) = pane.tabs.iter().position(|t| t.path == path) {
+                        pane.save(ix, close_after, true, window, cx);
+                    }
+                });
+            })
+            .open(window, cx);
     }
 
     pub fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -516,51 +530,26 @@ impl EditorPane {
         let path = tab.path.clone();
         let pane = cx.entity();
         let accent = theme::active_accent(cx).color();
-        window.open_dialog(cx, move |dialog, _window, _cx| {
-            let find = {
-                let path = path.clone();
-                move |pane: &EditorPane| pane.tabs.iter().position(|t| t.path == path)
-            };
-            let (discard_pane, save_pane) = (pane.clone(), pane.clone());
-            let (discard_find, save_find) = (find.clone(), find);
-            dialog.title("Unsaved changes").w(px(420.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(div().text_color(theme::text_soft()).child(format!("{name} has changes that are not saved.")))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                ui::button("close-cancel", "Cancel", ui::ButtonKind::Secondary, false)
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(ui::button("close-discard", "Discard changes", ui::ButtonKind::Danger, false).on_click(
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    discard_pane.update(cx, |pane, cx| {
-                                        if let Some(ix) = discard_find(pane) {
-                                            pane.remove(ix, window, cx);
-                                        }
-                                    });
-                                },
-                            ))
-                            .child(ui::button("close-save", "Save and close", ui::ButtonKind::Primary(accent), false).on_click(
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    save_pane.update(cx, |pane, cx| {
-                                        if let Some(ix) = save_find(pane) {
-                                            pane.save(ix, true, false, window, cx);
-                                        }
-                                    });
-                                },
-                            )),
-                    ),
-            )
-        });
+        let find = move |pane: &EditorPane| pane.tabs.iter().position(|t| t.path == path);
+        let (discard_pane, save_pane) = (pane.clone(), pane);
+        let (discard_find, save_find) = (find.clone(), find);
+        ui::confirm("Unsaved changes", format!("{name} has changes that are not saved."), "close-cancel")
+            .width(px(420.))
+            .action("close-discard", "Discard changes", ui::ButtonKind::Danger, move |window, cx| {
+                discard_pane.update(cx, |pane, cx| {
+                    if let Some(ix) = discard_find(pane) {
+                        pane.remove(ix, window, cx);
+                    }
+                });
+            })
+            .action("close-save", "Save and close", ui::ButtonKind::Primary(accent), move |window, cx| {
+                save_pane.update(cx, |pane, cx| {
+                    if let Some(ix) = save_find(pane) {
+                        pane.save(ix, true, false, window, cx);
+                    }
+                });
+            })
+            .open(window, cx);
     }
 
     fn remove(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -633,7 +622,6 @@ impl EditorPane {
     }
 
     /// Shows the open view tab with `key`; false when there is none.
-    #[allow(dead_code)] // part of the view tab API
     pub fn activate_view(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match self.views.iter().position(|v| v.key.as_ref() == key) {
             Some(ix) => {
@@ -645,32 +633,13 @@ impl EditorPane {
     }
 
     /// The view of the open tab with `key`, when it is a `V`.
-    #[allow(dead_code)] // part of the view tab API
     pub fn view<V: 'static>(&self, key: &str) -> Option<Entity<V>> {
         self.views.iter().find(|v| v.key.as_ref() == key).and_then(|v| v.view.clone().downcast::<V>().ok())
     }
 
-    /// The key of the active tab when it is a view tab.
-    #[allow(dead_code)] // part of the view tab API
-    pub fn active_view_key(&self) -> Option<SharedString> {
-        match self.active {
-            Some(Tab::View(ix)) => self.views.get(ix).map(|v| v.key.clone()),
-            _ => None,
-        }
-    }
-
     /// Keys of the open view tabs, in tab order.
-    #[allow(dead_code)] // part of the view tab API
     pub fn view_keys(&self) -> Vec<SharedString> {
         self.views.iter().map(|v| v.key.clone()).collect()
-    }
-
-    /// Closes the view tab with `key`, dropping its view.
-    #[allow(dead_code)] // part of the view tab API
-    pub fn close_view(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.views.iter().position(|v| v.key.as_ref() == key) {
-            self.remove_view(ix, window, cx);
-        }
     }
 
     fn remove_view(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -825,52 +794,28 @@ impl EditorPane {
             .collect();
         let pane = cx.entity();
         let accent = theme::active_accent(cx).color();
-        window.open_dialog(cx, move |dialog, _window, _cx| {
-            let (discard_pane, save_pane) = (pane.clone(), pane.clone());
-            let (discard_paths, save_paths) = (paths.clone(), paths.clone());
-            dialog.title("Unsaved changes").w(px(440.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(div().text_color(theme::text_soft()).child(format!(
-                        "{} files have changes that are not saved: {}.",
-                        names.len(),
-                        names.join(", ")
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                ui::button("close-many-cancel", "Keep open", ui::ButtonKind::Secondary, false)
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(ui::button("close-many-discard", "Discard changes", ui::ButtonKind::Danger, false).on_click(
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    discard_pane.update(cx, |pane, cx| {
-                                        let ids: Vec<TabId> = discard_paths.iter().cloned().map(TabId::File).collect();
-                                        pane.remove_tabs(&ids, None, window, cx);
-                                    });
-                                },
-                            ))
-                            .child(ui::button("close-many-save", "Save all and close", ui::ButtonKind::Primary(accent), false).on_click(
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    save_pane.update(cx, |pane, cx| {
-                                        for path in &save_paths {
-                                            if let Some(ix) = pane.tabs.iter().position(|t| t.path == *path) {
-                                                pane.save(ix, true, false, window, cx);
-                                            }
-                                        }
-                                    });
-                                },
-                            )),
-                    ),
-            )
-        });
+        let (discard_pane, save_pane) = (pane.clone(), pane);
+        let save_paths = paths.clone();
+        let text = format!("{} files have changes that are not saved: {}.", names.len(), names.join(", "));
+        ui::confirm("Unsaved changes", text, "close-many-cancel")
+            .width(px(440.))
+            .cancel_label("Keep open")
+            .action("close-many-discard", "Discard changes", ui::ButtonKind::Danger, move |window, cx| {
+                discard_pane.update(cx, |pane, cx| {
+                    let ids: Vec<TabId> = paths.iter().cloned().map(TabId::File).collect();
+                    pane.remove_tabs(&ids, None, window, cx);
+                });
+            })
+            .action("close-many-save", "Save all and close", ui::ButtonKind::Primary(accent), move |window, cx| {
+                save_pane.update(cx, |pane, cx| {
+                    for path in &save_paths {
+                        if let Some(ix) = pane.tabs.iter().position(|t| t.path == *path) {
+                            pane.save(ix, true, false, window, cx);
+                        }
+                    }
+                });
+            })
+            .open(window, cx);
     }
 
     /// Opens the most recently closed file that is not open again.
@@ -975,35 +920,45 @@ impl EditorPane {
 
     /// Reads the open files that have no unsaved edits again and shows the new text when it
     /// changed on disk (after Claude edited files, or another program did).
+    /// Only files whose modification time or length changed since they were read are read.
     pub fn reload_unmodified(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let clean: Vec<(PathBuf, SharedString)> = self
+        let clean: Vec<(PathBuf, Option<FileStamp>)> = self
             .tabs
             .iter()
             .filter(|t| !t.modified && !t.loading && t.error.is_none())
-            .map(|t| (t.path.clone(), t.editor.read(cx).value()))
+            .map(|t| (t.path.clone(), t.stamp))
             .collect();
         if clean.is_empty() {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
-            let changed = cx
+            let read = cx
                 .background_spawn(async move {
                     clean
                         .into_iter()
-                        .filter_map(|(path, shown)| {
-                            let on_disk = api::read_text(&path).ok()?;
-                            (on_disk != shown.as_ref()).then_some((path, on_disk))
+                        .filter_map(|(path, stamp)| {
+                            let now = FileStamp::of(&path);
+                            if now.is_some() && now == stamp {
+                                return None;
+                            }
+                            Some((api::read_text(&path).ok()?, now, path))
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                for (path, text) in changed {
+                for (text, stamp, path) in read {
                     let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) else {
                         continue;
                     };
                     // Edited while the file was being read: the user's text wins.
                     if tab.modified {
+                        continue;
+                    }
+                    tab.stamp = stamp;
+                    if tab.editor.read(cx).value().as_ref() == text.as_str() {
+                        // Touched, or saved here: the text is what the tab shows.
+                        tab.on_disk = text;
                         continue;
                     }
                     let editor = tab.editor.clone();
@@ -1128,77 +1083,26 @@ impl EditorPane {
         let Some(doc) = &tab.markdown else {
             return;
         };
-        let commands: Vec<String> = doc.runnable().iter().map(|block| block.commands()).filter(|c| !c.trim().is_empty()).collect();
-        if commands.is_empty() {
+        let Some(commands) = doc.all_commands() else {
             return;
-        }
+        };
         let cwd = tab.path.parent().map(Path::to_path_buf).unwrap_or_default();
         let title = markdown_preview::run_title(&tab.path, Some("all"));
-        cx.emit(EditorEvent::RunInTerminal { cwd, title, commands: commands.join("\n") });
+        cx.emit(EditorEvent::RunInTerminal { cwd, title, commands });
     }
 
     /// The row above a Markdown tab: Run all, and the Editor / Split / Preview switch.
     fn render_md_toolbar(&self, ix: usize, doc: &MarkdownDoc, cx: &mut Context<Self>) -> impl IntoElement {
-        let runnable = doc.runnable().len();
-        let segment = |mode: MdMode| {
-            let active = doc.mode == mode;
-            let icon = match mode {
-                MdMode::Editor => assets::ICON_FILE_TEXT,
-                MdMode::Split => assets::ICON_PANEL_RIGHT_CLOSE,
-                MdMode::Preview => assets::ICON_EYE,
-            };
-            ui::clickable(mode.id())
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .h(px(22.))
-                .px(px(8.))
-                .rounded(theme::radius_row())
-                .cursor_pointer()
-                .text_size(theme::font_small())
-                .map(|el| if active { el.bg(theme::raised()).text_color(theme::text()) } else { el.text_color(theme::muted()).hover(|s| s.text_color(theme::text())) })
-                .child(ui::glyph(icon, px(13.), if active { theme::text_soft() } else { theme::muted() }))
-                .child(mode.label())
-                .on_click(cx.listener(move |this, _, window, cx| this.set_md_mode(ix, mode, true, window, cx)))
-        };
-        div()
-            .h(px(32.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .border_b_1()
-            .border_color(theme::border())
-            .when(runnable > 0 && doc.mode.shows_preview(), |row| {
-                row.child(
-                    ui::clickable("md-run-all")
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .h(px(22.))
-                        .px(px(8.))
-                        .rounded(theme::radius_row())
-                        .cursor_pointer()
-                        .text_size(theme::font_small())
-                        .text_color(theme::green_text())
-                        .hover(|s| s.bg(theme::raised()))
-                        .child(ui::glyph(assets::ICON_PLAY, px(12.), theme::green_text()))
-                        .child(if runnable == 1 { "Run block".to_string() } else { format!("Run all {runnable} blocks") })
-                        .on_click(cx.listener(move |this, _, _, cx| this.run_all(ix, cx))),
-                )
-            })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(theme::radius())
-                    .bg(theme::switcher_bg())
-                    .children(MdMode::ALL.map(segment)),
-            )
+        let (mode_pane, run_pane) = (cx.entity().downgrade(), cx.entity().downgrade());
+        markdown_preview::toolbar(
+            doc,
+            move |mode, window, cx| {
+                mode_pane.update(cx, |this, cx| this.set_md_mode(ix, mode, true, window, cx)).ok();
+            },
+            move |_, cx| {
+                run_pane.update(cx, |this, cx| this.run_all(ix, cx)).ok();
+            },
+        )
     }
 
     // ----- rendering -----------------------------------------------------------------------
@@ -1431,12 +1335,7 @@ impl EditorPane {
             ))
         };
         let menu = self.add_menu_open.then(|| {
-            let surface = ui::popup()
-                .w(px(240.))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.add_menu_open = false;
-                    cx.notify();
-                }))
+            let surface = ui::menu_popup(px(240.), cx)
                 .child(item("editor-add-file", "New File…", ui::shortcut("N"), Box::new(crate::NewFile), cx))
                 .when(cfg!(target_os = "macos"), |menu| {
                     menu.child(item("editor-add-browser", "New Browser Tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab), cx))
@@ -1535,13 +1434,8 @@ impl EditorPane {
             }))
         };
         let can_reopen = self.can_reopen();
-        let menu = ui::popup()
+        let menu = ui::menu_popup(px(240.), cx)
             .id("editor-tab-menu")
-            .w(px(240.))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.tab_menu = None;
-                cx.notify();
-            }))
             .child(close("tab-menu-close", "Close Tab", None, cx))
             .child(close("tab-menu-close-others", "Close Other Tabs", Some(CloseWhich::Others), cx))
             .child(close("tab-menu-close-left", "Close Tabs to the Left", Some(CloseWhich::Left), cx))
@@ -1571,7 +1465,7 @@ impl EditorPane {
                     cx.notify();
                 }))
             }));
-        Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(1))
+        Some(ui::context_menu(at, 1, menu))
     }
 
     /// The right-click menu inside an editor: the editing commands, run on that editor as the
@@ -1579,6 +1473,7 @@ impl EditorPane {
     fn render_text_menu(&self, menu: &TextMenu, cx: &mut Context<Self>) -> impl IntoElement {
         let TextMenu { editor, at, can } = menu;
         let editable = can.is_editable();
+        let surface = ui::menu_popup(px(220.), cx).id("editor-text-menu");
         let row = |id: &'static str,
                    label: &'static str,
                    hint: Option<SharedString>,
@@ -1627,13 +1522,7 @@ impl EditorPane {
                 })
                 .child(ui::menu_separator())
         });
-        let popup = ui::popup()
-            .id("editor-text-menu")
-            .w(px(220.))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.text_menu = None;
-                cx.notify();
-            }))
+        let popup = surface
             .children(code)
             .child(row(
                 "text-menu-cut",
@@ -1664,13 +1553,7 @@ impl EditorPane {
                 true,
                 || Box::new(SelectAll),
             ));
-        deferred(
-            anchored()
-                .position(*at)
-                .snap_to_window_with_margin(px(8.))
-                .child(popup),
-        )
-        .with_priority(1)
+        ui::context_menu(*at, 1, popup)
     }
 
     /// The dropdown with every open tab, for when the row does not show them all.

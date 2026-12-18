@@ -210,7 +210,6 @@ fn timestamp(time: SystemTime) -> String {
 }
 
 /// Seconds east of UTC at `secs`, from libc's `localtime_r`.
-#[cfg(unix)]
 fn local_offset(secs: i64) -> Option<i64> {
     // `struct tm` with the BSD/glibc `tm_gmtoff` field; both macOS and Linux have it.
     #[repr(C)]
@@ -239,11 +238,6 @@ fn local_offset(secs: i64) -> Option<i64> {
     // SAFETY: filled in by the successful call above.
     #[allow(clippy::unnecessary_cast)] // `c_long` is 32 bits on some Unix targets
     Some(unsafe { tm.assume_init() }.tm_gmtoff as i64)
-}
-
-#[cfg(not(unix))]
-fn local_offset(_secs: i64) -> Option<i64> {
-    None
 }
 
 /// (year, month, day, hour, minute, second) of a Unix time (days-from-civil, Howard Hinnant).

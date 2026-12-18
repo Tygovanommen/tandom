@@ -19,8 +19,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use gpui_kit::component::WindowExt as _;
-use tandom_core::gitlog::{self, CommitDetails, CommitFile, GraphRow, LogCommit, LogQuery, RefKind, ResetMode};
+use tandom_core::gitlog::{self, CommitDetails, CommitFile, GraphRow, LogCommit, LogQuery, RefKind};
 
 use crate::theme::px;
 use crate::diff_view::DiffSource;
@@ -135,8 +134,11 @@ pub struct GitLogView {
 
 impl EventEmitter<GitLogEvent> for GitLogView {}
 
-/// What a row of the commit menu does.
-type MenuAction = Box<dyn Fn(&mut GitLogView, &mut Context<GitLogView>)>;
+impl ui::MenuOwner for GitLogView {
+    fn close_menu(&mut self) {
+        self.menu = None;
+    }
+}
 
 impl GitLogView {
     pub fn new(target: LogTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -187,6 +189,11 @@ impl GitLogView {
 
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    /// The repo the log is of.
+    pub fn repo_dir(&self) -> PathBuf {
+        self.target.repo.dir.clone()
     }
 
     /// Reads the commits again (after a git action, or Refresh).
@@ -395,7 +402,7 @@ impl GitLogView {
             .border_b_1()
             .border_color(theme::border())
             .child(
-                div()
+                ui::well()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -404,10 +411,6 @@ impl GitLogView {
                     .min_w(px(140.))
                     .h(px(26.))
                     .px(px(8.))
-                    .rounded(theme::radius())
-                    .bg(theme::input_bg())
-                    .border_1()
-                    .border_color(theme::border_input())
                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                     .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).id("git-log-filter").appearance(false).bordered(false).focus_bordered(false))),
             )
@@ -718,16 +721,6 @@ impl GitLogView {
     }
 
     fn render_menu(&self, menu: &LogMenu, cx: &mut Context<Self>) -> impl IntoElement {
-        let item = |id: &'static str, label: String, cx: &mut Context<Self>, action: MenuAction| {
-            ui::menu_row(id, false).child(div().flex_1().child(label)).on_click(cx.listener(move |this, _, _, cx| {
-                this.menu = None;
-                action(this, cx);
-                cx.notify();
-            }))
-        };
-        let disabled = |id: &'static str, label: &str, why: &str| {
-            ui::menu_row_disabled(id).child(div().flex_1().child(label.to_string())).child(ui::menu_hint(why.to_string()))
-        };
         let mut rows: Vec<AnyElement> = Vec::new();
         let at = match menu {
             LogMenu::Commit { ix, at } => {
@@ -741,7 +734,7 @@ impl GitLogView {
                 {
                     let hash = hash.clone();
                     rows.push(
-                        item("log-copy", "Copy Revision Number".into(), cx, Box::new(move |_, cx| {
+                        ui::menu_item("log-copy", "Copy Revision Number", "", cx, Box::new(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
                             cx.emit(GitLogEvent::Info("Copied the revision number.".into()));
                         }))
@@ -750,9 +743,9 @@ impl GitLogView {
                 }
                 rows.push(ui::menu_separator().into_any_element());
                 let h = hash.clone();
-                rows.push(item("log-checkout", "Checkout Revision".into(), cx, Box::new(move |this, cx| this.act(LogAction::Checkout { hash: h.clone() }, cx))).into_any_element());
+                rows.push(ui::menu_item("log-checkout", "Checkout Revision", "", cx, Box::new(move |this, _, cx| this.act(LogAction::Checkout { hash: h.clone() }, cx))).into_any_element());
                 let h = hash.clone();
-                rows.push(item("log-branch", "New Branch from Here…".into(), cx, Box::new(move |this, cx| this.act(LogAction::NewBranch { hash: h.clone() }, cx))).into_any_element());
+                rows.push(ui::menu_item("log-branch", "New Branch from Here…", "", cx, Box::new(move |this, _, cx| this.act(LogAction::NewBranch { hash: h.clone() }, cx))).into_any_element());
                 match (&self.target.path, self.target.is_file) {
                     (Some(path), true) => {
                         let source = DiffSource {
@@ -762,42 +755,42 @@ impl GitLogView {
                             right: tandom_core::api::Version::WorkTree,
                             left_path: commit.path.clone().filter(|p| p != path),
                         };
-                        rows.push(item("log-compare", "Compare with Local".into(), cx, Box::new(move |_, cx| cx.emit(GitLogEvent::OpenDiff(source.clone())))).into_any_element());
+                        rows.push(ui::menu_item("log-compare", "Compare with Local", "", cx, Box::new(move |_, _, cx| cx.emit(GitLogEvent::OpenDiff(source.clone())))).into_any_element());
                     }
                     _ => {
                         let h = hash.clone();
                         rows.push(
-                            item("log-compare", "Compare with Local…".into(), cx, Box::new(move |this, cx| this.act(LogAction::CompareWithLocal { hash: h.clone() }, cx)))
+                            ui::menu_item("log-compare", "Compare with Local…", "", cx, Box::new(move |this, _, cx| this.act(LogAction::CompareWithLocal { hash: h.clone() }, cx)))
                                 .into_any_element(),
                         );
                     }
                 }
                 rows.push(ui::menu_separator().into_any_element());
                 if in_head {
-                    rows.push(disabled("log-cherry-pick", "Cherry-Pick", "in current branch").into_any_element());
+                    rows.push(ui::menu_item_disabled("log-cherry-pick", "Cherry-Pick", "in current branch").into_any_element());
                 } else if commit.is_merge() {
-                    rows.push(disabled("log-cherry-pick", "Cherry-Pick", "merge commit").into_any_element());
+                    rows.push(ui::menu_item_disabled("log-cherry-pick", "Cherry-Pick", "merge commit").into_any_element());
                 } else {
                     let h = hash.clone();
-                    rows.push(item("log-cherry-pick", "Cherry-Pick".into(), cx, Box::new(move |this, cx| this.act(LogAction::CherryPick { hash: h.clone() }, cx))).into_any_element());
+                    rows.push(ui::menu_item("log-cherry-pick", "Cherry-Pick", "", cx, Box::new(move |this, _, cx| this.act(LogAction::CherryPick { hash: h.clone() }, cx))).into_any_element());
                 }
                 if !in_head {
-                    rows.push(disabled("log-revert", "Revert Commit", "not in current branch").into_any_element());
+                    rows.push(ui::menu_item_disabled("log-revert", "Revert Commit", "not in current branch").into_any_element());
                 } else if commit.is_merge() {
-                    rows.push(disabled("log-revert", "Revert Commit", "merge commit").into_any_element());
+                    rows.push(ui::menu_item_disabled("log-revert", "Revert Commit", "merge commit").into_any_element());
                 } else {
                     let h = hash.clone();
-                    rows.push(item("log-revert", "Revert Commit".into(), cx, Box::new(move |this, cx| this.act(LogAction::Revert { hash: h.clone() }, cx))).into_any_element());
+                    rows.push(ui::menu_item("log-revert", "Revert Commit", "", cx, Box::new(move |this, _, cx| this.act(LogAction::Revert { hash: h.clone() }, cx))).into_any_element());
                 }
                 let unpushed = self.data.unpushed.contains(&commit.hash);
                 if !is_head {
-                    rows.push(disabled("log-undo", "Undo Commit", "not the last commit").into_any_element());
+                    rows.push(ui::menu_item_disabled("log-undo", "Undo Commit", "not the last commit").into_any_element());
                 } else if commit.is_merge() || commit.parents.is_empty() {
-                    rows.push(disabled("log-undo", "Undo Commit", if commit.is_merge() { "merge commit" } else { "first commit" }).into_any_element());
+                    rows.push(ui::menu_item_disabled("log-undo", "Undo Commit", if commit.is_merge() { "merge commit" } else { "first commit" }).into_any_element());
                 } else if !unpushed {
-                    rows.push(disabled("log-undo", "Undo Commit", "pushed").into_any_element());
+                    rows.push(ui::menu_item_disabled("log-undo", "Undo Commit", "pushed").into_any_element());
                 } else {
-                    rows.push(item("log-undo", "Undo Commit".into(), cx, Box::new(move |this, cx| this.act(LogAction::UndoCommit, cx))).into_any_element());
+                    rows.push(ui::menu_item("log-undo", "Undo Commit", "", cx, Box::new(move |this, _, cx| this.act(LogAction::UndoCommit, cx))).into_any_element());
                 }
                 let drop_blocked = if !in_head {
                     Some("not in current branch")
@@ -811,24 +804,24 @@ impl GitLogView {
                     None
                 };
                 match drop_blocked {
-                    Some(why) => rows.push(disabled("log-drop", "Drop Commit", why).into_any_element()),
+                    Some(why) => rows.push(ui::menu_item_disabled("log-drop", "Drop Commit", why).into_any_element()),
                     None => {
                         let (h, s) = (hash.clone(), subject.clone());
-                        rows.push(item("log-drop", "Drop Commit…".into(), cx, Box::new(move |this, cx| this.act(LogAction::Drop { hash: h.clone(), subject: s.clone() }, cx))).into_any_element());
+                        rows.push(ui::menu_item("log-drop", "Drop Commit…", "", cx, Box::new(move |this, _, cx| this.act(LogAction::Drop { hash: h.clone(), subject: s.clone() }, cx))).into_any_element());
                     }
                 }
                 if is_head {
-                    rows.push(disabled("log-reset", "Reset Current Branch to Here…", "already here").into_any_element());
+                    rows.push(ui::menu_item_disabled("log-reset", "Reset Current Branch to Here…", "already here").into_any_element());
                 } else {
                     let (h, s) = (hash.clone(), subject.clone());
-                    rows.push(item("log-reset", "Reset Current Branch to Here…".into(), cx, Box::new(move |this, cx| this.act(LogAction::Reset { hash: h.clone(), subject: s.clone() }, cx))).into_any_element());
+                    rows.push(ui::menu_item("log-reset", "Reset Current Branch to Here…", "", cx, Box::new(move |this, _, cx| this.act(LogAction::Reset { hash: h.clone(), subject: s.clone() }, cx))).into_any_element());
                 }
                 if let (Some(target), true) = (self.target.path.clone(), self.target.is_file) {
                     rows.push(ui::menu_separator().into_any_element());
                     let rev_path = commit.path.clone().unwrap_or_else(|| target.clone());
                     let h = hash.clone();
                     rows.push(
-                        item("log-get", "Get This Revision…".into(), cx, Box::new(move |this, cx| {
+                        ui::menu_item("log-get", "Get This Revision…", "", cx, Box::new(move |this, _, cx| {
                             this.act(LogAction::GetRevision { hash: h.clone(), rev_path: rev_path.clone(), target: target.clone() }, cx)
                         }))
                         .into_any_element(),
@@ -843,7 +836,7 @@ impl GitLogView {
                 let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_string();
                 rows.push(ui::menu_title(format!("{name} @ {}", commit.short())).into_any_element());
                 if let Some(source) = self.diff_source(file) {
-                    rows.push(item("log-file-diff", "Show Diff in Tab".into(), cx, Box::new(move |_, cx| cx.emit(GitLogEvent::OpenDiff(source.clone())))).into_any_element());
+                    rows.push(ui::menu_item("log-file-diff", "Show Diff in Tab", "", cx, Box::new(move |_, _, cx| cx.emit(GitLogEvent::OpenDiff(source.clone())))).into_any_element());
                 }
                 let exists = self.target.repo.dir.join(&file.path).exists();
                 if file.kind != "D" {
@@ -854,17 +847,17 @@ impl GitLogView {
                         right: tandom_core::api::Version::WorkTree,
                         left_path: None,
                     };
-                    rows.push(item("log-file-local", "Compare with Local".into(), cx, Box::new(move |_, cx| cx.emit(GitLogEvent::OpenDiff(source.clone())))).into_any_element());
+                    rows.push(ui::menu_item("log-file-local", "Compare with Local", "", cx, Box::new(move |_, _, cx| cx.emit(GitLogEvent::OpenDiff(source.clone())))).into_any_element());
                 }
                 if exists {
                     let path = self.target.repo.dir.join(&file.path);
-                    rows.push(item("log-file-open", "Open in Editor".into(), cx, Box::new(move |_, cx| cx.emit(GitLogEvent::OpenFile(path.clone())))).into_any_element());
+                    rows.push(ui::menu_item("log-file-open", "Open in Editor", "", cx, Box::new(move |_, _, cx| cx.emit(GitLogEvent::OpenFile(path.clone())))).into_any_element());
                 }
                 if file.kind != "D" {
                     rows.push(ui::menu_separator().into_any_element());
                     let (h, p) = (commit.hash.clone(), file.path.clone());
                     rows.push(
-                        item("log-file-get", "Get This Revision…".into(), cx, Box::new(move |this, cx| {
+                        ui::menu_item("log-file-get", "Get This Revision…", "", cx, Box::new(move |this, _, cx| {
                             this.act(LogAction::GetRevision { hash: h.clone(), rev_path: p.clone(), target: p.clone() }, cx)
                         }))
                         .into_any_element(),
@@ -872,24 +865,11 @@ impl GitLogView {
                 }
                 let path = file.path.clone();
                 rows.push(ui::menu_separator().into_any_element());
-                rows.push(item("log-file-copy", "Copy Relative Path".into(), cx, Box::new(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())))).into_any_element());
+                rows.push(ui::menu_item("log-file-copy", "Copy Relative Path", "", cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.clone())))).into_any_element());
                 *at
             }
         };
-        deferred(
-            anchored().position(at).snap_to_window_with_margin(px(8.)).child(
-                ui::popup()
-                    .id("git-log-menu")
-                    .w(px(290.))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        cx.notify();
-                    }))
-                    .children(rows),
-            ),
-        )
-        .with_priority(2)
-        .into_any_element()
+        ui::context_menu(at, 2, ui::menu_popup(px(290.), cx).id("git-log-menu").children(rows)).into_any_element()
     }
 }
 
@@ -1175,104 +1155,6 @@ impl Render for GitLogView {
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().flex().child(self.render_list(cx)).child(self.render_side(cx)))
             .when_some(self.menu.as_ref(), |d, menu| d.child(self.render_menu(menu, cx)))
-    }
-}
-
-// ----- Reset Current Branch to Here -------------------------------------------------------------
-
-pub enum ResetEvent {
-    Confirm(ResetMode),
-}
-
-/// The body of the "Reset Current Branch to Here" dialog: the four modes, Mixed chosen, Hard
-/// in red with what it destroys.
-pub struct ResetDialog {
-    branch: String,
-    commit: String,
-    mode: ResetMode,
-}
-
-impl EventEmitter<ResetEvent> for ResetDialog {}
-
-impl ResetDialog {
-    pub fn new(branch: String, commit: String) -> Self {
-        ResetDialog { branch, commit, mode: ResetMode::Mixed }
-    }
-}
-
-impl Render for ResetDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = theme::active_accent(cx).color();
-        let options = [
-            (ResetMode::Soft, "Soft", "The changes of the later commits become staged changes. Your local changes stay."),
-            (ResetMode::Mixed, "Mixed", "The changes of the later commits become unstaged local changes. Your local changes stay."),
-            (ResetMode::Keep, "Keep", "The later commits are dropped. Your local changes stay; git refuses when they are in the way."),
-            (ResetMode::Hard, "Hard", "The later commits and ALL your local changes to tracked files are thrown away. This can not be undone."),
-        ];
-        let rows = options.into_iter().map(|(mode, name, text)| {
-            let on = self.mode == mode;
-            let danger = mode == ResetMode::Hard;
-            ui::clickable(SharedString::from(format!("reset-mode-{name}")))
-                .flex()
-                .gap(px(10.))
-                .p(px(8.))
-                .rounded(theme::radius())
-                .cursor_pointer()
-                .border_1()
-                .border_color(if on { accent } else { theme::border_input() })
-                .when(on, |r| r.bg(theme::raised()))
-                .hover(|r| r.bg(theme::raised()))
-                .child(
-                    div()
-                        .mt(px(2.))
-                        .size(px(14.))
-                        .flex_none()
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(if on { accent } else { theme::border_popover() })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(on, |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(accent))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .whitespace_normal()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(if danger { theme::red_text() } else { theme::text() }).child(name))
-                        .child(div().text_size(theme::font_small()).text_color(theme::text_soft()).child(text)),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mode = mode;
-                    cx.notify();
-                }))
-        });
-        let hard = self.mode == ResetMode::Hard;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .text_color(theme::text_soft())
-                    .child(format!("Move {} back to {}. Commits after it are no longer on the branch.", self.branch, self.commit)),
-            )
-            .child(div().flex().flex_col().gap(px(6.)).children(rows))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(ui::button("reset-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
-                    .child(
-                        ui::button("reset-confirm", if hard { "Reset and Discard" } else { "Reset" }, if hard { ui::ButtonKind::Danger } else { ui::ButtonKind::Primary(accent) }, false)
-                            .on_click(cx.listener(|this, _, _, cx| cx.emit(ResetEvent::Confirm(this.mode)))),
-                    ),
-            )
     }
 }
 

@@ -32,7 +32,7 @@
 //!   first turn of a new thread, started from the app, it ignored SIGINT (twice) and SIGTERM
 //!   for over 30 seconds; only SIGKILL ended it, and its command, which runs in a session of its
 //!   own, lived on. So [`Session::stop`] kills it after [`STOP_GRACE`] and then ends the
-//!   processes it had started (see [`end_process`]).
+//!   processes it had started (see [`crate::proc::terminate`]).
 //! - `-i <png>` with a prompt about the picture: the answer named its colour.
 //!   `-c model_reasoning_effort="low"` was accepted.
 //! - Without `-c approval_policy="never"` stderr warns that `codex exec` rejects every approval
@@ -60,8 +60,12 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::api::{Attachment, ClaudeEvent, ClaudeOptions, McpServerConfig, PastSession, TranscriptItem};
-use crate::claude::{collect_stderr, join_within, lock, IMAGE_MEDIA_TYPES, MAX_IMAGE_BYTES, TERM_GRACE};
+use crate::agent::{Attachment, ClaudeEvent, ClaudeOptions, PastSession, Provider, TranscriptItem};
+use crate::state::McpServerConfig;
+use crate::agent::clean_model;
+use crate::claude::{IMAGE_MEDIA_TYPES, MAX_IMAGE_BYTES};
+use crate::proc::{collect_stderr, join_within, lock, signal, terminate, TERM_GRACE};
+use crate::text::{one_line, str_field};
 
 /// The error when no `codex` program can be found.
 pub const NOT_FOUND: &str =
@@ -295,7 +299,7 @@ impl Parser {
 fn tool_uses(item: &Value) -> Vec<ClaudeEvent> {
     let tool = |name: &str, summary: String| ClaudeEvent::ToolUse { name: name.to_string(), summary, id: None, parent: None };
     match str_field(item, "type") {
-        Some("command_execution") => vec![tool("Bash", one_line(&shell_command(str_field(item, "command").unwrap_or_default())))],
+        Some("command_execution") => vec![tool("Bash", one_line(&shell_command(str_field(item, "command").unwrap_or_default()), SUMMARY_CHARS))],
         Some("file_change") => item
             .get("changes")
             .and_then(Value::as_array)
@@ -311,7 +315,7 @@ fn tool_uses(item: &Value) -> Vec<ClaudeEvent> {
             let name = str_field(item, "tool").unwrap_or_default();
             vec![tool(&format!("mcp__{server}__{name}"), String::new())]
         }
-        Some("web_search") => vec![tool("WebSearch", one_line(str_field(item, "query").unwrap_or_default()))],
+        Some("web_search") => vec![tool("WebSearch", one_line(str_field(item, "query").unwrap_or_default(), SUMMARY_CHARS))],
         _ => Vec::new(),
     }
 }
@@ -357,20 +361,6 @@ pub fn shell_command(command: &str) -> String {
         return inner.replace("\\\"", "\"").replace("\\\\", "\\").replace("\\$", "$").replace("\\`", "`");
     }
     rest.to_string()
-}
-
-fn one_line(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= SUMMARY_CHARS {
-        return line;
-    }
-    let mut cut: String = line.chars().take(SUMMARY_CHARS - 1).collect();
-    cut.push('…');
-    cut
-}
-
-fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -466,9 +456,10 @@ fn mcp_server_overrides(servers: &[McpServerConfig]) -> Vec<OsString> {
     args
 }
 
-/// `value` as a quoted TOML string: backslashes and quotes escaped.
+/// `value` as a quoted TOML basic string. JSON escapes newlines and other control characters the
+/// same way; only DEL, which JSON leaves as it is and TOML does not allow, needs escaping on top.
 fn toml_string(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    serde_json::to_string(value).unwrap_or_default().replace('\u{7f}', "\\u007f")
 }
 
 /// The images of a message: (file extension, bytes) each.
@@ -524,10 +515,6 @@ pub fn prompt_parts(prompt: &str, attachments: &[Attachment], cwd: &Path) -> Res
         text = if images.len() == 1 { "See the attached image." } else { "See the attached images." }.to_string();
     }
     Ok((text, images))
-}
-
-fn clean_model(model: Option<&str>) -> Option<String> {
-    model.map(str::trim).filter(|m| !m.is_empty()).map(String::from)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -780,7 +767,7 @@ impl Session {
                 };
                 if Instant::now() >= deadline {
                     // it had its chance to end politely
-                    end_process(&child, pid, Duration::ZERO);
+                    terminate(&child, Duration::ZERO, true);
                     // something it started may hold its output open: do not wait for that
                     shared.end_stopped_turn(generation);
                     return;
@@ -791,7 +778,7 @@ impl Session {
         if watchdog.is_err() {
             let child = lock(&self.shared.state).turn.as_ref().map(|turn| turn.child.clone());
             if let Some(child) = child {
-                end_process(&child, pid, Duration::ZERO);
+                terminate(&child, Duration::ZERO, true);
                 self.shared.end_stopped_turn(generation);
             }
         }
@@ -816,7 +803,7 @@ impl Drop for Session {
             state.turn.take()
         };
         if let Some(turn) = turn {
-            end_process(&turn.child, turn.pid, TERM_GRACE);
+            terminate(&turn.child, TERM_GRACE, true);
         }
     }
 }
@@ -958,131 +945,6 @@ fn reap(child: &Mutex<Option<Child>>) -> Option<std::process::ExitStatus> {
     }
 }
 
-/// Ends a process: SIGTERM, and after `grace` a kill (at once with no grace). Then the
-/// processes it had started are ended too: Codex runs each command in a session of its own, so
-/// they would outlive it. The reader thread reaps the process.
-fn end_process(child: &Mutex<Option<Child>>, pid: u32, grace: Duration) {
-    if lock(child).is_none() {
-        return;
-    }
-    // before it dies: afterwards they are no longer its children
-    let started = descendants(pid);
-    let asked = !grace.is_zero() && signal(pid, "TERM");
-    let deadline = Instant::now() + if asked { grace } else { Duration::ZERO };
-    loop {
-        {
-            let mut guard = lock(child);
-            let Some(process) = guard.as_mut() else {
-                break;
-            };
-            if matches!(process.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = process.kill();
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    end_all(&started);
-}
-
-/// The processes below `pid` (children, their children, …). Empty where that can not be asked.
-fn descendants(pid: u32) -> Vec<u32> {
-    #[cfg(unix)]
-    {
-        let Ok(out) = crate::env::command("ps").args(["-A", "-o", "pid=,ppid="]).stdin(Stdio::null()).stderr(Stdio::null()).output()
-        else {
-            return Vec::new();
-        };
-        let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-            })
-            .collect();
-        tree_below(pid, &pairs)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        Vec::new()
-    }
-}
-
-/// The pids below `root` in a list of `(pid, parent pid)`, parents before their children.
-#[cfg_attr(not(unix), allow(dead_code))]
-fn tree_below(root: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
-    let mut found = Vec::new();
-    let mut next = vec![root];
-    while let Some(parent) = next.pop() {
-        for &(pid, ppid) in pairs {
-            if ppid == parent && pid != root && !found.contains(&pid) {
-                found.push(pid);
-                next.push(pid);
-            }
-        }
-    }
-    found
-}
-
-/// SIGTERM to each of `pids`, and a moment later SIGKILL to those still there.
-fn end_all(pids: &[u32]) {
-    if pids.is_empty() {
-        return;
-    }
-    for pid in pids {
-        signal(*pid, "TERM");
-    }
-    std::thread::sleep(Duration::from_millis(300));
-    for pid in pids {
-        if alive(*pid) {
-            signal(*pid, "KILL");
-        }
-    }
-}
-
-/// Whether process `pid` still exists.
-fn alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        crate::env::command("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
-/// Sends a signal (`INT`, `TERM`, `KILL`) to a process. False when that is not possible here (then the
-/// caller kills it).
-fn signal(pid: u32, name: &str) -> bool {
-    #[cfg(unix)]
-    {
-        crate::env::command("kill")
-            .args([format!("-{name}"), pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (pid, name);
-        false
-    }
-}
-
 /// Writes the images of a message to a new folder in the temp dir, for `-i`.
 fn write_images(images: &[(String, Vec<u8>)]) -> Result<(PathBuf, Vec<PathBuf>), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1114,9 +976,16 @@ fn remove_scratch(dir: Option<&Path>) {
 /// [`crate::api::list_past_sessions`]. `sessions_dir` is `~/.codex/sessions`.
 pub fn list_past_sessions_in(sessions_dir: &Path, cwd: &Path) -> Vec<PastSession> {
     let wanted = folder_forms(cwd);
+    // A rollout of the folder names it in its first line, and a name survives the normalizing of
+    // `cwd`: lines without one of the names are skipped before they are parsed.
+    let names: Option<Vec<String>> = wanted
+        .iter()
+        .map(|form| form.file_name().and_then(|name| serde_json::to_string(&name.to_string_lossy()).ok()))
+        .map(|quoted| quoted.map(|q| q.trim_matches('"').to_string()))
+        .collect();
     let mut out: Vec<PastSession> = Vec::new();
     for path in rollout_files(sessions_dir) {
-        let Some((id, folder)) = session_meta(&path) else {
+        let Some((id, folder)) = session_meta(&path, names.as_deref()) else {
             continue;
         };
         if !wanted.contains(&folder) || out.iter().any(|known| known.id == id) {
@@ -1131,7 +1000,7 @@ pub fn list_past_sessions_in(sessions_dir: &Path, cwd: &Path) -> Vec<PastSession
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        out.push(PastSession { id, title, modified_unix, provider: crate::api::Provider::Codex });
+        out.push(PastSession { id, title, modified_unix, provider: Provider::Codex });
     }
     out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.id.cmp(&b.id)));
     out
@@ -1204,7 +1073,7 @@ fn transcript_items(line: &str, out: &mut Vec<TranscriptItem>) {
                 _ => String::new(),
             };
             let ok = item.get("exit_code").and_then(Value::as_i64) == Some(0);
-            out.push(TranscriptItem::Tool { name: "Bash".to_string(), summary: one_line(&command), ok });
+            out.push(TranscriptItem::Tool { name: "Bash".to_string(), summary: one_line(&command, SUMMARY_CHARS), ok });
         }
         Some("FileChange") => {
             let ok = str_field(&item, "status") == Some("completed");
@@ -1290,12 +1159,18 @@ fn rollout_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The thread id and folder of a rollout file, from its first line.
-fn session_meta(path: &Path) -> Option<(String, PathBuf)> {
+/// The thread id and folder of a rollout file, from its first line. With `names`, `None` without
+/// parsing when the line holds none of them (as JSON text).
+fn session_meta(path: &Path, names: Option<&[String]>) -> Option<(String, PathBuf)> {
     let file = std::fs::File::open(path).ok()?;
     let mut first = Vec::new();
     // the first line carries the base instructions: tens of KB, not more
     BufReader::new(file.take(4 * 1024 * 1024)).read_until(b'\n', &mut first).ok()?;
+    if let Some(names) = names {
+        if !names.iter().any(|name| first.windows(name.len().max(1)).any(|part| part == name.as_bytes())) {
+            return None;
+        }
+    }
     let value = serde_json::from_slice::<Value>(&first).ok()?;
     if str_field(&value, "type") != Some("session_meta") {
         return None;
@@ -1469,6 +1344,9 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-c", "mcp_servers.docs.args=[\"-y\", \"docs-mcp\"]"]), "{args:?}");
         assert!(args.windows(2).any(|w| w == ["-c", "mcp_servers.docs.env.API_KEY=\"x\""]), "{args:?}");
 
+        // newlines, quotes, backslashes and control characters stay one valid TOML string
+        assert_eq!(toml_string("a\nb\"c\\d\te\u{1}\u{7f}"), r#""a\nb\"c\\d\te\u0001\u007f""#);
+
         // a disabled server adds no overrides at all
         let disabled = McpServerConfig { enabled: false, ..server };
         let args = build_args(&Launch::default(), None, &[], &[], &[disabled]);
@@ -1537,7 +1415,7 @@ mod tests {
         let found = list_past_sessions_in(&sessions, &ticket);
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].id.as_str(), found[0].title.as_str()), ("aaa-1", "Read a.txt and tell me its content"));
-        assert_eq!(found[0].provider, crate::api::Provider::Codex);
+        assert_eq!(found[0].provider, Provider::Codex);
 
         assert_eq!(
             load_transcript_in(&sessions, "aaa-1"),
@@ -1551,6 +1429,18 @@ mod tests {
         assert!(load_transcript_in(&sessions, "../x").is_empty());
         assert!(load_transcript_in(&sessions, "zzz").is_empty());
         assert!(list_past_sessions_in(&tmp.path().join("none"), &ticket).is_empty());
+
+        // a name JSON escapes is still found by the quick check, also through a link
+        let odd = tmp.path().join("T \"2\" é");
+        std::fs::create_dir_all(&odd).unwrap();
+        let real_odd = std::fs::canonicalize(&odd).unwrap();
+        std::fs::write(day.join("rollout-2026-12-17T20-58-19-ccc-3.jsonl"), rollout(&real_odd, "ccc-3")).unwrap();
+        let link = tmp.path().join("odd-link");
+        std::os::unix::fs::symlink(&odd, &link).unwrap();
+        for folder in [&odd, &link] {
+            let found = list_past_sessions_in(&sessions, folder);
+            assert_eq!(found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["ccc-3"], "{}", folder.display());
+        }
     }
 
     // -- session, against a fake CLI ---------------------------------------------------------
@@ -1586,7 +1476,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn turns_resume_the_thread() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1622,7 +1511,6 @@ printf '{"type":"turn.completed","usage":{}}\n'"#;
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_crash_and_a_stop_end_the_turn() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1651,14 +1539,6 @@ printf '{"type":"turn.completed","usage":{}}\n'"#;
     }
 
     #[test]
-    fn process_trees() {
-        let pairs = [(10, 1), (11, 10), (12, 11), (13, 1), (14, 12), (15, 13)];
-        assert_eq!(tree_below(10, &pairs), vec![11, 12, 14]);
-        assert!(tree_below(99, &pairs).is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn a_stop_also_ends_what_the_cli_started() {
         let tmp = tempfile::tempdir().unwrap();
         let marker = tmp.path().join("grandchild.pid");
@@ -1676,14 +1556,14 @@ printf '{"type":"turn.completed","usage":{}}\n'"#;
         }
         std::thread::sleep(Duration::from_millis(100));
         let grandchild: u32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
-        assert!(alive(grandchild));
+        assert!(crate::proc::alive(grandchild));
         session.stop();
         assert_eq!(turn(&rx), vec![ClaudeEvent::Done { ok: false, cost_usd: None, denied_tools: Vec::new() }]);
         let deadline = Instant::now() + Duration::from_secs(3);
-        while alive(grandchild) && Instant::now() < deadline {
+        while crate::proc::alive(grandchild) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(!alive(grandchild), "the command the CLI started is still running");
+        assert!(!crate::proc::alive(grandchild), "the command the CLI started is still running");
     }
 
     #[test]

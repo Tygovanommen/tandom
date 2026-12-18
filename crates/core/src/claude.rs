@@ -177,10 +177,10 @@
 //! answer that it was not allowed.
 
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -189,10 +189,10 @@ use wait_timeout::ChildExt;
 
 use base64::Engine;
 
-use crate::api::{
-    AgentOutcome, Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions, McpServerConfig, Question, QuestionOption,
-    RateWindow,
-};
+use crate::agent::{clean_model, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions, Question, QuestionOption, RateWindow};
+use crate::proc::{collect_stderr, join_within, lock, terminate_owned, TERM_GRACE};
+use crate::state::{ClaudeConnection, McpServerConfig};
+use crate::text::{one_line, str_field};
 
 /// The error when the `claude` program is not on the PATH.
 pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `claude` once to log in";
@@ -200,20 +200,14 @@ pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `clau
 /// How long [`Session::stop`] waits for the CLI to end the turn before the process is killed.
 pub const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
-/// How long a process gets to exit after SIGTERM before it is killed.
-pub(crate) const TERM_GRACE: Duration = Duration::from_secs(2);
-
 /// Largest image that can be attached, in bytes (before base64).
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 /// Image types the Messages API accepts.
 pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-/// Longest tool summary, in characters.
-const SUMMARY_CHARS: usize = 80;
-
-/// At most this much of stderr is kept for the error message.
-pub(crate) const STDERR_BYTES: usize = 8 * 1024;
+/// Longest tool summary, in characters: 80 and the "…" of a cut.
+const SUMMARY_CHARS: usize = 81;
 
 // ---------------------------------------------------------------------------------------------
 // Parsing
@@ -614,10 +608,6 @@ fn content_blocks(value: &Value) -> &[Value] {
         .unwrap_or_default()
 }
 
-fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
-}
-
 /// One line describing a tool call, e.g. the file path or the command. Empty for tools we have
 /// no rule for. A file path stays whole, however long: the panel opens that file (a picture,
 /// a diff), and its row cuts what does not fit anyway.
@@ -640,31 +630,6 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
         return text.trim().to_string();
     }
     one_line(text, SUMMARY_CHARS)
-}
-
-/// Collapses whitespace (newlines included) and cuts to `max` characters, ending in "…" if cut.
-pub(crate) fn one_line(text: &str, max: usize) -> String {
-    let mut out = String::new();
-    let mut count = 0;
-    for word in text.split_whitespace() {
-        if count > 0 {
-            if count == max {
-                out.push('…');
-                return out;
-            }
-            out.push(' ');
-            count += 1;
-        }
-        for ch in word.chars() {
-            if count == max {
-                out.push('…');
-                return out;
-            }
-            out.push(ch);
-            count += 1;
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -712,12 +677,6 @@ pub fn env_to_remove(connection: ClaudeConnection) -> &'static [&'static str] {
         ClaudeConnection::Login => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
         ClaudeConnection::ApiKeyEnv => &[],
     }
-}
-
-/// The arguments for the CLI with the default permission mode and effort, see
-/// [`build_args_with`].
-pub fn build_args(model: Option<&str>, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
-    build_args_with(&Launch { model: model.map(String::from), ..Launch::default() }, resume, add_dirs, None, &[])
 }
 
 /// What a CLI process is started with, apart from the conversation and the folders. A change of
@@ -985,7 +944,7 @@ pub struct Session {
 
 struct Config {
     program: PathBuf,
-    /// Arguments before those of [`build_args`]. Tests run the fake CLI as `sh <script>`.
+    /// Arguments before those of [`build_args_with`]. Tests run the fake CLI as `sh <script>`.
     pre_args: Vec<OsString>,
     interrupt_grace: Duration,
 }
@@ -1307,7 +1266,7 @@ impl Process {
     fn shut_down(self) {
         let Process { child, stdin, reader, .. } = self;
         drop(stdin);
-        terminate(child);
+        terminate_owned(child);
         // Normally immediate: the reader sees end-of-file. Not waited for without limit, because
         // a grandchild that inherited the pipe could keep it open.
         join_within(reader, Duration::from_secs(2));
@@ -1487,7 +1446,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     })?;
 
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        terminate(child);
+        terminate_owned(child);
         return Err("Could not start Claude: no pipes to the process".to_string());
     };
     let stderr = child.stderr.take();
@@ -1509,7 +1468,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
         Ok(handle) => handle,
         Err(e) => {
             drop(stdin);
-            terminate(child);
+            terminate_owned(child);
             return Err(format!("Could not start Claude: {e}"));
         }
     };
@@ -1518,11 +1477,6 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     state.process = Some(Process { generation, child, stdin: Arc::new(Mutex::new(stdin)), reader });
     state.process_launch = state.launch.clone();
     Ok(())
-}
-
-/// A model name as given by the UI: trimmed, and `None` when empty.
-fn clean_model(model: Option<&str>) -> Option<String> {
-    model.map(str::trim).filter(|m| !m.is_empty()).map(String::from)
 }
 
 /// An effort as given by the UI: one of [`EFFORTS`], else `None`.
@@ -1567,24 +1521,6 @@ fn read_stdout(
     shared.process_ended(generation, stderr, stderr_thread);
 }
 
-/// Keeps the last [`STDERR_BYTES`] of stderr.
-pub(crate) fn collect_stderr(mut stderr: ChildStderr, buffer: &Mutex<Vec<u8>>) {
-    let mut chunk = [0u8; 4096];
-    loop {
-        match stderr.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
-                let mut buffer = lock(buffer);
-                buffer.extend_from_slice(&chunk[..n]);
-                if buffer.len() > STDERR_BYTES {
-                    let cut = buffer.len() - STDERR_BYTES;
-                    buffer.drain(..cut);
-                }
-            }
-        }
-    }
-}
-
 fn write_line(stdin: &Mutex<ChildStdin>, line: &str) -> std::io::Result<()> {
     let mut stdin = lock(stdin);
     stdin.write_all(line.as_bytes())?;
@@ -1592,56 +1528,15 @@ fn write_line(stdin: &Mutex<ChildStdin>, line: &str) -> std::io::Result<()> {
     stdin.flush()
 }
 
-/// Stops a process: politely first (the CLI then also stops the commands it started), then by
-/// force. Always reaps it.
-pub(crate) fn terminate(mut child: Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
-    let pid = child.id().to_string();
-    #[cfg(unix)]
-    {
-        let asked = crate::env::command("kill")
-            .args(["-TERM", &pid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if asked.is_ok() && matches!(child.wait_timeout(TERM_GRACE), Ok(Some(_))) {
-            return;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Joins a thread if it ends within `limit`; otherwise lets it finish on its own. Never joins
-/// the current thread.
-pub(crate) fn join_within(handle: JoinHandle<()>, limit: Duration) {
-    if handle.thread().id() == std::thread::current().id() {
-        return;
-    }
-    let deadline = Instant::now() + limit;
-    while !handle.is_finished() {
-        if Instant::now() >= deadline {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let _ = handle.join();
-}
-
-/// Locks a mutex; a panic in another thread (for example in the callback) does not spread.
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// [`build_args_with`] with the default permission mode and effort.
+    fn build_args(model: Option<&str>, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
+        build_args_with(&Launch { model: model.map(String::from), ..Launch::default() }, resume, add_dirs, None, &[])
+    }
 
     // -- parser --------------------------------------------------------------------------------
 
@@ -1848,19 +1743,6 @@ mod tests {
         let path = format!("/Users/t/projects/acme/LOGIN-42/backend/{}/LoginController.php", "app/Http/Controllers".repeat(3));
         assert!(path.chars().count() > SUMMARY_CHARS);
         assert_eq!(tool_use("Edit", &format!(r#"{{"file_path":"{path}","old_string":"a","new_string":"b"}}"#)), tool("Edit", &path));
-    }
-
-    #[test]
-    fn one_line_edges() {
-        assert_eq!(one_line("", 5), "");
-        assert_eq!(one_line("   \n ", 5), "");
-        assert_eq!(one_line("abcde", 5), "abcde");
-        assert_eq!(one_line("abcdef", 5), "abcde…");
-        assert_eq!(one_line("ab cd", 5), "ab cd");
-        assert_eq!(one_line("ab cde", 5), "ab cd…");
-        assert_eq!(one_line("abcde f", 5), "abcde…");
-        assert_eq!(one_line("abcde   ", 5), "abcde");
-        assert_eq!(one_line("anything", 0), "…");
     }
 
     #[test]
@@ -2611,7 +2493,6 @@ mod tests {
 
     // -- process plumbing, against a fake CLI --------------------------------------------------
 
-    #[cfg(unix)]
     mod process {
         use super::super::*;
         use std::sync::mpsc::{channel, Receiver};
@@ -2810,7 +2691,7 @@ done
             assert_eq!(fake.until_done(), answer("fake-1"));
             assert_eq!(fake.session.session_id().as_deref(), Some("fake-1"));
 
-            let expected_args = strings_of(&build_args(None, None, &dirs)).join(" ");
+            let expected_args = strings_of(&super::build_args(None, None, &dirs)).join(" ");
             assert_eq!(fake.log("args.log"), [expected_args]);
 
             // the prompt arrived as one JSON line

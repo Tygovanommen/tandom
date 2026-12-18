@@ -1,11 +1,13 @@
 //! The small dialogs of the git workflow, after PhpStorm's: Update Project (merge or rebase,
-//! remembered; only shown when a branch can not be fast-forwarded), Push (what goes where, per repo) and the file list of "Compare with current".
+//! remembered; only shown when a branch can not be fast-forwarded), Push (what goes where, per repo), Reset Current Branch to Here (the four modes) and the file
+//! list of "Compare with current".
 //! They only collect the choice; the shell runs git.
 
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, FileChange, Outgoing, UpdateMethod};
+use tandom_core::gitlog::ResetMode;
 
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
@@ -32,34 +34,9 @@ impl UpdateDialog {
     }
 }
 
+/// A radio row with a title and a line of detail under it.
 fn radio(id: &'static str, on: bool, accent: Hsla, title: &'static str, detail: &'static str) -> impl ui::Clickable {
-    ui::clickable(id)
-        .flex()
-        .items_start()
-        .gap(px(10.))
-        .py(px(4.))
-        .cursor_pointer()
-        .child(
-            div()
-                .mt(px(1.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(16.))
-                .rounded_full()
-                .border_1()
-                .border_color(if on { accent } else { theme::border_popover() })
-                .bg(theme::input_bg())
-                .when(on, |r| r.child(div().size(px(8.)).rounded_full().bg(accent))),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .child(title)
-                .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(detail)),
-        )
+    ui::radio(id, on, false, accent, div().flex().flex_col().child(title).child(div().text_size(theme::font_small()).text_color(theme::muted()).child(detail)))
 }
 
 impl Render for UpdateDialog {
@@ -105,11 +82,7 @@ impl Render for UpdateDialog {
                  The choice is remembered for next time.",
             ))
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(ui::button("update-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
+                ui::dialog_footer(ui::cancel_button("update-cancel", "Cancel", false))
                     .child(
                         ui::button("update-confirm", "Update", ui::ButtonKind::Primary(accent), false)
                             .on_click(cx.listener(|this, _, _, cx| cx.emit(UpdateEvent::Run(this.method)))),
@@ -182,7 +155,7 @@ impl Render for PushDialog {
             let head = div().flex().items_center().gap(px(8.)).child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(repo.name.clone()));
             let body: AnyElement = match out {
                 None => div().text_color(theme::muted()).child("Reading…").into_any_element(),
-                Some(Err(message)) => div().text_size(theme::font_small()).text_color(theme::red_text()).child(message.clone()).into_any_element(),
+                Some(Err(message)) => ui::error_text(message.clone()).into_any_element(),
                 Some(Ok(o)) => div()
                     .flex()
                     .flex_col()
@@ -221,7 +194,7 @@ impl Render for PushDialog {
             .gap(px(12.))
             .pt(px(6.))
             .child(
-                div()
+                ui::well()
                     .id("push-list")
                     .flex()
                     .flex_col()
@@ -230,19 +203,11 @@ impl Render for PushDialog {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .p(px(10.))
-                    .rounded(theme::radius())
-                    .bg(theme::input_bg())
-                    .border_1()
-                    .border_color(theme::border_input())
                     .children(sections),
             )
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Never forced: when the remote has new commits the push is refused and nothing changes."))
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(ui::button("push-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
+                ui::dialog_footer(ui::cancel_button("push-cancel", "Cancel", false))
                     .child(
                         ui::button("push-confirm", "Push", ui::ButtonKind::Primary(accent), disabled)
                             .when(!disabled, |b| b.on_click(cx.listener(|this, _, _, cx| cx.emit(PushEvent::Run(this.to_push()))))),
@@ -338,5 +303,87 @@ impl Render for CompareDialog {
             .child(body)
             .child(div().flex().justify_end().child(ui::button("compare-close", "Close", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx))));
         ui::fade_in("compare-dialog", content)
+    }
+}
+
+// ----- Reset Current Branch to Here -------------------------------------------------------------
+
+pub enum ResetEvent {
+    Confirm(ResetMode),
+}
+
+/// The body of the "Reset Current Branch to Here" dialog: the four modes, Mixed chosen, Hard
+/// in red with what it destroys.
+pub struct ResetDialog {
+    branch: String,
+    commit: String,
+    mode: ResetMode,
+}
+
+impl EventEmitter<ResetEvent> for ResetDialog {}
+
+impl ResetDialog {
+    pub fn new(branch: String, commit: String) -> Self {
+        ResetDialog { branch, commit, mode: ResetMode::Mixed }
+    }
+}
+
+impl Render for ResetDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = theme::active_accent(cx).color();
+        let options = [
+            (ResetMode::Soft, "Soft", "The changes of the later commits become staged changes. Your local changes stay."),
+            (ResetMode::Mixed, "Mixed", "The changes of the later commits become unstaged local changes. Your local changes stay."),
+            (ResetMode::Keep, "Keep", "The later commits are dropped. Your local changes stay; git refuses when they are in the way."),
+            (ResetMode::Hard, "Hard", "The later commits and ALL your local changes to tracked files are thrown away. This can not be undone."),
+        ];
+        let rows = options.into_iter().map(|(mode, name, text)| {
+            let on = self.mode == mode;
+            let danger = mode == ResetMode::Hard;
+            ui::clickable(SharedString::from(format!("reset-mode-{name}")))
+                .flex()
+                .gap(px(10.))
+                .p(px(8.))
+                .rounded(theme::radius())
+                .cursor_pointer()
+                .border_1()
+                .border_color(if on { accent } else { theme::border_input() })
+                .when(on, |r| r.bg(theme::raised()))
+                .hover(|r| r.bg(theme::raised()))
+                .child(ui::radio_mark(on, accent).mt(px(1.)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .whitespace_normal()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(if danger { theme::red_text() } else { theme::text() }).child(name))
+                        .child(div().text_size(theme::font_small()).text_color(theme::text_soft()).child(text)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mode = mode;
+                    cx.notify();
+                }))
+        });
+        let hard = self.mode == ResetMode::Hard;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_color(theme::text_soft())
+                    .child(format!("Move {} back to {}. Commits after it are no longer on the branch.", self.branch, self.commit)),
+            )
+            .child(div().flex().flex_col().gap(px(6.)).children(rows))
+            .child(
+                ui::dialog_footer(ui::cancel_button("reset-cancel", "Cancel", false))
+                    .child(
+                        ui::button("reset-confirm", if hard { "Reset and Discard" } else { "Reset" }, if hard { ui::ButtonKind::Danger } else { ui::ButtonKind::Primary(accent) }, false)
+                            .on_click(cx.listener(|this, _, _, cx| cx.emit(ResetEvent::Confirm(this.mode)))),
+                    ),
+            )
     }
 }

@@ -10,7 +10,7 @@
 //! "Checkout Tag or Revision…" (in every repo of the ticket).
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, BranchList};
@@ -223,16 +223,12 @@ impl Render for BranchDialog {
                         row.on_click(cx.listener(move |this, _, window, cx| this.run(switch_to.clone(), window, cx)))
                     })
             });
-            div()
+            ui::well()
                 .id("branch-list")
                 .flex()
                 .flex_col()
                 .max_h(px(260.))
                 .p(px(4.))
-                .rounded(theme::radius())
-                .bg(theme::input_bg())
-                .border_1()
-                .border_color(theme::border_input())
                 .overflow_y_scroll()
                 .when(loading, |list| list.child(div().px(px(8.)).py(px(5.)).text_color(theme::muted()).child("Reading branches…")))
                 .children(rows)
@@ -269,17 +265,10 @@ impl Render for BranchDialog {
             .children(list)
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(note))
             .when_some(self.error.clone(), |col, error| {
-                col.child(div().id("branch-error").test_support().text_size(theme::font_small()).text_color(theme::red_text()).child(error))
+                col.child(ui::error_text(error).id("branch-error").test_support())
             })
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        ui::button("branch-cancel", if self.mode == BranchMode::Switch { "Close" } else { "Cancel" }, ui::ButtonKind::Secondary, busy)
-                            .when(!busy, |b| b.on_click(|_, window, cx| window.close_dialog(cx))),
-                    )
+                ui::dialog_footer(ui::cancel_button("branch-cancel", if self.mode == BranchMode::Switch { "Close" } else { "Cancel" }, busy))
                     .when(self.mode != BranchMode::Switch, |row| {
                         let disabled = busy || !typed;
                         let label = match (self.mode, busy) {

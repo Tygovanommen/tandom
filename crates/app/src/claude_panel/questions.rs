@@ -257,8 +257,6 @@ impl ClaudePanel {
         let fold = on_raised(
             h_flex().id(SharedString::from(fold_id.clone())).size(px(22.)).justify_center().rounded(px(5.)).cursor_pointer(),
             &fold_id,
-            window,
-            cx,
         )
         .child(Icon::new(if asking.folded { IconName::ChevronUp } else { IconName::ChevronDown }).xsmall())
         .tooltip(tip(if asking.folded { "Show the question" } else { "Fold away to read the conversation" }))
@@ -268,11 +266,10 @@ impl ClaudePanel {
                 cx.notify();
             }
         }));
-        let dot = div().flex_none().size(px(6.)).rounded_full().bg(hex(AMBER_TEXT));
         let header = h_flex()
             .gap_2()
             .min_w_0()
-            .child(motion::pulse(dot, SharedString::from(format!("claude-ask-dot-{key}")), 0., cx))
+            .child(motion::pulse_dot(px(6.), theme::amber_text()))
             .child(
                 div()
                     .flex_none()
@@ -284,7 +281,7 @@ impl ClaudePanel {
             })
             .when(!asking.folded, |row| row.child(div().flex_1()))
             .when(count > 1, |row| {
-                row.child(div().flex_none().text_size(small_size()).text_color(theme::muted()).child(format!("{} of {count}", page + 1)))
+                row.child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child(format!("{} of {count}", page + 1)))
             })
             .child(fold);
         let header = h_flex()
@@ -309,7 +306,7 @@ impl ClaudePanel {
             .gap(px(8.))
             .rounded(px(8.))
             .border_1()
-            .border_color(hex(AMBER_TEXT).opacity(0.55))
+            .border_color(theme::amber_text().opacity(0.55))
             .bg(theme::raised())
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let pressed = event.keystroke.key.as_str();
@@ -356,13 +353,13 @@ impl ClaudePanel {
                             .rounded(px(4.))
                             .bg(accent.opacity(0.16))
                             .text_color(accent)
-                            .text_size(small_size())
+                            .text_size(theme::font_small())
                             .child(question.header.clone()),
                     )
                 })
                 .child(div().font_weight(FontWeight::MEDIUM).child(question.question.clone()))
                 .when(question.multi_select, |col| {
-                    col.child(div().text_size(small_size()).text_color(theme::muted()).child("Pick as many as you like"))
+                    col.child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Pick as many as you like"))
                 }),
         );
 
@@ -373,15 +370,15 @@ impl ClaudePanel {
             let shape = if multi { shape.rounded(px(3.)) } else { shape.rounded_full() };
             if on {
                 shape.border_color(accent).bg(accent).child(if multi {
-                    Icon::new(IconName::Check).xsmall().text_color(hex(ON_ACCENT)).into_any_element()
+                    Icon::new(IconName::Check).xsmall().text_color(theme::on_accent()).into_any_element()
                 } else {
-                    div().size(px(6.)).rounded_full().bg(hex(ON_ACCENT)).into_any_element()
+                    div().size(px(6.)).rounded_full().bg(theme::on_accent()).into_any_element()
                 })
             } else {
-                shape.border_color(hex(POPOVER_BORDER))
+                shape.border_color(theme::border_popover())
             }
         };
-        let row = |id: String, number: usize, on: bool, label: SharedString, description: Option<SharedString>, window: &mut Window, cx: &mut App| {
+        let row = |id: String, number: usize, on: bool, label: SharedString, description: Option<SharedString>| {
             let base = h_flex()
                 .id(SharedString::from(id.clone()))
                 .items_start()
@@ -392,24 +389,24 @@ impl ClaudePanel {
                 .border_1()
                 .border_color(if on { accent.opacity(0.7) } else { gpui_kit::transparent_black() })
                 .cursor_pointer();
-            let base = if on { base.bg(accent.opacity(0.10)) } else { on_raised(base, &id, window, cx) };
+            let base = if on { crate::ui::fade_on(base, id, accent.opacity(0.10), accent.opacity(0.10)) } else { on_raised(base, &id) };
             base.child(marker(on))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
                         .child(div().child(label))
-                        .children(description.map(|d| div().text_size(small_size()).text_color(theme::muted()).child(d))),
+                        .children(description.map(|d| div().text_size(theme::font_small()).text_color(theme::muted()).child(d))),
                 )
                 .when(number <= 9, |row| {
-                    row.child(div().flex_none().text_size(small_size()).text_color(theme::muted()).child(number.to_string()))
+                    row.child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child(number.to_string()))
                 })
         };
         let picks = &asking.picks[page];
         let mut options = v_flex().gap(px(2.));
         for (ix, option) in question.options.iter().enumerate() {
             let description = Some(option.description.clone()).filter(|d| !d.is_empty()).map(SharedString::from);
-            let element = row(format!("claude-ask-option-{key}-{page}-{ix}"), ix + 1, picks.contains(&ix), option.label.clone().into(), description, window, cx)
+            let element = row(format!("claude-ask-option-{key}-{page}-{ix}"), ix + 1, picks.contains(&ix), option.label.clone().into(), description)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.question_pick(key, ix, cx);
                     if let Some(asking) = this.asking_mut(key) {
@@ -425,8 +422,6 @@ impl ClaudePanel {
             own,
             "Something else".into(),
             Some("Answer in your own words".into()),
-            window,
-            cx,
         )
         .on_click(cx.listener(move |this, _, window, cx| this.question_own(key, window, cx)));
         options = options.child(own_row);
@@ -436,8 +431,8 @@ impl ClaudePanel {
                 div()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(hex(INPUT_BORDER))
-                    .bg(hex(INPUT_BG))
+                    .border_color(theme::border_input())
+                    .bg(theme::input_bg())
                     .child(Textarea::new(&asking.texts[page]).appearance(false).bordered(false)),
             );
         }
@@ -447,8 +442,6 @@ impl ClaudePanel {
         let skip = on_raised(
             h_flex().id(SharedString::from(skip_id.clone())).h(control_size()).px_2().rounded(px(5.)).cursor_pointer(),
             &skip_id,
-            window,
-            cx,
         )
         .text_color(theme::muted())
         .child("Skip")
@@ -464,7 +457,7 @@ impl ClaudePanel {
             .h(control_size())
             .px_3()
             .rounded(px(5.))
-            .text_color(hex(ON_ACCENT))
+            .text_color(theme::on_accent())
             .font_weight(FontWeight::SEMIBOLD)
             .child(match () {
                 _ if !last => "Next",
@@ -473,7 +466,7 @@ impl ClaudePanel {
             });
         let next = if answered {
             let lit = |by: f32| Hsla { l: (accent.l + by).clamp(0., 1.), ..accent };
-            motion::interactive(next.cursor_pointer(), &next_id, accent, lit(0.06), lit(-0.05), window, cx)
+            crate::ui::fade_on(next.cursor_pointer(), next_id.clone(), accent, lit(0.06)).pressed(lit(-0.05))
                 .on_click(cx.listener(move |this, _, window, cx| this.question_next(key, window, cx)))
                 .into_any_element()
         } else {
@@ -482,7 +475,7 @@ impl ClaudePanel {
         card = card.child(
             h_flex()
                 .gap(px(6.))
-                .text_size(small_size())
+                .text_size(theme::font_small())
                 .child(skip)
                 .child(div().flex_1())
                 .children(back)

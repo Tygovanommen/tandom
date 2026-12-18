@@ -969,7 +969,7 @@ impl Render for BranchPopup {
                             .gap(px(4.))
                             .mb(px(6.))
                             .child(
-                                div()
+                                ui::well()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
@@ -977,10 +977,6 @@ impl Render for BranchPopup {
                                     .gap(px(6.))
                                     .h(px(30.))
                                     .px(px(8.))
-                                    .rounded(theme::radius())
-                                    .bg(theme::input_bg())
-                                    .border_1()
-                                    .border_color(theme::border_input())
                                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                                     .child(
                                         div()

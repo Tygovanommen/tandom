@@ -43,13 +43,6 @@ impl GitResult {
             None => "git timed out".into(),
         }
     }
-    pub fn or_err(self, what: &str) -> Result<GitResult, String> {
-        if self.ok() {
-            Ok(self)
-        } else {
-            Err(format!("{what}: {}", self.message()))
-        }
-    }
 }
 
 pub fn git_program() -> std::path::PathBuf {
@@ -153,6 +146,8 @@ pub fn is_git_dir(dir: &Path) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct RepoStatus {
     pub branch: Option<String>,
+    /// The commit HEAD is at (`# branch.oid`): with the rest it tells when HEAD moved.
+    pub oid: Option<String>,
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
@@ -201,6 +196,8 @@ impl RepoStatus {
             }
             if let Some(b) = line.strip_prefix("# branch.head ") {
                 s.branch = Some(b.trim().to_string());
+            } else if let Some(oid) = line.strip_prefix("# branch.oid ") {
+                s.oid = Some(oid.trim().to_string());
             } else if let Some(u) = line.strip_prefix("# branch.upstream ") {
                 s.upstream = Some(u.trim().to_string());
             } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
@@ -257,6 +254,24 @@ pub fn is_metadata(path: &str) -> bool {
     path == ".idea/" || path.starts_with(".idea/") || path == ".DS_Store" || path.ends_with("/.DS_Store")
 }
 
+/// The hash HEAD points to; `None` without commits or outside a checkout.
+pub fn head(repo: &Path) -> Option<String> {
+    let result = run(repo, &["rev-parse", "HEAD"]);
+    Some(result.out()).filter(|h| result.ok() && !h.is_empty())
+}
+
+/// The branch that is checked out; `None` on a detached HEAD or outside a checkout.
+pub fn current_branch(repo: &Path) -> Option<String> {
+    let result = run(repo, &["branch", "--show-current"]);
+    Some(result.out()).filter(|name| result.ok() && !name.is_empty())
+}
+
+/// True when git resolves `name` (`rev-parse --verify --quiet`): a ref such as `MERGE_HEAD`,
+/// `HEAD` once there is a commit, or `<rev>^{commit}`.
+pub fn ref_ok(repo: &Path, name: &str) -> bool {
+    run(repo, &["rev-parse", "--verify", "--quiet", name]).ok()
+}
+
 pub fn ref_exists(repo: &Path, r: &str) -> bool {
     run(repo, &["show-ref", "--verify", "--quiet", r]).ok()
 }
@@ -272,44 +287,13 @@ pub fn remotes(repo: &Path) -> Vec<String> {
 
 /// origin's default branch (origin/HEAD), else the current branch, else "main".
 pub fn default_branch(repo: &Path) -> String {
+    origin_head(repo).or_else(|| current_branch(repo)).unwrap_or_else(|| "main".into())
+}
+
+/// The branch origin/HEAD points to, as last fetched (`main` for `origin/main`).
+pub(crate) fn origin_head(repo: &Path) -> Option<String> {
     let head = run(repo, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
-    if head.ok() {
-        let h = head.out();
-        if let Some(b) = h.strip_prefix("origin/") {
-            return b.to_string();
-        }
-    }
-    let cur = run(repo, &["branch", "--show-current"]);
-    if cur.ok() && !cur.out().is_empty() {
-        return cur.out();
-    }
-    "main".into()
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Branches {
-    pub local: Vec<String>,
-    pub remote: Vec<String>,
-}
-
-pub fn list_branches(repo: &Path) -> Result<Branches, String> {
-    let r = run(repo, &["for-each-ref", "--format=%(refname:short)\t%(refname)", "refs/heads", "refs/remotes"])
-        .or_err("git for-each-ref failed")?;
-    let mut local = vec![];
-    let mut remote = vec![];
-    for line in r.out().lines() {
-        let mut parts = line.splitn(2, '\t');
-        let short = parts.next().unwrap_or("");
-        let full = parts.next().unwrap_or("");
-        if full.starts_with("refs/heads/") {
-            local.push(short.to_string());
-        } else if full.starts_with("refs/remotes/") && !full.ends_with("/HEAD") {
-            remote.push(short.to_string());
-        }
-    }
-    local.sort_by_key(|s| s.to_lowercase());
-    remote.sort_by_key(|s| s.to_lowercase());
-    Ok(Branches { local, remote })
+    head.ok().then(|| head.out().strip_prefix("origin/").map(String::from)).flatten()
 }
 
 #[cfg(test)]
@@ -346,6 +330,7 @@ mod tests {
 ? notes.txt\0? .idea/workspace.xml\0? .DS_Store\0";
         let s = RepoStatus::parse_z(out);
         assert_eq!(s.branch.as_deref(), Some("feature/LOGIN-42"));
+        assert_eq!(s.oid.as_deref(), Some("abc"));
         assert_eq!(s.upstream.as_deref(), Some("origin/feature/LOGIN-42"));
         assert_eq!((s.ahead, s.behind), (2, 1));
         assert_eq!(s.changed, 4);

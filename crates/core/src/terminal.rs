@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -192,7 +192,8 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// The text of each visible line, trailing spaces removed (tests, debugging).
+    /// The text of each visible line, trailing spaces removed.
+    #[cfg(test)]
     pub fn text_lines(&self) -> Vec<String> {
         self.rows
             .iter()
@@ -519,10 +520,6 @@ impl Terminal {
         }
     }
 
-    pub fn select_clear(&self) {
-        self.term.lock().selection = None;
-    }
-
     /// Selects everything, history included.
     pub fn select_all(&self) {
         let mut term = self.term.lock();
@@ -632,15 +629,8 @@ fn shell_program(program: Option<(String, Vec<String>)>) -> Option<tty::Shell> {
     if let Some((program, args)) = program {
         return Some(tty::Shell::new(program, args));
     }
-    #[cfg(unix)]
-    {
-        let shell = std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "/bin/zsh".into());
-        Some(tty::Shell::new(shell, vec!["-l".into()]))
-    }
-    #[cfg(not(unix))]
-    {
-        None // alacritty's default shell
-    }
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "/bin/zsh".into());
+    Some(tty::Shell::new(shell, vec!["-l".into()]))
 }
 
 /// Environment for the shell: the PATH a terminal app would have, a terminal type that
@@ -945,11 +935,6 @@ pub fn run_bytes(commands: &str, bracketed: bool) -> Vec<u8> {
     out
 }
 
-/// A short label for a folder in a terminal tab: its name.
-pub fn folder_label(dir: &Path) -> String {
-    dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,7 +1068,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn runs_a_program_in_a_pty_with_colours() {
         let dir = tempfile::tempdir().unwrap();
@@ -1121,7 +1105,6 @@ mod tests {
         assert_eq!(events.iter().filter(|e| matches!(e, TerminalEvent::Exited(_))).count(), 1, "{events:?}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn links_on_screen_are_found_also_when_wrapped() {
         let dir = tempfile::tempdir().unwrap();
@@ -1148,7 +1131,6 @@ mod tests {
         assert_eq!(terminal.link_at(1, 6), Some(wrapped));
     }
 
-    #[cfg(unix)]
     #[test]
     fn typed_input_reaches_the_program_and_selection_copies() {
         let dir = tempfile::tempdir().unwrap();
@@ -1174,7 +1156,7 @@ mod tests {
         terminal.select_update(0, 1, true);
         assert_eq!(terminal.selection_text().as_deref(), Some("hi"));
         assert!(terminal.screen().rows[0][0].selected);
-        terminal.select_clear();
+        terminal.term.lock().selection = None;
         assert_eq!(terminal.selection_text(), None);
         terminal.resize(20, 3, 8., 16.);
         let screen = terminal.screen();

@@ -98,9 +98,6 @@ fn speed_search_match(labels: &[&str], query: &str, from: Option<usize>, step: S
     }
 }
 
-/// What a row of the tree's menu does.
-type MenuAction = Box<dyn Fn(&mut FilesPanel, &mut Window, &mut Context<FilesPanel>)>;
-
 /// The right-click menu of a row of the tree.
 struct TreeMenu {
     path: PathBuf,
@@ -162,6 +159,12 @@ pub struct FilesPanel {
 }
 
 impl EventEmitter<FilesEvent> for FilesPanel {}
+
+impl ui::MenuOwner for FilesPanel {
+    fn close_menu(&mut self) {
+        self.menu = None;
+    }
+}
 
 impl FilesPanel {
     pub fn new(repos: Vec<RepoRoot>, expanded: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -273,9 +276,15 @@ impl FilesPanel {
                     (Some(opening), [(_, dir)]) if opening == dir => this.opening.take(),
                     _ => None,
                 };
+                let mut changed = false;
                 for (nodes, dir) in loaded {
                     this.loading.retain(|d| *d != dir);
-                    this.tree.set_children(dir, nodes);
+                    changed |= this.tree.set_children(dir, nodes);
+                }
+                // A refresh that found every folder as it was leaves the rows, the scroll position
+                // and a folder that is sliding open alone.
+                if !changed && opened.is_none() {
+                    return;
                 }
                 this.rebuild_rows();
                 if let Some(dir) = opened {
@@ -684,34 +693,13 @@ impl FilesPanel {
             ("Delete", format!("Delete {what}? This can not be undone."), "Delete")
         };
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let view = view.clone();
-            let paths = paths.clone();
-            dialog.title(title).w(px(440.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(div().text_color(theme::text_soft()).child(text.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                ui::button("delete-cancel", "Cancel", ui::ButtonKind::Secondary, false)
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(ui::button("delete-confirm", confirm, ui::ButtonKind::Danger, false).on_click(
-                                move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let paths = paths.clone();
-                                    view.update(cx, |this, cx| this.delete(paths, window, cx));
-                                },
-                            )),
-                    ),
-            )
-        });
+        ui::confirm(title, text, "delete-cancel")
+            .width(px(440.))
+            .action("delete-confirm", confirm, ui::ButtonKind::Danger, move |window, cx| {
+                let paths = paths.clone();
+                view.update(cx, |this, cx| this.delete(paths, window, cx));
+            })
+            .open(window, cx);
     }
 
     /// "Add to .gitignore" of a new file in the Commit view; git state is read again after.
@@ -970,7 +958,7 @@ impl FilesPanel {
             .pb(px(6.));
         let height = search_closed_gap() + (search_box_height() - search_closed_gap()) * t;
         div().flex_none().h(height).overflow_hidden().when(t > 0., |slot| slot.child(field.child(
-            div()
+            ui::well()
                 .id("search-box")
                 .flex()
                 .items_center()
@@ -978,10 +966,6 @@ impl FilesPanel {
                 .h(px(28.))
                 .pl(px(8.))
                 .pr(px(8.))
-                .rounded(theme::radius())
-                .bg(theme::input_bg())
-                .border_1()
-                .border_color(theme::border_input())
                 // Up, Down and Escape belong to the result list while the box has focus.
                 .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                     if this.results.is_some() {
@@ -1321,21 +1305,10 @@ impl FilesPanel {
             .iter()
             .map(|p| self.root_of(p).and_then(|(_, root)| relative(p, &root.dir)).filter(|rel| !rel.is_empty()))
             .collect();
-        let item = |id: &'static str, label: &'static str, hint: String, cx: &mut Context<Self>, action: MenuAction| {
-            ui::menu_row(id, false).child(div().flex_1().child(label)).child(ui::menu_hint(hint)).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.menu = None;
-                    action(this, window, cx);
-                    cx.notify();
-                },
-            ))
-        };
-        let disabled =
-            |id: &'static str, label: &'static str| ui::menu_row_disabled(id).child(div().flex_1().child(label));
 
         let new_file = {
             let folder = folder.clone();
-            item(
+            ui::menu_item(
                 "tree-new-file",
                 "New File…",
                 String::new(),
@@ -1345,7 +1318,7 @@ impl FilesPanel {
         };
         let new_dir = {
             let folder = folder.clone();
-            item(
+            ui::menu_item(
                 "tree-new-dir",
                 "New Directory…",
                 String::new(),
@@ -1355,7 +1328,7 @@ impl FilesPanel {
         };
         let copy = {
             let targets = targets.clone();
-            item(
+            ui::menu_item(
                 "tree-copy",
                 "Copy",
                 String::new(),
@@ -1365,7 +1338,7 @@ impl FilesPanel {
         };
         let copy_path = {
             let text = targets.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
-            item(
+            ui::menu_item(
                 "tree-copy-path",
                 "Copy Path",
                 String::new(),
@@ -1374,7 +1347,7 @@ impl FilesPanel {
             )
         };
         let copy_relative = rels.map(|rels| rels.join("\n")).map(|rel| {
-            item(
+            ui::menu_item(
                 "tree-copy-relative",
                 "Copy Relative Path",
                 String::new(),
@@ -1383,14 +1356,14 @@ impl FilesPanel {
             )
         });
         let paste_row = if paste.is_empty() {
-            disabled("tree-paste", "Paste").into_any_element()
+            ui::menu_item_disabled("tree-paste", "Paste", "").into_any_element()
         } else {
             let hint = match paste.as_slice() {
                 [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                 many => format!("{} items", many.len()),
             };
             let (folder, sources) = (folder.clone(), paste.clone());
-            item(
+            ui::menu_item(
                 "tree-paste",
                 "Paste",
                 hint,
@@ -1401,7 +1374,7 @@ impl FilesPanel {
         };
         let add_to_claude = {
             let targets = targets.clone();
-            item(
+            ui::menu_item(
                 "tree-add-to-claude",
                 "Add to Claude",
                 String::new(),
@@ -1435,7 +1408,7 @@ impl FilesPanel {
                 };
                 let history_label = if target.path.is_none() { "Show Git Log" } else { "Show Git History" };
                 rows.push(
-                    item(
+                    ui::menu_item(
                         "tree-history",
                         history_label,
                         String::new(),
@@ -1448,7 +1421,7 @@ impl FilesPanel {
                 rows.push(match own_change {
                     Some(change) => {
                         let root = root.clone();
-                        item(
+                        ui::menu_item(
                             "tree-diff",
                             "Show Diff",
                             String::new(),
@@ -1459,15 +1432,15 @@ impl FilesPanel {
                         )
                         .into_any_element()
                     }
-                    None if kind == RowKind::File => disabled("tree-diff", "Show Diff").into_any_element(),
+                    None if kind == RowKind::File => ui::menu_item_disabled("tree-diff", "Show Diff", "").into_any_element(),
                     None => div().into_any_element(),
                 });
                 rows.push(if changes.is_empty() {
-                    disabled("tree-rollback", "Rollback…").into_any_element()
+                    ui::menu_item_disabled("tree-rollback", "Rollback…", "").into_any_element()
                 } else {
                     let files = vec![(root.clone(), changes.clone())];
                     let hint = if kind == RowKind::File { String::new() } else { changes.len().to_string() };
-                    item(
+                    ui::menu_item(
                         "tree-rollback",
                         "Rollback…",
                         hint,
@@ -1486,7 +1459,7 @@ impl FilesPanel {
         let delete = deletable.then(|| {
             let label = if file_menu::TRASH { "Move to Trash…" } else { "Delete…" };
             let hint = if many { doomed.len().to_string() } else { String::new() };
-            item(
+            ui::menu_item(
                 "tree-delete",
                 label,
                 hint,
@@ -1496,29 +1469,23 @@ impl FilesPanel {
             .text_color(theme::red_text())
         });
 
-        deferred(
-            anchored().position(at).snap_to_window_with_margin(px(8.)).child(
-                ui::popup()
-                    .w(px(240.))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        cx.notify();
-                    }))
-                    .child(ui::menu_title(title))
-                    .child(new_file)
-                    .child(new_dir)
-                    .child(ui::menu_separator())
-                    .child(copy)
-                    .child(copy_path)
-                    .children(copy_relative)
-                    .child(paste_row)
-                    .child(ui::menu_separator())
-                    .child(add_to_claude)
-                    .when(!git_rows.is_empty(), |menu| menu.child(ui::menu_separator()).children(git_rows))
-                    .when_some(delete, |menu, delete| menu.child(ui::menu_separator()).child(delete)),
-            ),
+        ui::context_menu(
+            at,
+            1,
+            ui::menu_popup(px(240.), cx)
+                .child(ui::menu_title(title))
+                .child(new_file)
+                .child(new_dir)
+                .child(ui::menu_separator())
+                .child(copy)
+                .child(copy_path)
+                .children(copy_relative)
+                .child(paste_row)
+                .child(ui::menu_separator())
+                .child(add_to_claude)
+                .when(!git_rows.is_empty(), |menu| menu.child(ui::menu_separator()).children(git_rows))
+                .when_some(delete, |menu, delete| menu.child(ui::menu_separator()).child(delete)),
         )
-        .with_priority(1)
     }
 }
 

@@ -21,7 +21,7 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
-use crate::api::{PastSession, TranscriptItem};
+use crate::agent::{PastSession, Provider, TranscriptItem};
 
 /// Longest title, in characters (including the "…" of a cut one).
 pub const TITLE_CHARS: usize = 60;
@@ -86,7 +86,7 @@ pub fn list_past_sessions_in(projects_dir: &Path, cwd: &Path) -> Vec<PastSession
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            out.push(PastSession { id, title, modified_unix, provider: crate::api::Provider::Claude });
+            out.push(PastSession { id, title, modified_unix, provider: Provider::Claude });
         }
     }
     out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.id.cmp(&b.id)));
@@ -243,7 +243,7 @@ fn prompt_title(line: &str) -> Option<String> {
         Some(at) if at > 0 => &text[..at],
         _ => text,
     };
-    let title = crate::claude::one_line(text, TITLE_CHARS - 1);
+    let title = crate::text::one_line(text, TITLE_CHARS);
     (!title.is_empty()).then_some(title)
 }
 

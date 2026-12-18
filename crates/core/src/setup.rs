@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::api::ClaudeConnection;
+use crate::state::ClaudeConnection;
 
 /// One tool the app relies on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub fn check(connection: ClaudeConnection) -> SetupCheck {
         git: ToolCheck { program: crate::env::find("git"), signed_in: true },
         claude: ToolCheck {
             program: crate::env::find("claude"),
-            signed_in: claude_signed_in(&home, claude_dir.as_deref(), connection, crate::api::api_key_in_env()),
+            signed_in: claude_signed_in(&home, claude_dir.as_deref(), connection, crate::agent::api_key_in_env()),
         },
         codex: ToolCheck { program: crate::codex::find_program(), signed_in: codex_signed_in(&crate::codex::codex_home()) },
     }

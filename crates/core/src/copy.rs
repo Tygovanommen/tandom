@@ -110,14 +110,8 @@ pub fn plain_copy(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(unix)]
 fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(fs::read_link(src)?, dst)
-}
-
-#[cfg(not(unix))]
-fn copy_symlink(_src: &Path, _dst: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks are not supported here"))
 }
 
 /// Recursively deletes a file or folder. Symlinks inside it, or `path`
@@ -201,7 +195,6 @@ mod tests {
         assert!(!tmp.path().join("dstdir/srcdir").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn copy_keeps_symlinks_as_symlinks() {
         use std::os::unix::fs::symlink;
@@ -236,7 +229,6 @@ mod tests {
         assert_eq!(fs::read_to_string(tmp.path().join("b/x")).unwrap(), "mine");
     }
 
-    #[cfg(unix)]
     #[test]
     fn delete_does_not_follow_symlinks() {
         use std::os::unix::fs::symlink;
@@ -257,7 +249,6 @@ mod tests {
         assert!(outside.join("sub/deep.txt").is_file(), "symlink target kept");
     }
 
-    #[cfg(unix)]
     #[test]
     fn deleting_a_symlink_removes_only_the_link() {
         use std::os::unix::fs::symlink;
@@ -282,7 +273,6 @@ mod tests {
         assert!(!f.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn delete_removes_read_only_files() {
         use std::os::unix::fs::PermissionsExt;

@@ -13,7 +13,6 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, NewRepo, RepoKind, RepoSource, Workspace};
-use tandom_core::model;
 
 use crate::theme::px;
 use crate::{assets, theme, ui};
@@ -346,11 +345,8 @@ impl NewWorkspaceDialog {
                 if name.is_empty() {
                     return Some("".into());
                 }
-                if !model::is_valid_name(&name) {
-                    return Some("Name: use letters, digits, '-', '_' and '.', for example acme.".into());
-                }
-                if taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
-                    return Some(format!("A workspace called {name} already exists.").into());
+                if let Err(problem) = api::check_workspace_name(&name, taken.iter().map(String::as_str)) {
+                    return Some(problem.into());
                 }
                 if filled.is_empty() {
                     return Some("Add a repo: a git URL to clone, or a folder with a clone.".into());
@@ -380,8 +376,8 @@ impl NewWorkspaceDialog {
             if repo.is_empty() {
                 return Some(format!("Give {source} a name.").into());
             }
-            if !model::is_valid_name(repo) {
-                return Some(format!("Repo name {repo}: use letters, digits, '-', '_' and '.'.").into());
+            if let Err(problem) = api::check_repo_name(repo) {
+                return Some(problem.into());
             }
             if filled[..n].iter().any(|(other, _, _, _)| other.eq_ignore_ascii_case(repo)) {
                 return Some(format!("Two repos are called {repo}.").into());
@@ -479,23 +475,6 @@ impl NewWorkspaceDialog {
         .detach();
     }
 
-    fn label(text: &'static str) -> Div {
-        div().text_size(theme::font_small()).text_color(theme::muted()).child(text)
-    }
-
-    /// A square icon button for inside a repo row.
-    fn icon_button(id: ElementId, icon: &'static str, disabled: bool) -> ui::Fade {
-        ui::fade(id, theme::border_input(), if disabled { theme::border_input() } else { theme::border_popover() })
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(28.))
-            .rounded(theme::radius())
-            .map(|b| if disabled { b.opacity(0.45) } else { b.cursor_pointer().active(|s| s.opacity(0.82)) })
-            .child(ui::glyph(icon, px(14.), theme::text_soft()))
-    }
-
     /// The note under a repo row, indented to start under the source field.
     fn note(text: String, colour: Hsla) -> Div {
         div().pl(px(136.)).text_size(theme::font_tiny()).text_color(colour).truncate().child(text)
@@ -554,7 +533,7 @@ impl NewWorkspaceDialog {
                             )
                             // where the folder button is on a new row, so the buttons line up
                             .child(div().flex_none().size(px(28.)))
-                            .child(Self::icon_button(ui::eid(tooltip_id, ix), icon, busy).when(!busy, |b| {
+                            .child(ui::icon_button(ui::eid(tooltip_id, ix), icon, busy).when(!busy, |b| {
                                 b.on_click(cx.listener(move |this, _, _, cx| this.toggle_removing(ix, cx)))
                             })),
                     )
@@ -679,14 +658,14 @@ impl Render for NewWorkspaceDialog {
                                 .child(Input::new(&row.source).id(ui::eid("new-ws-source", ix)).disabled(busy)),
                         )
                         .child(
-                            Self::icon_button(ui::eid("new-ws-browse", ix), assets::ICON_FOLDER, busy)
+                            ui::icon_button(ui::eid("new-ws-browse", ix), assets::ICON_FOLDER, busy)
                                 .when(!busy, |b| {
                                     b.on_click(cx.listener(move |this, _, window, cx| this.browse(id, window, cx)))
                                 }),
                         )
                         .when(removable, |line| {
                             line.child(
-                                Self::icon_button(ui::eid("new-ws-remove", ix), assets::ICON_CLOSE, busy)
+                                ui::icon_button(ui::eid("new-ws-remove", ix), assets::ICON_CLOSE, busy)
                                     .when(!busy, |b| {
                                         b.on_click(cx.listener(move |this, _, _, cx| this.remove_row(id, cx)))
                                     }),
@@ -705,10 +684,10 @@ impl Render for NewWorkspaceDialog {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(Self::label("Name"))
+                    .child(ui::field_label("Name"))
                     .child(Input::new(&self.name).id("new-ws-name").disabled(busy || editing))
                     .child(
-                        div().flex().items_center().gap(px(8.)).child(Self::label(where_label)).child(
+                        div().flex().items_center().gap(px(8.)).child(ui::field_label(where_label)).child(
                             div()
                                 .id("new-ws-where")
                                 .min_w_0()
@@ -725,7 +704,7 @@ impl Render for NewWorkspaceDialog {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(Self::label("Repos: a git URL to clone, or a folder with a clone on this computer"))
+                    .child(ui::field_label("Repos: a git URL to clone, or a folder with a clone on this computer"))
                     .children(existing_rows)
                     .children(repo_rows)
                     .child(
@@ -771,14 +750,7 @@ impl Render for NewWorkspaceDialog {
                 _ => div().id("new-ws-status"),
             })
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        ui::button("new-ws-cancel", "Cancel", ui::ButtonKind::Secondary, busy)
-                            .when(!busy, |b| b.on_click(|_, window, cx| window.close_dialog(cx))),
-                    )
+                ui::dialog_footer(ui::cancel_button("new-ws-cancel", "Cancel", busy))
                     .child({
                         let disabled = busy || problem.is_some();
                         let label = match (editing, busy) {

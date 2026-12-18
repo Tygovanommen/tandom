@@ -13,7 +13,6 @@ pub const NEW_SESSION_TITLE: &str = "New session";
 pub const TITLE_CHARS: usize = 40;
 
 /// A turn shorter than this ends without a sound: the user is still looking at it.
-#[allow(dead_code)] // used by the shell (through `sound_for_turn`), not by claude_demo
 pub const QUIET_TURN: Duration = Duration::from_secs(3);
 
 /// The session title for a first prompt: one line, at most [`TITLE_CHARS`] characters.
@@ -266,7 +265,6 @@ pub fn pasted_paths(text: &str, exists: impl Fn(&Path) -> bool) -> Option<Vec<Pa
 /// - Otherwise the done sound when that is on, unless the user watched a turn that took no
 ///   longer than [`QUIET_TURN`] (a quick answer in view needs no sound; one in another session,
 ///   ticket or app does).
-#[allow(dead_code)] // for the shell; claude_demo has no use for it
 pub fn sound_for_turn(
     settings: &ClaudeSettings,
     took: Duration,
@@ -304,7 +302,6 @@ pub fn ago(now_unix: u64, then_unix: u64) -> String {
 
 /// The label of a model id among `models` (a provider's picker list); an id that is not listed
 /// is shown as it is.
-#[allow(dead_code)] // for the settings dialog; claude_demo has no use for it
 pub fn model_label(models: &[ModelChoice], id: Option<&str>) -> String {
     models
         .iter()

@@ -5,7 +5,6 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api;
@@ -113,17 +112,10 @@ impl Render for NameDialog {
             .child(Input::new(&self.input).id("new-entry-input").disabled(busy))
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).truncate().child(format!("In {}", self.dir.display())))
             .when_some(self.error.clone(), |col, error| {
-                col.child(div().id("new-entry-error").text_size(theme::font_small()).text_color(theme::red_text()).child(error))
+                col.child(ui::error_text(error).id("new-entry-error"))
             })
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        ui::button("new-entry-cancel", "Cancel", ui::ButtonKind::Secondary, busy)
-                            .when(!busy, |b| b.on_click(|_, window, cx| window.close_dialog(cx))),
-                    )
+                ui::dialog_footer(ui::cancel_button("new-entry-cancel", "Cancel", busy))
                     .child(
                         ui::button("new-entry-create", if busy { "Creating…" } else { "Create" }, ui::ButtonKind::Primary(accent), disabled)
                             .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))),

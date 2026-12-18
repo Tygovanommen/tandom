@@ -553,11 +553,7 @@ impl Shell {
                             .children(rows),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(ui::button("rollback-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
+                        ui::dialog_footer(ui::cancel_button("rollback-cancel", "Cancel", false))
                             .child(ui::button("rollback-confirm", "Rollback", ui::ButtonKind::Danger, false).on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 let files = files.clone();
@@ -719,40 +715,25 @@ impl Shell {
             "Delete the local branch {branch} in {}? A branch with commits that are not merged anywhere is not deleted.",
             repo.name
         );
-        window.open_dialog(cx, move |dialog, _, _| {
-            let (view, repo, branch) = (view.clone(), repo.clone(), branch.clone());
-            dialog.title("Delete Branch").w(px(440.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(div().text_color(theme::text_soft()).child(text.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(ui::button("delete-branch-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
-                            .child(ui::button("delete-branch-confirm", "Delete", ui::ButtonKind::Danger, false).on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let (repo, branch) = (repo.clone(), branch.clone());
-                                view.update(cx, |this, cx| {
-                                    this.run_git_job(
-                                        format!("Deleting {branch}…"),
-                                        "Delete branch".into(),
-                                        move || {
-                                            let result = api::git_delete_branch(&repo.dir, &branch);
-                                            vec![(repo, result)]
-                                        },
-                                        |_, _, _, _| {},
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            })),
-                    ),
-            )
-        });
+        ui::confirm("Delete Branch", text, "delete-branch-cancel")
+            .width(px(440.))
+            .action("delete-branch-confirm", "Delete", ui::ButtonKind::Danger, move |window, cx| {
+                let (repo, branch) = (repo.clone(), branch.clone());
+                view.update(cx, |this, cx| {
+                    this.run_git_job(
+                        format!("Deleting {branch}…"),
+                        "Delete branch".into(),
+                        move || {
+                            let result = api::git_delete_branch(&repo.dir, &branch);
+                            vec![(repo, result)]
+                        },
+                        |_, _, _, _| {},
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .open(window, cx);
         cx.notify();
     }
 }

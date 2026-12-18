@@ -7,13 +7,10 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::OnceLock;
-#[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
 use wait_timeout::ChildExt;
 
 static PATH: OnceLock<OsString> = OnceLock::new();
@@ -50,7 +47,6 @@ fn extra_dirs() -> Vec<PathBuf> {
 }
 
 /// PATH as an interactive login shell sees it (so .zshrc additions like Herd's are included).
-#[cfg(unix)]
 fn shell_path() -> Option<OsString> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let mut child = Command::new(shell)
@@ -80,26 +76,14 @@ fn shell_path() -> Option<OsString> {
     Some(OsString::from(&out[start..end]))
 }
 
-#[cfg(not(unix))]
-fn shell_path() -> Option<OsString> {
-    None
-}
-
 /// Full path of a program on the PATH above, e.g. `find("claude")`.
 pub fn find(name: &str) -> Option<PathBuf> {
     std::env::split_paths(path()).map(|dir| dir.join(name)).find(|candidate| is_executable(candidate))
 }
 
 fn is_executable(p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        p.is_file() && p.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        p.is_file()
-    }
+    use std::os::unix::fs::PermissionsExt;
+    p.is_file() && p.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
 
 /// A Command for `program` with our PATH.

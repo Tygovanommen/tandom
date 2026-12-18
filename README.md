@@ -101,7 +101,6 @@ Every [release](https://github.com/Tygovanommen/tandom/releases) has:
 | File | System |
 |---|---|
 | `Tandom-macos-arm64.dmg` | macOS, Apple silicon |
-| `Tandom-macos-x64.dmg` | macOS, Intel |
 | `Tandom-windows-x64.exe` | Windows, x64 |
 
 On macOS, open the disk image and drag Tandom to Applications. The app is not notarized by Apple,

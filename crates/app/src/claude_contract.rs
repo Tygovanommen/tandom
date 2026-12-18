@@ -84,7 +84,8 @@ pub enum ClaudePanelEvent {
     /// Claude started a dev server (its output or Claude's answer named its local address):
     /// show it in a browser tab of the ticket, unless one already shows that server.
     OpenServer(String),
-    /// A web link in Claude's answer was clicked: open it in a new browser tab.
+    /// A web link in Claude's answer was clicked, or a command Claude ran opened a web page
+    /// (`open https://..`, see `tandom_core::browser_shim`): open it in a new browser tab.
     OpenLink(String),
     /// The hide button in the panel's header: collapse the panel (the title bar reopens it).
     Hide,
@@ -93,4 +94,7 @@ pub enum ClaudePanelEvent {
     ShowChange(PathBuf),
     /// Commit… in the Changes card: show the Commit view.
     ShowCommit,
+    /// A file name was clicked (a tool row, or a link to a file in Claude's answer): open the
+    /// file (full path) in an editor tab, with the cursor on `line` (1-based) when given.
+    OpenFile { path: PathBuf, line: Option<usize> },
 }

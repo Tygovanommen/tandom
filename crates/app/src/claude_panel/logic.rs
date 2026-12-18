@@ -63,6 +63,12 @@ impl ToolLine {
     pub fn image(&self) -> Option<&Path> {
         self.path.as_deref().filter(|path| is_image(path))
     }
+
+    /// The file this row's tool read or changed, when it is not a picture: clicking the row
+    /// opens it in the editor.
+    pub fn file(&self) -> Option<&Path> {
+        self.path.as_deref().filter(|path| self.is_file && !is_image(path))
+    }
 }
 
 /// How a turn left a file, in the Changes card under its answer (the Commit view's words).
@@ -145,6 +151,44 @@ pub fn repo_list(names: &[String]) -> String {
 pub fn is_image(path: &Path) -> bool {
     let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg")
+}
+
+/// The file a link in Claude's answer points at, with its 1-based line: `file:///abs/a.rs`,
+/// `/abs/a.rs`, or a path relative to one of `roots` (as for [`tool_line`]: the repos first,
+/// then the ticket folder), each optionally followed by `:12`, `:12:5` or `#L12`. `None` when
+/// it names no existing file (it then opens as before, through the system).
+pub fn link_file(url: &str, roots: &[(PathBuf, String)]) -> Option<(PathBuf, Option<usize>)> {
+    let text = url.strip_prefix("file://").unwrap_or(url);
+    if text.is_empty() || text.contains("://") || text.starts_with("mailto:") {
+        return None;
+    }
+    let text = text.replace("%20", " ");
+    let (text, line) = split_line(&text);
+    let path = Path::new(text);
+    let candidates: Vec<PathBuf> =
+        if path.is_absolute() { vec![path.to_path_buf()] } else { roots.iter().map(|(dir, _)| dir.join(path)).collect() };
+    candidates.into_iter().find(|candidate| candidate.is_file()).map(|found| (found, line))
+}
+
+/// `a.rs:12:5` and `a.rs#L12` as the path and line 12; a path without a line as itself.
+fn split_line(text: &str) -> (&str, Option<usize>) {
+    if let Some((path, rest)) = text.rsplit_once("#L") {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        return (path, digits.parse().ok());
+    }
+    let mut path = text;
+    let mut numbers = Vec::new();
+    for _ in 0..2 {
+        match path.rsplit_once(':') {
+            Some((rest, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+                numbers.push(n);
+                path = rest;
+            }
+            _ => break,
+        }
+    }
+    // the first number is the line; the one after it (pushed first) the column
+    (path, numbers.last().and_then(|n| n.parse().ok()))
 }
 
 /// Turns a tool name and its one-line summary into a row. `roots` are the folders paths are
@@ -634,7 +678,7 @@ mod tests {
     use tandom_core::api::{claude_models, ClaudeSettings, ModelChoice, Provider, Sound};
 
     use super::{
-        ago, denied_reason, effort_hint, effort_label, effort_short, friendly_model, login_needed, model_label,
+        link_file, split_line, ago, denied_reason, effort_hint, effort_label, effort_short, friendly_model, login_needed, model_label,
         pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
         sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
         CODEX_DEFAULT_MODEL_HINT, DEFAULT_MODEL_HINT,
@@ -990,5 +1034,31 @@ mod tests {
         assert_eq!(session_permission_mode(Provider::Codex, None, &settings), "workspace-write");
         assert_eq!(session_permission_mode(Provider::Codex, Some("plan"), &settings), "workspace-write");
         assert_eq!(session_permission_mode(Provider::Codex, Some("read-only"), &settings), "read-only");
+    }
+
+    #[test]
+    fn link_lines() {
+        assert_eq!(split_line("src/a.rs"), ("src/a.rs", None));
+        assert_eq!(split_line("src/a.rs:12"), ("src/a.rs", Some(12)));
+        assert_eq!(split_line("src/a.rs:12:5"), ("src/a.rs", Some(12)));
+        assert_eq!(split_line("src/a.rs#L40"), ("src/a.rs", Some(40)));
+        assert_eq!(split_line("C:/x"), ("C:/x", None));
+    }
+
+    #[test]
+    fn links_to_files_of_the_ticket() {
+        let dir = std::env::temp_dir().join(format!("tandom-link-file-{}", std::process::id()));
+        let repo = dir.join("backend");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "").unwrap();
+        let roots = vec![(repo.clone(), "backend".to_string()), (dir.clone(), String::new())];
+        assert_eq!(link_file("src/a.rs:3", &roots), Some((repo.join("src/a.rs"), Some(3))));
+        assert_eq!(link_file("backend/src/a.rs", &roots), Some((dir.join("backend/src/a.rs"), None)));
+        let absolute = format!("file://{}", repo.join("src/a.rs").display());
+        assert_eq!(link_file(&absolute, &roots), Some((repo.join("src/a.rs"), None)));
+        assert_eq!(link_file("src/missing.rs", &roots), None);
+        assert_eq!(link_file("https://example.com", &roots), None);
+        assert_eq!(link_file("mailto:a@b.c", &roots), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

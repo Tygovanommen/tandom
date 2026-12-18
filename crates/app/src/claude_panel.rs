@@ -1340,6 +1340,8 @@ impl ClaudePanel {
         let mut ended: Option<TurnEnd> = None;
         // A dev server Claude started, to open in a browser tab.
         let mut server: Option<String> = None;
+        // Web pages a command opened through Tandom's `open`, for browser tabs.
+        let mut opened: Vec<String> = Vec::new();
         match event {
             ClaudeEvent::SessionStarted { session_id, model } => {
                 if session.info.id.as_deref() != Some(session_id.as_str()) {
@@ -1528,6 +1530,7 @@ impl ClaudePanel {
                     finish_agent_tools(session, &call, outcome == AgentOutcome::Completed);
                 }
             }
+            ClaudeEvent::OpenUrl(url) => opened.push(url),
             ClaudeEvent::RateLimits(windows) => {
                 let usage = cx.default_global::<ClaudeUsage>();
                 // a later event may name fewer windows: keep the others
@@ -1548,6 +1551,9 @@ impl ClaudePanel {
         }
         if let Some(url) = server {
             self.open_server(key, url, cx);
+        }
+        for url in opened {
+            cx.emit(ClaudePanelEvent::OpenLink(url));
         }
         if sessions_changed {
             self.emit_sessions(cx);
@@ -3564,8 +3570,15 @@ fn render_item(
                         if web {
                             let url = url.to_string();
                             panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::OpenLink(url))).ok();
-                        } else {
-                            cx.open_url(url);
+                            return;
+                        }
+                        // a link to a file of the ticket (`src/a.rs`, `src/a.rs:12`, `file:///..`)
+                        let file = panel.read_with(cx, |this, _| logic::link_file(url, &this.roots())).ok().flatten();
+                        match file {
+                            Some((path, line)) => {
+                                panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::OpenFile { path, line })).ok();
+                            }
+                            None => cx.open_url(url),
                         }
                     },
                 ))
@@ -3712,6 +3725,17 @@ fn render_item(
                                 .on_click(move |_, window, cx| {
                                     let path = path.clone();
                                     panel.update(cx, |this, cx| this.show_image(path, window, cx)).ok();
+                                })
+                        })
+                        // Any other file it read or changed: a click opens it in the editor.
+                        .when_some(row.line.file().filter(|_| !failed).map(Path::to_path_buf), |el, path| {
+                            let panel = panel.clone();
+                            el.cursor_pointer()
+                                .hover(|el| el.bg(hex(HOVER)))
+                                .tooltip(tip(format!("Open {}", path.display())))
+                                .on_click(move |_, _, cx| {
+                                    let path = path.clone();
+                                    panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::OpenFile { path, line: None })).ok();
                                 })
                         });
                     motion::enter(

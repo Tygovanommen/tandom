@@ -1037,7 +1037,27 @@ impl Shell {
                 }
                 self.show_commit_view(window, cx);
             }
+            ClaudePanelEvent::OpenFile { path, line } => self.open_claude_file(dir, path, *line, window, cx),
         }
+    }
+
+    /// A file name clicked in the Claude panel of ticket `dir`: open it in an editor tab. Agentic
+    /// mode has no editor, so it switches back to the normal layout first.
+    fn open_claude_file(&mut self, dir: &Path, path: &Path, line: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.as_deref() != Some(dir) {
+            return;
+        }
+        if !path.is_file() {
+            let text = format!("{} no longer exists.", path.display());
+            self.push_card(Some(dir), "Open file", &text, cards::Tone::Info, None, cx);
+            return;
+        }
+        self.leave_agentic_mode(window, cx);
+        if let Some(view) = self.views.get(dir) {
+            let at = line.map(|line| (line, 1));
+            view.editor.update(cx, |editor, cx| editor.open(path.to_path_buf(), at, true, window, cx));
+        }
+        cx.notify();
     }
 
     /// A web address clicked in the Claude panel or a terminal of ticket `dir`: macOS shows it

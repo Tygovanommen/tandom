@@ -748,6 +748,9 @@ impl Session {
     /// [`crate::api::ClaudeSession`]'s `both!` macro has a matching method on both variants.
     pub fn respond_permission(&self, _request_id: &str, _allow: bool, _input: &Value) {}
 
+    /// A no-op, like [`Self::respond_permission`]: Codex never asks questions.
+    pub fn answer_questions(&self, _request_id: &str, _input: &Value, _answers: Option<&[(String, String)]>) {}
+
     /// Interrupts the running turn (SIGINT, then a kill after the grace time); a
     /// `Done { ok: false, .. }` follows. Does nothing when idle. Returns at once.
     pub fn stop(&self) {

@@ -903,6 +903,27 @@ impl Provider {
 ///
 /// [`TextDelta`]: ClaudeEvent::TextDelta
 /// [`Text`]: ClaudeEvent::Text
+/// One question of Claude's `AskUserQuestion` tool ([`ClaudeEvent::Questions`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// The full question.
+    pub question: String,
+    /// A short label for it ("Commit"); may be empty.
+    pub header: String,
+    /// Claude's choices, usually 2 to 4. The user may also answer in their own words.
+    pub options: Vec<QuestionOption>,
+    /// Several options may be picked at once.
+    pub multi_select: bool,
+}
+
+/// One choice of a [`Question`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    /// What picking it means; may be empty.
+    pub description: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClaudeEvent {
     /// The CLI reported its session id; store it to resume later. Emitted at once when the
@@ -934,6 +955,12 @@ pub enum ClaudeEvent {
     /// for Claude Code: Codex always runs non-interactively (`approval_policy="never"`, see the
     /// `codex` module docs) and never asks.
     PermissionRequest { request_id: String, tool_name: String, summary: String, input: Value },
+    /// Claude asks the user questions (its `AskUserQuestion` tool, which arrives as a
+    /// `can_use_tool` request like [`PermissionRequest`](ClaudeEvent::PermissionRequest)) and
+    /// waits for the answers. Answer with [`ClaudeSession::answer_questions`]; `input` is the
+    /// tool's raw input, sent back with the answers. `questions` is never empty. Only sent for
+    /// Claude Code.
+    Questions { request_id: String, questions: Vec<Question>, input: Value },
     /// A tool call finished. `ok` false: it failed or was not allowed. `server_url`:
     /// a local address its output announces a server on ("Local: http://localhost:5173/", see
     /// [`crate::dev_server::announced_url`]); only meaningful for tools that show a command's
@@ -1323,6 +1350,15 @@ impl ClaudeSession {
     /// A no-op for Codex, which never sends a `PermissionRequest`.
     pub fn respond_permission(&self, request_id: &str, allow: bool, input: &Value) {
         both!(self, session => session.respond_permission(request_id, allow, input))
+    }
+
+    /// Answers a [`ClaudeEvent::Questions`]: `Some(answers)` gives Claude one answer per
+    /// question, keyed by the question's text (several picks joined with ", ", or the user's own
+    /// words); `None` tells it the user did not answer. Returns at once; like
+    /// [`respond_permission`](Self::respond_permission) it does nothing if the process is gone.
+    /// A no-op for Codex, which never asks.
+    pub fn answer_questions(&self, request_id: &str, input: &Value, answers: Option<&[(String, String)]>) {
+        both!(self, session => session.answer_questions(request_id, input, answers))
     }
 
     /// True when the CLI process has exited by itself (it crashed, or quit): `send` would fail

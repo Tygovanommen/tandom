@@ -202,6 +202,7 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
         "Bash" => (ToolKind::Other, "Run"),
         "Grep" | "Glob" => (ToolKind::Other, "Search"),
         "Task" | "Agent" => (ToolKind::Other, "Agent"),
+        "AskUserQuestion" => (ToolKind::Other, "Ask"),
         "" => (ToolKind::Other, "Tool"),
         other => (ToolKind::Other, other),
     };

@@ -17,6 +17,8 @@ mod agents;
 pub(crate) mod logic;
 #[path = "claude_panel/motion.rs"]
 pub(crate) mod motion;
+#[path = "claude_panel/questions.rs"]
+mod questions;
 #[path = "claude_panel/tokens.rs"]
 mod tokens;
 
@@ -195,8 +197,10 @@ struct ToolRow {
     denied: bool,
     /// Claude asked whether it may run this; waiting for the user to click Allow or Deny.
     pending_permission: Option<PendingPermission>,
-    /// The user clicked Deny on this call's permission prompt.
+    /// The user clicked Deny on this call's permission prompt, or skipped its questions.
     declined: bool,
+    /// Its questions wait for the user (the session's [`questions::Asking`]).
+    asking: bool,
     /// Why it failed, one line, when `ok` is `Some(false)` and the CLI said why (not a permission
     /// denial, shown instead by `denied`/`declined`); `None` otherwise.
     fail_reason: Option<String>,
@@ -321,6 +325,8 @@ struct Session {
     needs_transcript: bool,
     /// Its subagents, for the card at the bottom right of the conversation.
     agents: agents::Agents,
+    /// Questions Claude waits on, for the card above the input.
+    asking: Option<questions::Asking>,
     _input_events: Subscription,
 }
 
@@ -640,6 +646,7 @@ impl ClaudePanel {
             key,
             needs_transcript: info.id.is_some(),
             agents: agents::Agents::default(),
+            asking: None,
             info,
             items: Vec::new(),
             input,
@@ -898,6 +905,7 @@ impl ClaudePanel {
                                 denied: false,
                                 pending_permission: None,
                                 declined: false,
+                                asking: false,
                                 fail_reason: None,
                                 started: Instant::now(),
                                 shows_output: false,
@@ -1333,6 +1341,7 @@ impl ClaudePanel {
     fn on_claude_event(&mut self, key: u64, event: ClaudeEvent, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.roots();
         let settings = self.settings.clone();
+        let shown = self.sessions.get(self.active).is_some_and(|session| session.key == key);
         let Some(session) = self.session_mut(key) else {
             return;
         };
@@ -1398,6 +1407,7 @@ impl ClaudePanel {
                     denied: false,
                     pending_permission: None,
                     declined: false,
+                    asking: false,
                     fail_reason: None,
                     started: Instant::now(),
                     shows_output,
@@ -1426,6 +1436,7 @@ impl ClaudePanel {
                             denied: false,
                             pending_permission: Some(PendingPermission { request_id, input }),
                             declined: false,
+                            asking: false,
                             fail_reason: None,
                             started: Instant::now(),
                             shows_output,
@@ -1436,6 +1447,42 @@ impl ClaudePanel {
                     }
                 }
                 // Claude cannot go on without the user: say so at once, not only at turn's end.
+                session.mark = Some(Mark::Attention);
+            }
+            ClaudeEvent::Questions { request_id, questions, input } => {
+                session.streaming = None;
+                // the AskUserQuestion row, if its ToolUse already arrived (the expected order)
+                let open = session.items.iter_mut().rev().find_map(|item| match item {
+                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| row.ok.is_none() && row.name == "AskUserQuestion"),
+                    _ => None,
+                });
+                match open {
+                    Some(row) => row.asking = true,
+                    None => {
+                        let line = logic::tool_line("AskUserQuestion", &questions[0].question, &roots);
+                        let row = ToolRow {
+                            name: "AskUserQuestion".into(),
+                            line,
+                            ok: None,
+                            denied: false,
+                            pending_permission: None,
+                            declined: false,
+                            asking: true,
+                            fail_reason: None,
+                            started: Instant::now(),
+                            shows_output: false,
+                            id: None,
+                            parent: None,
+                        };
+                        push_tool_row(&mut session.items, row);
+                    }
+                }
+                let asking = questions::Asking::new(key, request_id, questions, input, window, cx);
+                // take the keys at once, unless the user is in the middle of typing a message
+                if shown && session.input.read(cx).value().is_empty() {
+                    asking.focus(window, cx);
+                }
+                session.asking = Some(asking);
                 session.mark = Some(Mark::Attention);
             }
             ClaudeEvent::ToolResult { ok, server_url, reason, id } => {
@@ -1453,6 +1500,10 @@ impl ClaudePanel {
                 if let Some(row) = open {
                     row.ok = Some(ok);
                     row.pending_permission = None;
+                    // the CLI gave up on the questions (or they were answered): the card goes
+                    if std::mem::take(&mut row.asking) {
+                        session.asking = None;
+                    }
                     row.fail_reason = reason;
                     if row.shows_output {
                         server = server_url;
@@ -2011,6 +2062,8 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
 /// and [`finish_agent_tools`] closes what is left of them when it ends.
 fn finish_open_tools(session: &mut Session) {
     close_tool_group(&mut session.items);
+    // a reply to the questions would reach nobody either
+    session.asking = None;
     let live: Vec<String> = session.agents.running().filter(|run| run.background).filter_map(|run| run.tool_use_id.clone()).collect();
     for item in &mut session.items {
         if let Item::Tools(group) = item {
@@ -2021,6 +2074,7 @@ fn finish_open_tools(session: &mut Session) {
                 row.ok = Some(false);
                 // The turn is over; a reply would reach nobody.
                 row.pending_permission = None;
+                row.asking = false;
             }
         }
     }
@@ -2734,6 +2788,7 @@ impl ClaudePanel {
     }
 
     fn render_input(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let questions = self.render_questions(accent, window, cx);
         let Some(session) = self.sessions.get(self.active) else {
             return div().into_any_element();
         };
@@ -3109,9 +3164,9 @@ impl ClaudePanel {
         } else {
             card.into_any_element()
         };
-        match queue {
-            Some(queue) => v_flex().flex_none().child(queue).child(card).into_any_element(),
-            None => card,
+        match (queue, questions) {
+            (None, None) => card,
+            (queue, questions) => v_flex().flex_none().children(queue).children(questions).child(card).into_any_element(),
         }
     }
 
@@ -3606,7 +3661,7 @@ fn render_item(
             let offset = motion::ease_fold(&fold_key, "offset", tool_row_height() * hidden as f32, window, cx);
             // Only the call that runs now is lit (a subagent's own call, not the Agent call
             // waiting on it); the light moves along with it.
-            let lit_row = rows.iter().rposition(|row| row.ok.is_none() && row.pending_permission.is_none());
+            let lit_row = rows.iter().rposition(|row| row.ok.is_none() && row.pending_permission.is_none() && !row.asking);
             let mut lines = Vec::new();
             // rows are drawn while open or still folding shut
             if open || height > px(0.5) {
@@ -3619,7 +3674,7 @@ fn render_item(
             let lines = lines.into_iter().map(|(row_ix, row, lit)| {
                     let failed = row.ok == Some(false);
                     let verb_colour = match row.line.kind {
-                        _ if row.pending_permission.is_some() || row.declined => hex(AMBER_TEXT),
+                        _ if row.pending_permission.is_some() || row.asking || row.declined => hex(AMBER_TEXT),
                         _ if row.denied => hex(AMBER_TEXT),
                         _ if failed => hex(ERROR_TEXT),
                         ToolKind::Edit => hex(AMBER_TEXT),
@@ -3655,7 +3710,8 @@ fn render_item(
                                 .into_any_element(),
                         )
                     } else if row.declined {
-                        Some(div().flex_none().text_color(hex(AMBER_TEXT)).child("declined").into_any_element())
+                        let said = if row.name == "AskUserQuestion" { "skipped" } else { "declined" };
+                        Some(div().flex_none().text_color(hex(AMBER_TEXT)).child(said).into_any_element())
                     } else if row.denied {
                         Some(div().flex_none().text_color(hex(AMBER_TEXT)).child("denied").into_any_element())
                     } else if failed {
@@ -3904,7 +3960,7 @@ fn tool_group_header(
     let running = group.running();
     let count = group.rows.len();
     let failed = group.rows.iter().filter(|row| row.ok == Some(false)).count();
-    let asking = group.rows.iter().any(|row| row.pending_permission.is_some());
+    let asking = group.rows.iter().any(|row| row.pending_permission.is_some() || row.asking);
     let mut status = h_flex().flex_1().min_w_0().gap_2();
     if running {
         let dot = div().flex_none().size(px(6.)).rounded_full().bg(if asking { hex(AMBER_TEXT) } else { accent });
@@ -3918,7 +3974,7 @@ fn tool_group_header(
         let current = group
             .rows
             .iter()
-            .find(|row| row.pending_permission.is_some())
+            .find(|row| row.pending_permission.is_some() || row.asking)
             .or_else(|| group.rows.iter().find(|row| row.ok.is_none()));
         if let Some(row) = current {
             status = status

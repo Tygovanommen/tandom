@@ -57,6 +57,47 @@ pub enum FilesEvent {
     ShowGitLog(LogTarget),
 }
 
+/// Where the speed search looks from the selected row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchStep {
+    /// The selected row itself, else the next match (after typing).
+    Here,
+    /// The match after the selected row (Down).
+    Next,
+    /// The match before it (Up).
+    Previous,
+}
+
+/// The row of `labels` the speed search `query` goes to, looking from `from` in the direction
+/// of `step` and wrapping around. Case is ignored. A name that starts with the query wins over
+/// one that only has it somewhere, so `ro` finds `routes` before `errors`.
+fn speed_search_match(labels: &[&str], query: &str, from: Option<usize>, step: SearchStep) -> Option<usize> {
+    let count = labels.len();
+    if count == 0 || query.is_empty() {
+        return None;
+    }
+    let query = query.to_lowercase();
+    let from = from.unwrap_or(0).min(count - 1);
+    let order: Vec<usize> = match step {
+        SearchStep::Here => (0..count).map(|n| (from + n) % count).collect(),
+        SearchStep::Next => (1..=count).map(|n| (from + n) % count).collect(),
+        SearchStep::Previous => (1..=count).map(|n| (from + count - n % count) % count).collect(),
+    };
+    let lower: Vec<String> = labels.iter().map(|label| label.to_lowercase()).collect();
+    // A label like "resources / views / auth" (folders shown as one row) matches on any part.
+    let starts = |ix: usize| lower[ix].starts_with(&query) || lower[ix].split(" / ").any(|part| part.starts_with(&query));
+    let has = |ix: usize| lower[ix].contains(&query);
+    match step {
+        SearchStep::Here => order.iter().copied().find(|&ix| starts(ix)).or_else(|| order.iter().copied().find(|&ix| has(ix))),
+        // Stepping keeps to the same kind of match as the current one, so Down does not wander
+        // to weaker matches while better ones are left.
+        _ => {
+            let any_start = (0..count).any(starts);
+            order.iter().copied().find(|&ix| if any_start { starts(ix) } else { has(ix) })
+        }
+    }
+}
+
 /// What a row of the tree's menu does.
 type MenuAction = Box<dyn Fn(&mut FilesPanel, &mut Window, &mut Context<FilesPanel>)>;
 
@@ -96,6 +137,9 @@ pub struct FilesPanel {
     selection: Selection,
     /// Held by the tree while it takes the keyboard.
     tree_focus: FocusHandle,
+    /// Typed while the tree has the keyboard: the selection jumps to a row whose name has it
+    /// (PhpStorm's speed search). Ends on Escape, a click, or when the tree loses focus.
+    speed_search: Option<String>,
     tree_scroll: UniformListScrollHandle,
     /// A folder opening or closing, played over the rows.
     disclosure: Disclosure<Row>,
@@ -123,7 +167,9 @@ impl FilesPanel {
     pub fn new(repos: Vec<RepoRoot>, expanded: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files and text"));
         let commit = cx.new(|cx| CommitPanel::new(repos.clone(), window, cx));
+        let tree_focus = cx.focus_handle();
         let subscriptions = vec![
+            cx.on_blur(&tree_focus, window, |this, _, cx| this.end_speed_search(cx)),
             cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.query_changed(cx),
                 InputEvent::PressEnter { .. } => this.open_selected(window, cx),
@@ -162,7 +208,8 @@ impl FilesPanel {
             changes: Rc::new(Changes::default()),
             active_file: None,
             selection: Selection::default(),
-            tree_focus: cx.focus_handle(),
+            tree_focus,
+            speed_search: None,
             tree_scroll: UniformListScrollHandle::new(),
             disclosure: Disclosure::default(),
             opening: None,
@@ -319,6 +366,7 @@ impl FilesPanel {
     /// it and opens the file (the cursor stays in the tree until a double click) or the folder.
     fn click_row(&mut self, path: &Path, kind: RowKind, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_focus.focus(window, cx);
+        self.speed_search = None;
         let modifiers = event.modifiers();
         if modifiers.secondary(cx) {
             self.selection.toggle(path);
@@ -358,11 +406,81 @@ impl FilesPanel {
         cx.notify();
     }
 
+    fn end_speed_search(&mut self, cx: &mut Context<Self>) {
+        if self.speed_search.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Speed search: typing a name in the tree. Gives whether it took the key.
+    fn speed_search_key(&mut self, keystroke: &Keystroke, lead: Option<usize>, cx: &mut Context<Self>) -> bool {
+        let modifiers = &keystroke.modifiers;
+        let plain = !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.function;
+        let typed = keystroke.key_char.as_deref().filter(|text| plain && !text.is_empty() && !text.chars().any(char::is_control));
+        let Some(query) = self.speed_search.clone() else {
+            // a leading space is not a name
+            let Some(text) = typed.filter(|text| !text.starts_with(' ')) else {
+                return false;
+            };
+            self.speed_search = Some(text.to_string());
+            self.jump_to_match(lead, SearchStep::Here, cx);
+            return true;
+        };
+        match keystroke.key.as_str() {
+            "escape" => self.speed_search = None,
+            "backspace" => {
+                let mut query = query;
+                query.pop();
+                self.speed_search = (!query.is_empty()).then_some(query);
+                if self.speed_search.is_some() {
+                    self.jump_to_match(lead, SearchStep::Here, cx);
+                }
+            }
+            "down" => self.jump_to_match(lead, SearchStep::Next, cx),
+            "up" => self.jump_to_match(lead, SearchStep::Previous, cx),
+            _ => match typed {
+                Some(text) => {
+                    self.speed_search = Some(query + text);
+                    self.jump_to_match(lead, SearchStep::Here, cx);
+                }
+                // Any other key (Enter, Left, Right, ...) ends the search and does its own job.
+                None => {
+                    self.speed_search = None;
+                    cx.notify();
+                    return false;
+                }
+            },
+        }
+        cx.notify();
+        true
+    }
+
+    /// Selects the row the speed search points at, from the selected row on.
+    fn jump_to_match(&mut self, lead: Option<usize>, step: SearchStep, cx: &mut Context<Self>) {
+        let Some(query) = &self.speed_search else { return };
+        let labels: Vec<&str> = self.rows.iter().map(|row| row.label.as_str()).collect();
+        if let Some(ix) = speed_search_match(&labels, query, lead, step) {
+            self.select_row(ix, false, cx);
+        }
+    }
+
+    /// Whether the speed search text is in no row's name (it is then drawn in red).
+    fn speed_search_fails(&self) -> bool {
+        self.speed_search.as_deref().is_some_and(|query| {
+            let labels: Vec<&str> = self.rows.iter().map(|row| row.label.as_str()).collect();
+            speed_search_match(&labels, query, None, SearchStep::Here).is_none()
+        })
+    }
+
     fn on_tree_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let (cmd, shift) = (keystroke.modifiers.secondary(cx), keystroke.modifiers.shift);
         let count = self.rows.len();
         let lead = self.selection.lead().and_then(|lead| self.rows.iter().position(|row| row.path == lead));
+        if count > 0 && self.speed_search_key(keystroke, lead, cx) {
+            cx.stop_propagation();
+            return;
+        }
         match keystroke.key.as_str() {
             _ if count == 0 => return,
             "down" => self.select_row(lead.map_or(0, |ix| (ix + 1).min(count - 1)), shift, cx),
@@ -1097,6 +1215,29 @@ impl FilesPanel {
                 .size_full(),
             )
             .child(ui::scrollbar(&self.tree_scroll, true))
+            .when_some(self.speed_search.clone().filter(|_| focused), |tree, query| {
+                let colour = if self.speed_search_fails() { theme::red_text() } else { theme::text() };
+                tree.child(
+                    div()
+                        .id("tree-speed-search")
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(12.))
+                        .max_w(px(220.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded(theme::radius_row())
+                        .bg(theme::raised())
+                        .border_1()
+                        .border_color(theme::border_input())
+                        .shadow_md()
+                        .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
+                        .child(div().truncate().text_color(colour).child(query)),
+                )
+            })
     }
 
     fn render_results(&self, results: &Rc<SearchResults>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1426,5 +1567,35 @@ impl Render for FilesPanel {
                 None => panel.child(self.render_tree(window, cx)),
             })
             .when_some(self.menu.as_ref(), |panel, menu| panel.child(self.render_menu(menu, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{speed_search_match, SearchStep};
+
+    const ROWS: [&str; 6] = ["backend", "app", "errors", "resources / views / auth", "routes", "README.md"];
+
+    #[test]
+    fn speed_search_prefers_names_that_start_with_the_text() {
+        let find = |query: &str, from: Option<usize>| speed_search_match(&ROWS, query, from, SearchStep::Here);
+        assert_eq!(find("ro", None), Some(4));
+        assert_eq!(find("RO", None), Some(4), "case is ignored");
+        assert_eq!(find("views", None), Some(3), "a part of a joined folder row");
+        assert_eq!(find("rors", None), Some(2), "else anywhere in the name");
+        assert_eq!(find("r", Some(4)), Some(4), "the selected row stays when it matches");
+        assert_eq!(find("b", Some(5)), Some(0), "wraps around");
+        assert_eq!(find("zzz", None), None);
+        assert_eq!(find("", None), None);
+    }
+
+    #[test]
+    fn up_and_down_step_through_the_matches() {
+        let step = |from: usize, step| speed_search_match(&ROWS, "r", Some(from), step);
+        assert_eq!(step(3, SearchStep::Next), Some(4));
+        assert_eq!(step(4, SearchStep::Next), Some(5));
+        assert_eq!(step(5, SearchStep::Next), Some(3), "wraps; `errors` only has an r inside");
+        assert_eq!(step(3, SearchStep::Previous), Some(5));
+        assert_eq!(speed_search_match(&ROWS, "rors", Some(2), SearchStep::Next), Some(2), "the only match");
     }
 }

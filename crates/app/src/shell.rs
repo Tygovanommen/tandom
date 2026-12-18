@@ -1574,8 +1574,6 @@ impl Shell {
         }
     }
 
-    /// Shows the active ticket's browser tab, next to its file tabs in the editor.
-    #[cfg(target_os = "macos")]
     /// A new browser tab in the editor (the + next to the editor tabs, Cmd+Shift+B).
     pub fn new_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]

@@ -996,6 +996,7 @@ fn descendants(pid: u32) -> Vec<u32> {
 }
 
 /// The pids below `root` in a list of `(pid, parent pid)`, parents before their children.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn tree_below(root: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
     let mut found = Vec::new();
     let mut next = vec![root];

@@ -24,6 +24,7 @@ mod files_panel;
 mod finish_dialog;
 mod git_log;
 mod git_panel;
+mod hunk_choices;
 mod image_view;
 mod markdown_preview;
 mod new_ticket_dialog;

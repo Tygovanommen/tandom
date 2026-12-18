@@ -69,7 +69,9 @@ pub enum ClaudePanelEvent {
     /// is how long the turn took; `stopped` is true when the user pressed Stop. `attention` says
     /// why Claude cannot continue without the user (a tool was denied for lack of permission, or
     /// the CLI needs a login), in one short line. `provider` is the session's (Claude or Codex),
-    /// for the texts that name it.
+    /// for the texts that name it. `tasks_running`: subagents or background commands of the turn
+    /// run on, and Claude goes on by itself when they end; the shell stays quiet and a second
+    /// `TurnFinished` follows once all of it is done.
     ///
     /// [`ClaudePanel::active_session_key`]: crate::claude_panel::ClaudePanel::active_session_key
     TurnFinished {
@@ -80,6 +82,7 @@ pub enum ClaudePanelEvent {
         stopped: bool,
         seconds: u64,
         attention: Option<String>,
+        tasks_running: bool,
     },
     /// Claude started a dev server (its output or Claude's answer named its local address):
     /// show it in a browser tab of the ticket, unless one already shows that server.

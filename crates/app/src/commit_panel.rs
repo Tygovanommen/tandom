@@ -30,7 +30,7 @@ use crate::shell::change_word;
 use crate::collapse::{self, Disclosure};
 use crate::file_menu;
 use crate::git_log::LogTarget;
-use crate::{assets, file_icons, theme, ui};
+use crate::{assets, file_icons, hunk_choices, theme, ui};
 
 /// Row numbers given to the rows of a closing repo while they fade, so their ids do not clash
 /// with the rows of the list.
@@ -39,8 +39,9 @@ const GHOST_ROWS: usize = 1 << 20;
 /// What the Commit button asks the shell to do.
 #[derive(Debug, Clone)]
 pub struct CommitRequest {
-    /// Per repo the ticked paths (`FileChange::path`).
-    pub repos: Vec<(RepoRoot, Vec<String>)>,
+    /// Per repo the ticked paths (`FileChange::path`), and the ticked files of which some
+    /// changes were unticked in their diff.
+    pub repos: Vec<(RepoRoot, Vec<String>, Vec<api::PartialFile>)>,
     pub message: String,
     pub amend: bool,
     pub push: bool,
@@ -109,6 +110,8 @@ pub struct CommitPanel {
     menu: Option<RowMenu>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    /// The partly ticked files of the commit that is running.
+    committing: Vec<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -117,12 +120,16 @@ impl EventEmitter<CommitPanelEvent> for CommitPanel {}
 impl CommitPanel {
     pub fn new(repos: Vec<RepoRoot>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message = cx.new(|cx| TextareaState::new(window, cx).placeholder("Commit message").auto_grow(3, 10));
-        let subscriptions = vec![cx.subscribe(&message, |this: &mut Self, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.error = None;
-                cx.notify();
-            }
-        })];
+        let subscriptions = vec![
+            cx.subscribe(&message, |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.error = None;
+                    cx.notify();
+                }
+            }),
+            // a change ticked or unticked in a diff tab: the file's box shows "partly"
+            cx.observe_global::<hunk_choices::HunkChoices>(|_, cx| cx.notify()),
+        ];
         let statuses = vec![None; repos.len()];
         CommitPanel {
             repos,
@@ -143,6 +150,7 @@ impl CommitPanel {
             menu: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            committing: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -207,6 +215,13 @@ impl CommitPanel {
 
     fn toggle_file(&mut self, repo: usize, path: &str, cx: &mut Context<Self>) {
         let key = (repo, path.to_string());
+        // A partly ticked file becomes wholly ticked, as a box that shows "some" does.
+        let file = self.repos[repo].dir.join(path);
+        if self.ticked.contains(&key) && !hunk_choices::excluded(&file, cx).is_empty() {
+            hunk_choices::clear(&file, cx);
+            cx.notify();
+            return;
+        }
         if !self.ticked.remove(&key) {
             self.ticked.insert(key);
         }
@@ -514,11 +529,25 @@ impl CommitPanel {
             return;
         }
         let message = self.message.read(cx).value().to_string();
-        let repos: Vec<(RepoRoot, Vec<String>)> =
-            self.ticked_files().into_iter().map(|(root, files)| (root, files.into_iter().map(|f| f.path).collect())).collect();
+        let repos: Vec<(RepoRoot, Vec<String>, Vec<api::PartialFile>)> = self
+            .ticked_files()
+            .into_iter()
+            .map(|(root, files)| {
+                let paths: Vec<String> = files.into_iter().map(|f| f.path).collect();
+                let partial = paths
+                    .iter()
+                    .filter_map(|path| {
+                        let excluded = hunk_choices::excluded(&root.dir.join(path), cx);
+                        (!excluded.is_empty()).then(|| api::PartialFile { path: path.clone(), excluded })
+                    })
+                    .collect();
+                (root, paths, partial)
+            })
+            .collect();
         if message.trim().is_empty() || repos.is_empty() {
             return;
         }
+        self.committing = repos.iter().flat_map(|(root, _, partial)| partial.iter().map(|f| root.dir.join(&f.path))).collect();
         self.busy = true;
         self.error = None;
         cx.emit(CommitPanelEvent::Commit(CommitRequest { repos, message, amend: self.amend, push }));
@@ -528,8 +557,13 @@ impl CommitPanel {
     /// The shell's answer to a [`CommitPanelEvent::Commit`]: `Ok` clears the message.
     pub fn commit_finished(&mut self, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = false;
+        let committed = std::mem::take(&mut self.committing);
         match result {
             Ok(()) => {
+                // what was left out is all that is left of those files: tick it again
+                for file in committed {
+                    hunk_choices::clear(&file, cx);
+                }
                 self.message.update(cx, |m, cx| m.set_value("", window, cx));
                 self.amend = false;
                 self.amend_message = None;
@@ -550,6 +584,13 @@ impl CommitPanel {
         let repos = self.repos.clone();
         let statuses = self.statuses.clone();
         let ticked = self.ticked.clone();
+        // ticked files with changes unticked in their diff
+        let partly: HashSet<(usize, String)> = self
+            .ticked
+            .iter()
+            .filter(|(repo, path)| !hunk_choices::excluded(&self.repos[*repo].dir.join(path), cx).is_empty())
+            .cloned()
+            .collect();
         let collapsed = self.collapsed.clone();
         let busy = self.busy;
         let disclosure = self.disclosure.frame(window, cx);
@@ -641,15 +682,19 @@ impl CommitPanel {
                                         ui::file_icon(file_icons::for_file(&name)).into_any_element()
                                     };
                                     let on = ticked.contains(&(repo, file.path.clone()));
+                                    let some = partly.contains(&(repo, file.path.clone()));
                                     let path = file.path.clone();
                                     // Ticks line up with the repo row's tick, past its chevron.
                                     line.pl(px(REPO_INSET + CHEVRON + ROW_GAP))
-                                        .child(tick_box(ui::eid("commit-tick", ix), Some(on), accent, busy, move |cx| {
+                                        .child(tick_box(ui::eid("commit-tick", ix), if some { None } else { Some(on) }, accent, busy, move |cx| {
                                             tick_view.update(cx, |this, cx| this.toggle_file(repo, &path, cx));
                                         }))
                                         .child(icon)
                                         .child(div().flex_none().max_w(px(200.)).truncate().when(!is_selected, |d| d.text_color(colour)).child(name))
                                         .child(div().flex_1().min_w_0().truncate().text_size(theme::font_tiny()).text_color(theme::muted()).child(dir))
+                                        .when(some, |line| {
+                                            line.child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child("partly"))
+                                        })
                                         .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(word))
                                 }
                             };

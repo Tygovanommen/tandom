@@ -5,10 +5,17 @@
 //! layout. The drawing (virtualised rows, line numbers, syntax colours, word-level changes,
 //! scrolling both sides as one) is gpui-kit's `Diff` component; the versions and the change
 //! blocks come from `tandom_core` (`api::git_file_diff`).
+//!
+//! A diff of local changes has a check box in the gutter at each change, as PhpStorm's commit
+//! diff: an unticked change stays out of the next commit (`hunk_choices.rs`).
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
-use gpui_kit::component::diff::{Diff, DiffChangeIndicator, DiffDecoration, DiffFile, DiffHunkSeparator, DiffLineRange, DiffMode, DiffSide, DiffState};
+use gpui_kit::component::diff::{
+    Diff, DiffChangeIndicator, DiffDecoration, DiffFile, DiffGutterMarker, DiffHunkSeparator, DiffLineRange, DiffLinePosition, DiffMode, DiffSide,
+    DiffState,
+};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,7 +24,7 @@ use tandom_core::api::{self, ChangeKind, DiffChange, Version};
 
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
-use crate::{assets, theme, ui};
+use crate::{assets, hunk_choices, theme, ui};
 
 /// PhpStorm's dark diff colours, laid over the code as translucent fills.
 const ADDED: u32 = 0x3f8a4f;
@@ -148,6 +155,8 @@ pub struct DiffView {
     /// The new side does not exist (a deleted file): nothing to open.
     right_missing: bool,
     focus: FocusHandle,
+    /// Redraws the check boxes when the Commit view ticks a file again.
+    _choices: Subscription,
 }
 
 impl EventEmitter<DiffViewEvent> for DiffView {}
@@ -172,6 +181,7 @@ impl DiffView {
             folded: false,
             right_missing: false,
             focus,
+            _choices: cx.observe_global::<hunk_choices::HunkChoices>(|_, cx| cx.notify()),
         };
         this.reload(cx);
         this
@@ -247,6 +257,9 @@ impl DiffView {
                             this.patch = diff.patch;
                         }
                         this.right_missing = this.patch.contains("\n+++ /dev/null\n");
+                        if this.source.is_local() {
+                            hunk_choices::prune(&this.source.abs_path(), &diff.changes, cx);
+                        }
                         this.changes = diff.changes;
                         this.added = diff.added;
                         this.deleted = diff.deleted;
@@ -302,14 +315,46 @@ impl DiffView {
         out
     }
 
+    /// Whether the changes get check boxes: local changes of a file that is still there, with
+    /// more than one change (one change is the whole file, ticked in the Commit view).
+    fn pick_changes(&self) -> bool {
+        self.source.is_local() && !self.right_missing && self.changes.len() > 1 && self.message.is_none()
+    }
+
+    /// A check box at the first line of each change: on the new side, or the old side for
+    /// lines that were only deleted.
+    fn gutter_markers(&self) -> Vec<DiffGutterMarker> {
+        let path = self.file_path.clone();
+        self.changes
+            .iter()
+            .enumerate()
+            .map(|(ix, change)| {
+                let position = if change.new_len > 0 {
+                    DiffLinePosition::new(path.clone(), DiffSide::Modified, change.new_start)
+                } else {
+                    DiffLinePosition::new(path.clone(), DiffSide::Original, change.old_start)
+                };
+                DiffGutterMarker::new(ElementId::NamedInteger("diff-hunk".into(), ix as u64), position).with_label("Include this change in the commit")
+            })
+            .collect()
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_changes = !self.changes.is_empty() && self.message.is_none();
         let split = self.mode == DiffMode::Split;
         let count = self.changes.len();
+        let left_out = if self.pick_changes() {
+            let file = self.source.abs_path();
+            self.changes.iter().filter(|change| hunk_choices::is_excluded(&file, change, cx)).count()
+        } else {
+            0
+        };
         let summary = if self.loading {
             "Reading…".to_string()
         } else if self.message.is_some() {
             String::new()
+        } else if left_out > 0 {
+            format!("{} of {count} changes ticked for the commit · +{} −{}", count - left_out, self.added, self.deleted)
         } else {
             format!("{} · +{} −{}", if count == 1 { "1 change".to_string() } else { format!("{count} changes") }, self.added, self.deleted)
         };
@@ -393,6 +438,32 @@ impl DiffView {
     }
 }
 
+/// The check box of a change in the gutter, a little smaller than the line.
+fn hunk_box(id: ElementId, ticked: bool, accent: Hsla) -> impl ui::Clickable {
+    ui::clickable(id)
+        .flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(13.))
+                .rounded(px(3.))
+                .border_1()
+                .map(|b| {
+                    if ticked {
+                        b.bg(accent).border_color(accent).child(ui::glyph(assets::ICON_CHECK, px(10.), theme::on_accent()))
+                    } else {
+                        b.bg(theme::input_bg()).border_color(theme::border_popover())
+                    }
+                }),
+        )
+}
+
 /// A square toolbar button with a tooltip; `on` draws it pressed.
 fn tool(id: &'static str, icon: &'static str, tip: &'static str, on: bool, disabled: bool) -> impl ui::Clickable {
     tool_with(id, tool_glyph(icon, on).into_any_element(), tip, on, disabled)
@@ -430,20 +501,37 @@ impl Render for DiffView {
                 .child(message.clone())
                 .into_any_element(),
             None if self.loading => div().flex_1().into_any_element(),
-            None => div()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    Diff::new(&self.state)
-                        .header_visible(false)
-                        .hunk_separator(DiffHunkSeparator::Simple)
-                        .change_indicator(DiffChangeIndicator::Bars)
-                        .change_background(false)
-                        .decorations(self.decorations())
-                        .horizontal_scrollbar_mode(ScrollbarMode::Scrolling)
-                        .size_full(),
-                )
-                .into_any_element(),
+            None => {
+                let mut diff = Diff::new(&self.state)
+                    .header_visible(false)
+                    .hunk_separator(DiffHunkSeparator::Simple)
+                    .change_indicator(DiffChangeIndicator::Bars)
+                    .change_background(false)
+                    .decorations(self.decorations())
+                    .horizontal_scrollbar_mode(ScrollbarMode::Scrolling);
+                if self.pick_changes() {
+                    let file = self.source.abs_path();
+                    let changes = Rc::new(self.changes.clone());
+                    let accent = theme::active_accent(cx).color();
+                    diff = diff.gutter_markers(self.gutter_markers()).render_gutter_marker(move |marker, _, cx| {
+                        let ix = match marker.id() {
+                            ElementId::NamedInteger(_, ix) => *ix as usize,
+                            _ => 0,
+                        };
+                        let change = changes.get(ix).copied();
+                        let ticked = change.is_some_and(|change| !hunk_choices::is_excluded(&file, &change, cx));
+                        let file = file.clone();
+                        hunk_box(marker.id().clone(), ticked, accent)
+                            .tooltip(|window, cx| Tooltip::new("Include this change in the commit").build(window, cx))
+                            .on_click(move |_, _, cx| {
+                                if let Some(change) = change {
+                                    hunk_choices::toggle(&file, change, cx);
+                                }
+                            })
+                    });
+                }
+                div().flex_1().min_h_0().child(diff.size_full()).into_any_element()
+            }
         };
         div()
             .id("diff-view")

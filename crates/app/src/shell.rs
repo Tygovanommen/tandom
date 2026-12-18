@@ -983,8 +983,19 @@ impl Shell {
                 stopped,
                 seconds,
                 attention,
+                tasks_running,
             } => {
                 let watched = self.session_watched(dir, *session, window, cx);
+                // Subagents or background commands run on and Claude carries on when they end:
+                // the sound and the notification wait for the whole session to be done.
+                if *tasks_running && *ok && attention.is_none() {
+                    if watched {
+                        if let Some(view) = self.views.get(dir) {
+                            view.claude.update(cx, |panel, cx| panel.mark_seen(cx));
+                        }
+                    }
+                    return;
+                }
                 let took = Duration::from_secs(*seconds);
                 if let Some(sound) = crate::claude_panel::sound_for_turn(&self.state.claude, took, attention.is_some(), *stopped, watched) {
                     api::play_sound(sound);
@@ -1202,6 +1213,7 @@ impl Shell {
                             stopped: *outcome == "stopped",
                             seconds: 1,
                             attention: None,
+                            tasks_running: false,
                         },
                         ["attention", _, title, reason] => ClaudePanelEvent::TurnFinished {
                             session,
@@ -1211,6 +1223,7 @@ impl Shell {
                             stopped: false,
                             seconds: 1,
                             attention: Some(reason.to_string()),
+                            tasks_running: false,
                         },
                         _ => continue,
                     };

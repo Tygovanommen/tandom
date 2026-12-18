@@ -1332,6 +1332,19 @@ mod tests {
     }
 
     #[test]
+    fn finish_deletes_the_ignored_files_it_warned_about() {
+        let (fx, t) = with_ticket();
+        write(&fx.root.join("main/backend/.git/info/exclude"), "*.sqlite\n");
+        write(&t.dir.join("backend/database.sqlite"), "db");
+        assert!(check_before_finish(&t).iter().any(|p| p.kind == ProblemKind::Ignored));
+        // a warning, not a refusal: the finish goes through and the file goes with the worktree
+        let done = finish_ticket(&t, false, false).unwrap();
+        assert!(done.removed, "{:?}", done.messages);
+        assert!(!t.dir.exists());
+        assert!(!fx.root.join("main/backend/database.sqlite").exists(), "main is never touched");
+    }
+
+    #[test]
     fn check_reports_uncommitted_unpushed_and_leftovers() {
         let (fx, t) = with_ticket();
         let problems = check_before_finish(&t);

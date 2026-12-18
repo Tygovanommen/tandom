@@ -1,4 +1,4 @@
-//! Logic for the Workspaces app. No GUI code in this crate.
+//! Logic for the Tandom app. No GUI code in this crate.
 
 pub mod api;
 pub mod config;
@@ -15,6 +15,7 @@ pub mod codex;
 pub mod copy;
 pub mod diff;
 pub mod files;
+pub mod log;
 pub mod history;
 pub mod links;
 pub mod dev_server;

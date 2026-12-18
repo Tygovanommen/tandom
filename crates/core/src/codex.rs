@@ -161,7 +161,7 @@ pub fn models_from_cache(text: &str) -> Vec<(String, String)> {
             Some((priority, slug.to_string(), label.to_string()))
         })
         .collect();
-    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    listed.sort_by_key(|a| a.0);
     let mut out: Vec<(String, String)> = Vec::new();
     for (_, slug, label) in listed {
         if !out.iter().any(|(known, _)| *known == slug) {
@@ -471,10 +471,13 @@ fn toml_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// The images of a message: (file extension, bytes) each.
+pub type PromptImages = Vec<(String, Vec<u8>)>;
+
 /// The prompt text and the images of a message. Files are listed under "Attached files:" with
 /// their absolute paths (relative ones are taken from `cwd`), as for Claude. Errors with a
 /// message for the user: a refused image, or nothing to send.
-pub fn prompt_parts(prompt: &str, attachments: &[Attachment], cwd: &Path) -> Result<(String, Vec<(String, Vec<u8>)>), String> {
+pub fn prompt_parts(prompt: &str, attachments: &[Attachment], cwd: &Path) -> Result<(String, PromptImages), String> {
     let mut files = Vec::new();
     let mut images = Vec::new();
     for attachment in attachments {
@@ -936,9 +939,7 @@ fn reap(child: &Mutex<Option<Child>>) -> Option<std::process::ExitStatus> {
     loop {
         {
             let mut guard = lock(child);
-            let Some(process) = guard.as_mut() else {
-                return None;
-            };
+            let process = guard.as_mut()?;
             match process.try_wait() {
                 Ok(Some(status)) => {
                     guard.take();

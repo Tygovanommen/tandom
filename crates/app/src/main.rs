@@ -14,6 +14,7 @@ mod claude_panel;
 mod clone_dialog;
 mod collapse;
 mod commit_panel;
+mod diagnostics;
 mod diff_view;
 mod editor_pane;
 mod file_icons;
@@ -181,6 +182,8 @@ fn browser_bindings(cx: &mut App) {
 fn main() {
     // Before anything reads the state: settings saved under the old name are moved over.
     tandom_core::api::AppState::move_old_folder();
+    // The log file and the crash report (`diagnostics.rs` shows it at the next start).
+    tandom_core::log::init(&tandom_core::log::default_dir());
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
         // Must come first: registers the component library (theme, inputs, dialogs, ...).
         gpui_kit::init(cx);
@@ -274,13 +277,13 @@ fn main() {
         // The macOS menu bar (ignored on other systems).
         cx.set_menus(vec![
             gpui_kit::Menu {
-                name: "Workspaces".into(),
+                name: "Tandom".into(),
                 disabled: false,
                 items: vec![
                     MenuItem::action("Check for Updates…", CheckForUpdates),
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action("Quit Workspaces", Quit),
+                    MenuItem::action("Quit Tandom", Quit),
                 ],
             },
             gpui_kit::Menu {
@@ -333,7 +336,7 @@ fn main() {
         // On macOS our title bar replaces the system one (the traffic lights stay); elsewhere
         // the system title bar is kept above it.
         let titlebar = TitlebarOptions {
-            title: Some("Workspaces".into()),
+            title: Some("Tandom".into()),
             appears_transparent: cfg!(target_os = "macos"),
             traffic_light_position: Some(point(px(14.), px(13.))),
         };
@@ -366,6 +369,7 @@ fn main() {
         .detach_and_log_err(cx);
         // Off until the saved settings are loaded (`Shell::apply_ui_settings`).
         updater::init(cx);
+        diagnostics::report_last_crash(cx);
         // A click on a notification shows the Claude session (or Commit view) it is about.
         let clicks = notifications::init(cx);
         cx.spawn(async move |cx| {

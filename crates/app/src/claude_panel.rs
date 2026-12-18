@@ -140,10 +140,10 @@ impl ToolGroup {
         self.rows.iter().any(|row| row.ok.is_none())
     }
 
-    /// Open while its calls run (so the work shows as it happens), folded once they are done,
-    /// unless the user clicked the header.
+    /// Folded unless the user clicked the header: it does not open and shut by itself as calls
+    /// come and go (the header says it runs, and what). A call waiting for Allow or Deny opens it.
     fn is_open(&self) -> bool {
-        self.rows.iter().any(|row| row.pending_permission.is_some()) || self.open.unwrap_or_else(|| self.running())
+        self.rows.iter().any(|row| row.pending_permission.is_some()) || self.open.unwrap_or(false)
     }
 
     /// How long it ran, or has been running.
@@ -3567,6 +3567,7 @@ fn last_part(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_item(
     key: u64,
     ix: usize,
@@ -3645,10 +3646,10 @@ fn render_item(
             let folds = rows.len() > 1;
             let open = !folds || group.is_open();
             let header = folds.then(|| tool_group_header(key, ix, group, mono, accent, panel, window, cx));
-            // While a run goes on by itself (not opened by a click) only its latest calls show:
-            // a long run, as a subagent's, then keeps its height instead of pushing the
-            // conversation down with every call, and its rows slide up as calls come in. Folded,
-            // the rows stay at that tail, so a run that folds once it is done only shrinks.
+            // While a run goes on open by itself (a call waits for Allow or Deny, not opened by a
+            // click) only its latest calls show: a long run, as a subagent's, then keeps its
+            // height instead of pushing the conversation down with every call. Folded, the rows
+            // stay at that tail, so a run that folds once it is answered only shrinks.
             let tail = rows.len().saturating_sub(LIVE_TOOL_ROWS);
             let live = folds && group.running() && group.open.is_none();
             let (shown, hidden) = match () {
@@ -3945,6 +3946,7 @@ fn render_item(
 /// The header of a run of tool calls: a chevron, what runs now (or how many calls ran and how
 /// many failed), and on the right how long the run took and the tokens it cost. A click folds
 /// it open or closed.
+#[allow(clippy::too_many_arguments)]
 fn tool_group_header(
     key: u64,
     ix: usize,

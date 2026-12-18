@@ -768,7 +768,7 @@ impl BrowserDelegate {
 
     fn report_failure(&self, error: &NSError) {
         let domain = error.domain().to_string();
-        let code = error.code() as isize;
+        let code = error.code();
         if is_benign_navigation_error(&domain, code) {
             return;
         }

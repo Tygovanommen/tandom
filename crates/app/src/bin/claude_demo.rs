@@ -27,6 +27,7 @@ mod assets;
 #[allow(dead_code)]
 mod claude_contract;
 #[path = "../claude_panel.rs"]
+#[allow(dead_code)]
 mod claude_panel;
 #[path = "../image_view.rs"]
 #[allow(dead_code)]

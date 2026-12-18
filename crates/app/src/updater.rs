@@ -53,7 +53,7 @@ pub fn init(cx: &mut App) {
     cx.on_app_quit(|cx| {
         if let Some(app) = cx.try_global::<Updater>().and_then(|u| u.relaunch.clone()) {
             if let Err(error) = update::relaunch_after_exit(&app) {
-                eprintln!("{error}");
+                tandom_core::log::error(&error);
             }
         }
         async {}
@@ -129,7 +129,7 @@ fn check(manual: bool, cx: &mut App) {
                     cx,
                 ),
                 Err(error) if manual => notify(Notification::error(error).title("Could not check for updates").id::<UpdateNote>(), cx),
-                Err(error) => eprintln!("update check: {error}"),
+                Err(error) => tandom_core::log::warn(&format!("update check: {error}")),
                 Ok(None) => {}
             }
         });
@@ -245,7 +245,7 @@ fn has_unsaved_files(cx: &App) -> bool {
 
 /// Shows `note` in the main window. Deferred: a button in a notification runs while its window
 /// is being updated.
-fn notify(note: Notification, cx: &mut App) {
+pub(crate) fn notify(note: Notification, cx: &mut App) {
     cx.defer(move |cx| {
         let Some(window) = cx.try_global::<crate::MainShell>().map(|main| main.1) else {
             return;

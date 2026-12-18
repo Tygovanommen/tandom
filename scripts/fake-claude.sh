@@ -118,6 +118,29 @@ while IFS= read -r line; do
       delta "I was not allowed to run that command."
       text "I was not allowed to run that command."
       echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.004,"permission_denials":[{"tool_name":"Bash","tool_use_id":"t1","tool_input":{}}]}' ;;
+    *question*)
+      init
+      delta "Before I commit, two questions."
+      text "Before I commit, two questions."
+      q='{"questions":[{"question":"Everything is still uncommitted in backend and frontend. What do you want?","header":"Commit","options":[{"label":"Commit on a branch (Recommended)","description":"A feature branch per repo with one clean commit. Nothing pushed."},{"label":"Commit straight on main","description":"One commit in both repos on the current branch."},{"label":"Not yet","description":"You want to test or review it yourself first."}],"multiSelect":false},{"question":"Which checks should run first?","header":"Checks","options":[{"label":"Unit tests"},{"label":"Lint","description":"PHP-CS-Fixer and ESLint"},{"label":"Type check"}],"multiSelect":true}]}'
+      tool q1 AskUserQuestion "$q"
+      echo "{\"type\":\"control_request\",\"request_id\":\"ask-1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"AskUserQuestion\",\"input\":$q,\"tool_use_id\":\"q1\",\"requires_user_interaction\":true}}"
+      # waits for the answers (or the skip) the app sends
+      IFS= read -r reply
+      printf '%s\n' "$reply" >> "$log/stdin.log"
+      case "$reply" in
+        *'"behavior":"allow"'*)
+          answers=$(printf '%s' "$reply" | sed -e 's/.*"answers":{\([^}]*\)}.*/\1/' -e 's/"//g')
+          tool_result q1
+          delta "Thanks. You answered: $answers"
+          text "Thanks. You answered: $answers"
+          ok ;;
+        *)
+          tool_result q1 true
+          delta "No answer, so I will leave it as it is."
+          text "No answer, so I will leave it as it is."
+          ok ;;
+      esac ;;
     *ask*)
       init
       delta "I need to run a command first."

@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! claude -p --output-format stream-json --input-format stream-json --verbose
-//!        --include-partial-messages --permission-mode <mode>
+//!        --include-partial-messages --permission-mode <mode> --permission-prompt-tool stdio
 //!        [--model <name>] [--effort <level>] [--resume <session_id>] [--add-dir <dir>]...
 //! ```
 //!
@@ -142,20 +142,35 @@
 //! `--allowedTools` / `permissions.allow` rule in the user's settings. Nothing blocks: Claude is
 //! told the call was denied and carries on.
 //!
-//! A call that is not pre-approved and not outright denied arrives instead as a `can_use_tool`
-//! control request on stdout (interleaved with the regular stream-json lines, same envelope as
-//! the `interrupt` request this app already sends, see [`interrupt_line`]):
+//! This app passes `--permission-prompt-tool stdio`, so a call that is not pre-approved and not
+//! outright denied arrives instead as a `can_use_tool` control request on stdout (interleaved
+//! with the regular stream-json lines, same envelope as the `interrupt` request this app already
+//! sends, see [`interrupt_line`]):
 //! `{"type":"control_request","request_id":"...","request":{"subtype":"can_use_tool",
-//! "tool_name":"Bash","input":{"command":"..."}}}`. [`parse_control_request`] turns this into
-//! [`ClaudeEvent::PermissionRequest`]; [`Session::respond_permission`] answers it with a
-//! `control_response` line:
+//! "tool_name":"Bash","input":{"command":"..."},"tool_use_id":"...", ..}}`.
+//! [`parse_control_request`] turns this into [`ClaudeEvent::PermissionRequest`];
+//! [`Session::respond_permission`] answers it with a `control_response` line:
 //! `{"type":"control_response","response":{"subtype":"success","request_id":"...",
 //! "response":{"behavior":"allow","updatedInput":...}}}` (or `"behavior":"deny","message":"..."`).
-//! The `{"behavior":...}` shape is the Agent SDK's `canUseTool` callback return type (from the
-//! TypeScript SDK docs), not observed on the wire; `updatedInput` is always the original `input`
-//! sent back unchanged (this app does not let the user edit a call before allowing it). None of
-//! this was run against a real CLI (see the top of this file for why: nested `claude` runs here
-//! produced no output at all).
+//! `updatedInput` is the original `input` sent back unchanged (this app does not let the user
+//! edit a call before allowing it).
+//!
+//! # Questions
+//!
+//! Without `--permission-prompt-tool stdio` the CLI does not offer Claude the `AskUserQuestion`
+//! tool at all (`ToolSearch` finds "No matching deferred tools"). With it, a question is a
+//! `can_use_tool` request too, in every permission mode (`bypassPermissions` included), with
+//! `"requires_user_interaction":true` and `input`
+//! `{"questions":[{"question","header","options":[{"label","description"}],"multiSelect"}]}`.
+//! [`parse_control_request`] reports it as [`ClaudeEvent::Questions`];
+//! [`Session::answer_questions`] allows the call with `updatedInput` = the input plus
+//! `"answers":{"<question text>":"<answer>"}`: a pick's label, several labels joined with ", ",
+//! or the user's own words. Claude then gets the tool result `The user answered: "<question>"=
+//! "<answer>", ...`. A deny tells Claude the user did not answer.
+//!
+//! All of this (a Bash prompt allowed, a question answered with a free-text and a multi-select
+//! answer, in `acceptEdits` and `bypassPermissions`) was checked against CLI 2.1.332 on
+//! 2026-12-18. When stdin closes with a request unanswered, the CLI rejects the call.
 //!
 //! A call still denied outright (nothing answers it in time, or a rule denies it with no prompt)
 //! still arrives as `ToolUse` followed by `ToolResult { ok: false, .. }`, with the tool named in
@@ -175,7 +190,10 @@ use wait_timeout::ChildExt;
 
 use base64::Engine;
 
-use crate::api::{AgentOutcome, Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions, McpServerConfig, RateWindow};
+use crate::api::{
+    AgentOutcome, Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions, McpServerConfig, Question, QuestionOption,
+    RateWindow,
+};
 
 /// The error when the `claude` program is not on the PATH.
 pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `claude` once to log in";
@@ -246,8 +264,45 @@ fn parse_control_request(value: &Value) -> Vec<ClaudeEvent> {
     };
     let tool_name = str_field(request, "tool_name").unwrap_or_default().to_string();
     let input = request.get("input").cloned().unwrap_or(Value::Null);
+    if tool_name == "AskUserQuestion" {
+        let questions = parse_questions(&input);
+        if !questions.is_empty() {
+            return vec![ClaudeEvent::Questions { request_id, questions, input }];
+        }
+    }
     let summary = tool_summary(&tool_name, &input);
     vec![ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input }]
+}
+
+/// The questions of an `AskUserQuestion` input (see the module docs' "Questions" section).
+/// Questions without text or options are left out.
+fn parse_questions(input: &Value) -> Vec<Question> {
+    let Some(questions) = input.get("questions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    questions
+        .iter()
+        .filter_map(|question| {
+            let text = str_field(question, "question").map(str::trim).filter(|t| !t.is_empty())?;
+            let options: Vec<QuestionOption> = question
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    let label = str_field(option, "label").map(str::trim).filter(|l| !l.is_empty())?;
+                    let description = str_field(option, "description").unwrap_or_default().trim();
+                    Some(QuestionOption { label: label.to_string(), description: description.to_string() })
+                })
+                .collect();
+            (!options.is_empty()).then(|| Question {
+                question: text.to_string(),
+                header: str_field(question, "header").unwrap_or_default().trim().to_string(),
+                options,
+                multi_select: question.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
 }
 
 fn parse_system(value: &Value) -> Vec<ClaudeEvent> {
@@ -568,6 +623,11 @@ fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 /// no rule for. A file path stays whole, however long: the panel opens that file (a picture,
 /// a diff), and its row cuts what does not fit anyway.
 pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
+    if name == "AskUserQuestion" {
+        // the first question; the answers replace it once given
+        let first = parse_questions(input).into_iter().next().map(|q| q.question).unwrap_or_default();
+        return one_line(&first, SUMMARY_CHARS);
+    }
     let key = match name {
         "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
         "NotebookEdit" => "notebook_path",
@@ -709,6 +769,9 @@ pub fn build_args_with(
         "--include-partial-messages",
         "--permission-mode",
         permission_mode_arg(permission_mode),
+        // permission prompts and AskUserQuestion come to us as `can_use_tool` control requests
+        "--permission-prompt-tool",
+        "stdio",
     ]
     .iter()
     .map(OsString::from)
@@ -878,6 +941,27 @@ fn permission_response_line(request_id: &str, allow: bool, input: &Value) -> Str
         json!({ "behavior": "allow", "updatedInput": input })
     } else {
         json!({ "behavior": "deny", "message": "The user did not allow this tool call." })
+    };
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": response }
+    })
+    .to_string()
+}
+
+/// The stdin line (without the newline) that answers an `AskUserQuestion` request (see the
+/// module docs' "Questions" section): `Some` allows the call with `input` plus the answers, keyed
+/// by question; `None` denies it.
+fn questions_response_line(request_id: &str, input: &Value, answers: Option<&[(String, String)]>) -> String {
+    let response = match answers {
+        Some(answers) => {
+            let mut updated = input.as_object().cloned().unwrap_or_default();
+            let answers: Map<String, Value> =
+                answers.iter().map(|(question, answer)| (question.clone(), Value::from(answer.as_str()))).collect();
+            updated.insert("answers".into(), Value::Object(answers));
+            json!({ "behavior": "allow", "updatedInput": updated })
+        }
+        None => json!({ "behavior": "deny", "message": "The user dismissed the questions without answering." }),
     };
     json!({
         "type": "control_response",
@@ -1168,6 +1252,21 @@ impl Session {
             process.stdin.clone()
         };
         let _ = write_line(&stdin, &permission_response_line(request_id, allow, input));
+    }
+
+    /// Answers an `AskUserQuestion` request reported as [`ClaudeEvent::Questions`] (see the
+    /// module docs' "Questions" section): `Some` gives Claude the answers, keyed by question
+    /// text; `None` tells it the user did not answer. Like [`Session::respond_permission`] it
+    /// returns at once and does nothing once the process has exited or restarted.
+    pub fn answer_questions(&self, request_id: &str, input: &Value, answers: Option<&[(String, String)]>) {
+        let stdin = {
+            let state = lock(&self.shared.state);
+            let Some(process) = &state.process else {
+                return;
+            };
+            process.stdin.clone()
+        };
+        let _ = write_line(&stdin, &questions_response_line(request_id, input, answers));
     }
 
     /// True when the CLI process is gone and the next [`Session::send`] would fail: it exited or
@@ -2159,7 +2258,7 @@ mod tests {
         args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
-    const BASE_ARGS: [&str; 9] = [
+    const BASE_ARGS: [&str; 11] = [
         "-p",
         "--output-format",
         "stream-json",
@@ -2169,6 +2268,8 @@ mod tests {
         "--include-partial-messages",
         "--permission-mode",
         "acceptEdits",
+        "--permission-prompt-tool",
+        "stdio",
     ];
 
     #[test]
@@ -2190,9 +2291,9 @@ mod tests {
             ..Launch::default()
         };
         let args = strings(&build_args_with(&launch(Some("opus"), "plan"), None, &[], None, &[]));
-        assert_eq!(args[7..], ["--permission-mode", "plan", "--model", "opus"]);
+        assert_eq!(args[7..], ["--permission-mode", "plan", "--permission-prompt-tool", "stdio", "--model", "opus"]);
         let args = strings(&build_args_with(&launch(None, "bypassPermissions"), None, &[], None, &[]));
-        assert_eq!(args[7..], ["--permission-mode", "bypassPermissions"]);
+        assert_eq!(args[7..], ["--permission-mode", "bypassPermissions", "--permission-prompt-tool", "stdio"]);
         assert!(!args.iter().any(|a| a.contains("dangerously")), "{args:?}");
         assert_eq!(strings(&build_args_with(&launch(None, "nonsense"), None, &[], None, &[])), BASE_ARGS);
     }
@@ -2208,17 +2309,17 @@ mod tests {
         assert_eq!(effort_arg(Some("--model")), None);
         let with = |effort: &str| Launch { effort: Some(effort.into()), ..Launch::default() };
         let args = strings(&build_args_with(&with("max"), Some("abc"), &[PathBuf::from("/p/b")], None, &[]));
-        assert_eq!(args[..9], BASE_ARGS);
-        assert_eq!(args[9..], ["--effort", "max", "--resume", "abc", "--add-dir", "/p/b"]);
+        assert_eq!(args[..11], BASE_ARGS);
+        assert_eq!(args[11..], ["--effort", "max", "--resume", "abc", "--add-dir", "/p/b"]);
         let both = Launch { model: Some("opus".into()), effort: Some("low".into()), ..Launch::default() };
-        assert_eq!(strings(&build_args_with(&both, None, &[], None, &[]))[9..], ["--model", "opus", "--effort", "low"]);
+        assert_eq!(strings(&build_args_with(&both, None, &[], None, &[]))[11..], ["--model", "opus", "--effort", "low"]);
         assert_eq!(strings(&build_args_with(&with("extreme"), None, &[], None, &[])), BASE_ARGS);
     }
 
     #[test]
     fn system_prompt_addition_is_appended() {
         let args = strings(&build_args_with(&Launch::default(), None, &[], Some("  Always use tabs.  "), &[]));
-        assert_eq!(args[9..], ["--append-system-prompt", "Always use tabs."]);
+        assert_eq!(args[11..], ["--append-system-prompt", "Always use tabs."]);
         assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], Some("   "), &[])), BASE_ARGS, "blank adds nothing");
         assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], None, &[])), BASE_ARGS);
     }
@@ -2233,8 +2334,8 @@ mod tests {
             enabled: true,
         };
         let args = strings(&build_args_with(&Launch::default(), None, &[], None, std::slice::from_ref(&server)));
-        assert_eq!(args[9], "--mcp-config");
-        let config: Value = serde_json::from_str(&args[10]).unwrap();
+        assert_eq!(args[11], "--mcp-config");
+        let config: Value = serde_json::from_str(&args[12]).unwrap();
         assert_eq!(config["mcpServers"]["docs"]["command"], "npx");
         assert_eq!(config["mcpServers"]["docs"]["args"], json!(["-y", "docs-mcp"]));
         assert_eq!(config["mcpServers"]["docs"]["env"]["API_KEY"], "x");
@@ -2278,14 +2379,14 @@ mod tests {
     fn args_with_resume_and_dirs() {
         let dirs = [PathBuf::from("/p/acme/LOGIN-42/backend"), PathBuf::from("/p/acme/LOGIN-42/front end")];
         let args = strings(&build_args(None, Some("0b1f3c1e"), &dirs));
-        assert_eq!(args[..9], BASE_ARGS);
+        assert_eq!(args[..11], BASE_ARGS);
         assert_eq!(
-            args[9..],
+            args[11..],
             ["--resume", "0b1f3c1e", "--add-dir", "/p/acme/LOGIN-42/backend", "--add-dir", "/p/acme/LOGIN-42/front end"]
         );
 
         let only_dirs = strings(&build_args(None, None, &dirs[..1]));
-        assert_eq!(only_dirs[9..], ["--add-dir", "/p/acme/LOGIN-42/backend"]);
+        assert_eq!(only_dirs[11..], ["--add-dir", "/p/acme/LOGIN-42/backend"]);
     }
 
     #[test]
@@ -2305,9 +2406,9 @@ mod tests {
     fn args_with_a_model() {
         let dirs = [PathBuf::from("/p/backend")];
         let args = strings(&build_args(Some("opus"), Some("abc"), &dirs));
-        assert_eq!(args[..9], BASE_ARGS);
-        assert_eq!(args[9..], ["--model", "opus", "--resume", "abc", "--add-dir", "/p/backend"]);
-        assert_eq!(strings(&build_args(Some("sonnet"), None, &[]))[9..], ["--model", "sonnet"]);
+        assert_eq!(args[..11], BASE_ARGS);
+        assert_eq!(args[11..], ["--model", "opus", "--resume", "abc", "--add-dir", "/p/backend"]);
+        assert_eq!(strings(&build_args(Some("sonnet"), None, &[]))[11..], ["--model", "sonnet"]);
         assert_eq!(strings(&build_args(Some("  "), None, &[])), BASE_ARGS);
     }
 
@@ -2431,6 +2532,47 @@ mod tests {
                 input: Value::Null,
             }]
         );
+    }
+
+    #[test]
+    fn ask_user_question_is_a_questions_event() {
+        // as CLI 2.1.332 sent it (2026-12-18), with one question trimmed
+        let line = r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","display_name":"AskUserQuestion","input":{"questions":[{"question":"Which pets do you like?","header":"Pets","options":[{"label":"Cats","description":"Purring"},{"label":"Dogs"}],"multiSelect":true},{"question":"  ","options":[{"label":"x"}]},{"question":"No options?","options":[]}]},"tool_use_id":"toolu_1","requires_user_interaction":true}}"#;
+        let events = parse_line(line);
+        let [ClaudeEvent::Questions { request_id, questions, input }] = events.as_slice() else {
+            panic!("expected Questions, got {events:?}");
+        };
+        assert_eq!(request_id, "q1");
+        assert_eq!(input["questions"].as_array().unwrap().len(), 3, "input is kept whole");
+        assert_eq!(
+            questions,
+            &vec![Question {
+                question: "Which pets do you like?".into(),
+                header: "Pets".into(),
+                options: vec![
+                    QuestionOption { label: "Cats".into(), description: "Purring".into() },
+                    QuestionOption { label: "Dogs".into(), description: String::new() },
+                ],
+                multi_select: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn questions_response_lines_are_well_formed() {
+        let input = json!({"questions": [{"question": "Colour?"}]});
+        let answers = [("Colour?".to_string(), "Green, really".to_string())];
+        let allow: Value = serde_json::from_str(&questions_response_line("q1", &input, Some(&answers))).unwrap();
+        assert_eq!(allow["type"], "control_response");
+        assert_eq!(allow["response"]["request_id"], "q1");
+        assert_eq!(allow["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            allow["response"]["response"]["updatedInput"],
+            json!({"questions": [{"question": "Colour?"}], "answers": {"Colour?": "Green, really"}})
+        );
+        let deny: Value = serde_json::from_str(&questions_response_line("q1", &input, None)).unwrap();
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+        assert!(deny["response"]["response"]["message"].as_str().unwrap().contains("without answering"));
     }
 
     #[test]
@@ -2774,7 +2916,7 @@ done
             assert_eq!(fake.until_done(), answer("fake-1"));
             let first_pid = fake.pid();
             let args = fake.log("args.log");
-            assert!(args[0].contains("--permission-mode plan --effort high"), "{}", args[0]);
+            assert!(args[0].contains("--permission-mode plan --permission-prompt-tool stdio --effort high"), "{}", args[0]);
 
             fake.session.set_effort(Some(" Max ".into()));
             assert_eq!(fake.session.effort().as_deref(), Some("max"));
@@ -2786,7 +2928,7 @@ done
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 2, "{args:?}");
-            assert!(args[1].ends_with("--permission-mode plan --effort max --resume fake-1"), "{}", args[1]);
+            assert!(args[1].ends_with("--permission-mode plan --permission-prompt-tool stdio --effort max --resume fake-1"), "{}", args[1]);
             wait_for(|| (!is_running(&first_pid)).then_some(()));
             fake.assert_quiet();
 
@@ -2799,7 +2941,7 @@ done
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 3, "{args:?}");
-            assert!(args[2].ends_with("--permission-mode bypassPermissions --resume fake-1"), "{}", args[2]);
+            assert!(args[2].ends_with("--permission-mode bypassPermissions --permission-prompt-tool stdio --resume fake-1"), "{}", args[2]);
 
             // the same choices again: the process stays
             fake.session.set_permission_mode(Some("bypassPermissions".into()));

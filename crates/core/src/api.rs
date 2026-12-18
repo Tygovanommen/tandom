@@ -322,6 +322,10 @@ pub enum ProblemKind {
     Unpushed,
     /// Files in the ticket folder that belong to no repo.
     Leftover,
+    /// Files git ignores (a `.env` edited in the ticket, a local database) that finishing deletes
+    /// with the worktree. Only those that are not the same in `main`, so copies of `.env`,
+    /// `vendor/` and `node_modules/` that were never changed are left out.
+    Ignored,
     /// The check itself failed (git error).
     Error,
 }
@@ -333,7 +337,8 @@ pub enum ProblemKind {
 ///
 /// Only [`ProblemKind::Uncommitted`] and [`ProblemKind::Error`] on a repo make
 /// [`finish_ticket`] refuse without `force`. `Unpushed` commits stay on their branch in `main`,
-/// and `Leftover` files make the folder stay; both are worth a warning, not a refusal.
+/// and `Leftover` files make the folder stay; both are worth a warning, not a refusal, as are
+/// `Ignored` files, which are deleted with the worktree.
 /// Changes shelved in PhpStorm (`.idea/shelf`) count as `Uncommitted` in a worktree and as a
 /// `Leftover` in the ticket folder. Commits on a detached HEAD that are on no branch are an
 /// `Error`: they would be lost, so [`finish_ticket`] refuses them with `force` too.

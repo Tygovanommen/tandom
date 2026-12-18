@@ -2626,6 +2626,17 @@ impl ClaudePanel {
             .detach();
         }
         let repos = logic::repo_list(&self.ctx.repo_names);
+        // What it may do on its own right now, so nobody is surprised by edits it makes
+        // without asking (the default) or by Full access.
+        let mode = self.mode_of(&session.info);
+        let permission = api::permission_modes_for(provider).into_iter().find(|choice| choice.id == mode).map(|choice| {
+            let full = api::is_full_access(&mode);
+            div()
+                .mt(px(2.))
+                .text_size(small_size())
+                .text_color(if full { theme::red_text() } else { theme::muted() })
+                .child(format!("Permissions: {}. {}. Change it with the shield under the input.", choice.label, choice.hint))
+        });
         let hero = v_flex()
             .items_center()
             .gap(px(6.))
@@ -2634,7 +2645,8 @@ impl ClaudePanel {
             .child(div().mt(px(4.)).font_weight(FontWeight::SEMIBOLD).child(format!("Ask {name} about this ticket")))
             .child(div().text_size(small_size()).text_color(theme::muted()).child(format!(
                 "It works in the ticket folder and can read and edit {repos}. Switch between Claude and Codex with the button under the input."
-            )));
+            )))
+            .children(permission);
 
         let explain: SharedString = if self.ctx.repo_names.len() > 1 {
             format!("Explain how {repos} fit together: how they talk to each other and where the main parts live.").into()

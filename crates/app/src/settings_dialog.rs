@@ -21,7 +21,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{FocusableExt as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, ModelChoice, Provider, UiSettings};
+use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, ModelChoice, Provider, UiSettings};
 
 use crate::claude_panel::{logic, provider_mark, provider_mark_colour, provider_mark_path};
 use crate::{assets, theme, ui};
@@ -294,7 +294,7 @@ impl SettingsDialog {
         let project_instructions =
             text_area("Added on top of the general instructions, only in this workspace.", project_text, window, cx);
         let commit_default = if claude.commit_message_instructions.is_empty() {
-            ws_core::commit_message::SYSTEM_PROMPT.to_string()
+            tandom_core::commit_message::SYSTEM_PROMPT.to_string()
         } else {
             claude.commit_message_instructions.clone()
         };
@@ -339,7 +339,7 @@ impl SettingsDialog {
                 if let InputEvent::Change = event {
                     let text = input.read(cx).value().to_string();
                     // Blank (or the default, re-typed back) is stored as empty: "use the default".
-                    let stored = if text.trim().is_empty() || text == ws_core::commit_message::SYSTEM_PROMPT { String::new() } else { text };
+                    let stored = if text.trim().is_empty() || text == tandom_core::commit_message::SYSTEM_PROMPT { String::new() } else { text };
                     this.change_claude(|s| s.commit_message_instructions = stored, cx);
                 }
             }),
@@ -469,7 +469,7 @@ impl SettingsDialog {
     /// Replaces the commit-message textarea's value with the built-in default and clears the
     /// stored setting (empty means "use the default").
     fn reset_commit_message_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let default = ws_core::commit_message::SYSTEM_PROMPT.to_string();
+        let default = tandom_core::commit_message::SYSTEM_PROMPT.to_string();
         self.commit_message_instructions.update(cx, |state, cx| state.set_value(default, window, cx));
         self.change_claude(|s| s.commit_message_instructions = String::new(), cx);
     }
@@ -817,7 +817,7 @@ impl SettingsDialog {
                     .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted())),
             )
             .child(div().id("settings-pages").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
-            .child(div().px(px(6.)).text_size(theme::FONT_TINY).text_color(theme::muted()).child(format!("Tandom {}", ws_core::update::CURRENT)))
+            .child(div().px(px(6.)).text_size(theme::FONT_TINY).text_color(theme::muted()).child(format!("Tandom {}", tandom_core::update::CURRENT)))
     }
 
     /// The page's title and what it is for, with the cross that closes the dialog.
@@ -1514,7 +1514,7 @@ impl SettingsDialog {
                     .flex()
                     .flex_col()
                     .gap(px(1.))
-                    .child(format!("Tandom {}", ws_core::update::CURRENT))
+                    .child(format!("Tandom {}", tandom_core::update::CURRENT))
                     .child(hint("The version you're running.", theme::muted())),
             )
             .child(ui::button("settings-check-now", "Check now", ui::ButtonKind::Secondary, false).on_click(|_, _, cx| crate::updater::check_now(cx)))

@@ -14,8 +14,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, Account, Forge, NewRepo, Protocol, RemoteInfo, RemoteRepo, RepoSource, Workspace};
-use ws_core::model;
+use tandom_core::api::{self, Account, Forge, NewRepo, Protocol, RemoteInfo, RemoteRepo, RepoSource, Workspace};
+use tandom_core::model;
 
 use crate::{assets, theme, ui};
 
@@ -614,7 +614,7 @@ impl CloneDialog {
         let can_test = !busy && !url.is_empty() && !matches!(self.test, Test::Running);
         let result: Option<(String, Hsla)> = match &self.test {
             Test::Idle => None,
-            Test::Running => Some((format!("Connecting to {}…", ws_core::forge::host_of(&url)), theme::text_soft())),
+            Test::Running => Some((format!("Connecting to {}…", tandom_core::forge::host_of(&url)), theme::text_soft())),
             Test::Passed(info) => Some((
                 match &info.default_branch {
                     Some(branch) => format!("Connection successful. The clone checks out {branch}."),
@@ -666,7 +666,7 @@ impl CloneDialog {
         let busy = self.is_busy();
         let pane = self.pane(forge);
         let host = pane.host.read(cx).value().trim().to_string();
-        let host_shown = ws_core::forge::clean_host(forge, &host);
+        let host_shown = tandom_core::forge::clean_host(forge, &host);
         let can_refresh = !busy && !matches!(pane.status, HostStatus::Loading);
 
         let header = div()

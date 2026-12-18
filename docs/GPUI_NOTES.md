@@ -1,19 +1,17 @@
-# GPUI notes (step 0 spike)
+# GPUI notes
 
-For agents building the real UI. Everything below was compiled and run in the Linux container
-(screenshots: `docs/spike.png`, `docs/spike-dialog.png`). The code patterns are copied from
-`crates/app/src/` (`main.rs`, `spike.rs`, `theme.rs`, `assets.rs`); read those files for the full
-context. (`spike.rs` was replaced by the real views and is gone; `git show 333cb80:crates/app/src/spike.rs`
-still shows it. Newer findings are in "Shell round" near the end.) Do not guess GPUI APIs from memory: they change often. Look them up:
+Patterns, pitfalls and API notes collected while building Tandom on GPUI through `gpui-kit`. The
+code patterns come from `crates/app/src/` (`main.rs`, `theme.rs`, `assets.rs` and the views); read
+those files for the full context. Sections are in the order they were written, so later sections
+can refine earlier ones. Do not guess GPUI APIs from memory: they change often. Look them up:
 
 - crate sources: `~/.cargo/registry/src/*/gpui-component-1.0.0/src/` (styled components),
   `gpui-base-1.0.0/src/` (behaviour: `input/`, `tree.rs`, `resizable/`), `gpui-0.3.0/src/` (GPUI)
-- the library's own agent docs, cloned at `/tmp/ref/gpui-kit` in this container (tag `v1.0.0`;
-  re-clone with `git clone --depth 1 --branch v1.0.0 https://github.com/longbridge/gpui-kit`):
+- the library's own docs (`git clone --depth 1 --branch v1.0.0 https://github.com/longbridge/gpui-kit`):
   `skills/gpui-kit/SKILL.md` (component catalogue with import paths), `skills/gpui-kit/references/`
   (`usage.md`, `gpui/async.md`, `gpui/action.md`, `gpui/layout-style.md`, ...), `examples/editor`,
   `examples/dock`
-- per-component pages: `https://gpui-kit.com/component/<name>.md` (not reachable from this container)
+- per-component pages: `https://gpui-kit.com/component/<name>.md`
 
 ## Stack and versions
 
@@ -32,7 +30,7 @@ and pins all 864 packages; do not run `cargo update`.
 
 ```toml
 [dependencies]
-ws_core = { path = "../core" }
+tandom_core = { path = "../core" }
 gpui-kit = { version = "=1.0.0", features = [
     "tree-sitter",              # editor highlighting; includes JSON
     "tree-sitter-php",
@@ -62,25 +60,15 @@ do not. A real Vue grammar could be added later with
 `LanguageRegistry::singleton().register(name, &LanguageConfig::new(...))`
 (`gpui_kit::component::highlighter`, see `examples/editor/src/main.rs` in the repo); not tried.
 
-## Rust toolchain: important
+## Rust toolchain
 
-gpui 0.3.0 uses std APIs that are not stable in Rust 1.97 (`str::trim_prefix`, `mem::DropGuard`).
-The container has Rust 1.97.0 and cannot update it (`static.rust-lang.org` is blocked). The spike
-builds here through a **container-only** workaround that lives outside the project:
-
-- `~/.cargo/config.toml` sets `[build] rustc-wrapper = "/root/.cargo/old-rust-wrapper.sh"`
-- that script adds `RUSTC_BOOTSTRAP=1 -Zcrate-attr=feature(trim_prefix_suffix,drop_guard)` for
-  packages whose name starts with `gpui`, and nothing for other crates
-
-So in this container plain `cargo build` works, as long as that config stays in place. If a later
-gpui-kit update fails with `E0658 use of unstable library feature X`, add `X` to the list in the
-script. On the Mac and in CI use the current stable Rust (gpui-kit's own CI builds on `stable`, so a
-late-2026 stable is expected to work without the wrapper; **not verified here**). Do not copy the
-wrapper into the repo.
+Use a current stable Rust (`rustup update`). gpui 0.3.0 uses std APIs that older toolchains do not
+have yet (`str::trim_prefix`, `mem::DropGuard`); a build that fails with
+`E0658 use of unstable library feature` means the toolchain is too old.
 
 ## Linux system packages
 
-Installed in the container (Ubuntu 24.04), known to work:
+Known to work on Ubuntu 24.04:
 
 ```sh
 apt-get update
@@ -94,7 +82,7 @@ apt-get install -y build-essential pkg-config cmake clang libssl-dev libfontconf
 The first line of packages is for compiling; the last line is for running headless (lavapipe software
 Vulkan, Xvfb, `import` for screenshots, fonts). This is a superset; the minimal set was not worked out.
 
-## Running and screenshots in the container
+## Running headless and taking screenshots (Linux)
 
 ```sh
 scripts/make-fixture.sh                 # projects folder with 14 workspaces (acme: 2 repos + ticket LOGIN-42, chat, kassa with ticket PAY-7, ...), at /tmp/ws-projects
@@ -102,11 +90,11 @@ scripts/run-xvfb.sh                     # builds with --features driver, starts 
 scripts/drive.py /tmp/ws.sock 'wait 1500' 'click id:ticket-switcher' 'shot /tmp/menu.png' 'key escape'
 scripts/drive.py /tmp/ws.sock 'key ctrl-shift-o' 'type login' 'wait 1200' 'key enter' 'shot /tmp/hit.png'
 scripts/drive.py /tmp/ws.sock quit
-scripts/verify-ui.sh                    # the whole end-to-end check; writes docs/shots/*.png
+scripts/verify-ui.sh                    # the whole end-to-end check; writes target/ui-shots/*.png
 ```
 
-The app reads `WS_PROJECTS_DIR` (overrides the saved projects folder, nothing is written back) and
-keeps its state under `$XDG_CONFIG_HOME/workspaces-app/` (`state.json`, `ui-state.txt`), so a temp
+The app reads `TANDOM_PROJECTS_DIR` (overrides the saved projects folder, nothing is written back) and
+keeps its state under `$XDG_CONFIG_HOME/tandom/` (`state.json`, `ui-state.txt`), so a temp
 `HOME` keeps the real state out of tests.
 
 By hand, without the scripts:
@@ -114,8 +102,8 @@ By hand, without the scripts:
 ```sh
 Xvfb :99 -screen 0 1440x900x24 &
 export DISPLAY=:99
-cargo build -p workspaces
-WS_PROJECTS_DIR=/tmp/ws-projects HOME=/tmp/ws-home target/debug/workspaces &
+cargo build -p tandom
+TANDOM_PROJECTS_DIR=/tmp/ws-projects HOME=/tmp/ws-home target/debug/tandom &
 sleep 5 && import -window root /tmp/shot.png
 ```
 
@@ -125,7 +113,7 @@ sleep 5 && import -window root /tmp/shot.png
   `find role:button`, `wait <ms>`, `quit`, ...) and answers one JSON line each. Selectors:
   `label:Save`, `label:"New ticket"`, `id:close-tab-0`, `role:button`, `nth=N`. A failed lookup
   lists the visible labels, which is a quick way to see what is on screen. Full protocol:
-  `/tmp/ref/gpui-kit/website/docs/driver.md`.
+  `website/docs/driver.md` in the gpui-kit repo.
 - The driver's own `screenshot` command fails on Linux/X11 ("render_to_image not implemented for
   this platform"), so `drive.py` has a `shot <file>` pseudo-command that calls ImageMagick `import`.
 - The driver's `appearance dark|light` command reloads the library theme and wipes our colour
@@ -149,7 +137,7 @@ sleep 5 && import -window root /tmp/shot.png
 ```rust
 use gpui_kit::*;
 
-actions!(workspaces, [Save, Quit]);     // gpui_kit::actions!, unit structs
+actions!(tandom, [Save, Quit]);     // gpui_kit::actions!, unit structs
 
 fn main() {
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
@@ -230,7 +218,7 @@ let text = self.editor.read(cx).value().to_string();
 
 ### Background work, then update the UI
 
-`ws_core` calls block; run them with `cx.background_spawn` inside a foreground task.
+`tandom_core` calls block; run them with `cx.background_spawn` inside a foreground task.
 `this` is a `WeakEntity<Self>`; `.update` returns `Err` if the view is gone, hence `.ok()`.
 
 ```rust
@@ -436,9 +424,8 @@ parent: `.text_color(..) .text_size(px(14.)) .text_sm() .font_weight(FontWeight:
 .font_family(..)`. Text style is inherited by children.
 
 UI font: `cx.theme().font_family`; code font: `cx.theme().mono_font_family` and
-`cx.theme().mono_font_size` (set in `theme::apply`). The defaults resolve to system fonts (the
-container has `fonts-dejavu-core` and `fonts-liberation` installed; running without any font
-package was not tried). `Label::new("Ticket key")` is the library's
+`cx.theme().mono_font_size` (set in `theme::apply`). The defaults resolve to system fonts (on Linux, `fonts-dejavu-core` and `fonts-liberation` are known to work;
+running without any font package was not tried). `Label::new("Ticket key")` is the library's
 text element for form labels.
 
 ### Scrolling
@@ -706,7 +693,7 @@ use `window.open_alert_dialog(cx, |alert, _, _| alert.title(..).description(..).
 .on_ok(|_, _, _| true))` (from the library docs; not tried in the spike). Toasts:
 `window.push_notification(Notification::success("Saved"), cx)` / `Notification::error(msg)`.
 
-In the spike the Cancel button stretches to fill the footer row (see `docs/spike-dialog.png`);
+In the spike the Cancel button stretches to fill the footer row;
 cosmetic, to be fixed when the dialogs are built.
 
 ### Icons
@@ -896,7 +883,7 @@ under Xvfb unless a line says otherwise.
   `attention<TAB>ticket dir<TAB>session title<TAB>reason`). Without the variable the key is not
   bound.
 - New element ids: `rail-workspace-N` (rail position, newest first), `rail-dot-N`, `rail-card`,
-  `rail-close`, `all-ws-item-N`, `workspace-all`, `settings`, `settings-*` (the
+  `rail-close`, `all-ws-item-N` (the workspace switcher's list), `settings`, `settings-*` (the
   Settings dialog's sidebar rows are `settings-page-<name>`, the search field `settings-search`),
   `git-repo-N`, `git-commit|push|pull|fetch|new-branch|switch-branch|show-changes|pull-all|push-all`,
   `change-item-N`, `commit-file-N`, `commit-confirm|push|cancel|toggle-all`, `commit-error`,
@@ -904,8 +891,8 @@ under Xvfb unless a line says otherwise.
   `card-close-N`, `close-ws-cancel|discard`, `title-bar-left|centre`, `git-running`.
 - Merged from the Mac branch: `toggle-claude-panel` (title bar, only while the Claude panel is
   collapsed; `claude-hide` hides it; the Files panel hides with `files-hide` and comes back from
-  the active `rail-workspace-N`), `toggle-browser-panel`
-  (macOS only, like the browser tabs `editor-tab-browser-N`), `background-tasks`, `background-task-N`.
+  the active `rail-workspace-N`), `editor-add` (the + after the editor tabs: `editor-add-file`, and
+  `editor-add-browser`, macOS only like the browser tabs `editor-tab-browser-N`), `background-tasks`, `background-task-N`.
   The title bar is two layers: the centred label, and above it the switchers and toggles with
   the `title-bar-left|centre` regions between them. `scripts/fake-claude.sh` has a `subagent`
   scenario for the background tasks chip.
@@ -950,7 +937,7 @@ under Xvfb unless a line says otherwise.
 | `GitError { kind, message }`, `GitErrorKind` | `CannotFastForward`, `Credentials` (message ends with a "run it once in a terminal" hint), `NoUpstream`, `LocalChanges`, `Conflict`, `Rejected`, `Invalid`, `Other`. |
 | `notify_native(title, body)` | *instant*. macOS `osascript`, Windows tray balloon, Linux `notify-send`; nothing when none works. |
 | `AppState.ui: UiSettings { editor_font_size, notify_in_app, notify_native, reduce_motion }` | Defaults 13, on, on, off; `ui.font_size()` clamps to 9..28. A missing or malformed `ui` loads as the default. |
-| `AppState.rail: Vec<PathBuf>` | Workspace folders on the rail, newest first. Empty in old files: the shell derives it from `open_tabs`. |
+| `AppState.rail: Vec<PathBuf>` | Workspace folders on the rail, newest first. Saved, but the rail is per session: the shell clears it at start and adds the workspace it shows. |
 
 ## Round 3: view tabs in the editor pane
 
@@ -971,12 +958,12 @@ under Xvfb unless a line says otherwise.
 ## Terminal and Markdown round
 
 Found while building the terminal panel (`terminal_view.rs`, `terminal_panel.rs`,
-`ws_core::terminal`) and the Markdown preview (`markdown_preview.rs`, `ws_core::markdown`). Run
+`tandom_core::terminal`) and the Markdown preview (`markdown_preview.rs`, `tandom_core::markdown`). Run
 on macOS with the driver.
 
 - **Terminal emulation lives in core.** `alacritty_terminal` 0.26 (no default features) has the
   PTY (`tty::new`), the parser and the grid (`Term`), and no GUI code, so
-  `ws_core::terminal::Terminal` wraps it: `start(TerminalOptions, on_event)`, `key`, `paste`,
+  `tandom_core::terminal::Terminal` wraps it: `start(TerminalOptions, on_event)`, `key`, `paste`,
   `run`, `resize`, `scroll`, `select_*`, `screen() -> Screen` (styled runs per visible line,
   cursor, selection, colours already resolved against a `Palette`). Its event loop thread reads
   the PTY and calls `on_event` (`Changed` once until `screen()` is read, `Title`, `Copy`,
@@ -1000,7 +987,7 @@ on macOS with the driver.
   moves focus with them), `escape`, `ctrl-tab`, and off macOS the Ctrl keys the app uses. A
   `NoAction` suppresses every binding of equal or lower rank; the key then goes to the
   listener. `cx.intercept_keystrokes` would also work but is app-global.
-- **Key → bytes** is pure (`ws_core::terminal::key_bytes`, unit tested): xterm sequences,
+- **Key → bytes** is pure (`tandom_core::terminal::key_bytes`, unit tested): xterm sequences,
   application cursor mode, `\e[1;<mod>X` for modified arrows, Ctrl+letter control bytes, Alt as
   Meta for letters, macOS habits (Option+←/→ word jump, Cmd+←/→ line start/end,
   Cmd+Backspace). Cmd combinations return `None` and stay with the app. No IME: text comes from
@@ -1020,7 +1007,7 @@ on macOS with the driver.
   element)` puts our row (language, Copy, Run) in each block's corner; it hides the library's language label, and needs
   `TextViewStyle { code_block: StyleRefinement::default().pt(px(34.)), .. }` so the row does not
   cover code. `CodeBlock::span` (byte range in the source) maps a rendered block to
-  `ws_core::markdown::fenced_blocks` (headings for tab titles). `on_link_click` and
+  `tandom_core::markdown::fenced_blocks` (headings for tab titles). `on_link_click` and
   `image_source` replace link opening and image loading (relative paths resolved next to the
   file). All three callbacks must be `Send + Sync`: they post a `PreviewAction` on an
   `async_channel` that the editor pane reads in a `spawn_in` task. Code block colours need the
@@ -1054,7 +1041,7 @@ driver's own `screenshot <file>`, which works on macOS).
   scrollbar. It reads a unified patch: `DiffFile::parse(patch)`; `--- /dev/null` marks a new file.
   `DiffState::new(files, cx).with_mode(..).with_context_lines(None)` shows every line of the
   patch; `Some(n)` folds unchanged runs. `diff_view.rs` feeds it a patch with the whole file as
-  context (`ws_core::diff::diff_versions`), hides its file header (`header_visible(false)`),
+  context (`tandom_core::diff::diff_versions`), hides its file header (`header_visible(false)`),
   uses `hunk_separator(Simple)` (no `@@` line) and `change_background(false)` plus
   `decorations(..)` to colour blocks as PhpStorm does (green added, red deleted, blue modified).
   Decorations are translucent overlays (`absolute().inset_0()` over the code).
@@ -1077,7 +1064,7 @@ driver's own `screenshot <file>`, which works on macOS).
   `modifiers.shift` for Shift+F7. The diff tab passes `DiffState`'s focus handle to `open_view`,
   so keys reach it.
 - The tool's sandbox refuses shell commands that set `HOME` inline; run the app through a small
-  launcher script (`/tmp/a-run.sh`) that exports `HOME`, `XDG_CONFIG_HOME`, `WS_PROJECTS_DIR` and
+  launcher script (`/tmp/a-run.sh`) that exports `HOME`, `XDG_CONFIG_HOME`, `TANDOM_PROJECTS_DIR` and
   `GPUI_KIT_DRIVER`.
 - New ids: `vcs-branch` (the update/commit/push icons next to it were removed), `branch-popup`, `branch-search`,
   `branch-action-update|commit|push|new-branch|checkout-revision`, `branch-fetch` (the Fetch
@@ -1104,7 +1091,7 @@ driver's own `screenshot <file>`, which works on macOS).
 | `git_merge(repo, branch)`, `git_rebase_onto(repo, branch)` | Refuse with uncommitted tracked changes (`LocalChanges`); a conflict is aborted (`Conflict`), the branch is as before. |
 | `git_update_fast_forward(repo)` | Update Project's first step: fetch and fast-forward; `CannotFastForward` (nothing changed) when diverged, and only then the UI asks merge or rebase. |
 | `git_update(repo, UpdateMethod)` | Update Project: fetch; behind only → `merge --ff-only` (local changes stay); diverged → merge or rebase with the guards above. `NoUpstream` without upstream. |
-| `GitPrefs { update_method }`, `GitPrefs::load()`, `.save()` | Remembered in `<config>/workspaces-app/git.json`. |
+| `GitPrefs { update_method }`, `GitPrefs::load()`, `.save()` | Remembered in `<config>/tandom/git.json`. |
 | `git_outgoing(repo) -> Result<Outgoing, GitError>` | `branch`, `target`, `new_branch`, `commits` (`abc1234 Subject`) for the Push dialog. |
 | `git_compare_with(repo, branch) -> Vec<FileChange>` | Files that differ between `branch` and HEAD; kind as seen from `branch`. |
 | `git_amend(repo, paths, message)`, `git_last_commit_message(repo)` | Amend refuses when HEAD is on a remote (never rewrites pushed history). |
@@ -1134,14 +1121,14 @@ driver's own `screenshot <file>`, which works on macOS).
   `fxc.exe` to compile shaders (`GPUI_FXC_PATH` overrides the lookup). GitHub's `windows-latest`
   image has both. `main.rs` already has `windows_subsystem = "windows"` for release builds (no
   console window). The driver's screenshots do not work on Windows.
-- Both: the app must be launched from `ws_core::env` for PATH handling (already in core); long
+- Both: the app must be launched from `tandom_core::env` for PATH handling (already in core); long
   paths and symlinks on Windows are core concerns, not GPUI ones.
-- Linux CI (if wanted for tests): the apt line above, then `cargo test -p ws_core`; UI tests can
+- Linux CI (if wanted for tests): the apt line above, then `cargo test -p tandom_core`; UI tests can
   use `#[gpui_kit::test]` with the `test-support` feature (headless, no display needed; not tried).
 
 ## Core API
 
-Everything the UI needs is in `ws_core::api` (`crates/core/src/api.rs`). All of it is real
+Everything the UI needs is in `tandom_core::api` (`crates/core/src/api.rs`). All of it is real
 code. All calls block (git, disk, processes): run them with `cx.background_spawn`, except the ones
 marked *instant*. Errors are `String`s written for the user. Nothing panics.
 
@@ -1157,7 +1144,7 @@ marked *instant*. Errors are `String`s written for the user. Nothing panics.
 | `Ticket { name, dir, is_main, repos }` | `dir` is the cwd for Claude. |
 | `TicketRepo { name, dir, kind }` | `dir` is where the repo's files are for this ticket (may be in `main`, see `Attached`). |
 | `RepoKind` | `Clone` (in main), `Worktree` (the ticket's own checkout), `Attached` (nothing on disk in the ticket; shown from `main/<repo>`, `dir` points there), `Missing` (no checkout anywhere; `dir` does not exist). |
-| `RepoStatus`, `FileChange` | Re-exported from `ws_core::git`. |
+| `RepoStatus`, `FileChange` | Re-exported from `tandom_core::git`. |
 
 ### Files
 
@@ -1182,14 +1169,14 @@ marked *instant*. Errors are `String`s written for the user. Nothing panics.
 | `finish_ticket(&Ticket, force, delete_merged) -> Result<FinishResult, String>` | `Err` = refused, nothing was removed (main, not a ticket folder, or uncommitted changes without `force`). |
 | `FinishResult { removed, deleted_branches, kept, messages }` | `removed: true` = the folder is gone. `removed: false` = partly done: show `kept` (what is still there and why) and reload the workspace. `messages` is the full log, one line per step. |
 
-The destructive guards live in `ws_core::ops` and are not for the UI to second-guess: never pass
+The destructive guards live in `tandom_core::ops` and are not for the UI to second-guess: never pass
 anything but a `Ticket` that came from `discover_workspaces` / `load_workspace` / `create_ticket`.
 
 ### New workspace
 
 Ported from the plugin's `WorkspaceOps` (`createWorkspace`, `moveAsideForWorkspace`,
 `addRepoByClone`, `adoptRepo`, `registerRepo`, `newRepoTarget`, `detectDefaultBranch`); the work is
-in `ws_core::workspace_ops`. Same disk format: `adoptedFrom`, `url`, `baseBranch`, default `copy`.
+in `tandom_core::workspace_ops`. Same disk format: `adoptedFrom`, `url`, `baseBranch`, default `copy`.
 
 | Item | What it is |
 |---|---|
@@ -1200,7 +1187,7 @@ in `ws_core::workspace_ops`. Same disk format: `adoptedFrom`, `url`, `baseBranch
 | `add_repos(&Workspace, &[NewRepo], progress) -> Result<CreateWorkspaceResult, String>` | Adds repos as `main/<repo>` to an existing workspace, same checks, all or nothing. Refused for a single-repo workspace and for a name it already has. **No UI yet**: open ticket views keep the repo list they were built with, so the shell would have to rebuild them. |
 | `parse_repo_source(text) -> Option<RepoSource>` | *instant* (a stat). `Url(..)` for `https://`, `ssh://`, `git@…`, `user@host:path`, a bare repository on disk, or text ending in `.git`; `Folder(abs path)` for an existing absolute folder (`~/` expanded); `None` otherwise. |
 | `check_adoptable(path) -> Result<(), String>` | *instant* (a few stats). The refusals of adopt, to show before Create: a link, not a git checkout, a worktree (`.git` is a file), inside a workspace. |
-| `suggest_names(source) -> SuggestedNames { workspace, repo }` | *instant*. As the plugin: `…/billebly-api.git` gives `billebly` + `api` (split at the last `-`/`_`), else both the whole name; empty when nothing usable. |
+| `suggest_names(source) -> SuggestedNames { workspace, repo }` | *instant*. As the plugin: `…/shop-api.git` gives `shop` + `api` (split at the last `-`/`_`), else both the whole name; empty when nothing usable. |
 
 Refused before anything is touched: an invalid workspace or repo name, two repos with one name
 (ignoring case), an existing workspace, a non-empty folder or a link with that name (an empty
@@ -1209,7 +1196,7 @@ an adopted folder that is a link, a worktree, not a checkout, part of a workspac
 levels for a `.workspace.json`), or the projects folder / a parent of the new workspace.
 
 UI: `new_workspace_dialog.rs`, opened by `Shell::open_new_workspace` from the rail's `+`
-(`rail-new-workspace`), the workspace menu (`workspace-new`) and the All workspaces list
+(`rail-new-workspace`), and the workspace menu
 (`all-ws-new`). Element ids: `new-ws-name`, `new-ws-where`, `new-ws-repo-name-N`, `new-ws-source-N`,
 `new-ws-browse-N`, `new-ws-remove-N`, `new-ws-add-repo`, `new-ws-create`, `new-ws-cancel`,
 `new-ws-progress`, `new-ws-error`, `new-ws-problem`, `new-ws-warnings`, `new-ws-close`. While it
@@ -1275,24 +1262,24 @@ Several conversations per ticket: one `ClaudeSession` per conversation, each wit
 | `ClaudeSettings { connection, default_model, default_effort, permission_mode, sound_done, sound_question }` | `permission_mode` is the default for sessions without their own. |
 | `AppState::load() -> AppState` | Never fails; a missing or broken file gives the default. Old files (one session id per ticket) are read as a list of one. |
 | `state.save() -> Result<(), String>` | Writes `AppState::file()` in one step. |
-| `AppState::file() -> PathBuf` | `<OS config dir>/workspaces-app/state.json`. |
+| `AppState::file() -> PathBuf` | `<OS config dir>/tandom/state.json`. |
 | `AppState::key(ticket_dir) -> String` | *instant*. The map key for a ticket folder. |
 | `state.sessions_for(ticket_dir) -> &[SessionInfo]` | *instant*. Empty when there are none. |
 | `state.active_session_for(ticket_dir) -> Option<usize>` | *instant*. The stored index when in range, else 0; `None` without sessions. |
 
-Not in `api` but public in core, for the New Ticket dialog: `ws_core::config::WorkspaceConfig::load(&root.join(".workspace.json"))?.branch_for(key)`
-(the default branch name for a key) and `ws_core::git::list_branches(repo_dir)` (base branch picker).
+Not in `api` but public in core, for the New Ticket dialog: `tandom_core::config::WorkspaceConfig::load(&root.join(".workspace.json"))?.branch_for(key)`
+(the default branch name for a key) and `tandom_core::git::list_branches(repo_dir)` (base branch picker).
 
-## Build times in this container
+## Build times
 
-2 cores, debug profile with `debug = 0`, measured:
+On a 2-core Linux machine, debug profile with `debug = 0`, measured:
 
 | Build | Time |
 |---|---|
 | `cargo build` from an empty target dir (dependencies already downloaded) | 4 min 14 s |
 | rebuild after editing `crates/app` | 3 to 6 s |
 | first `cargo build --features driver` after a normal build | 1 min 25 s |
-| `cargo test -p ws_core` | under 20 s cold, about 1 s warm |
+| `cargo test -p tandom_core` | under 20 s cold, about 1 s warm |
 
 The debug binary is about 200 MB. A release build was not tried.
 

@@ -8,7 +8,7 @@ use std::path::Path;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, FileChange, GitError, GitErrorKind, GitPrefs, UpdateMethod};
+use tandom_core::api::{self, FileChange, GitError, GitErrorKind, GitPrefs, UpdateMethod};
 
 use super::cards::Tone;
 use super::git_menu::{shortcut, GitOp};
@@ -219,10 +219,9 @@ impl Shell {
         let Some(ticket_dir) = self.active.clone() else {
             return false;
         };
-        let badge = self.badge_for(&ticket_dir);
         if let Some(running) = &self.git_running {
             let text = format!("{running} Wait for it to finish.");
-            self.push_card(badge, "Git is busy", &text, Tone::Info, None, cx);
+            self.push_card(Some(&ticket_dir), "Git is busy", &text, Tone::Info, None, cx);
             return false;
         }
         self.git_running = Some(doing.into());
@@ -238,13 +237,13 @@ impl Shell {
                         Ok(message) if multi => done.push(format!("{}: {message}", repo.name)),
                         Ok(message) => done.push(message.clone()),
                         Err(error) => {
-                            this.push_card(badge.clone(), format!("{title} failed · {}", repo.name), &error.message, Tone::Error, None, cx);
+                            this.push_card(Some(&ticket_dir), format!("{title} failed · {}", repo.name), &error.message, Tone::Error, None, cx);
                         }
                     }
                 }
                 if !done.is_empty() {
                     let heading = if multi { format!("{title} · all repos") } else { format!("{title} · {}", results[0].0.name) };
-                    this.push_card(badge.clone(), heading, &done.join("  ·  "), Tone::Info, None, cx);
+                    this.push_card(Some(&ticket_dir), heading, &done.join("  ·  "), Tone::Info, None, cx);
                 }
                 then(this, &results, window, cx);
                 this.refresh_files_of(&ticket_dir, window, cx);
@@ -399,9 +398,8 @@ impl Shell {
             })
             .unwrap_or(0);
         if unsaved > 0 {
-            let badge = self.badge_for(&ticket_dir);
             let text = format!("{unsaved} open file(s) have unsaved changes; the commit takes the files as they are on disk.");
-            self.push_card(badge, "Unsaved files", &text, Tone::Info, None, cx);
+            self.push_card(Some(&ticket_dir), "Unsaved files", &text, Tone::Info, None, cx);
         }
         let CommitRequest { repos, message, amend, push } = request;
         let committed_dir = ticket_dir.clone();
@@ -557,8 +555,8 @@ impl Shell {
                 match file {
                     Some(file) => this.request_rollback(vec![(source.repo.clone(), vec![file])], window, cx),
                     None => {
-                        let badge = this.active.clone().and_then(|dir| this.badge_for(&dir));
-                        this.push_card(badge, "Rollback", &format!("{} has no local changes.", source.path), Tone::Info, None, cx);
+                        let about = this.active.clone();
+                        this.push_card(about.as_deref(), "Rollback", &format!("{} has no local changes.", source.path), Tone::Info, None, cx);
                     }
                 }
             }
@@ -575,9 +573,9 @@ impl Shell {
     pub(super) fn open_change(&mut self, repo: RepoRoot, file: FileChange, window: &mut Window, cx: &mut Context<Self>) {
         if file.path.ends_with('/') {
             // A new folder: its files are listed separately once git sees them one by one.
-            let badge = self.active.clone().and_then(|dir| self.badge_for(&dir));
+            let about = self.active.clone();
             let text = format!("{} is a new folder; open its files from the Project view.", file.path);
-            self.push_card(badge, "Diff", &text, Tone::Info, None, cx);
+            self.push_card(about.as_deref(), "Diff", &text, Tone::Info, None, cx);
             return;
         }
         self.open_diff(DiffSource::local(repo, file.path), window, cx);

@@ -12,7 +12,7 @@ if ! xdpyinfo >/dev/null 2>&1; then
   Xvfb "$DISPLAY" -screen 0 900x900x24 >/tmp/xvfb-claude-demo.log 2>&1 &
   sleep 1
 fi
-cargo build -p workspaces --bin claude_demo --features driver
+cargo build -p tandom --bin claude_demo --features driver
 
 root=/tmp/claude-demo
 ticket="$root/LOGIN-42"

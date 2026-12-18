@@ -4,7 +4,7 @@
 //! changes (also F7 / Shift+F7), rolls the file back, opens it in the editor and switches the
 //! layout. The drawing (virtualised rows, line numbers, syntax colours, word-level changes,
 //! scrolling both sides as one) is gpui-kit's `Diff` component; the versions and the change
-//! blocks come from `ws_core` (`api::git_file_diff`).
+//! blocks come from `tandom_core` (`api::git_file_diff`).
 
 use std::path::PathBuf;
 
@@ -13,7 +13,7 @@ use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, ChangeKind, DiffChange, Version};
+use tandom_core::api::{self, ChangeKind, DiffChange, Version};
 
 use crate::file_tree::RepoRoot;
 use crate::{assets, theme, ui};

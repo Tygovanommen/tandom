@@ -17,7 +17,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, FileChange, RepoStatus};
+use tandom_core::api::{self, FileChange, RepoStatus};
 
 use crate::file_tree::RepoRoot;
 use crate::shell::change_word;

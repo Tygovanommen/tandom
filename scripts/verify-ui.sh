@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end check of the shell in the Linux container: builds a fresh fixture, runs the app
 # under Xvfb with its own HOME, drives it through the real UI and checks the results on disk.
-# Screenshots go to docs/shots/. Prints PASS/FAIL per check and exits 1 when one failed.
+# Screenshots go to target/ui-shots/. Prints PASS/FAIL per check and exits 1 when one failed.
 # Usage: scripts/verify-ui.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -9,7 +9,7 @@ export DISPLAY="${DISPLAY:-:99}"
 work=/tmp/ws-verify
 projects="$work/projects"
 home="$work/home"
-shots="$PWD/docs/shots"
+shots="$PWD/target/ui-shots"
 sock=/tmp/ws.sock
 failed=0
 # Round 2: the app reads Claude panel events to inject from this file (Ctrl+Alt+Shift+F9), and a
@@ -31,7 +31,7 @@ start() {
   xdotool search --name Workspaces 2>/dev/null | head -1 | xargs -r xdotool windowfocus 2>/dev/null || true
 }
 stop() { scripts/drive.py "$sock" quit >/dev/null 2>&1; sleep 1; }
-running() { pgrep -x workspaces >/dev/null; }
+running() { pgrep -x tandom >/dev/null; }
 refocus() { # focus away and back: the app looks for workspaces again when its window becomes active
   local win root
   win="$(xdotool search --name Workspaces 2>/dev/null | head -1)"
@@ -55,8 +55,8 @@ scripts/make-fixture.sh "$projects" >/dev/null 2>&1
 # The app commits as the user: git needs an identity in the temp HOME.
 printf '[user]\n\tname = Verify User\n\temail = verify@example.com\n' > "$home/.gitconfig"
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\n' "$work/notify.log" > "$work/bin/notify-send"; chmod +x "$work/bin/notify-send"
-state="$home/.config/workspaces-app/state.json"
-ui="$home/.config/workspaces-app/ui-state.txt"
+state="$home/.config/tandom/state.json"
+ui="$home/.config/tandom/ui-state.txt"
 t="$projects/acme/LOGIN-42"
 
 # ---- start, ticket menu, switch ticket ------------------------------------------------------
@@ -93,7 +93,7 @@ check "Overwrite writes the tab's text" bash -c "grep -q 'mine-unsaved' '$lc' &&
 
 # ---- quitting with unsaved files asks first --------------------------------------------------
 d 'type //quit-unsaved' 'wait 400' 'key ctrl-q' 'wait 1000' "shot $shots/quit-unsaved.png"
-check "Ctrl+Q with an unsaved file does not quit" bash -c "pgrep -x workspaces >/dev/null && ! grep -q 'quit-unsaved' '$lc'"
+check "Ctrl+Q with an unsaved file does not quit" bash -c "pgrep -x tandom >/dev/null && ! grep -q 'quit-unsaved' '$lc'"
 d 'click id:quit-cancel' 'wait 500'
 python3 -I scripts/x11-close.py "$(xdotool search --name Workspaces | head -1)"
 d 'wait 1000'
@@ -107,7 +107,7 @@ check "unsaved edit is not on disk yet" bash -c "! grep -q 'kept across the swit
 # (round 2: the rail only has the workspaces that were opened, so chat comes from All workspaces)
 check "the fixture has at least 12 workspaces" test "$(ls -d "$projects"/*/.workspace.json | wc -l)" -ge 12
 check "the rail shows only the opened workspace" bash -c "$(declare -f has); sock=$sock; has id:rail-workspace-0 && ! has id:rail-workspace-1"
-d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 700' "shot $shots/r2-all-workspaces.png" 'type chat' 'wait 500' "shot $shots/r2-all-workspaces-search.png" 'key enter' 'wait 1500'
+d 'click id:workspace-switcher' 'wait 300' "shot $shots/r2-all-workspaces.png" 'type chat' 'wait 500' "shot $shots/r2-all-workspaces-search.png" 'key enter' 'wait 1500'
 d 'click id:tree-row-3' 'wait 800' "shot $shots/workspace-chat.png"
 check "All workspaces opened chat by search and put it on top of the rail" state_is "s['rail'] == ['$projects/chat', '$projects/acme']"
 check "second workspace opened (chat/main is the active tab)" bash -c "grep -A1 '\"activeTab\"' '$state' >/dev/null && tail -c 2000 '$state' | grep -q '\"activeTab\": 2' && grep -q '$projects/chat/main' '$state'"
@@ -157,7 +157,7 @@ d 'key ctrl-end' 'type //rescue-me' 'wait 500'
 mv "$projects/acme/TEST-3" "$work/TEST-3-away"
 refocus
 d 'wait 2500' "shot $shots/rescued.png"
-check "the unsaved text of a ticket that vanished is written to the recovery folder" grep -rqs 'rescue-me' "$home/.config/workspaces-app/recovered"
+check "the unsaved text of a ticket that vanished is written to the recovery folder" grep -rqs 'rescue-me' "$home/.config/tandom/recovered"
 mv "$work/TEST-3-away" "$projects/acme/TEST-3"
 check "the ticket's own files were not written" bash -c "! grep -rqs 'rescue-me' '$projects/acme/TEST-3' '$projects/acme/main'"
 refocus
@@ -181,7 +181,7 @@ rev() { git -C "$1" rev-parse "${2:-HEAD}"; }
 
 # ---- rail: only opened workspaces, All workspaces, title bar double click ---------------------
 check "after the restart the rail still has exactly chat and acme" bash -c "$(declare -f has); sock=$sock; has id:rail-workspace-1 && ! has id:rail-workspace-2"
-d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 600' 'type kas' 'wait 500' 'key enter' 'wait 1500'
+d 'click id:workspace-switcher' 'wait 300' 'type kas' 'wait 500' 'key enter' 'wait 1500'
 check "All workspaces: typing 'kas' and Enter opens kassa and adds it to the rail" state_is "s['rail'][0] == '$projects/kassa' and s['openTabs'][s['activeTab']] == '$projects/kassa/main'"
 d 'click id:ticket-switcher' 'wait 500' 'click id:ticket-item-1' 'wait 1200' # kassa/PAY-7 was shown once
 d 'click id:rail-workspace-2' 'wait 1500'
@@ -262,7 +262,7 @@ d 'click id:settings-page-workspaces' 'wait 200' 'click id:settings-dir' 'wait 2
 check "a projects folder that does not exist is not saved" state_is "s['projectsDir'] != '$work/nope'"
 d 'key ctrl-a' "type $work/projects2" 'key enter' 'wait 2500' "shot $shots/r2-settings-projects.png" 'click id:settings-close' 'wait 600'
 check "another projects folder is saved" state_is "s['projectsDir'] == '$work/projects2'"
-d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 700'
+d 'click id:workspace-switcher' 'wait 300'
 check "and its workspaces are found again (one, not the fourteen of before)" bash -c "$(declare -f has); sock=$sock; has id:all-ws-item-0 && ! has id:all-ws-item-1"
 d 'key enter' 'wait 1500'
 check "the workspace of the new folder opens" state_is "s['openTabs'][s['activeTab']] == '$work/projects2/solo/main'"
@@ -280,8 +280,8 @@ check "an injected TurnFinished for another ticket shows a notification card" ha
 check "and a dot on that workspace's rail badge" has id:rail-dot-0
 d 'move id:rail-workspace-0' 'wait 1200' "shot $shots/r2-rail-hover.png"
 check "hovering a rail badge shows its card" has id:rail-card
-d 'move 700 500' 'wait 400' 'click id:card-action-0' 'wait 1500'
-check "Show on the card switches to that workspace and ticket" state_is "s['openTabs'][s['activeTab']] == '$projects/kassa/PAY-7'"
+d 'move 700 500' 'wait 400' 'click id:card-0' 'wait 1500'
+check "Clicking the card switches to that workspace and ticket" state_is "s['openTabs'][s['activeTab']] == '$projects/kassa/PAY-7'"
 check "visiting clears the dot" bash -c "$(declare -f has); sock=$sock; ! has id:rail-dot-0"
 printf 'finished\t%s\tStopped by hand\tstopped\n' "$t" > "$WS_DEBUG_INJECT"
 d 'key ctrl-alt-shift-f9' 'wait 900'
@@ -316,11 +316,11 @@ d 'drag 325 500 to 205 500' 'wait 700' "shot $shots/r2-tree-narrow.png" 'drag 23
 
 # ---- a full rail scrolls, with a fade at the bottom and, once scrolled, at the top -------------
 for name in crm dienst eind fact groot help intra kas leden maga plan ware; do
-  d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 400' "type $name" 'wait 300' 'key enter' 'wait 1000'
+  d 'click id:workspace-switcher' 'wait 300' "type $name" 'wait 300' 'key enter' 'wait 1000'
 done
 check "every workspace that was opened is on the rail (14)" state_is "len([r for r in s['rail'] if r.startswith('$projects/')]) == 14"
 d 'resize 1440 600' 'wait 900' "shot $shots/r2-rail-fade.png" 'scroll 26 300 0 -90' 'wait 600' "shot $shots/r2-rail-fade-scrolled.png" 'move 700 300' 'resize 1440 900' 'wait 900'
-d 'click id:workspace-switcher' 'wait 300' 'click id:workspace-all' 'wait 400' 'type acme' 'wait 300' 'key enter' 'wait 1500'
+d 'click id:workspace-switcher' 'wait 300' 'type acme' 'wait 300' 'key enter' 'wait 1500'
 check "back in acme / LOGIN-42 for the last checks" state_is "s['openTabs'][s['activeTab']] == '$t'"
 
 # ==== Mac changes: centred title bar, collapsible panels, background tasks ========================
@@ -356,9 +356,9 @@ d 'type //never-saved' 'wait 400' 'key ctrl-q' 'wait 1000'
 check "Ctrl+Q asks again" running
 scripts/drive.py "$sock" 'click id:quit-discard' >>"$work/drive.log" 2>&1 || true # the app may be gone before it answers
 for _ in $(seq 20); do running || break; sleep 0.5; done
-check "Discard and quit ends the app and writes nothing" bash -c "! pgrep -x workspaces >/dev/null && ! grep -rqs 'never-saved' '$t'"
+check "Discard and quit ends the app and writes nothing" bash -c "! pgrep -x tandom >/dev/null && ! grep -rqs 'never-saved' '$t'"
 running && stop
 
 echo
-if [ "$failed" = 0 ]; then echo "all checks passed; screenshots in docs/shots/"; else echo "SOME CHECKS FAILED (driver log: $work/drive.log)"; fi
+if [ "$failed" = 0 ]; then echo "all checks passed; screenshots in target/ui-shots/"; else echo "SOME CHECKS FAILED (driver log: $work/drive.log)"; fi
 exit "$failed"

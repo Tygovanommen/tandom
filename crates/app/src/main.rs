@@ -1,4 +1,4 @@
-//! Workspaces: window setup, global actions and key bindings.
+//! Tandom: window setup, global actions and key bindings.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")] // no console window in release
 
@@ -46,7 +46,7 @@ use shell::Shell;
 // Actions are unit structs. `gpui_kit::actions!` (not gpui's own macro) so that the app only
 // depends on gpui-kit.
 actions!(
-    workspaces,
+    tandom,
     [
         Save,
         CloseTab,
@@ -62,7 +62,9 @@ actions!(
         ToggleTerminal,
         OpenFolder,
         CloneRepository,
-        CheckForUpdates
+        CheckForUpdates,
+        NewFile,
+        NewBrowserTab
     ]
 );
 
@@ -162,8 +164,9 @@ fn browser_bindings(cx: &mut App) {
     use browser_panel::{FindOnPage, ZoomIn, ZoomOut, ZoomReset};
     const CONTEXT: Option<&str> = Some("Browser");
     cx.bind_keys([
-        KeyBinding::new("cmd-=", ZoomIn, CONTEXT),
+        // the last binding is the one menus show: plain Cmd+= rather than Cmd+Shift+=
         KeyBinding::new("cmd-shift-=", ZoomIn, CONTEXT),
+        KeyBinding::new("cmd-=", ZoomIn, CONTEXT),
         KeyBinding::new("cmd--", ZoomOut, CONTEXT),
         KeyBinding::new("cmd-0", ZoomReset, CONTEXT),
         KeyBinding::new("cmd-f", FindOnPage, CONTEXT),
@@ -171,6 +174,8 @@ fn browser_bindings(cx: &mut App) {
 }
 
 fn main() {
+    // Before anything reads the state: settings saved under the old name are moved over.
+    tandom_core::api::AppState::move_old_folder();
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
         // Must come first: registers the component library (theme, inputs, dialogs, ...).
         gpui_kit::init(cx);
@@ -201,7 +206,11 @@ fn main() {
             KeyBinding::new(key("shift-k"), GitPush, None),
             KeyBinding::new(key("t"), GitPull, None),
             KeyBinding::new(key(","), OpenSettings, None),
+            KeyBinding::new(key("n"), NewFile, None),
         ]);
+        // The in-app browser is macOS only.
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([KeyBinding::new("cmd-shift-b", NewBrowserTab, None)]);
         // The library binds Ctrl+K in text inputs to "delete to the end of the line" (an Emacs
         // habit) on every system. Off macOS that is our Commit key, and a binding with a context
         // beats one without, so Commit is bound in that context too.
@@ -228,6 +237,8 @@ fn main() {
         cx.on_action(|_: &ReopenClosedTab, cx| with_shell(cx, |shell, window, cx| shell.reopen_closed_tab(window, cx)));
         cx.on_action(|_: &NextTab, cx| with_shell(cx, |shell, window, cx| shell.next_tab(window, cx)));
         cx.on_action(|_: &FocusSearch, cx| with_shell(cx, |shell, window, cx| shell.focus_search(window, cx)));
+        cx.on_action(|_: &NewFile, cx| with_shell(cx, |shell, window, cx| shell.new_file(window, cx)));
+        cx.on_action(|_: &NewBrowserTab, cx| with_shell(cx, |shell, window, cx| shell.new_browser_tab(window, cx)));
         // Quitting drops unsaved editor tabs, so the shell asks first. Without a window there is
         // nothing to lose.
         cx.on_action(|_: &Quit, cx| {
@@ -253,6 +264,10 @@ fn main() {
                 name: "File".into(),
                 disabled: false,
                 items: vec![
+                    MenuItem::action("New File…", NewFile),
+                    #[cfg(target_os = "macos")]
+                    MenuItem::action("New Browser Tab", NewBrowserTab),
+                    MenuItem::separator(),
                     MenuItem::action("Open Folder…", OpenFolder),
                     MenuItem::action("Clone Repository…", CloneRepository),
                     MenuItem::separator(),

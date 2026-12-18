@@ -90,9 +90,27 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
-/// `<OS config dir>/workspaces-app/state.json`.
+/// `<OS config dir>/tandom/state.json`.
 pub fn default_file() -> PathBuf {
-    dirs::config_dir().unwrap_or_default().join("workspaces-app").join("state.json")
+    dirs::config_dir().unwrap_or_default().join("tandom").join("state.json")
+}
+
+/// *blocking*. Before the rename to Tandom (v0.4.0 and older) everything lived in
+/// `<OS config dir>/workspaces-app`: moves that folder to `<OS config dir>/tandom` when there is
+/// no `tandom` folder yet, and drops the old update downloads. Call once at startup, before
+/// anything reads the state.
+pub fn move_old_folder() {
+    if let Some(config) = dirs::config_dir() {
+        move_folder(&config.join("workspaces-app"), &config.join("tandom"));
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        let _ = std::fs::remove_dir_all(cache.join("workspaces-app"));
+    }
+}
+
+/// Renames `old` to `new` when `old` is a folder and `new` does not exist. Gives whether it did.
+fn move_folder(old: &Path, new: &Path) -> bool {
+    old.is_dir() && !new.exists() && std::fs::rename(old, new).is_ok()
 }
 
 /// Loads the state from `path`. A missing, unreadable or invalid file gives the default;
@@ -114,6 +132,22 @@ pub fn save_to(state: &AppState, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_folder_is_moved_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("workspaces-app"), dir.path().join("tandom"));
+        assert!(!move_folder(&old, &new)); // nothing to move
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("state.json"), "{}").unwrap();
+        assert!(move_folder(&old, &new));
+        assert_eq!(std::fs::read_to_string(new.join("state.json")).unwrap(), "{}");
+        assert!(!old.exists());
+        // A tandom folder that is already there is never replaced.
+        std::fs::create_dir(&old).unwrap();
+        assert!(!move_folder(&old, &new));
+        assert!(old.exists() && new.join("state.json").exists());
+    }
 
     #[test]
     fn round_trip_creates_folders() {
@@ -362,6 +396,6 @@ mod tests {
 
     #[test]
     fn default_file_location() {
-        assert!(default_file().ends_with("workspaces-app/state.json"));
+        assert!(default_file().ends_with("tandom/state.json"));
     }
 }

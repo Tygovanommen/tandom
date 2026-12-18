@@ -1,4 +1,4 @@
-//! One terminal: draws the screen of a `ws_core::terminal::Terminal` cell by cell in the code
+//! One terminal: draws the screen of a `tandom_core::terminal::Terminal` cell by cell in the code
 //! font and hands it keys, pastes, the mouse wheel and selections.
 //!
 //! The emulator (PTY, parser, grid) is in core; this view only knows how to paint a
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
-use ws_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, SelectionKind, Terminal, TerminalEvent, TerminalOptions};
+use tandom_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, SelectionKind, Terminal, TerminalEvent, TerminalOptions};
 
 use crate::theme;
 
@@ -70,6 +70,8 @@ pub struct TerminalView {
     /// Commands to type once the shell is ready.
     pending_run: Option<String>,
     last_output: Option<Instant>,
+    /// The shell has shown its prompt at least once (it turned on bracketed paste).
+    seen_prompt: bool,
     selecting: bool,
     /// Wheel movement not yet worth a whole line.
     scroll_rest: Pixels,
@@ -126,6 +128,7 @@ impl TerminalView {
             exited: false,
             pending_run: None,
             last_output: None,
+            seen_prompt: false,
             selecting: false,
             scroll_rest: px(0.),
             _events: events,
@@ -137,6 +140,9 @@ impl TerminalView {
         match event {
             TerminalEvent::Changed => {
                 self.last_output = Some(Instant::now());
+                if !self.seen_prompt && self.terminal.as_ref().is_some_and(|t| t.accepts_paste()) {
+                    self.seen_prompt = true;
+                }
                 cx.notify();
             }
             TerminalEvent::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
@@ -156,6 +162,19 @@ impl TerminalView {
 
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+
+    /// The shell can take commands now without interrupting anything: it waits at its prompt
+    /// (shells turn bracketed paste on there and off while a command runs), or it is still
+    /// starting up and [`Self::run_when_ready`] will wait for that prompt.
+    pub fn takes_commands(&self) -> bool {
+        let Some(terminal) = &self.terminal else {
+            return false;
+        };
+        if self.exited || self.pending_run.is_some() || terminal.alt_screen() {
+            return false;
+        }
+        terminal.accepts_paste() || (!self.seen_prompt && self.started.elapsed() < RUN_MAX_WAIT)
     }
 
     /// Types `commands` (as a paste, then Enter) as soon as the shell is ready for them.

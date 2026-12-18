@@ -93,6 +93,23 @@ pub fn ease_colour(key: &str, part: &str, target: Hsla, window: &mut Window, cx:
     transition(name(key, part), target, Transition::new(HOVER_TIME).ease(ease_out), window, cx)
 }
 
+/// The opacity of a control that shows only while the pointer is over the panel (the hide
+/// button), as PhpStorm's tool window buttons: it fades to 1 while `hovered`, back to 0 after.
+/// The app's `collapse::reveal` does the same for the other panels.
+pub fn reveal(key: &str, hovered: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let target = if hovered { 1f32 } else { 0. };
+    if reduced(cx) {
+        return target;
+    }
+    transition(name(key, "reveal"), target, Transition::new(HOVER_TIME).ease(ease_out), window, cx)
+}
+
+/// `element` at the opacity [`reveal`] gave; fully faded it is hidden (it keeps its space, so
+/// nothing moves, and cannot be clicked unseen).
+pub fn revealed<E: Styled>(element: E, opacity: f32) -> E {
+    if opacity <= 0. { element.invisible() } else { element.opacity(opacity) }
+}
+
 /// A length on its way to `target` over [`ENTER_TIME`] (the sliding tab underline).
 pub fn ease_length(key: &str, part: &str, target: Pixels, window: &mut Window, cx: &mut App) -> Pixels {
     if reduced(cx) {

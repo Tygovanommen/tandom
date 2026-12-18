@@ -1,4 +1,4 @@
-//! The API the UI codes against: `ws_core::api`. Everything here is real; the work is done in the
+//! The API the UI codes against: `tandom_core::api`. Everything here is real; the work is done in the
 //! other modules of this crate and this file holds the shared types and thin entry points.
 //!
 //! - **Workspaces**: [`discover_workspaces`], [`load_workspace`], [`load_folder`], [`repo_status`],
@@ -188,7 +188,7 @@ pub fn changed_on_disk(path: &Path, expected: &str) -> bool {
 }
 
 /// Saves the unsaved editor texts of a ticket folder that is gone from disk, so they are not lost
-/// with its tabs: one file per text in a new folder under `<OS config dir>/workspaces-app/recovered/`.
+/// with its tabs: one file per text in a new folder under `<OS config dir>/tandom/recovered/`.
 /// `label` is the ticket's name, `files` the original path and text of each tab. Returns the folder.
 pub fn save_recovered(label: &str, files: &[(PathBuf, String)]) -> Result<PathBuf, String> {
     crate::files::save_recovered_in(&AppState::file().with_file_name("recovered"), label, files)
@@ -503,8 +503,8 @@ pub fn check_adoptable(path: &Path) -> Result<(), String> {
     crate::workspace_ops::check_adoptable(path)
 }
 
-/// *instant*. Workspace and repo names for a URL or folder: `…/billebly-api.git` gives
-/// `billebly` and `api`; empty strings when nothing usable is in it.
+/// *instant*. Workspace and repo names for a URL or folder: `…/shop-api.git` gives
+/// `shop` and `api`; empty strings when nothing usable is in it.
 pub fn suggest_names(source: &str) -> SuggestedNames {
     crate::workspace_ops::suggest_names(source)
 }
@@ -1661,9 +1661,16 @@ impl AppState {
         }
     }
 
-    /// `<OS config dir>/workspaces-app/state.json`.
+    /// `<OS config dir>/tandom/state.json`.
     pub fn file() -> PathBuf {
         crate::state::default_file()
+    }
+
+    /// *blocking*. Moves the settings of before the rename to Tandom (`<OS config
+    /// dir>/workspaces-app`) to the folder of [`AppState::file`] when that has none yet. Call
+    /// once at startup, before anything reads the state.
+    pub fn move_old_folder() {
+        crate::state::move_old_folder()
     }
 
     /// Loads the state from [`AppState::file`]. A missing, unreadable or invalid file gives the
@@ -1961,7 +1968,7 @@ mod tests {
 
     #[test]
     fn app_state_file_and_helpers() {
-        assert!(AppState::file().ends_with("workspaces-app/state.json"));
+        assert!(AppState::file().ends_with("tandom/state.json"));
         let mut state = AppState::default();
         let dir = Path::new("/p/acme/T-1");
         assert!(state.sessions_for(dir).is_empty());

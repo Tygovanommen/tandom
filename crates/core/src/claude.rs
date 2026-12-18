@@ -28,7 +28,7 @@
 //!   the control protocol directly may set `cancel_queued: true` on the `interrupt` control
 //!   request. The sections with the message types (`SDKAssistantMessage`, `SDKUserMessage`,
 //!   `SDKResultMessage`, `SDKSystemMessage`) were past the cut and were NOT read.
-//! - `claude --help` of the CLI in the build container, version 2.1.351: every flag used here
+//! - `claude --help` of the CLI, version 2.1.351: every flag used here
 //!   exists with the spelling used here. `--permission-mode` choices are `acceptEdits`, `auto`,
 //!   `bypassPermissions`, `manual`, `dontAsk`, `plan`. `--add-dir` takes `<directories...>`
 //!   (variadic), so it is passed last. No prompt was sent; nothing here was run against a real,
@@ -57,7 +57,7 @@
 //!   `plugins`, `plugin_errors`, `mcp_servers`, `mcp_server_errors` and `capabilities`, but not
 //!   the model's. `model` (a string with the full model id) is the long-standing name and what
 //!   is parsed here; the `SDKSystemMessage` type on the TypeScript SDK page could not be read
-//!   (the page is cut off before it) and the CLI binary in the build container is compiled, so
+//!   (the page is cut off before it) and the CLI binary is compiled, so
 //!   its init object could not be read either. If the field is absent or not a string,
 //!   `SessionStarted` carries `model: None` and the picker just says "Default".
 //! - When `system`/`init` is printed with stream-json input: at process start, or only once the

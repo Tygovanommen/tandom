@@ -14,8 +14,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, FileChange, RepoStatus};
-use ws_core::search;
+use tandom_core::api::{self, FileChange, RepoStatus};
+use tandom_core::search;
 
 use crate::collapse::{self, Disclosure};
 use crate::commit_panel::{CommitPanel, CommitPanelEvent, CommitRequest};
@@ -77,6 +77,8 @@ enum LeftView {
 
 pub struct FilesPanel {
     view: LeftView,
+    /// Whether the pointer is over the panel: its hide button fades in while it is.
+    hovered: bool,
     commit: Entity<CommitPanel>,
     tree: TreeModel,
     rows: Rc<Vec<Row>>,
@@ -90,6 +92,9 @@ pub struct FilesPanel {
     /// A folder that was opened before its contents were read: it slides open once they are.
     opening: Option<PathBuf>,
     search_input: Entity<InputState>,
+    /// The search box is hidden until a search is started (Double Shift or the menu); it slides
+    /// shut again on Escape, or when it loses focus while empty.
+    search_open: bool,
     /// `Some` while the search box holds a query.
     results: Option<Rc<SearchResults>>,
     results_scroll: UniformListScrollHandle,
@@ -112,6 +117,12 @@ impl FilesPanel {
             cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.query_changed(cx),
                 InputEvent::PressEnter { .. } => this.open_selected(window, cx),
+                // Clicking away from an empty box puts it away again.
+                InputEvent::Blur => {
+                    if this.search_input.read(cx).value().trim().is_empty() {
+                        this.close_search(cx);
+                    }
+                }
                 _ => {}
             }),
             cx.subscribe(&commit, |_, _, event: &CommitPanelEvent, cx| {
@@ -130,6 +141,7 @@ impl FilesPanel {
         let statuses = vec![None; repos.len()];
         let mut this = FilesPanel {
             view: LeftView::Project,
+            hovered: false,
             commit,
             tree: TreeModel::new(repos, expanded),
             rows: Rc::new(Vec::new()),
@@ -141,6 +153,7 @@ impl FilesPanel {
             disclosure: Disclosure::default(),
             opening: None,
             search_input,
+            search_open: false,
             results: None,
             results_scroll: UniformListScrollHandle::new(),
             search_generation: 0,
@@ -333,7 +346,7 @@ impl FilesPanel {
         cx.notify();
     }
 
-    fn new_entry(&mut self, kind: NewKind, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn new_entry(&mut self, kind: NewKind, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| NameDialog::new(kind, dir, window, cx));
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &NameEvent, window, cx| {
             let NameEvent::Created(path) = event;
@@ -448,8 +461,11 @@ impl FilesPanel {
         }
     }
 
-    /// "Project | Commit (n)" at the top of the panel, with the collapse button on the right.
-    fn render_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// "Project | Commit (n)" at the top of the panel, with the collapse button on the right. As
+    /// in PhpStorm, that button only shows while the pointer is over the panel; it keeps its
+    /// place when hidden, so nothing moves when it appears.
+    fn render_switch(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let reveal = collapse::reveal("files-hide-reveal", self.hovered, window, cx);
         let count = self.commit.read(cx).changed_count();
         let tab = |id: &'static str, label: &'static str, view: LeftView, cx: &mut Context<Self>| {
             let active = self.view == view;
@@ -488,7 +504,7 @@ impl FilesPanel {
                 )
             }))
             .child(div().flex_1())
-            .child(
+            .child(collapse::revealed(
                 ui::clickable("files-hide")
                     .flex()
                     .flex_none()
@@ -501,13 +517,15 @@ impl FilesPanel {
                     .child(ui::glyph(assets::ICON_PANEL_LEFT_CLOSE, theme::ICON_SIZE, theme::muted()))
                     .tooltip(|window, cx| Tooltip::new("Hide").build(window, cx))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FilesEvent::Hide))),
-            )
+                reveal,
+            ))
     }
 
     // ----- search --------------------------------------------------------------------------
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view = LeftView::Project;
+        self.search_open = true;
         cx.notify();
         self.search_input.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -602,10 +620,27 @@ impl FilesPanel {
         self.query_changed(cx);
     }
 
+    fn close_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_open {
+            self.search_open = false;
+            cx.notify();
+        }
+    }
+
     // ----- rendering -----------------------------------------------------------------------
 
-    fn render_search_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div().px(px(8.)).pt(px(8.)).pb(px(6.)).flex_none().child(
+    /// The search box, sliding open below the Project | Commit switch (pushing the tree down)
+    /// and fading in as it comes; `t` is how far open it is.
+    fn render_search_box(&self, t: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let field = div()
+            .relative()
+            .top(px(-6.) * (1. - t))
+            .opacity(t)
+            .px(px(8.))
+            .pt(px(8.))
+            .pb(px(6.));
+        let height = SEARCH_CLOSED_GAP + (SEARCH_BOX_HEIGHT - SEARCH_CLOSED_GAP) * t;
+        div().flex_none().h(height).overflow_hidden().when(t > 0., |slot| slot.child(field.child(
             div()
                 .id("search-box")
                 .flex()
@@ -631,11 +666,12 @@ impl FilesPanel {
                         cx.stop_propagation();
                     }
                 }))
+                // Escape drops the query and puts the box away.
                 .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                    if this.results.is_some() {
-                        this.clear_search(window, cx);
-                        cx.stop_propagation();
-                    }
+                    this.clear_search(window, cx);
+                    this.close_search(cx);
+                    window.blur(cx);
+                    cx.stop_propagation();
                 }))
                 .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                 .child(div().flex_1().min_w_0().child(
@@ -648,7 +684,7 @@ impl FilesPanel {
                         .text_color(theme::muted())
                         .child(ui::search_shortcut()),
                 ),
-        )
+        )))
     }
 
     fn render_tree(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1115,14 +1151,35 @@ fn relative(path: &Path, root: &Path) -> Option<String> {
     Some(rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
 }
 
+/// The search box's full height: its 28 px field and the padding around it.
+const SEARCH_BOX_HEIGHT: Pixels = px(8. + 28. + 6.);
+
+/// The room between the Project | Commit switch and the tree while the search box is shut.
+const SEARCH_CLOSED_GAP: Pixels = px(8.);
+
 impl Render for FilesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = div().size_full().flex().flex_col().child(self.render_switch(cx));
+        // Asked every frame, also under Commit, so the motion keeps its state.
+        let search_id = ui::eid("files-search", cx.entity_id().as_u64() as usize);
+        let search_t = collapse::openness(search_id, self.search_open, window, cx);
+        let panel = div()
+            .id("files-panel")
+            .size_full()
+            .flex()
+            .flex_col()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.hovered != *hovered {
+                    this.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .child(self.render_switch(window, cx));
         if self.view == LeftView::Commit {
             return panel.child(div().flex_1().min_h_0().child(self.commit.clone()));
         }
         panel
-            .child(self.render_search_box(cx))
+            // Fully shut, only the gap is left: the field is out, so nothing can focus or click it.
+            .child(self.render_search_box(search_t, cx))
             .map(|panel| match self.results.clone() {
                 Some(results) => panel.child(self.render_results(&results, cx)),
                 None => panel.child(self.render_tree(window, cx)),

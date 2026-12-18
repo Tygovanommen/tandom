@@ -21,7 +21,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ws_core::api::{ClaudeSettings, Provider, SessionInfo};
+use tandom_core::api::{ClaudeSettings, Provider, SessionInfo};
 
 /// A subagent (`Task`/`Agent` tool call) still running in a panel.
 #[derive(Debug, Clone)]

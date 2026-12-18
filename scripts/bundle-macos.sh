@@ -6,8 +6,8 @@ bin="$1"; out="$2"
 version="$(grep -m1 "^version = " "$(dirname "$0")/../Cargo.toml" | cut -d'"' -f2)"
 app="$out/Tandom.app"
 rm -rf "$app"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$bin" "$app/Contents/MacOS/workspaces"
-chmod +x "$app/Contents/MacOS/workspaces"
+cp "$bin" "$app/Contents/MacOS/tandom"
+chmod +x "$app/Contents/MacOS/tandom"
 cp "$(dirname "$0")/../crates/app/assets/app-icon/icon.icns" "$app/Contents/Resources/icon.icns"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -16,8 +16,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>Tandom</string>
   <key>CFBundleDisplayName</key><string>Tandom</string>
-  <key>CFBundleIdentifier</key><string>nl.netonic.workspaces-app</string>
-  <key>CFBundleExecutable</key><string>workspaces</string>
+  <key>CFBundleIdentifier</key><string>io.github.tygovanommen.tandom</string>
+  <key>CFBundleExecutable</key><string>tandom</string>
   <key>CFBundleIconFile</key><string>icon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>

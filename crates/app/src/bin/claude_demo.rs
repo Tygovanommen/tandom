@@ -44,7 +44,7 @@ use gpui_kit::component::{
     h_flex, v_flex, Sizable as _,
 };
 use gpui_kit::*;
-use ws_core::api::{ClaudeConnection, ClaudeSettings, SessionInfo};
+use tandom_core::api::{ClaudeConnection, ClaudeSettings, SessionInfo};
 
 use claude_contract::{ClaudePanelEvent, PanelContext};
 use claude_panel::ClaudePanel;

@@ -1259,7 +1259,7 @@ pub fn rollback(repo: &Path, paths: &[String]) -> GitDone {
 
 // ----- remembered choices ----------------------------------------------------------------------
 
-/// Git choices the app remembers between runs, in `<config dir>/workspaces-app/git.json`.
+/// Git choices the app remembers between runs, in `<config dir>/tandom/git.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GitPrefs {

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Runs the Claude panel demo against the fake CLI and saves the screenshots in docs/shots/claude-*.png.
+# Runs the Claude panel demo against the fake CLI and saves the screenshots in target/ui-shots/claude-*.png.
 # Needs what docs/GPUI_NOTES.md lists for running headless (Xvfb, lavapipe, ImageMagick).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DISPLAY="${CLAUDE_DEMO_DISPLAY:-:98}"
 sock=/tmp/claude-demo.sock
-out=docs/shots
+out=target/ui-shots
 mkdir -p "$out"
 input='label:"Ask Claude. Paste or drop files and images here"'
 drive() { scripts/drive.py "$sock" "$@" >/dev/null; }

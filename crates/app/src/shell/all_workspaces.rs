@@ -1,7 +1,7 @@
-//! The "All workspaces" list: every workspace found in the projects folder with its full name,
-//! filtered by typing, and the folders opened with "Open folder…". Choosing one opens it and puts
-//! it on the rail. "New workspace…" at the bottom opens the New workspace dialog, "Open folder…"
-//! the system's folder picker.
+//! The workspace switcher's menu: every workspace found in the projects folder and the folders
+//! opened with "Open folder…", filtered by typing. Choosing one opens it and puts it on the rail
+//! (the rail shows the workspaces opened this session). Below the list: Edit workspace…, New
+//! workspace…, Open folder… and Clone repository….
 
 use gpui_kit::component::input::{Escape, Input, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -44,11 +44,13 @@ impl Shell {
     }
 
     pub(super) fn open_all_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.all_selected = 0;
         self.all_search.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
+        // Up and Down start from the workspace that is shown (typing starts at the best hit).
+        self.all_selected = self.active_workspace().map(|(ix, _)| ix).unwrap_or(0);
+        self.all_scroll.scroll_to_item(self.all_selected, ScrollStrategy::Center);
     }
 
     pub(super) fn all_workspaces_move(&mut self, down: bool, cx: &mut Context<Self>) {
@@ -75,14 +77,17 @@ impl Shell {
         let active = self.active_workspace().map(|(ix, _)| ix);
         let selected = self.all_selected.min(hits.len().saturating_sub(1));
         let total = self.workspaces.len();
+        let editable = self.active_workspace().is_some_and(|(_, ws)| !ws.folder);
         let rows: Vec<(usize, SharedString, WorkspaceAccent, SharedString, bool)> = hits
             .iter()
             .map(|&ws_ix| {
                 let ws = &self.workspaces[ws_ix];
-                let note = if active == Some(ws_ix) {
-                    "open".to_string()
+                let note = if self.workspace_unread(ws) {
+                    "Claude finished".to_string()
+                } else if active == Some(ws_ix) {
+                    "current".to_string()
                 } else if on_rail.contains(&ws_ix) {
-                    "on the rail".to_string()
+                    "open".to_string()
                 } else if ws.folder {
                     "folder".to_string()
                 } else {
@@ -170,6 +175,15 @@ impl Shell {
                 }
             })
             .child(ui::menu_separator())
+            // A plain folder has no repos to manage.
+            .when(editable, |menu| {
+                menu.child(
+                    ui::menu_row("workspace-edit", false)
+                        .child(ui::glyph(assets::ICON_PENCIL, px(14.), theme::text_soft()))
+                        .child(div().flex_1().child("Edit workspace…"))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_edit_workspace(window, cx))),
+                )
+            })
             .child(
                 ui::menu_row("all-ws-new", false)
                     .child(ui::glyph("icons/plus.svg", px(14.), theme::text_soft()))
@@ -188,7 +202,7 @@ impl Shell {
                     .child(div().flex_1().child("Clone repository…"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
             );
-        // Opened from the workspace switcher's menu: hangs below the switcher, where that menu was.
+        // Hangs below the workspace switcher.
         deferred(
             div()
                 .absolute()

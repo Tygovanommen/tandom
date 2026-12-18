@@ -25,7 +25,9 @@ use futures::channel::mpsc;
 use futures::StreamExt as _;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -160,12 +162,14 @@ pub struct BrowserPanel {
     error: Option<String>,
     /// The href the mouse is over, bottom-left over the page, as most browsers show it.
     hovered_link: Option<String>,
-    /// `WKWebView.pageZoom`; shown next to the zoom buttons.
+    /// `WKWebView.pageZoom`; shown in the toolbar when not 100%, and in the "More" menu.
     zoom: f64,
     downloads: Vec<Download>,
-    /// A one-line result of the last "Clear cache": shown briefly next to the button.
+    /// A one-line result of the last "Clear cache": shown briefly next to the "More" button.
     cache_notice: Option<(SharedString, Instant)>,
     clearing_cache: bool,
+    /// The "More" dropdown is open (its button stays highlighted).
+    menu_open: bool,
     find_open: bool,
     find_query: Entity<InputState>,
     /// The last search (forward or backward) found nothing.
@@ -279,6 +283,7 @@ impl BrowserPanel {
             downloads: Vec::new(),
             cache_notice: None,
             clearing_cache: false,
+            menu_open: false,
             find_open: false,
             find_query,
             find_no_match: false,
@@ -764,6 +769,45 @@ impl Render for BrowserPanel {
         let can_zoom_in = self.zoom < ZOOM_STEPS[ZOOM_STEPS.len() - 1] - 1e-9;
         let can_zoom_out = self.zoom > ZOOM_STEPS[0] + 1e-9;
 
+        let view = cx.entity();
+        let weak_view = view.downgrade();
+        let focus = self.focus.clone();
+        let clearing_cache = self.clearing_cache;
+        let can_find = self.can_find;
+        let more_button = nav("browser-more", assets::ICON_MORE, true)
+            .when(!self.menu_open, |b| b.tooltip(|window, cx| Tooltip::new("More").build(window, cx)))
+            .when(self.menu_open, |b| b.bg(theme::raised()));
+        let more_menu = ui::MenuTrigger(more_button)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                let item = |text: &str, icon: Option<&'static str>, run: fn(&mut BrowserPanel, &mut Window, &mut Context<BrowserPanel>)| {
+                    PopupMenuItem::new(text.to_string())
+                        .when_some(icon, |item, icon| item.icon(Icon::empty().path(icon)))
+                        .on_click(window.listener_for(&view, move |this: &mut BrowserPanel, _, window, cx| run(this, window, cx)))
+                };
+                menu.min_w(px(200.))
+                    .action_context(focus.clone())
+                    .item(item("New tab", Some(assets::ICON_PLUS), |_, _, cx| cx.emit(BrowserEvent::NewTab(None))))
+                    .separator()
+                    .label(format!("Zoom ({zoom_pct}%)"))
+                    .item(item("Zoom in", Some(assets::ICON_ZOOM_IN), |this, _, cx| this.zoom_in(cx)).action(Box::new(ZoomIn)).disabled(!can_zoom_in))
+                    .item(item("Zoom out", Some(assets::ICON_ZOOM_OUT), |this, _, cx| this.zoom_out(cx)).action(Box::new(ZoomOut)).disabled(!can_zoom_out))
+                    .item(item("Actual size", None, |this, _, cx| this.zoom_reset(cx)).action(Box::new(ZoomReset)).disabled(zoom_pct == 100))
+                    .separator()
+                    .item(item("Find on page", Some(assets::ICON_SEARCH), |this, window, cx| this.open_find(&FindOnPage, window, cx)).action(Box::new(FindOnPage)).disabled(!can_find))
+                    .item(item("Clear cache", Some(assets::ICON_TRASH), |this, _, cx| this.clear_cache(cx)).disabled(clearing_cache))
+            })
+            .on_open_change({
+                let view = weak_view;
+                move |open: &bool, _, cx| {
+                    let open = *open;
+                    view.update(cx, |this, cx| {
+                        this.menu_open = open;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            });
+
         let toolbar = div()
             .flex()
             .flex_none()
@@ -781,42 +825,29 @@ impl Render for BrowserPanel {
             }))
             .child(nav("browser-reload", assets::ICON_REFRESH, true).on_click(cx.listener(|this, _, _, cx| this.reload(cx))))
             .child(div().flex_1().min_w_0().child(Input::new(&self.address).id("browser-address")))
-            .child(nav("browser-zoom-out", assets::ICON_ZOOM_OUT, can_zoom_out).when(can_zoom_out, |b| {
-                b.on_click(cx.listener(|this, _, _, cx| this.zoom_out(cx)))
-            }))
-            .child(
-                ui::clickable("browser-zoom-reset")
-                    .flex_none()
-                    .w(px(38.))
-                    .h(px(24.))
-                    .justify_center()
-                    .items_center()
-                    .flex()
-                    .rounded(theme::RADIUS)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::raised()))
-                    .text_size(SMALL_SIZE)
-                    .text_color(theme::muted())
-                    .tooltip(|window, cx| Tooltip::new("Reset zoom").build(window, cx))
-                    .child(format!("{zoom_pct}%"))
-                    .on_click(cx.listener(|this, _, _, cx| this.zoom_reset(cx))),
-            )
-            .child(nav("browser-zoom-in", assets::ICON_ZOOM_IN, can_zoom_in).when(can_zoom_in, |b| {
-                b.on_click(cx.listener(|this, _, _, cx| this.zoom_in(cx)))
-            }))
-            .child(
-                nav("browser-clear-cache", assets::ICON_TRASH, !self.clearing_cache)
-                    .when(!self.clearing_cache, |b| b.on_click(cx.listener(|this, _, _, cx| this.clear_cache(cx))))
-                    .tooltip(|window, cx| Tooltip::new("Clear cache (disk and memory, keeps cookies)").build(window, cx)),
-            )
+            .when(zoom_pct != 100, |bar| {
+                // only shown off 100%, like Safari and Chrome; a click goes back to 100%
+                bar.child(
+                    ui::clickable("browser-zoom-reset")
+                        .flex_none()
+                        .h(px(24.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .rounded(theme::RADIUS)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::raised()))
+                        .text_size(SMALL_SIZE)
+                        .text_color(theme::muted())
+                        .tooltip(|window, cx| Tooltip::new("Reset zoom to 100%").build(window, cx))
+                        .child(format!("{zoom_pct}%"))
+                        .on_click(cx.listener(|this, _, _, cx| this.zoom_reset(cx))),
+                )
+            })
             .children(self.cache_notice.as_ref().map(|(text, _)| {
                 div().flex_none().text_size(SMALL_SIZE).text_color(theme::muted()).child(text.clone())
             }))
-            .child(
-                nav("browser-new-tab", assets::ICON_PLUS, true)
-                    .tooltip(|window, cx| Tooltip::new("New browser tab").build(window, cx))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::NewTab(None)))),
-            );
+            .child(more_menu);
 
         let progress_bar = self.is_loading.then(|| {
             div()
@@ -832,8 +863,7 @@ impl Render for BrowserPanel {
             div().size_full().relative().child(div().size_full().child(self.native.clone())).into_any_element()
         } else {
             div()
-                .flex_1()
-                .min_h_0()
+                .size_full()
                 .flex()
                 .items_center()
                 .justify_center()

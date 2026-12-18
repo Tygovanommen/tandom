@@ -41,11 +41,11 @@ use gpui_kit::component::{
     v_flex, ActiveTheme as _, Icon, IconName, Selectable, Sizable as _, WindowExt as _,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use ws_core::api::{
+use tandom_core::api::{
     self, ClaudeEvent, ClaudeOptions, ClaudeSession, ClaudeSettings, ModelChoice, PastSession, Provider, RateWindow,
     SessionInfo, TranscriptItem,
 };
-use ws_core::dev_server;
+use tandom_core::dev_server;
 
 use crate::claude_contract::{AgentTask, ClaudePanelEvent, PanelContext};
 use crate::{assets, file_icons, theme, ui};
@@ -238,6 +238,8 @@ pub struct ClaudePanel {
     history: Vec<PastSession>,
     history_loaded: bool,
     history_open: bool,
+    /// Whether the pointer is over the panel: the hide button fades in while it is.
+    hovered: bool,
     /// The model popover, which also holds the effort.
     model_open: bool,
     /// The provider dropdown is open.
@@ -279,6 +281,7 @@ impl ClaudePanel {
             history: Vec::new(),
             history_loaded: false,
             history_open: false,
+            hovered: false,
             model_open: false,
             provider_open: false,
             permission_open: false,
@@ -1575,6 +1578,12 @@ impl Render for ClaudePanel {
         };
         v_flex()
             .id("claude-panel")
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.hovered != *hovered {
+                    this.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             .size_full()
             .min_w_0()
             // Its own background, so it must round like the island it sits in (the island's
@@ -1655,12 +1664,11 @@ fn popover_surface(name: &'static str, opened: u64, content: impl IntoElement, c
 }
 
 impl ClaudePanel {
+    /// The provider's name, and the hide button on the right. As in PhpStorm, that button only
+    /// shows while the pointer is over the panel; it keeps its place when hidden, so nothing
+    /// moves when it appears (History lives in the tab strip for the same reason).
     fn render_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let history_button = ghost("claude-history", ROW, self.history_open, window, cx)
-            .text_color(hex(TEXT_SOFT))
-            .child("History")
-            .test_support()
-            .into_any_element();
+        let reveal = motion::reveal("claude-hide-reveal", self.hovered, window, cx);
         let hide_button = ghost("claude-hide", ROW, false, window, cx)
             .w(ROW)
             .px_0()
@@ -1669,10 +1677,7 @@ impl ClaudePanel {
             .tooltip(tip("Hide"))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ClaudePanelEvent::Hide)))
             .test_support();
-        let history = self.history_open.then(|| {
-            let content = self.render_history(window, cx);
-            popover_surface("claude-history-surface", self.opened, content, cx)
-        });
+        let hide_button = motion::revealed(hide_button, reveal);
         h_flex()
             .h(px(36.))
             .flex_none()
@@ -1687,16 +1692,30 @@ impl ClaudePanel {
                     .child(provider_mark(self.active_provider(), px(14.)))
                     .child(self.active_provider().name()),
             )
-            .child(
-                Popover::new("claude-history-popover")
-                    .anchor(Anchor::TopRight)
-                    .appearance(false)
-                    .open(self.history_open)
-                    .on_open_change(cx.listener(|this, open: &bool, _, cx| this.open_history(*open, cx)))
-                    .trigger(Trigger(history_button))
-                    .children(history),
-            )
             .child(hide_button)
+    }
+
+    /// The clock right of "+" in the tab strip: earlier sessions in this ticket, in a popover.
+    fn render_history_button(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let button = ghost("claude-history", ROW, self.history_open, window, cx)
+            .w(ROW)
+            .px_0()
+            .justify_center()
+            .child(ui::glyph(assets::ICON_HISTORY, theme::ICON_SIZE, hex(TEXT_SOFT)))
+            .when(!self.history_open, |button| button.tooltip(tip("History")))
+            .test_support()
+            .into_any_element();
+        let history = self.history_open.then(|| {
+            let content = self.render_history(window, cx);
+            popover_surface("claude-history-surface", self.opened, content, cx)
+        });
+        Popover::new("claude-history-popover")
+            .anchor(Anchor::TopRight)
+            .appearance(false)
+            .open(self.history_open)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| this.open_history(*open, cx)))
+            .trigger(Trigger(button))
+            .children(history)
     }
 
     fn render_history(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1736,6 +1755,7 @@ impl ClaudePanel {
     }
 
     fn render_tabs(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let history = self.render_history_button(window, cx);
         let active = self.active;
         // which provider a tab talks to is only worth saying when the ticket has both
         let mixed = self.sessions.iter().any(|session| session.info.provider != self.sessions[0].info.provider);
@@ -1952,6 +1972,7 @@ impl ClaudePanel {
                     .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx)))
                     .test_support(),
             )
+            .child(history)
     }
 
     /// An invisible element that keeps [`ClaudePanel::composer_width`] up to date: the row under
@@ -2138,7 +2159,7 @@ impl ClaudePanel {
             .child(Icon::new(IconName::ChevronDown).xsmall().flex_none())
             .when(!self.provider_open, |button| button.tooltip(tip(provider_tip)))
             .test_support();
-        let provider_menu = MenuTrigger(provider_button)
+        let provider_menu = ui::MenuTrigger(provider_button)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let view = view.clone();
                 move |menu, window, _| {
@@ -2187,7 +2208,7 @@ impl ClaudePanel {
             .when(!self.model_open, |button| button.tooltip(tip(model_tip)))
             .test_support();
         let models = self.models(provider);
-        let model = MenuTrigger(model_button)
+        let model = ui::MenuTrigger(model_button)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let view = view.clone();
                 move |menu, window, _| {
@@ -2570,42 +2591,6 @@ fn picker_popover(
         .trigger(Trigger(button))
         .children(menu)
 }
-
-/// Our own button as the trigger of a library dropdown menu (which takes only its `Button`
-/// otherwise).
-struct MenuTrigger<E>(E);
-
-impl<E: Styled> Styled for MenuTrigger<E> {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.0.style()
-    }
-}
-
-impl<E: InteractiveElement> InteractiveElement for MenuTrigger<E> {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.0.interactivity()
-    }
-}
-
-impl<E> Selectable for MenuTrigger<E> {
-    fn selected(self, _: bool) -> Self {
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        false
-    }
-}
-
-impl<E: IntoElement> IntoElement for MenuTrigger<E> {
-    type Element = E::Element;
-
-    fn into_element(self) -> Self::Element {
-        self.0.into_element()
-    }
-}
-
-impl<E: Styled + InteractiveElement + IntoElement + 'static> DropdownMenu for MenuTrigger<E> {}
 
 /// Claude's orange, for its mark.
 const CLAUDE_MARK: u32 = 0xd97757;

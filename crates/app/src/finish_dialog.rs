@@ -5,7 +5,7 @@
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, FinishResult, Problem, ProblemKind, Ticket};
+use tandom_core::api::{self, FinishResult, Problem, ProblemKind, Ticket};
 
 use crate::{theme, ui};
 

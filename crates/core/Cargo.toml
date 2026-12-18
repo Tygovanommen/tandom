@@ -1,6 +1,6 @@
 [package]
-name = "ws_core"
-description = "Workspaces app logic: config, git, tickets, Claude. No GUI code."
+name = "tandom_core"
+description = "Tandom core logic: config, git, tickets, Claude. No GUI code."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

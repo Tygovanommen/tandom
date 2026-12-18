@@ -7,7 +7,7 @@ use std::path::Path;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
-use ws_core::gitlog;
+use tandom_core::gitlog;
 
 use super::cards::Tone;
 use super::Shell;
@@ -48,8 +48,8 @@ impl Shell {
                     }
                     GitLogEvent::Action { repo, action } => this.run_log_action(repo.clone(), action.clone(), window, cx),
                     GitLogEvent::Info(text) => {
-                        let badge = this.active.clone().and_then(|dir| this.badge_for(&dir));
-                        this.push_card(badge, "Git", text, Tone::Info, None, cx);
+                        let about = this.active.clone();
+                        this.push_card(about.as_deref(), "Git", text, Tone::Info, None, cx);
                     }
                 })
                 .detach();
@@ -135,7 +135,7 @@ impl Shell {
     }
 
     fn run_log_action(&mut self, repo: RepoRoot, action: LogAction, window: &mut Window, cx: &mut Context<Self>) {
-        let job = |repo: &RepoRoot, f: Box<dyn FnOnce(&Path) -> Result<String, ws_core::gitops::GitError> + Send>| {
+        let job = |repo: &RepoRoot, f: Box<dyn FnOnce(&Path) -> Result<String, tandom_core::gitops::GitError> + Send>| {
             let repo = repo.clone();
             move || {
                 let result = f(&repo.dir);
@@ -145,7 +145,7 @@ impl Shell {
         match action {
             LogAction::Checkout { hash } => {
                 let short = gitlog::short(&hash).to_string();
-                let work = job(&repo, Box::new(move |dir| ws_core::api::git_checkout_revision(dir, &short)));
+                let work = job(&repo, Box::new(move |dir| tandom_core::api::git_checkout_revision(dir, &short)));
                 self.run_git_job(format!("Checking out {}…", gitlog::short(&hash)), "Checkout Revision".into(), work, |_, _, _, _| {}, window, cx);
             }
             LogAction::NewBranch { hash } => {

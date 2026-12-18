@@ -1,5 +1,5 @@
 //! Where the main window was: its display, position, size and whether it was full screen. Saved
-//! in `<config dir>/workspaces-app/window.txt` while the window moves, and used to open the
+//! in `<config dir>/tandom/window.txt` while the window moves, and used to open the
 //! window there again at the next start.
 //!
 //! The position is relative to the display (that is how GPUI reports and takes it). When that
@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::*;
-use ws_core::api::{self, AppState};
+use tandom_core::api::{self, AppState};
 
 /// The main window's size when nothing is saved.
 const DEFAULT_SIZE: Size<Pixels> = Size { width: px(1440.), height: px(900.) };

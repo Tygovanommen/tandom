@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ws_core::api::{ClaudeSettings, ModelChoice, Provider, Sound};
+use tandom_core::api::{ClaudeSettings, ModelChoice, Provider, Sound};
 
 /// The tab title of a session nothing was sent in yet.
 pub const NEW_SESSION_TITLE: &str = "New session";
@@ -336,8 +336,8 @@ pub fn turn_seconds(took: Duration) -> u64 {
 }
 
 /// Every provider's permission modes (their ids do not overlap).
-fn all_permission_modes() -> impl Iterator<Item = ws_core::api::PermissionChoice> {
-    Provider::ALL.into_iter().flat_map(ws_core::api::permission_modes_for)
+fn all_permission_modes() -> impl Iterator<Item = tandom_core::api::PermissionChoice> {
+    Provider::ALL.into_iter().flat_map(tandom_core::api::permission_modes_for)
 }
 
 /// The label of a permission mode of any provider; an unknown one is shown as it is.
@@ -380,7 +380,7 @@ pub fn session_permission_mode(provider: Provider, own: Option<&str>, settings: 
 /// The label of an effort level in the pickers ("Default" for none); an unknown one is shown as
 /// it is.
 pub fn effort_label(id: Option<&str>) -> String {
-    ws_core::api::claude_efforts()
+    tandom_core::api::claude_efforts()
         .into_iter()
         .find(|choice| choice.id.as_deref() == id)
         .map(|choice| choice.label)
@@ -526,7 +526,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use ws_core::api::{claude_models, ClaudeSettings, ModelChoice, Provider, Sound};
+    use tandom_core::api::{claude_models, ClaudeSettings, ModelChoice, Provider, Sound};
 
     use super::{
         ago, denied_reason, effort_hint, effort_label, effort_short, friendly_model, login_needed, model_label,

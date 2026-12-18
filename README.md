@@ -26,9 +26,9 @@ It is a small native app written in Rust with [GPUI](https://gpui.rs). It is not
 a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy work.
 
 > [!NOTE]
-> Tandom is early-stage software. macOS is the main platform; the Windows build is less tested.
-> Expect rough edges, and please [open an issue](https://github.com/Tygovanommen/tandom/issues)
-> when you hit one.
+> macOS is the main platform; the Windows build is less tested. When something goes wrong,
+> *Settings → About → Copy diagnostics* puts your version, system and the end of the log on the
+> clipboard: paste it into an [issue](https://github.com/Tygovanommen/tandom/issues).
 
 ## Features
 
@@ -36,7 +36,8 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   in a session; the others are a click away in the workspace switcher. Click a badge to switch;
   open files and Claude sessions stay as you left them.
 - **Several repos per workspace.** One file tree, one search and one Claude conversation across
-  backend and frontend.
+  backend and frontend. Add or remove repos later with *Edit workspace…* in the workspace
+  switcher.
 - **Tickets as worktrees.** *New ticket* creates a worktree in every repo you tick, on
   `feature/<ticket>`, and copies `.env`, `vendor/` and `node_modules/` from your main checkout.
   *Finish ticket* removes them again and refuses while there is uncommitted work.
@@ -47,7 +48,7 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   popup, a Commit view with side-by-side or unified diffs, and a Git Log with the commit graph.
   See [Git in detail](#git-in-detail) below.
 - **Search.** Double `Shift` (or `Cmd/Ctrl+Shift+O`) finds files by name and text across all repos
-  of the ticket.
+  of the ticket. In the file tree, just start typing a name to jump to it.
 - **Terminal.** A real terminal along the bottom of the window: your login shell, colours, `vim`,
   `htop`, `npm run dev`, Ctrl+C. Opening it starts one tab per repo, already in that repo's folder
   and named after it, so you never have to `cd`; `+` opens another shell in the repo of the tab
@@ -79,6 +80,10 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   Pull into current using rebase or merge, Rename… and Delete.
 - **Update Project** (`Cmd/Ctrl+T`) fetches and fast-forwards without asking; only when a branch
   and its remote both have new commits does it ask merge or rebase (the last choice is preselected).
+- **Commit part of a file.** A file's diff from the Commit view has a check box at every change;
+  untick one and it stays out of the commit (the file then shows *partly*). Click a change to
+  select it and **Revert change** puts just that one back; double-click a line to edit it in the
+  editor.
 - **Commit view** next to *Project* in the left panel: changed files per repo with check boxes,
   message, Amend, Commit and Commit and Push, Rollback. A changed file opens as a side-by-side or
   unified diff with syntax colours; `F7` / `Shift+F7` step through changes.
@@ -163,7 +168,9 @@ Builds and runs, but there is no packaged release. The system packages are liste
 ## First use
 
 Tandom looks for workspaces in `~/PhpstormProjects`. To use another folder, change it in Settings
-or start the app with `TANDOM_PROJECTS_DIR=/path/to/projects`. A workspace is a folder like this:
+or start the app with `TANDOM_PROJECTS_DIR=/path/to/projects`. With no workspace open, a welcome
+screen offers the ways to start and checks that git and Claude Code or Codex are installed and
+signed in. A workspace is a folder like this:
 
 ```
 ~/PhpstormProjects/acme/       a workspace
@@ -181,7 +188,8 @@ usually you only paste. Tandom then:
 - creates `~/PhpstormProjects/<name>/` with `main/` and a `.workspace.json`;
 - clones each URL into `main/<repo>`, or **moves** an existing clone there (its worktrees keep
   working, and a link at its old place points to the new one);
-- puts a workspace with a single repo in `main/` itself (it can not take a second repo later);
+- puts a workspace with a single repo in `main/` itself (adding a second repo later moves it to
+  `main/<repo>`, as long as no ticket has a checkout of it);
 - opens the new workspace's `main`.
 
 It refuses a name that is taken and folders it must not move (a worktree, a link, a clone inside
@@ -216,21 +224,22 @@ changes.
 ## Good to know
 
 - **Claude edits files without asking by default.** The permission setting starts on "Accept
-  edits". Change the default in Settings (the gear at the bottom left), or per session with the
-  shield button under the input. "Full access" runs every tool without asking, shell commands
+  edits", and an empty session says so. Change the default in Settings (the gear at the bottom
+  left), or per session with the shield button under the input. "Full access" runs every tool without asking, shell commands
   included; the button turns red while a session uses it. In a `main` tab Claude works in your
   real clones.
 - **Finish ticket removes the ticket folder.** Uncommitted and untracked files block it, and
   commits stay on the branch in `main/`. Files that git ignores (a locally edited `.env`, a sqlite
-  file) are removed with the folder without a warning.
+  file) are removed with the folder; the Finish dialog lists the ones that differ from `main/`
+  first.
 - **The app is unsigned.** A build you make yourself opens normally. A downloaded build is stopped
   by Gatekeeper or SmartScreen until signing is set up (see [Download](#download)).
 
 ## Not there yet
 
-Editing in the diff view, partial (line) commits, adding a repo to an existing workspace, code
-intelligence (go to definition, completion), Vue syntax highlighting beyond HTML, and keyboard
-navigation in the file tree.
+Code intelligence (go to definition, completion): open the repo in PhpStorm or Zed for that.
+Typing straight into a diff (a double click opens the line in the editor instead). In Vue
+templates, `{{ }}` interpolations are not highlighted as code. Signed and notarized builds.
 
 ## Development
 
@@ -247,11 +256,22 @@ scripts/verify-ui.sh                                   # Linux: drives the real 
 ### Releasing
 
 ```bash
-scripts/release.sh 0.5.0    # sets the version, commits, tags v0.5.0 and offers to push
+scripts/release.sh 1.0.0    # sets the version, commits, tags v1.0.0 and offers to push
 ```
 
-Pushing the tag makes CI build the macOS and Windows files and publish them as a GitHub release,
-where the in-app updater finds them.
+Pushing the tag makes CI (`.github/workflows/build.yml`) build the macOS and Windows files and
+publish them as a GitHub release, where the in-app updater finds them. When CI can not run, build
+the macOS disk image from the tag yourself and publish it by hand; the updater looks for an asset
+named exactly `Tandom-macos-arm64.dmg`:
+
+```bash
+git archive v1.0.0 | tar -x -C /tmp/rel && cd /tmp/rel
+cargo build --release -p tandom --bin tandom
+scripts/bundle-macos.sh target/release/tandom build-app
+mkdir dmg dist && ditto build-app/Tandom.app dmg/Tandom.app && ln -s /Applications dmg/Applications
+hdiutil create -volname Tandom -srcfolder dmg -fs HFS+ -format UDZO dist/Tandom-macos-arm64.dmg
+gh release create v1.0.0 dist/Tandom-macos-arm64.dmg --title "Tandom 1.0.0" --generate-notes
+```
 
 ## Contributing
 

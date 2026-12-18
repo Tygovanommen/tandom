@@ -84,7 +84,12 @@ impl Shell {
         action: Option<CardAction>,
         cx: &mut Context<Self>,
     ) {
-        self.add_card(about, title.into(), body, tone, action, tone == Tone::Error, cx);
+        let title = title.into();
+        if tone == Tone::Error {
+            // what the user saw, for a bug report (Settings → About → Copy diagnostics)
+            tandom_core::log::error(&format!("{title}: {body}"));
+        }
+        self.add_card(about, title, body, tone, action, tone == Tone::Error, cx);
     }
 
     /// Shows a card that is not an error but stays until closed (Claude needs the user).

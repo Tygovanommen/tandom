@@ -1,7 +1,5 @@
 //! Tandom: window setup, global actions and key bindings.
 
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")] // no console window in release
-
 mod assets;
 mod branch_dialog;
 mod branch_popup;

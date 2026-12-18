@@ -122,8 +122,7 @@ pub enum TerminalEvent {
 pub struct TerminalOptions {
     /// Working folder of the shell.
     pub cwd: PathBuf,
-    /// Program and arguments. `None`: the user's login shell (`$SHELL -l`; PowerShell on
-    /// Windows).
+    /// Program and arguments. `None`: the user's login shell (`$SHELL -l`).
     pub program: Option<(String, Vec<String>)>,
     pub columns: u16,
     pub lines: u16,
@@ -360,8 +359,6 @@ impl Terminal {
             working_directory: Some(cwd),
             drain_on_exit: true,
             env: shell_env(),
-            #[cfg(windows)]
-            escape_args: true,
         };
         let pty = tty::new(&pty_options, size.window_size(), 0).map_err(|e| format!("Could not start the terminal: {e}"))?;
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)
@@ -642,7 +639,7 @@ fn shell_program(program: Option<(String, Vec<String>)>) -> Option<tty::Shell> {
     }
     #[cfg(not(unix))]
     {
-        None // alacritty's default: PowerShell
+        None // alacritty's default shell
     }
 }
 
@@ -788,7 +785,7 @@ pub struct KeyMods {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
-    /// Cmd on macOS, the Windows key elsewhere.
+    /// Cmd on macOS, the Super key elsewhere.
     pub cmd: bool,
 }
 

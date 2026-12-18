@@ -75,6 +75,9 @@ impl Shell {
             self.hide_terminal(window, cx);
             return;
         }
+        if !self.has_git_repo() {
+            return;
+        }
         if panel.read(cx).is_empty() {
             self.open_default_git_log(window, cx);
             return;

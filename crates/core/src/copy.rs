@@ -73,11 +73,6 @@ pub fn copy(src: &Path, dst: &Path) -> Result<Option<Method>, String> {
 fn run_cp(program: &Path, flags: &[&str], src: &Path, dst: &Path) -> bool {
     let mut cmd = Command::new(program);
     cmd.args(flags).arg("--").arg(src).arg(dst).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
@@ -120,23 +115,12 @@ fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(fs::read_link(src)?, dst)
 }
 
-#[cfg(windows)]
-fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
-    let target = fs::read_link(src)?;
-    // Windows has two kinds of symlink; fs::metadata follows the link to see what it points at
-    if fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false) {
-        std::os::windows::fs::symlink_dir(target, dst)
-    } else {
-        std::os::windows::fs::symlink_file(target, dst)
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 fn copy_symlink(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks are not supported here"))
 }
 
-/// Recursively deletes a file or folder. Symlinks (and Windows junctions) inside it, or `path`
+/// Recursively deletes a file or folder. Symlinks inside it, or `path`
 /// itself when it is one, are removed as links: what they point to is never entered or deleted.
 /// A path that doesn't exist is fine.
 pub fn delete_recursively(path: &Path) -> Result<(), String> {
@@ -150,61 +134,21 @@ fn delete_inner(path: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     let kind = meta.file_type();
-    // on Windows is_symlink() is also true for junctions
     if kind.is_symlink() {
         return remove_link(path);
     }
     if !kind.is_dir() {
-        return remove_file(path, &meta);
+        return fs::remove_file(path);
     }
     for entry in fs::read_dir(path)? {
         delete_inner(&entry?.path())?;
     }
-    remove_dir(path, &meta)
+    fs::remove_dir(path)
 }
 
 /// Removes a symlink itself. Its permissions are never changed: that would change the target's.
 pub(crate) fn remove_link(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        // a Windows directory symlink or junction is removed like an (empty) folder
-        Err(e) if cfg!(windows) => fs::remove_dir(path).map_err(|_| e),
-        Err(e) => Err(e),
-    }
-}
-
-#[cfg(not(windows))]
-fn remove_file(path: &Path, _meta: &fs::Metadata) -> io::Result<()> {
     fs::remove_file(path)
-}
-
-#[cfg(not(windows))]
-fn remove_dir(path: &Path, _meta: &fs::Metadata) -> io::Result<()> {
-    fs::remove_dir(path)
-}
-
-/// Windows refuses to delete read-only files (git's object files are read-only).
-#[cfg(windows)]
-fn remove_file(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    clear_read_only(path, meta);
-    fs::remove_file(path)
-}
-
-#[cfg(windows)]
-fn remove_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    clear_read_only(path, meta);
-    fs::remove_dir(path)
-}
-
-/// Only called for real files and folders, never for links (set_permissions follows links).
-#[cfg(windows)]
-#[allow(clippy::permissions_set_readonly_false)]
-fn clear_read_only(path: &Path, meta: &fs::Metadata) {
-    let mut perms = meta.permissions();
-    if perms.readonly() {
-        perms.set_readonly(false);
-        let _ = fs::set_permissions(path, perms);
-    }
 }
 
 /// [`delete_recursively`], ignoring errors (cleaning up after a failure).

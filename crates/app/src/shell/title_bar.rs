@@ -55,8 +55,8 @@ impl Shell {
             .relative()
             .h(theme::title_bar_height())
             .flex_none()
-            // Windows and Linux: the bar is a caption area for the system (drag, and on Windows
-            // the double click that maximises). On macOS the regions below do both themselves.
+            // Linux: the bar is a caption area for the system (drag). On macOS the regions below
+            // drag and zoom themselves.
             .when(!cfg!(target_os = "macos"), |bar| bar.window_control_area(WindowControlArea::Drag))
             .child(
                 div()
@@ -136,7 +136,7 @@ impl Shell {
                         });
                         // An open Claude panel hides itself from its own header; collapsed, it
                         // comes back from here.
-                        right.when(self.state.claude_collapsed, |right| {
+                        right.when(self.state.claude_collapsed && self.active_view().is_some(), |right| {
                             right.child(
                                 toggle("toggle-claude-panel", assets::ICON_PANEL_RIGHT_OPEN)
                                     .tooltip(|window, cx| Tooltip::new("Show Claude").build(window, cx))
@@ -219,26 +219,22 @@ impl Shell {
 
     /// An empty stretch of the title bar. A double click zooms the window the way the system
     /// does it: on macOS whatever "double-click a window's title bar to" is set to (zoom by
-    /// default), on Linux maximise/restore; on Windows the system's own caption handling does
-    /// it (see `render_title_bar`). On macOS the region also moves the window: the window is
-    /// opened with `app_owns_titlebar_drag`, so AppKit leaves both to us and a double click is
-    /// not handled twice. The switchers are not part of a region, so clicking them never drags
-    /// or zooms.
+    /// default), on Linux maximise/restore. On macOS the region also moves the window: the
+    /// window is opened with `app_owns_titlebar_drag`, so AppKit leaves both to us and a double
+    /// click is not handled twice. The switchers are not part of a region, so clicking them never
+    /// drags or zooms.
     fn title_region(&self, id: &'static str, cx: &mut Context<Self>) -> impl ui::Clickable {
         let mac = cfg!(target_os = "macos");
-        let windows = cfg!(target_os = "windows");
         ui::clickable(id)
-            .when(!windows, |region| {
-                region.on_click(cx.listener(move |_, event: &ClickEvent, window, _| {
-                    if event.click_count() == 2 {
-                        if mac {
-                            window.titlebar_double_click();
-                        } else {
-                            window.zoom_window();
-                        }
+            .on_click(cx.listener(move |_, event: &ClickEvent, window, _| {
+                if event.click_count() == 2 {
+                    if mac {
+                        window.titlebar_double_click();
+                    } else {
+                        window.zoom_window();
                     }
-                }))
-            })
+                }
+            }))
             .when(mac, |region| {
                 region
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.title_drag = true))

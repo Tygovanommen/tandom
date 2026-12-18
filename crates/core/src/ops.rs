@@ -137,7 +137,7 @@ fn is_empty_dir(dir: &Path) -> bool {
     is_real_dir(dir) && fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(false)
 }
 
-/// True if `parent` has an entry called `name` in any letter case (macOS and Windows would treat
+/// True if `parent` has an entry called `name` in any letter case (macOS would treat
 /// `login-42` and `LOGIN-42` as the same folder).
 fn exists_ignore_case(parent: &Path, name: &str) -> bool {
     let wanted = name.to_lowercase();
@@ -525,7 +525,7 @@ pub fn protection(ws_root: &Path, name: &str, dir: &Path) -> Option<String> {
         Err(e) => return Some(format!("Could not read {}: {e}", dir.display())),
     }
     if exists_no_follow(&dir) && exists_no_follow(&main) {
-        // the same folder under another name (letter case on macOS and Windows, a hard link)
+        // the same folder under another name (letter case on macOS, a hard link)
         match (fs::canonicalize(&dir), fs::canonicalize(&main)) {
             (Ok(a), Ok(b)) if a != b && !a.starts_with(&b) && !b.starts_with(&a) => {}
             _ => return Some("The main checkout can't be finished".into()),

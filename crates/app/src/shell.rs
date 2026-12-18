@@ -874,13 +874,17 @@ impl Shell {
         .detach();
     }
 
-    /// Hands the active ticket's git state to its Files panel (branch names, name colours).
+    /// Hands the active ticket's git state to its Files panel (branch names, name colours), and
+    /// whether it has git at all to the editor and Claude (a plain folder may not).
     fn push_statuses(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.active_view() else {
             return;
         };
         let statuses: Vec<Option<RepoStatus>> =
             Self::repo_roots(&view.ticket).iter().map(|root| self.statuses.get(&root.dir).cloned()).collect();
+        let has_git = self.has_git_repo();
+        view.editor.update(cx, |editor, cx| editor.set_has_git(has_git, cx));
+        view.claude.update(cx, |claude, cx| claude.set_has_git(has_git, cx));
         view.files.update(cx, |files, cx| files.set_statuses(statuses, cx));
     }
 

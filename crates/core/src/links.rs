@@ -7,10 +7,8 @@
 //!   ~/PhpstormProjects/klant-x-login-42          -> klant-x/LOGIN-42          (single-repo workspace)
 //! ```
 //! Never replaces anything that is already there; only removes links into a finished ticket, or
-//! links of this workspace whose target is gone.
-//!
-//! On Windows creating a symlink needs Developer Mode (or admin rights); when it fails the caller
-//! gets a warning, never an error.
+//! links of this workspace whose target is gone. When creating a link fails the caller gets a
+//! warning, never an error.
 
 use std::fs;
 use std::io;
@@ -143,8 +141,7 @@ pub fn create(scope: &LinkScope, ticket: &str, repo: &str, warn: &mut dyn FnMut(
     match symlink_dir(relative, &link) {
         Ok(()) => Some(name),
         Err(e) => {
-            let hint = if cfg!(windows) { " (links need Developer Mode on Windows)" } else { "" };
-            warn(format!("Could not create link {}: {e}{hint}", link.display()));
+            warn(format!("Could not create link {}: {e}", link.display()));
             None
         }
     }
@@ -155,12 +152,7 @@ fn symlink_dir(target: &Path, link: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
-#[cfg(windows)]
-fn symlink_dir(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 fn symlink_dir(_target: &Path, _link: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "symlinks are not supported here"))
 }

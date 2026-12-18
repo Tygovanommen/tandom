@@ -5,13 +5,10 @@
 //! - macOS: `osascript -e 'display notification "…" with title "…"'`. The text is put into the
 //!   AppleScript source as string literals with `\` and `"` escaped; the script is one argument
 //!   of `osascript` and never passes through a shell.
-//! - Windows: PowerShell showing a tray balloon (`System.Windows.Forms.NotifyIcon`), started
-//!   hidden and without a console window. The text travels in environment variables, so it is
-//!   never part of the script.
 //! - Linux: `notify-send` when it is installed.
 //!
 //! Only the building of the commands ([`command_for`]) is unit tested; no notification was seen
-//! on macOS or Windows.
+//! on macOS.
 
 use std::process::Stdio;
 
@@ -19,10 +16,6 @@ pub use crate::sound::Os;
 
 /// The name notifications are sent under.
 pub const APP_NAME: &str = "Tandom";
-
-/// The environment variables the Windows script reads the text from.
-pub const ENV_TITLE: &str = "WS_NOTIFY_TITLE";
-pub const ENV_BODY: &str = "WS_NOTIFY_BODY";
 
 /// A program, its arguments and extra environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,11 +54,6 @@ pub fn applescript_string(text: &str) -> String {
     out
 }
 
-const WINDOWS_SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; \
-$n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; \
-$n.ShowBalloonTip(6000, $env:WS_NOTIFY_TITLE, $env:WS_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::None); \
-Start-Sleep -Seconds 7; $n.Dispose()";
-
 /// The commands that show a notification on `os`, in the order to try them.
 pub fn command_for(os: Os, title: &str, body: &str) -> Vec<NotifyCommand> {
     let title = one_line(title, 120);
@@ -78,14 +66,6 @@ pub fn command_for(os: Os, title: &str, body: &str) -> Vec<NotifyCommand> {
                 format!("display notification {} with title {}", applescript_string(&body), applescript_string(&title)),
             ],
             env: Vec::new(),
-        }],
-        Os::Windows => vec![NotifyCommand {
-            program: "powershell",
-            args: ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", WINDOWS_SCRIPT]
-                .iter()
-                .map(|arg| arg.to_string())
-                .collect(),
-            env: vec![(ENV_TITLE, title), (ENV_BODY, body)],
         }],
         Os::Linux => vec![NotifyCommand {
             program: "notify-send",
@@ -147,20 +127,6 @@ mod tests {
         let bare = script.replace("\\\\", "").replace("\\\"", "").matches('"').count();
         assert_eq!(bare, 4, "{script}");
         assert!(commands[0].env.is_empty());
-    }
-
-    #[test]
-    fn windows_text_travels_in_the_environment_not_in_the_script() {
-        let commands = command_for(Os::Windows, "Claude finished", "it's $(Remove-Item x) `done` \"now\"");
-        assert_eq!(commands[0].program, "powershell");
-        assert_eq!(commands[0].args[..5], ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command"]);
-        let script = &commands[0].args[5];
-        assert!(script.contains("$env:WS_NOTIFY_TITLE") && script.contains("$env:WS_NOTIFY_BODY"));
-        assert!(!script.contains("Remove-Item") && !script.contains("Claude finished"));
-        assert_eq!(
-            commands[0].env,
-            [(ENV_TITLE, "Claude finished".to_string()), (ENV_BODY, "it's $(Remove-Item x) `done` \"now\"".to_string())]
-        );
     }
 
     #[test]

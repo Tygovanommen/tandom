@@ -65,6 +65,7 @@ impl Shell {
 
     pub(super) fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active_workspace().map(|(ix, _)| ix);
+        let has_ticket = self.active_view().is_some();
         let view = cx.entity();
         let badges = self.rail_workspaces().into_iter().enumerate().map(|(rail, ws_ix)| {
             let ws = &self.workspaces[ws_ix];
@@ -118,8 +119,9 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.rail_hover = None;
                     this.switch_workspace(ws_ix, window, cx);
-                    // The active workspace's badge brings a collapsed Files panel back.
-                    if is_active && this.state.files_collapsed {
+                    // The active workspace's badge brings a collapsed Files panel back (agentic
+                    // mode shows no Files panel to bring back).
+                    if is_active && this.state.files_collapsed && !this.state.agentic_mode {
                         this.toggle_files_panel(window, cx);
                     }
                 }))
@@ -224,25 +226,27 @@ impl Shell {
                     .when(offset < px(-1.), |list| list.child(fade(true, px(24.))))
                     .when(max > px(0.) && offset > -max + px(1.), |list| list.child(fade(false, px(36.)))),
             )
-            // PhpStorm keeps the Terminal tool window button at the bottom left.
-            .child(
+            // PhpStorm keeps the Terminal tool window button at the bottom left. Both tool
+            // windows belong to a ticket: with nothing open (the welcome screen) they are not
+            // there, and a folder that is not a git repo has no Git button.
+            .when(has_ticket, |rail| rail.child(
                 tool("toggle-terminal-panel", assets::ICON_TERMINAL)
                     .mt(px(4.))
                     .when(!self.state.agentic_mode && self.state.terminal_open && self.bottom == BottomTool::Terminal, |b| b.bg(theme::raised()))
                     .tooltip(|window, cx| Tooltip::new("Terminal").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal_panel(window, cx))),
-            )
+            ))
             // PhpStorm's Git tool window, in the same place at the bottom: one of the two shows.
-            .child(
+            .when(has_ticket && self.has_git_repo(), |rail| rail.child(
                 tool("toggle-git-panel", assets::ICON_GIT_BRANCH)
                     .mt(px(2.))
                     .when(!self.state.agentic_mode && self.state.terminal_open && self.bottom == BottomTool::Git, |b| b.bg(theme::raised()))
                     .tooltip(|window, cx| Tooltip::new("Git").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_git_panel(window, cx))),
-            )
+            ))
             .child(
                 tool("settings", assets::ICON_GEAR)
-                    .mt(px(2.))
+                    .mt(px(if has_ticket { 2. } else { 4. }))
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
     }

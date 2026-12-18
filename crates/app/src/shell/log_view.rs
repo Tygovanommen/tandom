@@ -71,7 +71,7 @@ impl Shell {
         let Some(panel) = self.active_view().map(|view| view.git.clone()) else {
             return;
         };
-        if self.state.terminal_open && self.bottom == super::BottomTool::Git {
+        if !self.state.agentic_mode && self.state.terminal_open && self.bottom == super::BottomTool::Git {
             self.hide_terminal(window, cx);
             return;
         }

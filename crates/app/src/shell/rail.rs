@@ -228,7 +228,7 @@ impl Shell {
             .child(
                 tool("toggle-terminal-panel", assets::ICON_TERMINAL)
                     .mt(px(4.))
-                    .when(self.state.terminal_open && self.bottom == BottomTool::Terminal, |b| b.bg(theme::raised()))
+                    .when(!self.state.agentic_mode && self.state.terminal_open && self.bottom == BottomTool::Terminal, |b| b.bg(theme::raised()))
                     .tooltip(|window, cx| Tooltip::new("Terminal").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal_panel(window, cx))),
             )
@@ -236,7 +236,7 @@ impl Shell {
             .child(
                 tool("toggle-git-panel", assets::ICON_GIT_BRANCH)
                     .mt(px(2.))
-                    .when(self.state.terminal_open && self.bottom == BottomTool::Git, |b| b.bg(theme::raised()))
+                    .when(!self.state.agentic_mode && self.state.terminal_open && self.bottom == BottomTool::Git, |b| b.bg(theme::raised()))
                     .tooltip(|window, cx| Tooltip::new("Git").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_git_panel(window, cx))),
             )

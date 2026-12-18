@@ -1,11 +1,20 @@
 name: Build
 
+# Pushes and PRs only run the core tests on Linux (cheapest runner). The macOS and Windows builds,
+# which bill at 10x and 2x, only run for a v* tag (scripts/release.sh) or a manual run.
 on:
   push:
     branches: [main, master]
     tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE*"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE*"]
   workflow_dispatch:
+
+# A newer push to the same branch cancels the run still going; tag runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   test:
@@ -29,14 +38,13 @@ jobs:
           cargo test -p tandom_core
 
   build:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-15
             name: macos-arm64
-          - os: macos-15-intel
-            name: macos-x64
           - os: windows-latest
             name: windows-x64
     runs-on: ${{ matrix.os }}

@@ -122,12 +122,28 @@ struct ToolRow {
     line: ToolLine,
     /// `None` while it runs.
     ok: Option<bool>,
-    /// It did not run because the permissions did not allow it.
+    /// It did not run because the permissions did not allow it, with nobody ever asked (a hard
+    /// rule denied it, or it timed out unanswered). Distinct from `declined`: the user never saw
+    /// this one.
     denied: bool,
+    /// Claude asked whether it may run this; waiting for the user to click Allow or Deny.
+    pending_permission: Option<PendingPermission>,
+    /// The user clicked Deny on this call's permission prompt.
+    declined: bool,
+    /// Why it failed, one line, when `ok` is `Some(false)` and the CLI said why (not a permission
+    /// denial, shown instead by `denied`/`declined`); `None` otherwise.
+    fail_reason: Option<String>,
     /// When the call started; only meaningful while `ok` is `None`.
     started: Instant,
     /// Its result shows what a command printed, so a server it announces counts.
     shows_output: bool,
+}
+
+/// A tool call waiting for the user to allow or deny it ([`ClaudeEvent::PermissionRequest`]),
+/// kept on its [`ToolRow`] until answered.
+struct PendingPermission {
+    request_id: String,
+    input: serde_json::Value,
 }
 
 /// An attachment waiting in the input box.
@@ -242,6 +258,10 @@ pub struct ClaudePanel {
     tabs_scrolled_to: Option<u64>,
     /// How wide the row under the input was in the last frame; picks how much the pickers say.
     composer_width: Rc<Cell<Pixels>>,
+    /// Agentic mode: the shell gives the panel the whole content area instead of a narrow
+    /// sidebar. It drops its own card (background, rounding) so it blends with the app behind it,
+    /// and centres the conversation and input in a readable column, like a regular chat screen.
+    wide: bool,
 }
 
 impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
@@ -272,6 +292,7 @@ impl ClaudePanel {
             tabs_scroll: ScrollHandle::new(),
             tabs_scrolled_to: None,
             composer_width: Rc::new(Cell::new(px(0.))),
+            wide: false,
             ctx,
         };
         for info in panel.ctx.sessions.clone() {
@@ -326,6 +347,22 @@ impl ClaudePanel {
     pub fn set_settings(&mut self, settings: ClaudeSettings, cx: &mut Context<Self>) {
         self.apply_settings(settings);
         cx.notify();
+    }
+
+    /// The workspace's project instructions changed; new sessions pick them up at once (an
+    /// already-running session keeps whatever it was started with).
+    pub fn set_project_instructions(&mut self, text: String, cx: &mut Context<Self>) {
+        self.ctx.project_instructions = text;
+        cx.notify();
+    }
+
+    /// The shell calls this every render with whether agentic mode is on, so the panel always
+    /// matches regardless of when the mode was toggled or the ticket switched.
+    pub fn set_wide(&mut self, wide: bool, cx: &mut Context<Self>) {
+        if self.wide != wide {
+            self.wide = wide;
+            cx.notify();
+        }
     }
 
     /// A turn is in progress in one of the sessions.
@@ -625,6 +662,9 @@ impl ClaudePanel {
                                 line,
                                 ok: Some(ok),
                                 denied: false,
+                                pending_permission: None,
+                                declined: false,
+                                fail_reason: None,
                                 started: Instant::now(),
                                 shows_output: false,
                             };
@@ -665,6 +705,8 @@ impl ClaudePanel {
     // -- sending -------------------------------------------------------------------------------
 
     fn options_for(&self, info: &SessionInfo) -> ClaudeOptions {
+        let parts: Vec<&str> =
+            [self.settings.general_instructions.trim(), self.ctx.project_instructions.trim()].into_iter().filter(|s| !s.is_empty()).collect();
         ClaudeOptions {
             provider: info.provider,
             model: info.model.clone(),
@@ -677,6 +719,8 @@ impl ClaudePanel {
                 Provider::Claude => self.program.clone(),
                 Provider::Codex => self.codex_program.clone(),
             },
+            system_prompt_addition: (!parts.is_empty()).then(|| parts.join("\n\n")),
+            mcp_servers: self.settings.mcp_servers.iter().filter(|s| s.enabled).cloned().collect(),
         }
     }
 
@@ -864,6 +908,34 @@ impl ClaudePanel {
         cx.notify();
     }
 
+    /// Answers a tool's permission prompt ([`PendingPermission`]): `allow` lets it run, else
+    /// Claude is told the user did not allow it. Does nothing if the row was already answered or
+    /// is gone.
+    fn respond_permission(&mut self, key: u64, request_id: String, allow: bool, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        let row = session.items.iter_mut().rev().find_map(|item| match item {
+            Item::Tools(rows) => {
+                rows.iter_mut().find(|row| row.pending_permission.as_ref().is_some_and(|p| p.request_id == request_id))
+            }
+            _ => None,
+        });
+        let Some(row) = row else {
+            return;
+        };
+        let Some(pending) = row.pending_permission.take() else {
+            return;
+        };
+        if !allow {
+            row.declined = true;
+        }
+        if let Some(claude) = &session.claude {
+            claude.respond_permission(&request_id, allow, &pending.input);
+        }
+        cx.notify();
+    }
+
     fn on_claude_event(&mut self, key: u64, event: ClaudeEvent, cx: &mut Context<Self>) {
         let roots = self.roots();
         let settings = self.settings.clone();
@@ -916,13 +988,56 @@ impl ClaudePanel {
                 }
                 let shows_output = dev_server::shows_command_output(&name, &summary);
                 let line = logic::tool_line(&name, &summary, &roots);
-                let row = ToolRow { name, line, ok: None, denied: false, started: Instant::now(), shows_output };
+                let row = ToolRow {
+                    name,
+                    line,
+                    ok: None,
+                    denied: false,
+                    pending_permission: None,
+                    declined: false,
+                    fail_reason: None,
+                    started: Instant::now(),
+                    shows_output,
+                };
                 match session.items.last_mut() {
                     Some(Item::Tools(rows)) => rows.push(row),
                     _ => session.items.push(Item::Tools(vec![row])),
                 }
             }
-            ClaudeEvent::ToolResult { ok, server_url } => {
+            ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input } => {
+                session.streaming = None;
+                // the row of the call that asked, if its ToolUse already arrived (the expected
+                // order); else a safety net so the ask is not silently lost
+                let open = session.items.iter_mut().rev().find_map(|item| match item {
+                    Item::Tools(rows) => rows.iter_mut().rev().find(|row| row.ok.is_none()),
+                    _ => None,
+                });
+                match open {
+                    Some(row) => row.pending_permission = Some(PendingPermission { request_id, input }),
+                    None => {
+                        let shows_output = dev_server::shows_command_output(&tool_name, &summary);
+                        let line = logic::tool_line(&tool_name, &summary, &roots);
+                        let row = ToolRow {
+                            name: tool_name,
+                            line,
+                            ok: None,
+                            denied: false,
+                            pending_permission: Some(PendingPermission { request_id, input }),
+                            declined: false,
+                            fail_reason: None,
+                            started: Instant::now(),
+                            shows_output,
+                        };
+                        match session.items.last_mut() {
+                            Some(Item::Tools(rows)) => rows.push(row),
+                            _ => session.items.push(Item::Tools(vec![row])),
+                        }
+                    }
+                }
+                // Claude cannot go on without the user: say so at once, not only at turn's end.
+                session.mark = Some(Mark::Attention);
+            }
+            ClaudeEvent::ToolResult { ok, server_url, reason } => {
                 // for the latest call that has no result yet
                 let open = session.items.iter_mut().rev().find_map(|item| match item {
                     Item::Tools(rows) => rows.iter_mut().rev().find(|row| row.ok.is_none()),
@@ -930,6 +1045,8 @@ impl ClaudePanel {
                 });
                 if let Some(row) = open {
                     row.ok = Some(ok);
+                    row.pending_permission = None;
+                    row.fail_reason = reason;
                     if row.shows_output {
                         server = server_url;
                     }
@@ -1324,31 +1441,42 @@ fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: bool, denied_t
     }
     let mut attention = session.attention.take();
     if !denied_tools.is_empty() {
-        // The rows of this turn that failed because they were not allowed say so.
+        // The rows of this turn that failed because they were not allowed say so — except the
+        // ones the user already answered interactively (declined): those already explain
+        // themselves, and skipping them keeps the generic note below for only the calls that
+        // were refused with nobody ever asked.
+        let mut unexplained: Vec<String> = Vec::new();
         for item in session.items.iter_mut().skip(session.turn_first_item) {
             if let Item::Tools(rows) = item {
                 for row in rows.iter_mut().filter(|row| row.ok == Some(false) && denied_tools.contains(&row.name)) {
+                    if row.declined {
+                        continue;
+                    }
                     row.denied = true;
+                    if !unexplained.contains(&row.name) {
+                        unexplained.push(row.name.clone());
+                    }
                 }
             }
         }
-        // the mode the turn was sent with
-        let provider = session.info.provider;
-        let mode = if session.sent_mode.is_empty() {
-            logic::session_permission_mode(provider, session.info.permission_mode.as_deref(), settings).to_string()
-        } else {
-            session.sent_mode.clone()
-        };
-        let mode = logic::permission_label(&mode);
-        let reason = logic::denied_reason(provider, denied_tools);
-        let cli = provider.cli_name();
-        session.items.push(Item::Note(
-            format!(
-                "{reason}. This session's permissions are \"{mode}\"; change them with the permissions button under the input (or the default in Settings, the gear at the bottom left), or allow the tool in {cli}'s own settings."
-            )
-            .into(),
-        ));
-        attention.get_or_insert(format!("{reason} (permissions: {mode})"));
+        if !unexplained.is_empty() {
+            // the mode the turn was sent with
+            let provider = session.info.provider;
+            let mode = if session.sent_mode.is_empty() {
+                logic::session_permission_mode(provider, session.info.permission_mode.as_deref(), settings).to_string()
+            } else {
+                session.sent_mode.clone()
+            };
+            let mode = logic::permission_label(&mode);
+            let reason = logic::denied_reason(provider, &unexplained);
+            session.items.push(Item::Note(
+                format!(
+                    "{reason}, and nothing answered before the turn ended. To allow it next time, open the permissions button under the input, or change the default in Settings (the gear, bottom left)."
+                )
+                .into(),
+            ));
+            attention.get_or_insert(format!("{reason} (permissions: {mode})"));
+        }
     }
     let took = session.turn_started.take().map(|at| at.elapsed()).unwrap_or_default();
     session.mark = match () {
@@ -1377,6 +1505,8 @@ fn finish_open_tools(session: &mut Session) {
         if let Item::Tools(rows) = item {
             for row in rows.iter_mut().filter(|row| row.ok.is_none()) {
                 row.ok = Some(false);
+                // The turn is over; a reply would reach nobody.
+                row.pending_permission = None;
             }
         }
     }
@@ -1415,31 +1545,53 @@ fn now_unix() -> u64 {
 // Rendering
 // ---------------------------------------------------------------------------------------------
 
+/// How wide the conversation and input get in agentic (wide) mode: narrower than the content
+/// area so lines stay readable, like a regular chat app rather than a stretched sidebar.
+const WIDE_COLUMN: Pixels = px(760.);
+
+/// Centres `content` in a column up to [`WIDE_COLUMN`] wide, for agentic mode. `grow` makes the
+/// wrapper take the remaining height (the conversation); otherwise it sizes to its content (the
+/// input).
+fn centered_column(content: impl IntoElement, grow: bool) -> AnyElement {
+    let row = h_flex().w_full().justify_center();
+    let row = if grow { row.flex_1().min_h_0().h_full() } else { row.flex_none() };
+    let column = v_flex().w_full().max_w(WIDE_COLUMN).child(content);
+    let column = if grow { column.h_full() } else { column };
+    row.child(column).into_any_element()
+}
+
 impl Render for ClaudePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = hex(self.ctx.accent);
         if self.active >= self.sessions.len() {
             self.active = self.sessions.len().saturating_sub(1);
         }
+        let conversation = self.render_conversation(accent, cx);
+        let input = self.render_input(accent, window, cx);
+        let (conversation, input) = if self.wide {
+            (centered_column(conversation, true), centered_column(input, false))
+        } else {
+            (conversation, input)
+        };
         v_flex()
             .id("claude-panel")
             .size_full()
             .min_w_0()
             // Its own background, so it must round like the island it sits in (the island's
-            // `overflow_hidden` clips to a rectangle, not to the rounded corners).
-            .bg(theme::panel())
-            .rounded(theme::RADIUS_PANEL)
+            // `overflow_hidden` clips to a rectangle, not to the rounded corners). In wide mode
+            // there is no island: the panel fills the content area and blends into it instead.
+            .when(self.wide, |panel| panel.bg(theme::ground()))
+            .when(!self.wide, |panel| panel.bg(theme::panel()).rounded(theme::RADIUS_PANEL).overflow_hidden())
             .text_color(theme::text())
             .text_size(UI_SIZE)
             .font_family(cx.theme().font_family.clone())
-            .overflow_hidden()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
             .child(self.render_header(window, cx))
             .child(self.render_tabs(accent, window, cx))
-            .child(self.render_conversation(accent, cx))
-            .child(self.render_input(accent, window, cx))
+            .child(conversation)
+            .child(input)
     }
 }
 
@@ -2602,16 +2754,56 @@ fn render_item(
                 .children(rows.iter().enumerate().map(|(row_ix, row)| {
                     let failed = row.ok == Some(false);
                     let verb_colour = match row.line.kind {
+                        _ if row.pending_permission.is_some() || row.declined => hex(AMBER_TEXT),
                         _ if row.denied => hex(AMBER_TEXT),
                         _ if failed => hex(ERROR_TEXT),
                         ToolKind::Edit => hex(AMBER_TEXT),
                         ToolKind::Create => hex(GREEN_TEXT),
                         ToolKind::Other => hex(TEXT_SOFT),
                     };
-                    let trailing = if row.denied {
+                    let trailing = if let Some(pending) = &row.pending_permission {
+                        let request_id = pending.request_id.clone();
+                        let deny_id = request_id.clone();
+                        let allow_panel = panel.clone();
+                        let deny_panel = panel.clone();
+                        Some(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .child(ui::small_button(SharedString::from(format!("claude-tool-deny-{key}-{ix}-{row_ix}")), "Deny").on_click(
+                                    move |_, _, cx| {
+                                        let request_id = deny_id.clone();
+                                        deny_panel
+                                            .update(cx, |this, cx| this.respond_permission(key, request_id, false, cx))
+                                            .ok();
+                                    },
+                                ))
+                                .child(
+                                    ui::small_button(SharedString::from(format!("claude-tool-allow-{key}-{ix}-{row_ix}")), "Allow")
+                                        .on_click(move |_, _, cx| {
+                                            let request_id = request_id.clone();
+                                            allow_panel
+                                                .update(cx, |this, cx| this.respond_permission(key, request_id, true, cx))
+                                                .ok();
+                                        }),
+                                )
+                                .into_any_element(),
+                        )
+                    } else if row.declined {
+                        Some(div().flex_none().text_color(hex(AMBER_TEXT)).child("declined").into_any_element())
+                    } else if row.denied {
                         Some(div().flex_none().text_color(hex(AMBER_TEXT)).child("denied").into_any_element())
                     } else if failed {
-                        Some(div().flex_none().text_color(hex(ERROR_TEXT)).child("failed").into_any_element())
+                        Some(match row.fail_reason.clone() {
+                            Some(reason) => div()
+                                .id(SharedString::from(format!("claude-tool-failed-{key}-{ix}-{row_ix}")))
+                                .flex_none()
+                                .text_color(hex(ERROR_TEXT))
+                                .child("failed")
+                                .tooltip(tip(reason))
+                                .into_any_element(),
+                            None => div().flex_none().text_color(hex(ERROR_TEXT)).child("failed").into_any_element(),
+                        })
                     } else if row.ok.is_none() {
                         let dot = div().flex_none().size(px(6.)).rounded_full().bg(accent);
                         Some(motion::pulse(
@@ -2641,6 +2833,7 @@ fn render_item(
                             div()
                                 .flex_none()
                                 .w(px(46.))
+                                .truncate()
                                 .text_color(verb_colour)
                                 .child(SharedString::from(row.line.verb.clone())),
                         )

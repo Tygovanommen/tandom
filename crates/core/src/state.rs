@@ -243,7 +243,14 @@ mod tests {
 
         // New fields round-trip, partly filled settings get defaults for the rest.
         let mut state = state;
-        state.ui = UiSettings { editor_font_size: 15.0, notify_in_app: false, notify_native: true, reduce_motion: true, check_updates: false };
+        state.ui = UiSettings {
+            editor_font_size: 15.0,
+            notify_in_app: false,
+            notify_native: true,
+            reduce_motion: true,
+            check_updates: false,
+            default_agentic_mode: false,
+        };
         state.rail = vec!["/p/chat".into(), "/p/acme".into()];
         state.folders = vec!["/elsewhere/notes".into()];
         save_to(&state, &file).unwrap();

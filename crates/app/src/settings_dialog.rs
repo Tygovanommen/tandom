@@ -7,20 +7,21 @@
 //! The pages: Appearance (font size, reduced motion), Workspaces (the projects folder),
 //! Notifications (cards, system notifications, sounds), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: sign-in and what a new session
-//! starts with; dev servers) and Updates. Every change is applied and saved at once by the shell
+//! starts with; dev servers; and, as a subsection, the instructions sent along with every
+//! session's prompt) and Updates. Every change is applied and saved at once by the shell
 //! (`SettingsEvent`), so there is nothing to confirm: Escape or the cross closes the dialog.
 
 use std::path::PathBuf;
 
 use gpui_kit::base::Side;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::Icon;
-use gpui_kit::component::{Sizable as _, WindowExt as _};
+use gpui_kit::component::{FocusableExt as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, ClaudeConnection, ClaudeSettings, ModelChoice, Provider, UiSettings};
+use ws_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, ModelChoice, Provider, UiSettings};
 
 use crate::claude_panel::{logic, provider_mark, provider_mark_colour, provider_mark_path};
 use crate::{assets, theme, ui};
@@ -32,6 +33,9 @@ pub enum SettingsEvent {
     ProjectsDir(PathBuf),
     /// A Claude setting changed: save it and pass it to every open Claude panel.
     Claude(ClaudeSettings),
+    /// The open workspace's instructions changed: save them (keyed by `root`) and pass them to
+    /// every open panel of that workspace.
+    ProjectInstructions { root: PathBuf, text: String },
 }
 
 /// The dialog's size; it shrinks with a small window.
@@ -46,15 +50,17 @@ enum Page {
     Workspaces,
     Notifications,
     Agents,
+    Integrations,
     Updates,
 }
 
 impl Page {
-    const ALL: [Page; 5] = [
+    const ALL: [Page; 6] = [
         Page::Appearance,
         Page::Workspaces,
         Page::Notifications,
         Page::Agents,
+        Page::Integrations,
         Page::Updates,
     ];
 
@@ -64,6 +70,7 @@ impl Page {
             Page::Workspaces => "Workspaces",
             Page::Notifications => "Notifications",
             Page::Agents => "AI agents",
+            Page::Integrations => "Integrations",
             Page::Updates => "Updates",
         }
     }
@@ -74,7 +81,8 @@ impl Page {
             Page::Appearance => "How Tandom looks and moves.",
             Page::Workspaces => "Where Tandom finds your workspaces.",
             Page::Notifications => "How you hear that a ticket is done or waiting for you.",
-            Page::Agents => "The coding agents that work in your tickets: how each signs in, and what a new session starts with.",
+            Page::Agents => "The coding agents that work in your tickets: how each signs in, what a new session starts with, and what every session is told on top of what you type.",
+            Page::Integrations => "MCP servers every session can use, and skills Claude can call on.",
             Page::Updates => "Stay on the latest Tandom.",
         }
     }
@@ -85,6 +93,7 @@ impl Page {
             Page::Workspaces => assets::ICON_FOLDER,
             Page::Notifications => "icons/bell.svg",
             Page::Agents => assets::ICON_SPARKLES,
+            Page::Integrations => assets::ICON_LINK,
             Page::Updates => "icons/refresh-cw.svg",
         }
     }
@@ -96,6 +105,7 @@ impl Page {
             Page::Workspaces => "settings-page-workspaces",
             Page::Notifications => "settings-page-notifications",
             Page::Agents => "settings-page-agents",
+            Page::Integrations => "settings-page-integrations",
             Page::Updates => "settings-page-updates",
         }
     }
@@ -103,7 +113,7 @@ impl Page {
     /// What the search field finds the page by, besides its title: the words on it.
     fn keywords(self) -> &'static [&'static str] {
         match self {
-            Page::Appearance => &["Font size", "Editor", "Reduce motion", "animation", "Motion"],
+            Page::Appearance => &["Font size", "Editor", "Reduce motion", "animation", "Motion", "Agentic mode", "Focus"],
             Page::Workspaces => &["Projects folder", "directory", "workspace.json"],
             Page::Notifications => &[
                 "Cards in the window",
@@ -129,7 +139,14 @@ impl Page {
                 "Dev servers",
                 "browser",
                 "ChatGPT",
+                "General instructions",
+                "Project instructions",
+                "This workspace",
+                "Commit message",
+                "System prompt",
+                "CLAUDE.md",
             ],
+            Page::Integrations => &["MCP", "MCP servers", "Skills", "SKILL.md", "plugins", "tools"],
             Page::Updates => &["Check automatically", "Check now", "version", "GitHub"],
         }
     }
@@ -168,7 +185,64 @@ pub struct SettingsDialog {
     /// Every agent's models (Codex's as its CLI lists them for the account), read when the
     /// dialog opens.
     agent_models: Vec<(Provider, Vec<ModelChoice>)>,
+    /// The open workspace, if any: its root and name. `None` when no ticket is open (a plain
+    /// folder's "workspace" still counts: it just has no project instructions worth a field of
+    /// its own, since finishing or reopening it keeps nothing).
+    workspace: Option<(PathBuf, String)>,
+    general_instructions: Entity<TextareaState>,
+    project_instructions: Entity<TextareaState>,
+    commit_message_instructions: Entity<TextareaState>,
+    mcp_rows: Vec<McpServerRow>,
+    next_mcp_row: u64,
+    skills: Vec<SkillEntry>,
+    skills_error: Option<SharedString>,
+    new_skill_name: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// One row of the MCP servers card: a server's fields, kept live-synced into
+/// [`ClaudeSettings::mcp_servers`] (see [`SettingsDialog::sync_mcp_servers`]).
+struct McpServerRow {
+    /// Stable while rows are added and removed.
+    id: u64,
+    name: Entity<InputState>,
+    command: Entity<InputState>,
+    /// Space-separated.
+    args: Entity<InputState>,
+    /// `KEY=value`, one per line.
+    env: Entity<TextareaState>,
+    enabled: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl McpServerRow {
+    fn to_config(&self, cx: &App) -> McpServerConfig {
+        let env = self
+            .env
+            .read(cx)
+            .value()
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+            .filter(|(key, _)| !key.is_empty())
+            .collect();
+        McpServerConfig {
+            name: self.name.read(cx).value().trim().to_string(),
+            command: self.command.read(cx).value().trim().to_string(),
+            args: self.args.read(cx).value().split_whitespace().map(str::to_string).collect(),
+            env,
+            enabled: self.enabled,
+        }
+    }
+}
+
+/// A skill found under `~/.claude/skills/*/SKILL.md` ([`list_skills`]).
+struct SkillEntry {
+    /// The folder name, e.g. `code-review`.
+    name: String,
+    dir: PathBuf,
+    /// Its frontmatter `description:`, else the first non-empty, non-heading line of the body.
+    description: String,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsDialog {}
@@ -184,11 +258,14 @@ pub fn expand_home(text: &str, home: Option<PathBuf>) -> PathBuf {
 }
 
 impl SettingsDialog {
+    /// `workspace`: the open workspace's root, name and its stored instructions text, when a
+    /// ticket of one is open.
     pub fn new(
         settings: UiSettings,
         claude: ClaudeSettings,
         projects_dir: PathBuf,
         workspace_count: usize,
+        workspace: Option<(PathBuf, String, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -200,6 +277,29 @@ impl SettingsDialog {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a setting"));
         // Typing goes to the search field at once.
         search.update(cx, |input, cx| input.focus(window, cx));
+        let text_area = |placeholder: &'static str, value: &str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut state = TextareaState::new(window, cx).placeholder(placeholder).auto_grow(3, 10);
+                state.set_value(value.to_string(), window, cx);
+                state
+            })
+        };
+        let general_instructions = text_area(
+            "Always written out loud to every session, every project (e.g. house style, how to run tests).",
+            &claude.general_instructions,
+            window,
+            cx,
+        );
+        let project_text = workspace.as_ref().map(|(_, _, text)| text.as_str()).unwrap_or_default();
+        let project_instructions =
+            text_area("Added on top of the general instructions, only in this workspace.", project_text, window, cx);
+        let commit_default = if claude.commit_message_instructions.is_empty() {
+            ws_core::commit_message::SYSTEM_PROMPT.to_string()
+        } else {
+            claude.commit_message_instructions.clone()
+        };
+        let commit_message_instructions = text_area("", &commit_default, window, cx);
+        let new_skill_name = cx.new(|cx| InputState::new(window, cx).placeholder("skill-name"));
         let subscriptions = vec![
             cx.subscribe_in(&dir_input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
@@ -221,11 +321,33 @@ impl SettingsDialog {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(&general_instructions, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    let text = input.read(cx).value().to_string();
+                    this.change_claude(|s| s.general_instructions = text, cx);
+                }
+            }),
+            cx.subscribe_in(&project_instructions, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    if let Some((root, ..)) = this.workspace.clone() {
+                        let text = input.read(cx).value().to_string();
+                        cx.emit(SettingsEvent::ProjectInstructions { root, text });
+                    }
+                }
+            }),
+            cx.subscribe_in(&commit_message_instructions, window, |this, input, event: &InputEvent, _, cx| {
+                if let InputEvent::Change = event {
+                    let text = input.read(cx).value().to_string();
+                    // Blank (or the default, re-typed back) is stored as empty: "use the default".
+                    let stored = if text.trim().is_empty() || text == ws_core::commit_message::SYSTEM_PROMPT { String::new() } else { text };
+                    this.change_claude(|s| s.commit_message_instructions = stored, cx);
+                }
+            }),
         ];
         let page = cx.try_global::<LastPage>().map_or(Page::Appearance, |last| last.0);
-        SettingsDialog {
+        let mut this = SettingsDialog {
             settings,
-            claude,
+            claude: claude.clone(),
             projects_dir,
             workspace_count,
             dir_input,
@@ -239,8 +361,22 @@ impl SettingsDialog {
                 .into_iter()
                 .map(|p| (p, api::models_for(p)))
                 .collect(),
+            workspace: workspace.map(|(root, name, _)| (root, name)),
+            general_instructions,
+            project_instructions,
+            commit_message_instructions,
+            mcp_rows: Vec::new(),
+            next_mcp_row: 0,
+            skills: Vec::new(),
+            skills_error: None,
+            new_skill_name,
             _subscriptions: subscriptions,
+        };
+        for server in claude.mcp_servers {
+            this.add_mcp_row(server, window, cx);
         }
+        this.reload_skills(window, cx);
+        this
     }
 
     /// The shell found the workspaces of a new projects folder.
@@ -329,6 +465,206 @@ impl SettingsDialog {
             cx.notify();
         }
     }
+
+    /// Replaces the commit-message textarea's value with the built-in default and clears the
+    /// stored setting (empty means "use the default").
+    fn reset_commit_message_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default = ws_core::commit_message::SYSTEM_PROMPT.to_string();
+        self.commit_message_instructions.update(cx, |state, cx| state.set_value(default, window, cx));
+        self.change_claude(|s| s.commit_message_instructions = String::new(), cx);
+    }
+
+    // ----- MCP servers --------------------------------------------------------------------------
+
+    /// Adds a row for `server` (a blank, enabled one for "Add server").
+    fn add_mcp_row(&mut self, server: McpServerConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_mcp_row;
+        self.next_mcp_row += 1;
+        let name = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("name");
+            input.set_value(server.name, window, cx);
+            input
+        });
+        let command = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("npx, or an absolute path");
+            input.set_value(server.command, window, cx);
+            input
+        });
+        let args = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("-y some-mcp-server");
+            input.set_value(server.args.join(" "), window, cx);
+            input
+        });
+        let env_text = server.env.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("\n");
+        let env = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx).placeholder("KEY=value, one per line").auto_grow(1, 4);
+            state.set_value(env_text, window, cx);
+            state
+        });
+        let on_change = |this: &mut Self, event: &InputEvent, cx: &mut Context<Self>| {
+            if let InputEvent::Change = event {
+                this.sync_mcp_servers(cx);
+            }
+        };
+        let subscriptions = vec![
+            cx.subscribe_in(&name, window, move |this, _, event, _, cx| on_change(this, event, cx)),
+            cx.subscribe_in(&command, window, move |this, _, event, _, cx| on_change(this, event, cx)),
+            cx.subscribe_in(&args, window, move |this, _, event, _, cx| on_change(this, event, cx)),
+            cx.subscribe_in(&env, window, move |this, _, event, _, cx| on_change(this, event, cx)),
+        ];
+        self.mcp_rows.push(McpServerRow { id, name, command, args, env, enabled: server.enabled, _subscriptions: subscriptions });
+        self.sync_mcp_servers(cx);
+    }
+
+    fn remove_mcp_row(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.mcp_rows.retain(|row| row.id != id);
+        self.sync_mcp_servers(cx);
+    }
+
+    fn toggle_mcp_row(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(row) = self.mcp_rows.iter_mut().find(|row| row.id == id) {
+            row.enabled = !row.enabled;
+        }
+        self.sync_mcp_servers(cx);
+    }
+
+    /// Rebuilds [`ClaudeSettings::mcp_servers`] from the rows and saves it.
+    fn sync_mcp_servers(&mut self, cx: &mut Context<Self>) {
+        let servers: Vec<McpServerConfig> = self.mcp_rows.iter().map(|row| row.to_config(cx)).collect();
+        self.change_claude(|s| s.mcp_servers = servers, cx);
+    }
+
+    // ----- skills ---------------------------------------------------------------------------
+
+    /// Reads `~/.claude/skills` again, off the UI thread.
+    fn reload_skills(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.skills_error = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let skills = cx.background_spawn(async move { list_skills() }).await;
+            this.update(cx, |this, cx| {
+                this.skills = skills;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Creates `~/.claude/skills/<slug>/SKILL.md` from the typed name and reloads the list.
+    fn create_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_skill_name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { write_new_skill(&name) }).await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.new_skill_name.update(cx, |input, cx| input.set_value("", window, cx));
+                    this.reload_skills(window, cx);
+                }
+                Err(error) => {
+                    this.skills_error = Some(error.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn delete_skill(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result =
+                cx.background_spawn(async move { std::fs::remove_dir_all(&dir).map_err(|e| format!("Could not remove {}: {e}", dir.display())) })
+                    .await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => this.reload_skills(window, cx),
+                Err(error) => {
+                    this.skills_error = Some(error.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+/// `~/.claude/skills`, where Claude Code looks for the user's own skills (project skills live in
+/// the repo itself, under `.claude/skills`, and need no app support: they are just files).
+fn claude_skills_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    home.join(".claude").join("skills")
+}
+
+/// Every skill found directly under [`claude_skills_dir`], by name. Empty when the folder does
+/// not exist or can not be read.
+fn list_skills() -> Vec<SkillEntry> {
+    let Ok(entries) = std::fs::read_dir(claude_skills_dir()) else {
+        return Vec::new();
+    };
+    let mut skills: Vec<SkillEntry> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|entry| {
+            let dir = entry.path();
+            let text = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            Some(SkillEntry { name, dir, description: skill_description(&text) })
+        })
+        .collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
+/// A `SKILL.md`'s frontmatter `description:`, else its first non-empty, non-heading line.
+fn skill_description(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("---\n") {
+        if let Some((frontmatter, _)) = rest.split_once("\n---") {
+            for line in frontmatter.lines() {
+                if let Some(value) = line.strip_prefix("description:") {
+                    return value.trim().trim_matches('"').to_string();
+                }
+            }
+        }
+    }
+    text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#')).unwrap_or_default().to_string()
+}
+
+/// `name` as a folder-safe slug: lower case, runs of anything but letters and digits become one
+/// `-`, no leading or trailing `-`.
+fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    let mut at_dash = true;
+    for ch in name.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            at_dash = false;
+        } else if !at_dash {
+            slug.push('-');
+            at_dash = true;
+        }
+    }
+    slug.trim_end_matches('-').to_string()
+}
+
+/// Writes `~/.claude/skills/<slugified name>/SKILL.md` from a minimal template. Refuses a name
+/// that slugifies to nothing, or a skill that already exists.
+fn write_new_skill(name: &str) -> Result<(), String> {
+    let slug = slugify(name);
+    if slug.is_empty() {
+        return Err("Give the skill a name.".to_string());
+    }
+    let dir = claude_skills_dir().join(&slug);
+    if dir.exists() {
+        return Err(format!("A skill named \"{slug}\" already exists."));
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    let template = format!(
+        "---\nname: {slug}\ndescription: {name}\n---\n\n# {name}\n\nDescribe when Claude should use this skill, and what it should do.\n"
+    );
+    std::fs::write(dir.join("SKILL.md"), template).map_err(|e| format!("Could not write SKILL.md: {e}"))
 }
 
 // ----- building blocks of a page -----------------------------------------------------------------
@@ -368,6 +704,19 @@ fn rows_box(rows: Vec<AnyElement>) -> Div {
                 .when(ix > 0, |d| d.border_t_1().border_color(theme::border()))
                 .child(row)
         }))
+}
+
+/// A square icon button, e.g. to remove a row.
+fn icon_button(id: ElementId, icon: &'static str, disabled: bool) -> ui::Fade {
+    ui::fade(id, theme::border_input(), if disabled { theme::border_input() } else { theme::border_popover() })
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(theme::RADIUS)
+        .map(|b| if disabled { b.opacity(0.45) } else { b.cursor_pointer().active(|s| s.opacity(0.82)) })
+        .child(ui::glyph(icon, px(14.), theme::text_soft()))
 }
 
 /// A rounded card holding rows, with a line between the rows and `title` above it.
@@ -460,7 +809,13 @@ impl SettingsDialog {
             .border_r_1()
             .border_color(theme::border())
             .child(div().px(px(6.)).pt(px(6.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
-            .child(Input::new(&self.search).id("settings-search").small().prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted())))
+            .child(
+                Input::new(&self.search)
+                    .id("settings-search")
+                    .small()
+                    .focus_ring(false)
+                    .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted())),
+            )
             .child(div().id("settings-pages").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
             .child(div().px(px(6.)).text_size(theme::FONT_TINY).text_color(theme::muted()).child(format!("Tandom {}", ws_core::update::CURRENT)))
     }
@@ -505,6 +860,7 @@ impl SettingsDialog {
             Page::Workspaces => self.render_workspaces(cx),
             Page::Notifications => self.render_notifications(cx),
             Page::Agents => self.render_agents(cx),
+            Page::Integrations => self.render_integrations(cx),
             Page::Updates => self.render_updates(cx),
         };
         div().flex().flex_col().gap(px(20.)).children(cards).into_any_element()
@@ -586,6 +942,17 @@ impl SettingsDialog {
                     "Reduce motion",
                     "Skip fades and slides: menus, cards and colours switch instantly.",
                     |s| s.reduce_motion = !s.reduce_motion,
+                    cx,
+                )],
+            ),
+            card(
+                "Layout",
+                vec![self.ui_switch(
+                    "settings-default-agentic-mode",
+                    self.settings.default_agentic_mode,
+                    "Agentic mode by default",
+                    "A ticket opens with just its conversation, centered, no files, editor or terminal. The sparkle button in the title bar still switches it either way.",
+                    |s| s.default_agentic_mode = !s.default_agentic_mode,
                     cx,
                 )],
             ),
@@ -681,8 +1048,9 @@ impl SettingsDialog {
     }
 
     /// The AI agents page: which agent new sessions use, a card per agent (its mark, how it
-    /// signs in, what a new session starts with) and dev servers. Every agent in
-    /// [`Provider::ALL`] gets its card.
+    /// signs in, what a new session starts with), dev servers, and, as a subsection, the
+    /// instructions sent along with every session's prompt. Every agent in [`Provider::ALL`]
+    /// gets its card.
     fn render_agents(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let accent = theme::active_accent(cx).color();
         let view = cx.entity();
@@ -743,6 +1111,7 @@ impl SettingsDialog {
                 cx,
             )],
         ));
+        cards.extend(self.render_instructions(cx));
         cards
     }
 
@@ -944,6 +1313,191 @@ impl SettingsDialog {
         )
     }
 
+    /// Instructions sent along with every session's prompt: "General" (every workspace, every
+    /// agent), "This workspace" (only while a workspace is open) and the commit-message prompt.
+    fn render_instructions(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let accent = theme::active_accent(cx).color();
+        let card = |title, rows| card(title, &self.query, accent, rows);
+
+        let general = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(12.))
+            .child(self.label("General", "Told to every session, in every workspace, whichever agent runs it.", cx))
+            .child(Textarea::new(&self.general_instructions));
+
+        let workspace_card = match &self.workspace {
+            Some((_, name)) => {
+                let note: SharedString = format!("Added on top of \"General\", only in {name}.").into();
+                let project = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(marked("This workspace", &self.query, accent))
+                            .child(hint(note, theme::muted())),
+                    )
+                    .child(Textarea::new(&self.project_instructions));
+                card("This workspace", vec![project.into_any_element()])
+            }
+            None => card(
+                "This workspace",
+                vec![
+                    div()
+                        .px(px(14.))
+                        .py(px(12.))
+                        .child(hint("Open a workspace to give it its own instructions.", theme::muted()))
+                        .into_any_element(),
+                ],
+            ),
+        };
+
+        let reset = ui::button("settings-reset-commit-prompt", "Reset to default", ui::ButtonKind::Secondary, false)
+            .on_click(cx.listener(|this, _, window, cx| this.reset_commit_message_instructions(window, cx)));
+        let commit = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(self.label(
+                        "Commit messages",
+                        "Fully replaces the instructions \"Generate commit message\" sends; not added on top of them.",
+                        cx,
+                    ))
+                    .child(reset),
+            )
+            .child(Textarea::new(&self.commit_message_instructions));
+
+        vec![card("Every session", vec![general.into_any_element()]), workspace_card, card("Commit messages", vec![commit.into_any_element()])]
+    }
+
+    /// MCP servers (sent in every Claude session's `--mcp-config`, and as Codex's `-c
+    /// mcp_servers.*` overrides) and Claude Code skills (read and written directly under
+    /// `~/.claude/skills`; Codex has no skills equivalent, so that card only affects Claude).
+    fn render_integrations(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let accent = theme::active_accent(cx).color();
+        let card = |title, rows| card(title, &self.query, accent, rows);
+
+        let mut mcp_rows: Vec<AnyElement> = self
+            .mcp_rows
+            .iter()
+            .enumerate()
+            .map(|(ix, row)| {
+                let id = row.id;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                ui::toggle(ui::eid("settings-mcp-on", ix), row.enabled, accent)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_mcp_row(id, cx))),
+                            )
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.name).id(ui::eid("settings-mcp-name", ix)).small()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.command).id(ui::eid("settings-mcp-command", ix)).small()))
+                            .child(
+                                icon_button(ui::eid("settings-mcp-remove", ix), assets::ICON_TRASH, false)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_mcp_row(id, cx))),
+                            ),
+                    )
+                    .child(Input::new(&row.args).id(ui::eid("settings-mcp-args", ix)).small())
+                    .child(Textarea::new(&row.env))
+                    .into_any_element()
+            })
+            .collect();
+        mcp_rows.push(
+            div()
+                .px(px(14.))
+                .py(px(10.))
+                .child(
+                    ui::button("settings-mcp-add", "Add server", ui::ButtonKind::Secondary, false).on_click(cx.listener(|this, _, window, cx| {
+                        this.add_mcp_row(McpServerConfig { enabled: true, ..Default::default() }, window, cx)
+                    })),
+                )
+                .into_any_element(),
+        );
+
+        let mut skill_rows: Vec<AnyElement> = self
+            .skills
+            .iter()
+            .enumerate()
+            .map(|(ix, skill)| {
+                let remove_dir = skill.dir.clone();
+                let open_dir = skill.dir.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(skill.name.clone()))
+                            .child(hint(skill.description.clone(), theme::muted())),
+                    )
+                    .child(
+                        ui::button(ui::eid("settings-skill-open", ix), "Open folder", ui::ButtonKind::Secondary, false)
+                            .on_click(move |_, _, cx| cx.reveal_path(&open_dir)),
+                    )
+                    .child(
+                        icon_button(ui::eid("settings-skill-delete", ix), assets::ICON_TRASH, false)
+                            .on_click(cx.listener(move |this, _, window, cx| this.delete_skill(remove_dir.clone(), window, cx))),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        if self.skills.is_empty() {
+            skill_rows.push(div().px(px(14.)).py(px(10.)).child(hint("No skills yet.", theme::muted())).into_any_element());
+        }
+        if let Some(error) = &self.skills_error {
+            skill_rows.push(div().px(px(14.)).py(px(10.)).child(hint(error.clone(), theme::red_text())).into_any_element());
+        }
+        skill_rows.push(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(10.))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.new_skill_name).id("settings-skill-name")))
+                .child(
+                    ui::button("settings-skill-create", "Create", ui::ButtonKind::Secondary, false)
+                        .on_click(cx.listener(|this, _, window, cx| this.create_skill(window, cx))),
+                )
+                .into_any_element(),
+        );
+
+        vec![card("MCP servers", mcp_rows), card("Skills", skill_rows)]
+    }
+
     fn render_updates(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let accent = theme::active_accent(cx).color();
         let card = |title, rows| card(title, &self.query, accent, rows);
@@ -1004,6 +1558,8 @@ mod tests {
         assert_eq!(found("sound"), vec![Page::Notifications]);
         assert_eq!(found("projects"), vec![Page::Workspaces]);
         assert_eq!(found("model"), vec![Page::Agents]);
+        assert_eq!(found("commit message"), vec![Page::Agents]);
+        assert_eq!(found("skill"), vec![Page::Integrations]);
         assert_eq!(found("version"), vec![Page::Updates]);
         assert!(found("nothing like this").is_empty());
     }

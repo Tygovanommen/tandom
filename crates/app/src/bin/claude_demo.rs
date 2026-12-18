@@ -183,6 +183,7 @@ fn main() {
         active_session: (!sessions.is_empty()).then_some(0),
         sessions,
         settings,
+        project_instructions: String::new(),
     };
 
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {

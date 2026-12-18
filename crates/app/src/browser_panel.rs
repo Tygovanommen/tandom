@@ -4,32 +4,93 @@
 //! macOS only: GPUI composites a native platform view into its window on macOS alone
 //! (`gpui::NativeView`); the shell does not offer this panel on other platforms.
 //!
-//! `WKWebView`'s own navigation delegate would need an Objective-C class of our own (a
-//! `define_class!`), so the toolbar instead polls the handful of properties it needs
-//! (`isLoading`, `canGoBack`, `canGoForward`, `URL`) a few times a second.
+//! Most of the toolbar (back/forward/reload/`isLoading`/address) still polls the handful of
+//! `WKWebView` properties it needs a few times a second, as before. What polling cannot see —
+//! load failures, a navigation turning into a download, which link the mouse is over, a find
+//! match — needs a real `WKNavigationDelegate`/`WKDownloadDelegate`/`WKScriptMessageHandler`
+//! (`BrowserDelegate` below). Its callbacks run on the main thread but outside any GPUI
+//! `Context`, so they only ever push a [`NativeEvent`] onto a channel; a task spawned in
+//! [`BrowserPanel::new`] is the only thing that turns those into panel state, same shape as
+//! `gpui-fast-macos`'s own `NotificationResponseDelegate`.
 
 #![cfg(target_os = "macos")]
 
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use futures::channel::mpsc;
+use futures::StreamExt as _;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly as _};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_core_foundation::CGRect;
-use objc2_foundation::{NSString, NSURLRequest, NSURL};
-use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
-
-use gpui_kit::component::tooltip::Tooltip;
+use objc2_foundation::{
+    NSData, NSDate, NSError, NSObject, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSSet, NSString,
+    NSURLRequest, NSURLResponse, NSURL,
+};
+use objc2_web_kit::{
+    WKDownload, WKDownloadDelegate, WKFindConfiguration, WKFindResult, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKScriptMessage,
+    WKScriptMessageHandler, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
+    WKWebsiteDataTypeOfflineWebApplicationCache,
+};
 
 use crate::{assets, theme, ui};
 
-/// How often the toolbar re-reads the webview's loading/back/forward/URL state.
+actions!(browser, [ZoomIn, ZoomOut, ZoomReset, FindOnPage]);
+
+/// How often the toolbar re-reads the webview's loading/back/forward/URL/progress state.
 const POLL: Duration = Duration::from_millis(200);
+/// How long a "Cache cleared" (or a failed clear) notice stays up, in [`POLL`] ticks.
+const NOTICE: Duration = Duration::from_secs(3);
+/// Standard browser zoom steps (Safari's and Chrome's), as a fraction of 100%.
+const ZOOM_STEPS: &[f64] = &[0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
+/// Download rows shown at once (most recent first); older ones just fall off.
+const MAX_DOWNLOADS: usize = 5;
+/// Secondary text: hover status, download filenames, notices.
+const SMALL_SIZE: Pixels = px(12.);
+/// The name JS posts link hovers to (`window.webkit.messageHandlers.<name>.postMessage`).
+const HOVER_HANDLER: &str = "tandomHover";
+
+/// Delegated to every page: on `mouseover`, walks up to the nearest `<a href>` (if any) and posts
+/// its address; posts `null` once the pointer leaves the document entirely. Only posts on change,
+/// so hovering around inside the same link does not spam the bridge.
+const HOVER_SCRIPT: &str = r#"
+(function () {
+    var last = null;
+    function linkHref(el) {
+        while (el && el.nodeType === 1) {
+            if (el.tagName === 'A' && el.href) return el.href;
+            el = el.parentElement;
+        }
+        return null;
+    }
+    document.addEventListener('mouseover', function (e) {
+        var href = linkHref(e.target);
+        if (href !== last) {
+            last = href;
+            window.webkit.messageHandlers.HOVER_HANDLER.postMessage(href);
+        }
+    }, true);
+    document.addEventListener('mouseleave', function () {
+        if (last !== null) {
+            last = null;
+            window.webkit.messageHandlers.HOVER_HANDLER.postMessage(null);
+        }
+    });
+})();
+"#;
 
 /// What a browser tab asks of the editor pane that holds it.
 pub enum BrowserEvent {
@@ -37,8 +98,49 @@ pub enum BrowserEvent {
     NewTab(Option<String>),
 }
 
+/// One finished or running download, most recent first; see [`BrowserPanel::downloads`].
+struct Download {
+    /// The `WKDownload` object's address: stable for its lifetime, good enough to correlate the
+    /// delegate callbacks of one download (there is no public identifier on `WKDownload` itself).
+    id: usize,
+    filename: String,
+    path: PathBuf,
+    state: DownloadState,
+}
+
+enum DownloadState {
+    InProgress,
+    Done,
+    Failed(String),
+}
+
+/// What [`BrowserDelegate`]'s callbacks hand to [`BrowserPanel`], since they run outside any GPUI
+/// `Context`. `window.update_in` on the receiving end is the only thing that can touch the panel.
+enum NativeEvent {
+    NavigationStarted,
+    NavigationFinished,
+    /// A real failure (a cancelled or download-redirected navigation is filtered out already).
+    NavigationFailed(String),
+    /// A link is hovered (`Some(href)`), or the pointer left the page (`None`).
+    Hover(Option<String>),
+    FindResult { found: bool },
+    DownloadStarted { id: usize, filename: String, path: PathBuf },
+    DownloadFinished { id: usize },
+    DownloadFailed { id: usize, message: String },
+    CacheCleared,
+}
+
 pub struct BrowserPanel {
     webview: Retained<WKWebView>,
+    /// Kept alive for as long as the webview: its delegate properties are weak, and the user
+    /// content controller's script handler would otherwise be the only other owner.
+    _delegate: Retained<BrowserDelegate>,
+    /// Consumes `BrowserDelegate`'s channel and turns each event into panel state. Also cloned
+    /// for one-off completion handlers built outside the delegate (`clear_cache`, `find`): their
+    /// callback may not run on the main thread, so, like the delegate's own callbacks, it only
+    /// ever pushes onto this channel instead of touching the panel directly.
+    sender: mpsc::UnboundedSender<NativeEvent>,
+    _bridge: Task<()>,
     focus: FocusHandle,
     /// The page's `<title>`, for the tab.
     page_title: Option<String>,
@@ -49,8 +151,30 @@ pub struct BrowserPanel {
     /// The webview is mounted (shown in place of the empty state) once a URL has been requested.
     loaded: bool,
     is_loading: bool,
+    /// 0 to 1; shown as a thin bar under the toolbar while `is_loading`.
+    progress: f64,
     can_go_back: bool,
     can_go_forward: bool,
+    /// A real load failure, shown as a dismissable banner over the page (not instead of it: the
+    /// webview may already show WebKit's own, blanker, failure state underneath).
+    error: Option<String>,
+    /// The href the mouse is over, bottom-left over the page, as most browsers show it.
+    hovered_link: Option<String>,
+    /// `WKWebView.pageZoom`; shown next to the zoom buttons.
+    zoom: f64,
+    downloads: Vec<Download>,
+    /// A one-line result of the last "Clear cache": shown briefly next to the button.
+    cache_notice: Option<(SharedString, Instant)>,
+    clearing_cache: bool,
+    find_open: bool,
+    find_query: Entity<InputState>,
+    /// The last search (forward or backward) found nothing.
+    find_no_match: bool,
+    /// `WKWebView.find` needs macOS 13.3+; the action is a no-op otherwise (Cmd+F still reaches
+    /// the page itself, which likely has nothing bound to it).
+    can_find: bool,
+    find_forward: Retained<WKFindConfiguration>,
+    find_backward: Retained<WKFindConfiguration>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -58,11 +182,32 @@ pub struct BrowserPanel {
 impl BrowserPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mtm = MainThreadMarker::new().expect("the UI runs on the main thread");
+
+        let (native_tx, mut native_rx) = mpsc::unbounded();
+        let sender = native_tx.clone();
+        let delegate = BrowserDelegate::new(mtm, native_tx);
+
         // SAFETY: the view is freshly allocated and initialized here, and is not yet in any view
         // hierarchy; `NativeView::new` below is the only thing that attaches it to a window.
         let webview = unsafe {
             let configuration = WKWebViewConfiguration::new(mtm);
-            WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), CGRect::default(), &configuration)
+            // Already exists on a fresh configuration (`WKWebViewConfiguration` always carries
+            // one); adding to it is enough, no `setUserContentController:` needed.
+            let controller = configuration.userContentController();
+            controller.addScriptMessageHandler_name(
+                ProtocolObject::from_ref(&*delegate),
+                &NSString::from_str(HOVER_HANDLER),
+            );
+            let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(&HOVER_SCRIPT.replace("HOVER_HANDLER", HOVER_HANDLER)),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                true,
+            );
+            controller.addUserScript(&script);
+            let webview = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), CGRect::default(), &configuration);
+            webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            webview
         };
         // SAFETY: `webview` is a live `NSView` owned by `self` for at least as long as the
         // `NativeView` handle below (both are dropped together), and is attached to no other
@@ -74,11 +219,17 @@ impl BrowserPanel {
         };
 
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Open a URL, e.g. localhost:3000"));
-        let subscriptions = vec![cx.subscribe_in(&address, window, |this, _, event: &InputEvent, window, cx| {
+        let find_query = cx.new(|cx| InputState::new(window, cx).placeholder("Find on page"));
+        let mut subscriptions = vec![cx.subscribe_in(&address, window, |this, _, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.navigate(window, cx);
             }
         })];
+        subscriptions.push(cx.subscribe_in(&find_query, window, |this, _, event: &InputEvent, _window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.find(false, cx);
+            }
+        }));
 
         let poll = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(POLL).await;
@@ -87,9 +238,31 @@ impl BrowserPanel {
                 break;
             }
         });
+        let bridge = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = native_rx.next().await {
+                if this.update_in(cx, |this, window, cx| this.handle_native_event(event, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let can_find = NSProcessInfo::processInfo()
+            .isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 13, minorVersion: 3, patchVersion: 0 });
+        // SAFETY: fresh, uniquely-owned configuration objects.
+        let (find_forward, find_backward) = unsafe {
+            let forward = WKFindConfiguration::new(mtm);
+            forward.setWraps(true);
+            let backward = WKFindConfiguration::new(mtm);
+            backward.setWraps(true);
+            backward.setBackwards(true);
+            (forward, backward)
+        };
 
         BrowserPanel {
             webview,
+            _delegate: delegate,
+            sender,
+            _bridge: bridge,
             focus: cx.focus_handle(),
             page_title: None,
             host: None,
@@ -97,8 +270,21 @@ impl BrowserPanel {
             address,
             loaded: false,
             is_loading: false,
+            progress: 0.,
             can_go_back: false,
             can_go_forward: false,
+            error: None,
+            hovered_link: None,
+            zoom: 1.0,
+            downloads: Vec::new(),
+            cache_notice: None,
+            clearing_cache: false,
+            find_open: false,
+            find_query,
+            find_no_match: false,
+            can_find,
+            find_forward,
+            find_backward,
             _subscriptions: subscriptions,
             _poll: poll,
         }
@@ -155,6 +341,7 @@ impl BrowserPanel {
             self.webview.loadRequest(&NSURLRequest::requestWithURL(&url));
         }
         self.loaded = true;
+        self.error = None;
         cx.notify();
     }
 
@@ -176,12 +363,109 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        if let Some(&next) = ZOOM_STEPS.iter().find(|&&step| step > self.zoom + 1e-9) {
+            self.set_zoom(next, cx);
+        }
+    }
+
+    fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        if let Some(&next) = ZOOM_STEPS.iter().rev().find(|&&step| step < self.zoom - 1e-9) {
+            self.set_zoom(next, cx);
+        }
+    }
+
+    fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom(1.0, cx);
+    }
+
+    fn set_zoom(&mut self, zoom: f64, cx: &mut Context<Self>) {
+        self.zoom = zoom;
+        // SAFETY: see `navigate`.
+        unsafe { self.webview.setPageZoom(zoom) };
+        cx.notify();
+    }
+
+    /// The "Clear cache" button: disk and memory caches only (not cookies or local storage, so a
+    /// logged-in session survives it), then reloads so the effect is visible right away.
+    /// Disk and memory caches only (not cookies or local storage, so a logged-in session
+    /// survives it). The completion handler's thread is not documented, so, like the delegate's
+    /// own callbacks, it only pushes a [`NativeEvent`] rather than touching `self` directly.
+    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        if self.clearing_cache {
+            return;
+        }
+        self.clearing_cache = true;
+        self.cache_notice = None;
+        cx.notify();
+        let mtm = MainThreadMarker::new().expect("the UI runs on the main thread");
+        let sender = self.sender.clone();
+        let completion = RcBlock::new(move || {
+            sender.unbounded_send(NativeEvent::CacheCleared).ok();
+        });
+        // SAFETY: fresh Foundation objects and the default, already-live `WKWebsiteDataStore`.
+        unsafe {
+            let types = NSSet::from_slice(&[
+                WKWebsiteDataTypeDiskCache,
+                WKWebsiteDataTypeMemoryCache,
+                WKWebsiteDataTypeOfflineWebApplicationCache,
+            ]);
+            WKWebsiteDataStore::defaultDataStore(mtm).removeDataOfTypes_modifiedSince_completionHandler(
+                &types,
+                &NSDate::distantPast(),
+                &completion,
+            );
+        }
+    }
+
+    fn open_find(&mut self, _: &FindOnPage, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_find || !self.loaded {
+            return;
+        }
+        self.find_open = true;
+        self.find_no_match = false;
+        let focus = self.find_query.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn find(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        let query = self.find_query.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let config: &WKFindConfiguration = if backwards { &self.find_backward } else { &self.find_forward };
+        let sender = self.sender.clone();
+        let completion = RcBlock::new(move |result: NonNull<WKFindResult>| {
+            // SAFETY: WebKit hands us a valid, live `WKFindResult` for the duration of this call.
+            let found = unsafe { result.as_ref().matchFound() };
+            sender.unbounded_send(NativeEvent::FindResult { found }).ok();
+        });
+        // SAFETY: `webview` is a live, uniquely-owned `WKWebView`; `config` outlives this call.
+        unsafe {
+            self.webview.findString_withConfiguration_completionHandler(&NSString::from_str(&query), Some(config), &completion);
+        }
+    }
+
     /// Re-reads the webview's own state. The address bar is only overwritten while it is not
     /// focused, so a redirect does not clobber what the user is typing.
     fn sync_from_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // SAFETY: see `navigate`.
-        let (is_loading, can_go_back, can_go_forward, url, title) = unsafe {
-            (self.webview.isLoading(), self.webview.canGoBack(), self.webview.canGoForward(), self.webview.URL(), self.webview.title())
+        let (is_loading, can_go_back, can_go_forward, url, title, progress) = unsafe {
+            (
+                self.webview.isLoading(),
+                self.webview.canGoBack(),
+                self.webview.canGoForward(),
+                self.webview.URL(),
+                self.webview.title(),
+                self.webview.estimatedProgress(),
+            )
         };
         let mut changed = false;
         let title = title.map(|t| t.to_string()).filter(|t| !t.trim().is_empty());
@@ -196,6 +480,10 @@ impl BrowserPanel {
         }
         if self.is_loading != is_loading {
             self.is_loading = is_loading;
+            changed = true;
+        }
+        if (self.progress - progress).abs() > f64::EPSILON {
+            self.progress = progress;
             changed = true;
         }
         if self.can_go_back != can_go_back {
@@ -214,9 +502,46 @@ impl BrowserPanel {
                 changed = true;
             }
         }
+        if self.cache_notice.as_ref().is_some_and(|(_, at)| at.elapsed() > NOTICE) {
+            self.cache_notice = None;
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
+    }
+
+    fn handle_native_event(&mut self, event: NativeEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            NativeEvent::NavigationStarted | NativeEvent::NavigationFinished => self.error = None,
+            NativeEvent::NavigationFailed(message) => self.error = Some(message),
+            NativeEvent::Hover(href) => self.hovered_link = href,
+            NativeEvent::FindResult { found } => self.find_no_match = !found,
+            NativeEvent::DownloadStarted { id, filename, path } => {
+                self.downloads.insert(0, Download { id, filename, path, state: DownloadState::InProgress });
+                self.downloads.truncate(MAX_DOWNLOADS);
+            }
+            NativeEvent::DownloadFinished { id } => {
+                if let Some(download) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    download.state = DownloadState::Done;
+                }
+            }
+            NativeEvent::DownloadFailed { id, message } => {
+                if let Some(download) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    download.state = DownloadState::Failed(message);
+                }
+            }
+            NativeEvent::CacheCleared => {
+                self.clearing_cache = false;
+                self.cache_notice = Some(("Cache cleared".into(), Instant::now()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn dismiss_download(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.downloads.retain(|d| d.id != id);
+        cx.notify();
     }
 }
 
@@ -227,6 +552,193 @@ impl Focusable for BrowserPanel {
         self.focus.clone()
     }
 }
+
+/// A destination in the user's Downloads folder for `filename`, de-duplicated like Finder
+/// ("site (2).zip", "site (3).zip", ...). `None` when there is nowhere to put it.
+fn unique_download_path(filename: &str) -> Option<PathBuf> {
+    let dir = dirs::download_dir().or_else(dirs::home_dir)?;
+    let filename = if filename.trim().is_empty() { "download" } else { filename.trim() };
+    let path = Path::new(filename);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+    let ext = path.extension().and_then(|s| s.to_str());
+    let mut candidate = dir.join(filename);
+    let mut attempt = 1;
+    while candidate.exists() {
+        attempt += 1;
+        let name = match ext {
+            Some(ext) => format!("{stem} ({attempt}).{ext}"),
+            None => format!("{stem} ({attempt})"),
+        };
+        candidate = dir.join(name);
+    }
+    Some(candidate)
+}
+
+/// Domains/codes WebKit reports that are not real failures: the user clicked away before a page
+/// finished loading (`NSURLErrorCancelled`), or the navigation was handed off to a download
+/// (WebKit cancels the "page load" and reports it this way).
+fn is_benign_navigation_error(domain: &str, code: isize) -> bool {
+    (domain == "NSURLErrorDomain" && code == -999) || (domain == "WebKitErrorDomain" && code == 102)
+}
+
+struct DelegateIvars {
+    sender: mpsc::UnboundedSender<NativeEvent>,
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements and `BrowserDelegate` does not
+    // implement `Drop`. `WKNavigationDelegate`, `WKDownloadDelegate` and `WKScriptMessageHandler`
+    // all require `MainThreadOnly`, which this class provides.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = DelegateIvars]
+    struct BrowserDelegate;
+
+    unsafe impl NSObjectProtocol for BrowserDelegate {}
+
+    unsafe impl WKNavigationDelegate for BrowserDelegate {
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        fn did_start_provisional_navigation(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            self.ivars().sender.unbounded_send(NativeEvent::NavigationStarted).ok();
+        }
+
+        #[unsafe(method(webView:didFinishNavigation:))]
+        fn did_finish_navigation(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            self.ivars().sender.unbounded_send(NativeEvent::NavigationFinished).ok();
+        }
+
+        #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+        fn did_fail_provisional_navigation(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>, error: &NSError) {
+            self.report_failure(error);
+        }
+
+        #[unsafe(method(webView:didFailNavigation:withError:))]
+        fn did_fail_navigation(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>, error: &NSError) {
+            self.report_failure(error);
+        }
+
+        /// `<a download>`, "Download Linked File", and similar: WebKit already knows this
+        /// navigation should become a download before it ever sees a response.
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide_navigation_action(
+            &self,
+            _web_view: &WKWebView,
+            navigation_action: &WKNavigationAction,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            // SAFETY: `navigation_action` is valid for the duration of this call.
+            let policy =
+                if unsafe { navigation_action.shouldPerformDownload() } { WKNavigationActionPolicy::Download } else { WKNavigationActionPolicy::Allow };
+            decision_handler.call((policy,));
+        }
+
+        /// A direct navigation to a file the webview cannot render itself (a zip, an installer,
+        /// ...) becomes a download too, the same as a real browser.
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_navigation_response(
+            &self,
+            _web_view: &WKWebView,
+            navigation_response: &WKNavigationResponse,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            // SAFETY: `navigation_response` is valid for the duration of this call.
+            let policy = if unsafe { navigation_response.canShowMIMEType() } {
+                WKNavigationResponsePolicy::Allow
+            } else {
+                WKNavigationResponsePolicy::Download
+            };
+            decision_handler.call((policy,));
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn navigation_action_became_download(&self, _web_view: &WKWebView, _navigation_action: &WKNavigationAction, download: &WKDownload) {
+            self.own_download(download);
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn navigation_response_became_download(&self, _web_view: &WKWebView, _navigation_response: &WKNavigationResponse, download: &WKDownload) {
+            self.own_download(download);
+        }
+    }
+
+    unsafe impl WKDownloadDelegate for BrowserDelegate {
+        #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+        fn decide_destination(
+            &self,
+            download: &WKDownload,
+            _response: &NSURLResponse,
+            suggested_filename: &NSString,
+            completion_handler: &block2::DynBlock<dyn Fn(*mut NSURL)>,
+        ) {
+            let id = download as *const WKDownload as usize;
+            let suggested = suggested_filename.to_string();
+            match unique_download_path(&suggested) {
+                Some(path) => {
+                    self.ivars()
+                        .sender
+                        .unbounded_send(NativeEvent::DownloadStarted { id, filename: suggested, path: path.clone() })
+                        .ok();
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+                    completion_handler.call((Retained::autorelease_ptr(url),));
+                }
+                None => completion_handler.call((std::ptr::null_mut(),)),
+            }
+        }
+
+        #[unsafe(method(downloadDidFinish:))]
+        fn download_did_finish(&self, download: &WKDownload) {
+            let id = download as *const WKDownload as usize;
+            self.ivars().sender.unbounded_send(NativeEvent::DownloadFinished { id }).ok();
+        }
+
+        #[unsafe(method(download:didFailWithError:resumeData:))]
+        fn download_did_fail(&self, download: &WKDownload, error: &NSError, _resume_data: Option<&NSData>) {
+            let id = download as *const WKDownload as usize;
+            let message = error.localizedDescription().to_string();
+            self.ivars().sender.unbounded_send(NativeEvent::DownloadFailed { id, message }).ok();
+        }
+    }
+
+    unsafe impl WKScriptMessageHandler for BrowserDelegate {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn script_message(&self, _user_content_controller: &WKUserContentController, message: &WKScriptMessage) {
+            // SAFETY: `message` is valid for the duration of this call.
+            let body: Retained<AnyObject> = unsafe { message.body() };
+            let href = body.downcast::<NSString>().ok().map(|s| s.to_string()).filter(|s| !s.is_empty());
+            self.ivars().sender.unbounded_send(NativeEvent::Hover(href)).ok();
+        }
+    }
+);
+
+impl BrowserDelegate {
+    fn new(mtm: MainThreadMarker, sender: mpsc::UnboundedSender<NativeEvent>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DelegateIvars { sender });
+        // SAFETY: `NSObject`'s `init` is its designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// A navigation (action or response) just became a `WKDownload`: take it over so its own
+    /// callbacks (destination, progress, finish/fail) reach us. `setDelegate` is a weak property;
+    /// WebKit itself keeps the download alive until it is done.
+    fn own_download(&self, download: &WKDownload) {
+        // SAFETY: `self` conforms to `WKDownloadDelegate` (above); `download` is live.
+        unsafe { download.setDelegate(Some(ProtocolObject::from_ref(self))) };
+    }
+
+    fn report_failure(&self, error: &NSError) {
+        let domain = error.domain().to_string();
+        let code = error.code() as isize;
+        if is_benign_navigation_error(&domain, code) {
+            return;
+        }
+        let message = error.localizedDescription().to_string();
+        self.ivars().sender.unbounded_send(NativeEvent::NavigationFailed(message)).ok();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------------------------
 
 impl Render for BrowserPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -248,55 +760,235 @@ impl Render for BrowserPanel {
                 .child(ui::glyph(icon, theme::ICON_SIZE, theme::muted()))
         };
 
+        let zoom_pct = (self.zoom * 100.).round() as i32;
+        let can_zoom_in = self.zoom < ZOOM_STEPS[ZOOM_STEPS.len() - 1] - 1e-9;
+        let can_zoom_out = self.zoom > ZOOM_STEPS[0] + 1e-9;
+
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .h(px(36.))
+            .px(px(8.))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(nav("browser-back", assets::ICON_ARROW_LEFT, self.can_go_back).when(self.can_go_back, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| this.go_back(cx)))
+            }))
+            .child(nav("browser-forward", assets::ICON_ARROW_RIGHT, self.can_go_forward).when(self.can_go_forward, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| this.go_forward(cx)))
+            }))
+            .child(nav("browser-reload", assets::ICON_REFRESH, true).on_click(cx.listener(|this, _, _, cx| this.reload(cx))))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.address).id("browser-address")))
+            .child(nav("browser-zoom-out", assets::ICON_ZOOM_OUT, can_zoom_out).when(can_zoom_out, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| this.zoom_out(cx)))
+            }))
+            .child(
+                ui::clickable("browser-zoom-reset")
+                    .flex_none()
+                    .w(px(38.))
+                    .h(px(24.))
+                    .justify_center()
+                    .items_center()
+                    .flex()
+                    .rounded(theme::RADIUS)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .text_size(SMALL_SIZE)
+                    .text_color(theme::muted())
+                    .tooltip(|window, cx| Tooltip::new("Reset zoom").build(window, cx))
+                    .child(format!("{zoom_pct}%"))
+                    .on_click(cx.listener(|this, _, _, cx| this.zoom_reset(cx))),
+            )
+            .child(nav("browser-zoom-in", assets::ICON_ZOOM_IN, can_zoom_in).when(can_zoom_in, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| this.zoom_in(cx)))
+            }))
+            .child(
+                nav("browser-clear-cache", assets::ICON_TRASH, !self.clearing_cache)
+                    .when(!self.clearing_cache, |b| b.on_click(cx.listener(|this, _, _, cx| this.clear_cache(cx))))
+                    .tooltip(|window, cx| Tooltip::new("Clear cache (disk and memory, keeps cookies)").build(window, cx)),
+            )
+            .children(self.cache_notice.as_ref().map(|(text, _)| {
+                div().flex_none().text_size(SMALL_SIZE).text_color(theme::muted()).child(text.clone())
+            }))
+            .child(
+                nav("browser-new-tab", assets::ICON_PLUS, true)
+                    .tooltip(|window, cx| Tooltip::new("New browser tab").build(window, cx))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::NewTab(None)))),
+            );
+
+        let progress_bar = self.is_loading.then(|| {
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(2.))
+                .bg(theme::border())
+                .overflow_hidden()
+                .child(div().h_full().bg(theme::accent()).w(relative(self.progress.clamp(0., 1.) as f32)))
+        });
+
+        let content: AnyElement = if self.loaded {
+            div().size_full().relative().child(div().size_full().child(self.native.clone())).into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::muted())
+                .child(div().flex().flex_col().items_center().gap(px(8.)).child(ui::glyph(assets::ICON_GLOBE, px(28.), theme::muted())).child(
+                    "Open a URL above to preview a running app here",
+                ))
+                .into_any_element()
+        };
+
+        let error_banner = self.error.clone().map(|message| {
+            h_flex()
+                .absolute()
+                .top(px(8.))
+                .left(px(8.))
+                .right(px(8.))
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded(theme::RADIUS)
+                .bg(theme::panel())
+                .border_1()
+                .border_color(theme::red_text())
+                .shadow_md()
+                .child(ui::glyph(assets::ICON_ALERT_TRIANGLE, theme::ICON_SIZE, theme::red_text()))
+                .child(div().flex_1().min_w_0().text_size(SMALL_SIZE).child(message))
+                .child(
+                    ui::small_button("browser-retry", "Try again")
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                )
+                .child(
+                    nav("browser-dismiss-error", assets::ICON_CLOSE, true)
+                        .size(px(18.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.error = None;
+                            cx.notify();
+                        })),
+                )
+        });
+
+        let hover_status = self.hovered_link.clone().map(|href| {
+            div()
+                .absolute()
+                .bottom(px(6.))
+                .left(px(6.))
+                .max_w(px(420.))
+                .px_2()
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(theme::panel())
+                .border_1()
+                .border_color(theme::border())
+                .text_size(SMALL_SIZE)
+                .text_color(theme::muted())
+                .truncate()
+                .shadow_md()
+                .child(href)
+        });
+
+        let find_bar = self.find_open.then(|| {
+            h_flex()
+                .absolute()
+                .top(px(8.))
+                .right(px(8.))
+                .gap_1()
+                .items_center()
+                .px_2()
+                .py_1()
+                .rounded(theme::RADIUS)
+                .bg(theme::panel())
+                .border_1()
+                .border_color(theme::border())
+                .shadow_md()
+                .child(div().w(px(160.)).child(Input::new(&self.find_query).id("browser-find-query")))
+                .when(self.find_no_match, |bar| {
+                    bar.child(div().flex_none().text_size(SMALL_SIZE).text_color(theme::red_text()).child("No matches"))
+                })
+                .child(nav("browser-find-prev", assets::ICON_CHEVRON_UP, true).on_click(cx.listener(|this, _, _, cx| this.find(true, cx))))
+                .child(nav("browser-find-next", assets::ICON_CHEVRON_DOWN, true).on_click(cx.listener(|this, _, _, cx| this.find(false, cx))))
+                .child(nav("browser-find-close", assets::ICON_CLOSE, true).on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))))
+        });
+
+        let downloads = (!self.downloads.is_empty()).then(|| {
+            v_flex().absolute().bottom(px(6.)).right(px(6.)).gap_1().items_end().children(
+                self.downloads.iter().map(|download| {
+                    let (icon, color, tip) = match &download.state {
+                        DownloadState::InProgress => (None, theme::muted(), "Downloading…".to_string()),
+                        DownloadState::Done => (Some(assets::ICON_DOWNLOAD), theme::muted(), "Click to reveal in Finder".to_string()),
+                        DownloadState::Failed(message) => (Some(assets::ICON_ALERT_TRIANGLE), theme::red_text(), message.clone()),
+                    };
+                    let id = download.id;
+                    let path = download.path.clone();
+                    let done = matches!(download.state, DownloadState::Done);
+                    h_flex()
+                        .id(("browser-download", id))
+                        .gap_2()
+                        .items_center()
+                        .px_2()
+                        .py_1()
+                        .max_w(px(260.))
+                        .rounded(px(4.))
+                        .bg(theme::panel())
+                        .border_1()
+                        .border_color(theme::border())
+                        .shadow_md()
+                        .when(done, |row| row.cursor_pointer().hover(|s| s.bg(theme::raised())))
+                        .when(done, |row| {
+                            row.on_click(move |_, _, _| {
+                                std::process::Command::new("open").arg("-R").arg(&path).spawn().ok();
+                            })
+                        })
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(match icon {
+                            Some(icon) => ui::glyph(icon, theme::ICON_SIZE, color).into_any_element(),
+                            None => gpui_kit::component::spinner::Spinner::new().into_any_element(),
+                        })
+                        .child(div().flex_1().min_w_0().truncate().text_size(SMALL_SIZE).child(download.filename.clone()))
+                        .child(
+                            nav("browser-download-dismiss", assets::ICON_CLOSE, true)
+                                .size(px(16.))
+                                .on_click(cx.listener(move |this, _, _, cx| this.dismiss_download(id, cx))),
+                        )
+                }),
+            )
+        });
+
         div()
             .track_focus(&self.focus)
+            .key_context("Browser")
             .size_full()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_in(cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_out(cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom_reset(cx)))
+            .on_action(cx.listener(Self::open_find))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.find_open && event.keystroke.key == "escape" {
+                    this.close_find(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(toolbar)
+            .children(progress_bar)
             .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.))
-                    .h(px(36.))
-                    .px(px(8.))
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(nav("browser-back", assets::ICON_ARROW_LEFT, self.can_go_back).when(self.can_go_back, |b| {
-                        b.on_click(cx.listener(|this, _, _, cx| this.go_back(cx)))
-                    }))
-                    .child(nav("browser-forward", assets::ICON_ARROW_RIGHT, self.can_go_forward).when(self.can_go_forward, |b| {
-                        b.on_click(cx.listener(|this, _, _, cx| this.go_forward(cx)))
-                    }))
-                    .child(
-                        nav("browser-reload", assets::ICON_REFRESH, true)
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-                    )
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.address).id("browser-address")))
-                    .when(self.is_loading, |bar| {
-                        bar.child(div().flex_none().pr(px(4.)).child(gpui_kit::component::spinner::Spinner::new()))
-                    })
-                    .child(
-                        nav("browser-new-tab", assets::ICON_PLUS, true)
-                            .tooltip(|window, cx| Tooltip::new("New browser tab").build(window, cx))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::NewTab(None)))),
-                    ),
-            )
-            .child(if self.loaded {
-                div().flex_1().min_h_0().child(self.native.clone()).into_any_element()
-            } else {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme::muted())
-                    .child(div().flex().flex_col().items_center().gap(px(8.)).child(ui::glyph(assets::ICON_GLOBE, px(28.), theme::muted())).child(
-                        "Open a URL above to preview a running app here",
-                    ))
-                    .into_any_element()
-            })
+                    .relative()
+                    .child(content)
+                    .children(error_banner)
+                    .children(find_bar)
+                    .children(hover_status)
+                    .children(downloads),
+            )
     }
 }

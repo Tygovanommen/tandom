@@ -1,33 +1,43 @@
-//! A commit message written by Claude from the changes about to be committed (the "Generate
-//! commit message" button of the Commit tool window, like PhpStorm's AI Assistant has).
+//! A commit message written by Claude or Codex from the changes about to be committed (the
+//! "Generate commit message" button of the Commit tool window, like PhpStorm's AI Assistant has).
 //!
 //! The ticked files of every repo are turned into one text: per repo its branch, the subjects of
 //! its last commits (so the message follows the repo's style, for example `feat:` prefixes), a
-//! `--stat` overview and the diff, cut off at [`MAX_CONTEXT`] characters. That text goes to the
-//! Claude Code CLI as a one-shot run:
+//! `--stat` overview and the diff, cut off at [`MAX_CONTEXT`] characters. `system_prompt` (the
+//! stored [`crate::api::ClaudeSettings::commit_message_instructions`], or [`SYSTEM_PROMPT`] when
+//! that is empty) fully replaces the instructions below; it is not appended to them. That text
+//! goes to whichever agent is configured, as a one-shot run:
 //!
 //! ```text
 //! claude -p --output-format json --no-session-persistence --tools "" --strict-mcp-config
-//!        --model haiku --system-prompt <SYSTEM_PROMPT>      (the changes on stdin)
+//!        --model haiku --system-prompt <system_prompt>      (the changes on stdin)
+//!
+//! codex exec --json --skip-git-repo-check -c approval_policy="never" -s read-only -
+//!        (<system_prompt>, blank line, the changes, on stdin)
 //! ```
 //!
 //! No tools and no MCP servers: the model only reads what it is given and cannot touch the
-//! checkout. No session is saved, so these runs do not show up in the Claude panel's history.
-//! `--bare` is not used: it would skip the CLI's own login (the subscription).
+//! checkout. No session is saved, so these runs do not show up in the Claude or Codex panel's
+//! history. `--bare` is not used for Claude: it would skip the CLI's own login (the subscription).
 //!
 //! `--output-format json` prints one object; `result` holds the text and `is_error` tells an
 //! error (for example "not logged in") apart from an answer. The CLI's `claude --help`
 //! (v2.1.332) lists every flag used here.
+//!
+//! `codex exec` has no `--system-prompt` equivalent (see the `codex` module docs), so
+//! `system_prompt` is prepended to the prompt text instead, and the output is the same JSONL
+//! [`crate::codex::Parser`] already knows how to read (its `agent_message` item's text is the
+//! message). Not verified against a real `codex` CLI (none was installed where this was written).
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use wait_timeout::ChildExt;
 
-use crate::api::ClaudeConnection;
+use crate::api::{ClaudeConnection, ClaudeEvent, Provider};
 use crate::{claude, env, git};
 
 /// The model that writes the message: fast and cheap, and good enough for a summary.
@@ -68,11 +78,21 @@ pub struct RepoChanges {
     pub paths: Vec<String>,
 }
 
-/// Writes a commit message for `repos` with the `claude` on the PATH. With `amend` the message
-/// is for the last commit with the ticked changes added to it.
-pub fn generate(repos: &[RepoChanges], amend: bool, connection: ClaudeConnection) -> Result<String, String> {
-    let program = env::find("claude").ok_or_else(|| claude::NOT_FOUND.to_string())?;
-    generate_with(&program, &[], repos, amend, connection)
+/// Writes a commit message for `repos` with `provider`'s CLI on the PATH. With `amend` the
+/// message is for the last commit with the ticked changes added to it. `system_prompt`: the
+/// stored instructions, or empty to use the built-in [`SYSTEM_PROMPT`].
+pub fn generate(
+    repos: &[RepoChanges],
+    amend: bool,
+    connection: ClaudeConnection,
+    provider: Provider,
+    system_prompt: &str,
+) -> Result<String, String> {
+    let program = match provider {
+        Provider::Claude => env::find("claude").ok_or_else(|| claude::NOT_FOUND.to_string())?,
+        Provider::Codex => crate::codex::find_program().ok_or_else(|| crate::codex::NOT_FOUND.to_string())?,
+    };
+    generate_with(&program, &[], repos, amend, connection, provider, system_prompt)
 }
 
 /// [`generate`] with the CLI at `program`, started with `pre_args` before the CLI's own
@@ -83,14 +103,22 @@ pub fn generate_with(
     repos: &[RepoChanges],
     amend: bool,
     connection: ClaudeConnection,
+    provider: Provider,
+    system_prompt: &str,
 ) -> Result<String, String> {
     let repos: Vec<&RepoChanges> = repos.iter().filter(|r| !r.paths.is_empty()).collect();
     let Some(first) = repos.first() else {
         return Err(if amend { "Tick the files to add to the commit first." } else { "Tick the files to commit first." }.into());
     };
     let prompt = build_prompt(&repos, amend);
-    let out = run_cli(program, pre_args, &first.dir, &prompt, connection)?;
-    parse_output(&out)
+    let system_prompt = if system_prompt.trim().is_empty() { SYSTEM_PROMPT } else { system_prompt };
+    match provider {
+        Provider::Claude => {
+            let out = run_cli(program, pre_args, &first.dir, &prompt, connection, system_prompt)?;
+            parse_output(&out)
+        }
+        Provider::Codex => run_codex_cli(program, pre_args, &first.dir, &prompt, system_prompt),
+    }
 }
 
 /// The changes as the user message.
@@ -195,7 +223,7 @@ fn truncate(text: &mut String, max: usize, note: &str) {
 }
 
 /// The CLI's arguments after `pre_args`.
-fn cli_args() -> Vec<OsString> {
+fn cli_args(system_prompt: &str) -> Vec<OsString> {
     [
         "-p",
         "--output-format",
@@ -207,7 +235,7 @@ fn cli_args() -> Vec<OsString> {
         "--model",
         MODEL,
         "--system-prompt",
-        SYSTEM_PROMPT,
+        system_prompt,
     ]
     .iter()
     .map(OsString::from)
@@ -215,10 +243,17 @@ fn cli_args() -> Vec<OsString> {
 }
 
 /// Runs the CLI in `cwd` with `prompt` on stdin; its stdout on a clean exit.
-fn run_cli(program: &Path, pre_args: &[OsString], cwd: &Path, prompt: &str, connection: ClaudeConnection) -> Result<String, String> {
+fn run_cli(
+    program: &Path,
+    pre_args: &[OsString],
+    cwd: &Path,
+    prompt: &str,
+    connection: ClaudeConnection,
+    system_prompt: &str,
+) -> Result<String, String> {
     let mut cmd = env::command(program);
     cmd.args(pre_args)
-        .args(cli_args())
+        .args(cli_args(system_prompt))
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -284,6 +319,101 @@ fn parse_output(out: &str) -> Result<String, String> {
     let message = clean_message(result);
     if message.is_empty() {
         return Err("Claude returned an empty message.".into());
+    }
+    Ok(message)
+}
+
+/// `codex exec`'s arguments: read-only (nothing is ever written), no resume, no `--add-dir`, no
+/// MCP servers — this never touches the checkout. The prompt goes on stdin (the trailing `-`).
+fn codex_cli_args() -> Vec<OsString> {
+    ["exec", "--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"", "-s", "read-only", "-"]
+        .iter()
+        .map(OsString::from)
+        .collect()
+}
+
+/// Runs `codex exec` in `cwd` with `system_prompt` and `prompt` on stdin (joined, since `codex
+/// exec` has no separate system-prompt channel), and parses its JSONL output.
+fn run_codex_cli(program: &Path, pre_args: &[OsString], cwd: &Path, prompt: &str, system_prompt: &str) -> Result<String, String> {
+    let mut cmd = env::command(program);
+    cmd.args(pre_args)
+        .args(codex_cli_args())
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            crate::codex::NOT_FOUND.to_string()
+        } else {
+            format!("Could not start Codex: {e}")
+        }
+    })?;
+    // Written from a thread: a prompt larger than the pipe buffer would otherwise block while
+    // the CLI blocks on a full stdout.
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let full_prompt = format!("{system_prompt}\n\n{prompt}");
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(full_prompt.as_bytes());
+    });
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stdout.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    let err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = stderr.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    let status = match child.wait_timeout(TIMEOUT) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Codex took longer than {} seconds; try again.", TIMEOUT.as_secs()));
+        }
+        Err(e) => return Err(format!("Codex failed: {e}")),
+    };
+    let _ = writer.join();
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+    parse_codex_output(&out, &err, status)
+}
+
+/// The message from `codex exec --json`'s JSONL output: the text of its `agent_message` item,
+/// read with the same [`crate::codex::Parser`] the Codex panel uses, so the JSON shape is only
+/// known in one place.
+fn parse_codex_output(out: &str, stderr: &str, status: ExitStatus) -> Result<String, String> {
+    let mut parser = crate::codex::Parser::default();
+    let mut text = String::new();
+    for line in out.lines() {
+        for event in parser.line(line) {
+            match event {
+                ClaudeEvent::Text(t) => {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&t);
+                }
+                ClaudeEvent::Error(message) => return Err(format!("Codex failed: {message}")),
+                _ => {}
+            }
+        }
+    }
+    if !parser.finished {
+        let detail = parser.last_error.clone().or_else(|| (!stderr.trim().is_empty()).then(|| stderr.trim().to_string()));
+        return Err(match detail {
+            Some(detail) => format!("Codex failed: {detail}"),
+            None if status.success() => "Codex exited before finishing.".to_string(),
+            None => format!("Codex exited unexpectedly ({status})."),
+        });
+    }
+    let message = clean_message(&text);
+    if message.is_empty() {
+        return Err("Codex returned an empty message.".into());
     }
     Ok(message)
 }
@@ -407,7 +537,7 @@ mod tests {
 
     #[test]
     fn nothing_ticked_is_refused() {
-        let err = generate_with(Path::new("/nonexistent"), &[], &[], false, ClaudeConnection::Login).unwrap_err();
+        let err = generate_with(Path::new("/nonexistent"), &[], &[], false, ClaudeConnection::Login, Provider::Claude, "").unwrap_err();
         assert_eq!(err, "Tick the files to commit first.");
     }
 
@@ -428,10 +558,46 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
 "#,
         )
         .unwrap();
-        let message =
-            generate_with(Path::new("/bin/sh"), &[script.into()], &[changes(&dir, &["a.txt"])], false, ClaudeConnection::Login)
-                .unwrap();
+        let message = generate_with(
+            Path::new("/bin/sh"),
+            &[script.into()],
+            &[changes(&dir, &["a.txt"])],
+            false,
+            ClaudeConnection::Login,
+            Provider::Claude,
+            "",
+        )
+        .unwrap();
         assert_eq!(message, "feat: count to two");
+    }
+
+    /// An empty (or blank) `system_prompt` falls back to the built-in default; a non-empty one
+    /// fully replaces it (not appended).
+    #[cfg(unix)]
+    #[test]
+    fn a_custom_system_prompt_replaces_the_default() {
+        let (_tmp, dir) = repo();
+        let script_dir = tempfile::tempdir().unwrap();
+        let script = script_dir.path().join("fake-claude.sh");
+        fs::write(
+            &script,
+            r#"cat >/dev/null
+case "$*" in *"--system-prompt Always mention llamas."*) ;; *) echo "bad args: $*" >&2; exit 2;; esac
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"feat: llamas"}'
+"#,
+        )
+        .unwrap();
+        let message = generate_with(
+            Path::new("/bin/sh"),
+            &[script.into()],
+            &[changes(&dir, &["a.txt"])],
+            false,
+            ClaudeConnection::Login,
+            Provider::Claude,
+            "Always mention llamas.",
+        )
+        .unwrap();
+        assert_eq!(message, "feat: llamas");
     }
 
     #[cfg(unix)]
@@ -441,8 +607,74 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
         let script_dir = tempfile::tempdir().unwrap();
         let script = script_dir.path().join("fake-claude.sh");
         fs::write(&script, "cat >/dev/null; echo 'boom' >&2; exit 1\n").unwrap();
-        let err = generate_with(Path::new("/bin/sh"), &[script.into()], &[changes(&dir, &["a.txt"])], false, ClaudeConnection::Login)
-            .unwrap_err();
+        let err = generate_with(
+            Path::new("/bin/sh"),
+            &[script.into()],
+            &[changes(&dir, &["a.txt"])],
+            false,
+            ClaudeConnection::Login,
+            Provider::Claude,
+            "",
+        )
+        .unwrap_err();
         assert_eq!(err, "Claude failed: boom");
+    }
+
+    /// A fake `codex exec`: its JSONL output is read through [`crate::codex::Parser`], the same
+    /// way the Codex panel reads it.
+    #[cfg(unix)]
+    #[test]
+    fn codex_provider_runs_codex_exec_and_parses_its_jsonl() {
+        let (_tmp, dir) = repo();
+        let script_dir = tempfile::tempdir().unwrap();
+        let script = script_dir.path().join("fake-codex.sh");
+        fs::write(
+            &script,
+            r#"input=$(cat)
+case "$*" in *"-s read-only"*) ;; *) echo "bad args: $*" >&2; exit 2;; esac
+case "$input" in *"+two"*) ;; *) echo "no diff on stdin" >&2; exit 3;; esac
+printf '%s\n' '{"type":"thread.started","thread_id":"t1"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"feat: count to two"}}'
+printf '%s\n' '{"type":"turn.completed"}'
+"#,
+        )
+        .unwrap();
+        let message = generate_with(
+            Path::new("/bin/sh"),
+            &[script.into()],
+            &[changes(&dir, &["a.txt"])],
+            false,
+            ClaudeConnection::Login,
+            Provider::Codex,
+            "",
+        )
+        .unwrap();
+        assert_eq!(message, "feat: count to two");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_turn_failed_reports_its_error() {
+        let (_tmp, dir) = repo();
+        let script_dir = tempfile::tempdir().unwrap();
+        let script = script_dir.path().join("fake-codex.sh");
+        fs::write(
+            &script,
+            r#"cat >/dev/null
+printf '%s\n' '{"type":"turn.failed","error":{"message":"not logged in"}}'
+"#,
+        )
+        .unwrap();
+        let err = generate_with(
+            Path::new("/bin/sh"),
+            &[script.into()],
+            &[changes(&dir, &["a.txt"])],
+            false,
+            ClaudeConnection::Login,
+            Provider::Codex,
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(err, "Codex failed: not logged in");
     }
 }

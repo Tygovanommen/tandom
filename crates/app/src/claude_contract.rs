@@ -8,6 +8,9 @@
 //! `ClaudePanel` must also offer:
 //! - `pub fn set_settings(&mut self, settings: ClaudeSettings, cx: &mut Context<Self>)`
 //!   (the shell calls it on every open panel when the settings change in the Settings dialog)
+//! - `pub fn set_project_instructions(&mut self, text: String, cx: &mut Context<Self>)` (the
+//!   shell calls it on every open panel of a workspace when that workspace's instructions change
+//!   in the Settings dialog)
 //! - `pub fn is_running(&self) -> bool` (a turn is in progress; the shell may show it on the tab)
 //! - `pub fn running_agent_tasks(&self) -> Vec<AgentTask>` (subagents in progress, for the
 //!   shell's background tasks list)
@@ -43,6 +46,10 @@ pub struct PanelContext {
     pub sessions: Vec<SessionInfo>,
     pub active_session: Option<usize>,
     pub settings: ClaudeSettings,
+    /// Instructions added to every session of this ticket's workspace, on top of
+    /// [`ClaudeSettings::general_instructions`]; empty when the workspace has none (or this is a
+    /// plain folder, which has no workspace of its own).
+    pub project_instructions: String,
 }
 
 /// What the panel tells the shell.

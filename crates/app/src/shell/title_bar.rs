@@ -124,6 +124,16 @@ impl Shell {
                     .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::GAP).h_full())
                     .child({
                         let right = div().flex().flex_none().items_center().gap(theme::GAP);
+                        let right = right.when(self.active_view().is_some(), |right| {
+                            right.child(
+                                toggle("toggle-agentic-mode", assets::ICON_SPARKLES)
+                                    .when(self.state.agentic_mode, |b| b.bg(theme::switcher_bg()))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Agentic mode: just the conversation, no files or editor").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| this.toggle_agentic_mode(window, cx))),
+                            )
+                        });
                         #[cfg(target_os = "macos")]
                         let browser_open = self.active_view().is_some_and(|view| view.editor.read(cx).browser_tab_open());
                         #[cfg(target_os = "macos")]

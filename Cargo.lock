@@ -8869,12 +8869,16 @@ name = "workspaces"
 version = "0.3.0"
 dependencies = [
  "async-channel",
+ "block2 0.6.2",
+ "dirs 6.0.0",
+ "futures",
  "gpui-kit",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
+ "serde_json",
  "ws_core",
 ]
 

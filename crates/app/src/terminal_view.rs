@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
-use tandom_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, SelectionKind, Terminal, TerminalEvent, TerminalOptions};
+use tandom_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, ScreenLink, SelectionKind, Terminal, TerminalEvent, TerminalOptions};
 
 use crate::theme::px;
 use crate::theme;
@@ -34,6 +34,8 @@ pub enum TerminalViewEvent {
     /// The shell exited. `quick_failure`: it failed right after starting, so the tab should
     /// stay to show why.
     Exited { quick_failure: bool },
+    /// Cmd+click (Ctrl+click off macOS) on a web address: open it.
+    OpenLink(String),
 }
 
 /// Where the cells were drawn in the last frame, for mapping the mouse to cells.
@@ -76,6 +78,11 @@ pub struct TerminalView {
     selecting: bool,
     /// Wheel movement not yet worth a whole line.
     scroll_rest: Pixels,
+    /// Where the mouse is over the terminal, and the web address under it (underlined).
+    mouse: Option<Point<Pixels>>,
+    hovered_link: Option<ScreenLink>,
+    /// Cmd (Ctrl off macOS) is held: the address under the mouse opens on a click.
+    link_modifier: bool,
     _events: Option<Task<()>>,
     _run: Option<Task<()>>,
 }
@@ -132,6 +139,9 @@ impl TerminalView {
             seen_prompt: false,
             selecting: false,
             scroll_rest: px(0.),
+            mouse: None,
+            hovered_link: None,
+            link_modifier: false,
             _events: events,
             _run: None,
         }
@@ -143,6 +153,10 @@ impl TerminalView {
                 self.last_output = Some(Instant::now());
                 if !self.seen_prompt && self.terminal.as_ref().is_some_and(|t| t.accepts_paste()) {
                     self.seen_prompt = true;
+                }
+                // the text under the mouse may have changed or moved
+                if self.mouse.is_some() {
+                    self.update_hovered_link();
                 }
                 cx.notify();
             }
@@ -256,12 +270,52 @@ impl TerminalView {
         }
     }
 
+    /// Looks up the web address under the mouse again; true when that changed what is drawn.
+    fn update_hovered_link(&mut self) -> bool {
+        let link = match (&self.terminal, self.mouse) {
+            (Some(terminal), Some(position)) if !self.selecting => {
+                let (line, column, _) = self.layout.get().cell_at(position);
+                terminal.link_at(line, column)
+            }
+            _ => None,
+        };
+        let changed = link != self.hovered_link;
+        self.hovered_link = link;
+        changed
+    }
+
+    fn on_modifiers_changed(&mut self, event: &ModifiersChangedEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let held = event.modifiers.secondary(cx);
+        if held != self.link_modifier {
+            self.link_modifier = held;
+            if self.hovered_link.is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_hover(&mut self, hovered: &bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if !*hovered {
+            self.mouse = None;
+            if self.update_hovered_link() {
+                cx.notify();
+            }
+        }
+    }
+
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         let Some(terminal) = self.terminal.clone() else {
             return;
         };
         let (line, column, right) = self.layout.get().cell_at(event.position);
+        // Cmd+click on an address opens it, as in iTerm and PhpStorm's terminal
+        if event.modifiers.secondary(cx) && event.click_count == 1 {
+            if let Some(link) = terminal.link_at(line, column) {
+                cx.emit(TerminalViewEvent::OpenLink(link.url));
+                return;
+            }
+        }
         let kind = match event.click_count {
             2 => SelectionKind::Word,
             n if n >= 3 => SelectionKind::Line,
@@ -273,6 +327,11 @@ impl TerminalView {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.mouse = Some(event.position);
+        self.link_modifier = event.modifiers.secondary(cx);
+        if self.update_hovered_link() {
+            cx.notify();
+        }
         if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -299,6 +358,7 @@ impl TerminalView {
             self.scroll_rest -= line_height * lines as f32;
             let (line, column, _) = layout.cell_at(event.position);
             terminal.scroll(lines, line, column);
+            self.update_hovered_link();
             cx.notify();
         }
         cx.stop_propagation();
@@ -320,6 +380,7 @@ impl TerminalView {
             style: FontStyle::Normal,
         };
         let measure_font = font.clone();
+        let link = self.hovered_link.clone();
         canvas(
             move |bounds, window, _cx| {
                 let text_system = window.text_system();
@@ -341,6 +402,12 @@ impl TerminalView {
                 if let Some(screen) = screen {
                     let focused = focus.is_focused(window);
                     paint_screen(&screen, &font, font_size, origin, cell_width, line_height, focused, window, cx);
+                    // the web address under the mouse is underlined: Cmd+click opens it
+                    for &(line, column, cells) in link.iter().flat_map(|link| &link.spans) {
+                        let left = origin.x + cell_width * column as f32;
+                        let bottom = origin.y + line_height * (line + 1) as f32 - px(2.);
+                        window.paint_quad(fill(Bounds::new(point(left, bottom), size(cell_width * cells as f32, px(1.))), theme::accent()));
+                    }
                 }
             },
         )
@@ -463,8 +530,10 @@ impl Render for TerminalView {
             .size_full()
             .relative()
             .overflow_hidden()
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.hovered_link.is_some() && self.link_modifier { CursorStyle::PointingHand } else { CursorStyle::IBeam })
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .on_hover(cx.listener(Self::on_hover))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))

@@ -7,10 +7,10 @@
 //! (`cx.set_global(ReduceMotion(true))`) because `PanelContext` has no field for it. With either
 //! set, every element is drawn in its final state at once.
 
-use gpui_kit::base::motion::{transition, Transition};
+use gpui_kit::base::motion::{transition, Interpolate, Transition};
 use gpui_kit::*;
 
-use super::tokens::{ENTER_TIME, HOVER_TIME, PULSE_TIME};
+use super::tokens::{ENTER_TIME, FOLD_TIME, HOVER_TIME, PULSE_TIME};
 use crate::theme::px;
 
 /// Set by the shell to turn the panel's animations off: `cx.set_global(ReduceMotion(true))`.
@@ -117,6 +117,15 @@ pub fn ease_length(key: &str, part: &str, target: Pixels, window: &mut Window, c
         return target;
     }
     transition(name(key, part), target, Transition::new(ENTER_TIME).ease(ease_out), window, cx)
+}
+
+/// A value on its way to `target` over [`FOLD_TIME`]: the height of a run of tool calls that
+/// folds open or shut, its rows sliding up as calls come in, its chevron turning.
+pub fn ease_fold<T: Interpolate + PartialEq + 'static>(key: &str, part: &str, target: T, window: &mut Window, cx: &mut App) -> T {
+    if reduced(cx) {
+        return target;
+    }
+    transition(name(key, part), target, Transition::new(FOLD_TIME).ease(ease_out), window, cx)
 }
 
 /// Fades `element` in while it rises by `rise`, once, when it first appears.

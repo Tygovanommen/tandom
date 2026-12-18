@@ -167,6 +167,16 @@ pub struct Run {
     pub selected: bool,
 }
 
+/// A web address on the screen (see [`Terminal::link_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenLink {
+    /// What to open, with a scheme.
+    pub url: String,
+    /// The cells it covers, per visible line: `(line, first column, columns)`. More than one when
+    /// the address wraps onto the next line.
+    pub spans: Vec<(usize, usize, usize)>,
+}
+
 /// The visible part of a terminal, ready to draw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
@@ -547,6 +557,63 @@ impl Terminal {
         }
         // Ctrl+L: the shell clears the screen and draws its prompt again.
         self.write(b"\x0c".to_vec());
+    }
+
+    /// The web address under a visible cell, if any (see [`crate::weblinks`]). A line the
+    /// terminal wrapped is read together with the lines it continues on, so a long address
+    /// that wraps is found whole.
+    pub fn link_at(&self, line: usize, column: usize) -> Option<ScreenLink> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let at = viewport_point(&term, line, column);
+        let last = term.last_column();
+        let wraps = |l: i32| grid[Line(l)][last].flags.contains(Flags::WRAPLINE);
+        // at most a few lines either way: an address is not a page long
+        let mut first = at.line.0;
+        while first > term.topmost_line().0 && at.line.0 - first < 8 && wraps(first - 1) {
+            first -= 1;
+        }
+        let mut end = at.line.0;
+        while end < term.bottommost_line().0 && end - at.line.0 < 8 && wraps(end) {
+            end += 1;
+        }
+        // the text, and the cell each of its characters starts in
+        let mut text = String::new();
+        let mut cells: Vec<(usize, Point)> = Vec::new();
+        let mut l = first;
+        while l <= end {
+            for c in 0..term.columns() {
+                let cell = &grid[Line(l)][Column(c)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                cells.push((text.len(), Point::new(Line(l), Column(c))));
+                text.push(if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c });
+            }
+            l += 1;
+        }
+        let cell_of = |byte: usize| cells.partition_point(|(start, _)| *start <= byte).checked_sub(1).map(|ix| cells[ix].1);
+        let link = crate::weblinks::find(&text).into_iter().find(|link| {
+            let (Some(from), Some(to)) = (cell_of(link.start), cell_of(link.end - 1)) else {
+                return false;
+            };
+            from <= at && at <= to
+        })?;
+        let from = cell_of(link.start)?;
+        let to = cell_of(link.end - 1)?;
+        let offset = grid.display_offset() as i32;
+        let mut spans = Vec::new();
+        let mut l = from.line.0;
+        while l <= to.line.0 {
+            let start = if l == from.line.0 { from.column.0 } else { 0 };
+            let stop = if l == to.line.0 { to.column.0 } else { last.0 };
+            let visible = l + offset;
+            if visible >= 0 && (visible as usize) < term.screen_lines() {
+                spans.push((visible as usize, start, stop + 1 - start));
+            }
+            l += 1;
+        }
+        Some(ScreenLink { url: link.url, spans })
     }
 
     /// The visible lines with their colours, the cursor and the selection.
@@ -1055,6 +1122,33 @@ mod tests {
         let events: Vec<TerminalEvent> = rx.try_iter().collect();
         assert!(events.contains(&TerminalEvent::Changed), "{events:?}");
         assert_eq!(events.iter().filter(|e| matches!(e, TerminalEvent::Exited(_))).count(), 1, "{events:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_on_screen_are_found_also_when_wrapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let terminal = Terminal::start(
+            TerminalOptions {
+                cwd: dir.path().to_path_buf(),
+                // 24 columns: the second address wraps onto the next line
+                program: Some(("/bin/sh".into(), vec!["-c".into(), "printf 'Local: localhost:5173\\nsee https://example.com/abcdef ok\\n'; sleep 5".into()])),
+                columns: 24,
+                lines: 6,
+                palette: Palette::default(),
+            },
+            |_| {},
+        )
+        .unwrap();
+        wait_for(&terminal, |s| s.text_lines().iter().any(|l| l.contains("ok")));
+        let local = terminal.link_at(0, 10).unwrap();
+        assert_eq!(local, ScreenLink { url: "http://localhost:5173".into(), spans: vec![(0, 7, 14)] });
+        assert_eq!(terminal.link_at(0, 3), None);
+        // `see https://example.com/` | `abcdef ok`
+        let wrapped = terminal.link_at(2, 2).unwrap();
+        assert_eq!(wrapped.url, "https://example.com/abcdef");
+        assert_eq!(wrapped.spans, vec![(1, 4, 20), (2, 0, 6)]);
+        assert_eq!(terminal.link_at(1, 6), Some(wrapped));
     }
 
     #[cfg(unix)]

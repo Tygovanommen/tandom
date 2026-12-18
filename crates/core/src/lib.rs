@@ -18,6 +18,7 @@ pub mod files;
 pub mod history;
 pub mod links;
 pub mod dev_server;
+pub mod weblinks;
 pub mod workspace_ops;
 pub mod ops;
 pub mod state;

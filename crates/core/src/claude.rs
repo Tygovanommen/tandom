@@ -175,7 +175,7 @@ use wait_timeout::ChildExt;
 
 use base64::Engine;
 
-use crate::api::{Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions, McpServerConfig, RateWindow};
+use crate::api::{AgentOutcome, Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions, McpServerConfig, RateWindow};
 
 /// The error when the `claude` program is not on the PATH.
 pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `claude` once to log in";
@@ -221,7 +221,7 @@ pub fn parse_line(line: &str) -> Vec<ClaudeEvent> {
     match kind {
         "system" => parse_system(&value),
         "stream_event" => parse_stream_event(&value, from_subagent),
-        "assistant" => parse_assistant(&value, from_subagent),
+        "assistant" => parse_assistant(&value, parent_tool_use_id(&value)),
         "user" => parse_user(&value),
         "result" => parse_result(&value),
         "rate_limit_event" => parse_rate_limits(&value),
@@ -251,8 +251,10 @@ fn parse_control_request(value: &Value) -> Vec<ClaudeEvent> {
 }
 
 fn parse_system(value: &Value) -> Vec<ClaudeEvent> {
-    if str_field(value, "subtype") != Some("init") {
-        return Vec::new();
+    match str_field(value, "subtype") {
+        Some("init") => {}
+        Some("task_started" | "task_progress" | "task_notification") => return parse_task(value),
+        _ => return Vec::new(),
     }
     match str_field(value, "session_id") {
         Some(id) if !id.is_empty() => {
@@ -262,6 +264,56 @@ fn parse_system(value: &Value) -> Vec<ClaudeEvent> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The CLI's task lines, as v2.1.332 prints them (checked on 2026-12-18 with a run that started
+/// a foreground and a background subagent):
+///
+/// - `task_started`: `task_id`, `tool_use_id`, `description`, `subagent_type`,
+///   `is_backgrounded`, `task_type` (`local_agent` for a subagent, `local_bash` for a shell,
+///   also the shells a subagent runs, which carry `owned_by_subagent` and `parent_task_id`).
+/// - `task_progress`: `task_id`, `description` ("Running Pause for 4 seconds"),
+///   `usage` (`total_tokens`, `tool_uses`, `duration_ms`), `last_tool_name`.
+/// - `task_notification`: `task_id`, `status` (`completed`, and per the SDK's types `failed` or
+///   `stopped`), `summary`, `usage`. Shells get one too.
+///
+/// Only subagents start an [`ClaudeEvent::AgentStarted`]; progress and ends are passed on for
+/// any task, and the panel ignores ids it never saw start.
+fn parse_task(value: &Value) -> Vec<ClaudeEvent> {
+    let Some(task_id) = str_field(value, "task_id").filter(|id| !id.is_empty()).map(String::from) else {
+        return Vec::new();
+    };
+    let event = match str_field(value, "subtype") {
+        Some("task_started") => {
+            if str_field(value, "task_type") != Some("local_agent") {
+                return Vec::new();
+            }
+            let description = one_line(str_field(value, "description").unwrap_or_default(), SUMMARY_CHARS);
+            let kind = str_field(value, "subagent_type").map(str::trim).filter(|k| !k.is_empty()).map(String::from);
+            let background = value.get("is_backgrounded").and_then(Value::as_bool).unwrap_or(false);
+            let tool_use_id = str_field(value, "tool_use_id").filter(|id| !id.is_empty()).map(String::from);
+            ClaudeEvent::AgentStarted { task_id, description, kind, background, tool_use_id }
+        }
+        Some("task_progress") => {
+            let activity = str_field(value, "description")
+                .map(|text| text.trim().strip_prefix("Running ").unwrap_or(text.trim()))
+                .filter(|text| !text.is_empty())
+                .map(|text| one_line(text, SUMMARY_CHARS));
+            let usage = value.get("usage");
+            let number = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
+            ClaudeEvent::AgentProgress { task_id, activity, tool_uses: number("tool_uses"), tokens: number("total_tokens") }
+        }
+        Some("task_notification") => {
+            let outcome = match str_field(value, "status") {
+                Some("failed") | Some("error") => AgentOutcome::Failed,
+                Some("stopped") | Some("killed") | Some("cancelled") => AgentOutcome::Stopped,
+                _ => AgentOutcome::Completed,
+            };
+            ClaudeEvent::AgentEnded { task_id, outcome }
+        }
+        _ => return Vec::new(),
+    };
+    vec![event]
 }
 
 fn parse_stream_event(value: &Value, from_subagent: bool) -> Vec<ClaudeEvent> {
@@ -283,7 +335,13 @@ fn parse_stream_event(value: &Value, from_subagent: bool) -> Vec<ClaudeEvent> {
     }
 }
 
-fn parse_assistant(value: &Value, from_subagent: bool) -> Vec<ClaudeEvent> {
+/// The `parent_tool_use_id` of a line: the `Agent`/`Task` call whose subagent printed it.
+fn parent_tool_use_id(value: &Value) -> Option<String> {
+    str_field(value, "parent_tool_use_id").filter(|id| !id.is_empty()).map(String::from)
+}
+
+fn parse_assistant(value: &Value, parent: Option<String>) -> Vec<ClaudeEvent> {
+    let from_subagent = parent.is_some();
     let mut events = Vec::new();
     for block in content_blocks(value) {
         match str_field(block, "type") {
@@ -295,7 +353,8 @@ fn parse_assistant(value: &Value, from_subagent: bool) -> Vec<ClaudeEvent> {
             Some("tool_use") => {
                 let name = str_field(block, "name").unwrap_or_default().to_string();
                 let summary = tool_summary(&name, block.get("input").unwrap_or(&Value::Null));
-                events.push(ClaudeEvent::ToolUse { name, summary });
+                let id = str_field(block, "id").filter(|id| !id.is_empty()).map(String::from);
+                events.push(ClaudeEvent::ToolUse { name, summary, id, parent: parent.clone() });
             }
             _ => {}
         }
@@ -381,7 +440,8 @@ fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
             let text = tool_result_text(block);
             let server_url = crate::dev_server::announced_url(&text);
             let reason = is_error.then(|| one_line(&text, SUMMARY_CHARS)).filter(|r| !r.is_empty());
-            ClaudeEvent::ToolResult { ok: !is_error, server_url, reason }
+            let id = str_field(block, "tool_use_id").filter(|id| !id.is_empty()).map(String::from);
+            ClaudeEvent::ToolResult { ok: !is_error, server_url, reason, id }
         })
         .collect()
 }
@@ -484,7 +544,8 @@ fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// One line describing a tool call, e.g. the file path or the command. Empty for tools we have
-/// no rule for.
+/// no rule for. A file path stays whole, however long: the panel opens that file (a picture,
+/// a diff), and its row cuts what does not fit anyway.
 pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
     let key = match name {
         "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
@@ -494,7 +555,11 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
         "Task" | "Agent" => "description",
         _ => return String::new(),
     };
-    one_line(str_field(input, key).unwrap_or_default(), SUMMARY_CHARS)
+    let text = str_field(input, key).unwrap_or_default();
+    if key.ends_with("_path") && !text.contains('\n') {
+        return text.trim().to_string();
+    }
+    one_line(text, SUMMARY_CHARS)
 }
 
 /// Collapses whitespace (newlines included) and cuts to `max` characters, ending in "…" if cut.
@@ -1490,7 +1555,11 @@ mod tests {
     }
 
     fn tool(name: &str, summary: &str) -> Vec<ClaudeEvent> {
-        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into() }]
+        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: Some("toolu_01".into()), parent: None }]
+    }
+
+    fn result(ok: bool, reason: Option<&str>, id: &str) -> ClaudeEvent {
+        ClaudeEvent::ToolResult { ok, server_url: None, reason: reason.map(String::from), id: Some(id.into()) }
     }
 
     fn user(content_json: &str) -> String {
@@ -1594,8 +1663,8 @@ mod tests {
             parse_line(&assistant(&content, "null")),
             vec![
                 ClaudeEvent::Text("I'll check.".into()),
-                ClaudeEvent::ToolUse { name: "Read".into(), summary: "/p/acme/main/backend/composer.json".into() },
-                ClaudeEvent::ToolUse { name: "Bash".into(), summary: "git status".into() },
+                ClaudeEvent::ToolUse { name: "Read".into(), summary: "/p/acme/main/backend/composer.json".into(), id: Some("toolu_01".into()), parent: None },
+                ClaudeEvent::ToolUse { name: "Bash".into(), summary: "git status".into(), id: Some("toolu_02".into()), parent: None },
             ]
         );
     }
@@ -1665,6 +1734,13 @@ mod tests {
     }
 
     #[test]
+    fn a_long_file_path_is_not_cut() {
+        let path = format!("/Users/t/projects/acme/LOGIN-42/backend/{}/LoginController.php", "app/Http/Controllers".repeat(3));
+        assert!(path.chars().count() > SUMMARY_CHARS);
+        assert_eq!(tool_use("Edit", &format!(r#"{{"file_path":"{path}","old_string":"a","new_string":"b"}}"#)), tool("Edit", &path));
+    }
+
+    #[test]
     fn one_line_edges() {
         assert_eq!(one_line("", 5), "");
         assert_eq!(one_line("   \n ", 5), "");
@@ -1680,10 +1756,10 @@ mod tests {
     #[test]
     fn tool_result_gives_tool_result() {
         let ok = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":"{\n  \"name\": \"acme/backend\"\n}"}]"#);
-        assert_eq!(parse_line(&ok), vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None }]);
+        assert_eq!(parse_line(&ok), vec![result(true, None, "toolu_01")]);
 
         let explicit = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":[{"type":"text","text":"done"}],"is_error":false}]"#);
-        assert_eq!(parse_line(&explicit), vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None }]);
+        assert_eq!(parse_line(&explicit), vec![result(true, None, "toolu_01")]);
 
         let denied = user(
             r#"[{"type":"tool_result","content":"Claude requested permissions to use Bash, but you haven't granted it yet.","is_error":true,"tool_use_id":"toolu_02"}]"#,
@@ -1694,6 +1770,7 @@ mod tests {
                 ok: false,
                 server_url: None,
                 reason: Some("Claude requested permissions to use Bash, but you haven't granted it yet.".into()),
+                id: Some("toolu_02".into()),
             }]
         );
 
@@ -1703,8 +1780,8 @@ mod tests {
         assert_eq!(
             parse_line(&two),
             vec![
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None },
-                ClaudeEvent::ToolResult { ok: false, server_url: None, reason: Some("y".into()) },
+                result(true, None, "a"),
+                result(false, Some("y"), "b"),
             ]
         );
     }
@@ -1721,7 +1798,7 @@ mod tests {
 
         // whitespace-only content gives no reason, not an empty one
         let blank = user(r#"[{"type":"tool_result","tool_use_id":"t","content":"   ","is_error":true}]"#);
-        assert_eq!(parse_line(&blank), vec![ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None }]);
+        assert_eq!(parse_line(&blank), vec![result(false, None, "t")]);
     }
 
     #[test]
@@ -1730,12 +1807,12 @@ mod tests {
             r#"[{"tool_use_id":"t","type":"tool_result","content":"  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/\n"}]"#,
         );
         let url = Some("http://localhost:5173/".to_string());
-        assert_eq!(parse_line(&vite), vec![ClaudeEvent::ToolResult { ok: true, server_url: url.clone(), reason: None }]);
+        assert_eq!(parse_line(&vite), vec![ClaudeEvent::ToolResult { ok: true, server_url: url.clone(), reason: None, id: Some("t".into()) }]);
 
         let in_parts = user(
             r#"[{"tool_use_id":"t","type":"tool_result","content":[{"type":"text","text":"<stdout>\n  ➜  Local:   http://localhost:5173/\n</stdout>"}]}]"#,
         );
-        assert_eq!(parse_line(&in_parts), vec![ClaudeEvent::ToolResult { ok: true, server_url: url, reason: None }]);
+        assert_eq!(parse_line(&in_parts), vec![ClaudeEvent::ToolResult { ok: true, server_url: url, reason: None, id: Some("t".into()) }]);
     }
 
     #[test]
@@ -1752,13 +1829,58 @@ mod tests {
         assert_eq!(parse_line(&text), vec![]);
 
         let tools = assistant(r#"[{"type":"tool_use","id":"t","name":"Grep","input":{"pattern":"login"}}]"#, r#""toolu_parent""#);
-        assert_eq!(parse_line(&tools), tool("Grep", "login"));
+        // a subagent's call names the call that started it
+        assert_eq!(
+            parse_line(&tools),
+            vec![ClaudeEvent::ToolUse { name: "Grep".into(), summary: "login".into(), id: Some("t".into()), parent: Some("toolu_parent".into()) }]
+        );
 
         let streamed = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sub"}},"session_id":"s1","parent_tool_use_id":"toolu_parent"}"#;
         assert_eq!(parse_line(streamed), vec![]);
 
         let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"3 files"}]},"parent_tool_use_id":"toolu_parent","session_id":"s1"}"#;
-        assert_eq!(parse_line(result), vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None }]);
+        assert_eq!(parse_line(result), vec![self::result(true, None, "t")]);
+    }
+
+    #[test]
+    fn subagent_tasks() {
+        // as the CLI (v2.1.332) printed them for a background subagent, on 2026-12-18
+        let started = r#"{"type":"system","subtype":"task_started","task_id":"a41a689d456e78724","run_id":"0mxtbqzf9-b2b870df","tool_use_id":"toolu_01KN","description":"Sleep 4 seconds background","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run `sleep 4`","uuid":"e6fe","session_id":"s1"}"#;
+        assert_eq!(
+            parse_line(started),
+            vec![ClaudeEvent::AgentStarted {
+                task_id: "a41a689d456e78724".into(),
+                description: "Sleep 4 seconds background".into(),
+                kind: Some("general-purpose".into()),
+                background: true,
+                tool_use_id: Some("toolu_01KN".into()),
+            }]
+        );
+        let progress = r#"{"type":"system","subtype":"task_progress","task_id":"a41a689d456e78724","tool_use_id":"toolu_01KN","description":"Running Pause for 4 seconds","subagent_type":"general-purpose","usage":{"total_tokens":16518,"tool_uses":1,"duration_ms":992},"last_tool_name":"Bash","session_id":"s1"}"#;
+        assert_eq!(
+            parse_line(progress),
+            vec![ClaudeEvent::AgentProgress {
+                task_id: "a41a689d456e78724".into(),
+                activity: Some("Pause for 4 seconds".into()),
+                tool_uses: Some(1),
+                tokens: Some(16518),
+            }]
+        );
+        let done = r#"{"type":"system","subtype":"task_notification","task_id":"a41a689d456e78724","tool_use_id":"toolu_01KN","status":"completed","output_file":"/tmp/x.output","summary":"done","summary_is_report":true,"usage":{"total_tokens":22711,"tool_uses":1,"duration_ms":5910},"session_id":"s1"}"#;
+        assert_eq!(
+            parse_line(done),
+            vec![ClaudeEvent::AgentEnded { task_id: "a41a689d456e78724".into(), outcome: AgentOutcome::Completed }]
+        );
+        let failed = done.replace(r#""status":"completed""#, r#""status":"failed""#);
+        assert_eq!(parse_line(&failed), vec![ClaudeEvent::AgentEnded { task_id: "a41a689d456e78724".into(), outcome: AgentOutcome::Failed }]);
+
+        // a shell a subagent runs is a task too, but not an agent
+        let shell = r#"{"type":"system","subtype":"task_started","task_id":"bdufvaf05","owned_by_subagent":true,"tool_use_id":"toolu_012R","description":"Pause for 4 seconds","is_backgrounded":false,"parent_task_id":"a5ac1d89210f47e3f","task_type":"local_bash","session_id":"s1"}"#;
+        assert_eq!(parse_line(shell), vec![]);
+        // and lines the panel has no use for give nothing
+        assert_eq!(parse_line(r#"{"type":"system","subtype":"task_updated","task_id":"a","patch":{"status":"completed"}}"#), vec![]);
+        assert_eq!(parse_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#), vec![]);
+        assert_eq!(parse_line(r#"{"type":"system","subtype":"task_started","task_type":"local_agent"}"#), vec![]);
     }
 
     #[test]
@@ -2500,8 +2622,8 @@ done
                 ClaudeEvent::TextDelta("Let me look ".into()),
                 ClaudeEvent::TextDelta("at the code.".into()),
                 ClaudeEvent::Text("Let me look at the code.".into()),
-                ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into() },
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None },
+                ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into(), id: Some("t1".into()), parent: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: Some("t1".into()) },
                 ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123), denied_tools: Vec::new() },
             ]
         }
@@ -2763,7 +2885,7 @@ done
             fake.session.respond_permission(request_id, true, input);
             assert_eq!(
                 fake.until_done(),
-                vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None }, ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: Vec::new() }]
+                vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: Some("t9".into()) }, ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: Vec::new() }]
             );
 
             let stdin = fake.log("stdin.log");
@@ -2788,7 +2910,7 @@ done
             assert_eq!(
                 fake.until_done(),
                 vec![
-                    ClaudeEvent::ToolResult { ok: false, server_url: None, reason: Some("denied".into()) },
+                    ClaudeEvent::ToolResult { ok: false, server_url: None, reason: Some("denied".into()), id: Some("t9".into()) },
                     ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: vec!["Bash".into()] }
                 ]
             );

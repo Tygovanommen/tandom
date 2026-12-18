@@ -87,4 +87,9 @@ pub enum ClaudePanelEvent {
     OpenLink(String),
     /// The hide button in the panel's header: collapse the panel (the title bar reopens it).
     Hide,
+    /// A file in the Changes card under an answer was clicked: show its local changes (the
+    /// full path of a file Claude changed in one of the ticket's repos).
+    ShowChange(PathBuf),
+    /// Commit… in the Changes card: show the Commit view.
+    ShowCommit,
 }

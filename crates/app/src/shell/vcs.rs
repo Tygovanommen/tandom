@@ -628,6 +628,36 @@ impl Shell {
         cx.notify();
     }
 
+    /// A file in the Changes card under one of Claude's answers: the local changes of `path` (a
+    /// full path in one of the repos of ticket `dir`). In agentic mode the editor then shows next
+    /// to the conversation.
+    pub(super) fn show_claude_change(&mut self, dir: &Path, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.as_deref() != Some(dir) {
+            return;
+        }
+        let Some((_, ticket)) = self.find_ticket(dir) else {
+            return;
+        };
+        // the repo that holds it: the deepest, as a repo can sit inside the ticket folder of another
+        let found = Self::repo_roots(ticket)
+            .into_iter()
+            .filter_map(|repo| {
+                let rest = path.strip_prefix(&repo.dir).ok()?.to_string_lossy().replace('\\', "/");
+                Some((repo.dir.components().count(), repo, rest))
+            })
+            .max_by_key(|(depth, _, _)| *depth);
+        let Some((_, repo, rest)) = found.filter(|(_, _, rest)| !rest.is_empty()) else {
+            let about = self.active.clone();
+            let text = format!("{} is not in one of this ticket's repos.", path.display());
+            self.push_card(about.as_deref(), "Changes", &text, Tone::Info, None, cx);
+            return;
+        };
+        if self.state.agentic_mode {
+            self.agentic_review = true;
+        }
+        self.open_diff(DiffSource::local(repo, rest), window, cx);
+    }
+
     /// The local changes of a changed file (Commit view, Show changes).
     pub(super) fn open_change(&mut self, repo: RepoRoot, file: FileChange, window: &mut Window, cx: &mut Context<Self>) {
         if file.path.ends_with('/') {

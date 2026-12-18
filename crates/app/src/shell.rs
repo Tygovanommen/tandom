@@ -220,6 +220,9 @@ pub struct Shell {
     settings_dialog: Option<WeakEntity<SettingsDialog>>,
     /// macOS: a press on the empty part of the title bar that may become a window drag.
     title_drag: bool,
+    /// Agentic mode: a file of Claude's Changes card was opened, so the editor shows next to the
+    /// conversation while a diff tab is open. Cleared when agentic mode is switched.
+    agentic_review: bool,
     /// The git workflow: branches popup and its dialogs (`shell/vcs.rs`).
     vcs: vcs::VcsState,
     _subscriptions: Vec<Subscription>,
@@ -309,6 +312,7 @@ impl Shell {
             git_running: None,
             settings_dialog: None,
             title_drag: false,
+            agentic_review: false,
             vcs: vcs::VcsState::default(),
             _subscriptions: subscriptions,
             _poll: poll,
@@ -509,6 +513,7 @@ impl Shell {
                             this.hide_terminal(window, cx);
                         }
                     }
+                    TerminalPanelEvent::OpenLink(url) => this.open_link(&dir, url, window, cx),
                 }
             }),
             cx.subscribe_in(&git, window, {
@@ -1019,19 +1024,33 @@ impl Shell {
                 #[cfg(not(target_os = "macos"))]
                 cx.open_url(url);
             }
-            ClaudePanelEvent::OpenLink(url) => {
-                #[cfg(target_os = "macos")]
-                if let Some(view) = self.views.get(dir) {
-                    view.editor.update(cx, |editor, cx| editor.new_browser_tab(Some(url.clone()), window, cx));
-                }
-                #[cfg(not(target_os = "macos"))]
-                cx.open_url(url);
-            }
+            ClaudePanelEvent::OpenLink(url) => self.open_link(dir, url, window, cx),
             ClaudePanelEvent::Hide => {
                 if !self.state.claude_collapsed {
                     self.toggle_claude_panel(window, cx);
                 }
             }
+            ClaudePanelEvent::ShowChange(path) => self.show_claude_change(dir, path, window, cx),
+            ClaudePanelEvent::ShowCommit => {
+                if self.active.as_deref() != Some(dir) {
+                    return;
+                }
+                self.show_commit_view(window, cx);
+            }
+        }
+    }
+
+    /// A web address clicked in the Claude panel or a terminal of ticket `dir`: macOS shows it
+    /// in a browser tab of the ticket; elsewhere the system browser opens it.
+    fn open_link(&mut self, dir: &Path, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.views.get(dir) {
+            view.editor.update(cx, |editor, cx| editor.new_browser_tab(Some(url.to_string()), window, cx));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (dir, window);
+            cx.open_url(url);
         }
     }
 
@@ -1506,6 +1525,7 @@ impl Shell {
     /// global toggle (top right, next to the browser toggle), not remembered per ticket.
     pub(super) fn toggle_agentic_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.agentic_mode = !self.state.agentic_mode;
+        self.agentic_review = false;
         self.claude_session_seen(window, cx);
         self.save_state(cx);
         cx.notify();
@@ -2049,13 +2069,15 @@ impl Render for Shell {
                 let browser_open = view.editor.read(cx).browser_tab_open();
                 #[cfg(not(target_os = "macos"))]
                 let browser_open = false;
+                // A diff opened from the Changes card shows there too, until its tab is closed.
+                let reviewing = self.agentic_review && view.editor.read(cx).diff_tab_open();
                 let island = || div().size_full().bg(theme::panel()).rounded(theme::radius_panel()).overflow_hidden();
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .gap(theme::gap())
-                    .when(browser_open, |row| {
+                    .when(browser_open || reviewing, |row| {
                         row.child(div().flex_1().min_w(px(360.)).h_full().child(island().child(view.editor.clone())))
                     })
                     .child(div().flex_1().min_w_0().h_full().child(view.claude.clone()))

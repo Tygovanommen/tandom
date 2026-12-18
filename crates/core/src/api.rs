@@ -921,8 +921,12 @@ pub enum ClaudeEvent {
     /// A complete assistant text block. Replaces the deltas received for it.
     Text(String),
     /// Claude calls a tool. `summary` is one line, e.g. the file path or the command; empty for
-    /// tools without a rule.
-    ToolUse { name: String, summary: String },
+    /// tools without a rule. `id` is the call's own id, which its [`ToolResult`] names; `parent`
+    /// the id of the `Agent`/`Task` call whose subagent made it, `None` for the main
+    /// conversation's own calls. Both `None` for Codex.
+    ///
+    /// [`ToolResult`]: ClaudeEvent::ToolResult
+    ToolUse { name: String, summary: String, id: Option<String>, parent: Option<String> },
     /// Claude asked whether it may use a tool and is waiting for an answer (the CLI's
     /// `can_use_tool` control request; see the "Permissions" section of the `claude` module
     /// docs). Answer with [`ClaudeSession::respond_permission`]. `summary` is built the same way
@@ -930,15 +934,18 @@ pub enum ClaudeEvent {
     /// for Claude Code: Codex always runs non-interactively (`approval_policy="never"`, see the
     /// `codex` module docs) and never asks.
     PermissionRequest { request_id: String, tool_name: String, summary: String, input: Value },
-    /// The latest tool call finished. `ok` false: it failed or was not allowed. `server_url`:
+    /// A tool call finished. `ok` false: it failed or was not allowed. `server_url`:
     /// a local address its output announces a server on ("Local: http://localhost:5173/", see
     /// [`crate::dev_server::announced_url`]); only meaningful for tools that show a command's
     /// output ([`crate::dev_server::shows_command_output`]). `reason`: one line of why it failed,
     /// when `ok` is false and the CLI said why (its `tool_result`'s own text, not a permission
     /// denial, which is reported separately through [`Done`](ClaudeEvent::Done)'s
     /// `denied_tools`); `None` when it succeeded or said nothing. Always `None` for Codex, which
-    /// does not carry this text through yet.
-    ToolResult { ok: bool, server_url: Option<String>, reason: Option<String> },
+    /// does not carry this text through yet. `id`: the [`ToolUse`]'s `id` it answers; `None`
+    /// for Codex, whose results answer the latest calls in order.
+    ///
+    /// [`ToolUse`]: ClaudeEvent::ToolUse
+    ToolResult { ok: bool, server_url: Option<String>, reason: Option<String>, id: Option<String> },
     /// The turn ended. A new prompt can be sent. `ok` false: it failed (an `Error` came just
     /// before) or was stopped. `denied_tools`: names of the tools Claude wanted to use in this
     /// turn but was not allowed to (the CLI's `permission_denials`), each once; usually empty.
@@ -964,6 +971,28 @@ pub enum ClaudeEvent {
     /// The account's usage limits as the CLI last heard them from the API (its
     /// `rate_limit_event`). Only sent when it names at least one window.
     RateLimits(Vec<RateWindow>),
+    /// A subagent started (an `Agent`/`Task` call; the CLI's `system`/`task_started` line with
+    /// `task_type` `local_agent`). `task_id` names it in the events that follow. `description`
+    /// is the one the tool was given; `kind` its `subagent_type` ("Explore"), when named;
+    /// `background` whether it runs on after its tool call returned (`run_in_background`).
+    /// `tool_use_id` the id of the `Agent`/`Task` call that started it: the `parent` of the
+    /// [`ToolUse`](ClaudeEvent::ToolUse)s it makes. Only sent by Claude Code.
+    AgentStarted { task_id: String, description: String, kind: Option<String>, background: bool, tool_use_id: Option<String> },
+    /// What a running subagent does now (`system`/`task_progress`): `activity` is the step it
+    /// is on ("Pause for 4 seconds"), `tool_uses` and `tokens` its totals so far. A `task_id`
+    /// that was never started (a shell of a subagent) is to be ignored.
+    AgentProgress { task_id: String, activity: Option<String>, tool_uses: Option<u64>, tokens: Option<u64> },
+    /// A subagent finished (`system`/`task_notification`). Also sent for background shells and
+    /// other tasks: ignore a `task_id` no `AgentStarted` named.
+    AgentEnded { task_id: String, outcome: AgentOutcome },
+}
+
+/// How a subagent ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentOutcome {
+    Completed,
+    Failed,
+    Stopped,
 }
 
 /// One usage limit of the account, e.g. the five-hour or the weekly one.

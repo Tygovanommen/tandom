@@ -15,7 +15,12 @@
 #   ...devserver... a Bash call that starts Vite (its output announces http://localhost:5173/),
 #                 then an answer with a link to https://vite.dev
 #   ...subagent... two subagents (Task and Agent calls) that run for FAKE_CLAUDE_AGENT_SECONDS (default 6),
-#                 for the background tasks dropdown in the status bar
+#                 with the CLI's task lines; the second runs in the background and ends that
+#                 long after the turn did, with a call of its own that is still running when the
+#                 turn ends. For the subagents card and the status bar's dropdown
+#   ...links...   an answer naming addresses with and without a scheme, in code and in a fence
+#   ...subcalls... one subagent that makes a dozen calls of its own (lines with its
+#                 parent_tool_use_id), FAKE_CLAUDE_SUBCALL_SECONDS (default 0.6) apart
 #   anything else text, three tool calls, text, result
 #
 # Everything it was started with is logged in $FAKE_CLAUDE_LOG (default /tmp/fake-claude):
@@ -64,6 +69,13 @@ text() { printf '{"type":"assistant","message":{"role":"assistant","content":[{"
 tool() { printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"%s","name":"%s","input":%s}]},"parent_tool_use_id":null}\n' "$1" "$2" "$3"; sleep "$step"; }
 # tool_result <id> [is_error]
 tool_result() { printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"%s","is_error":%s,"content":"x"}]},"parent_tool_use_id":null}\n' "$1" "${2:-false}"; sleep "$step"; }
+# The task lines of a subagent, as the real CLI (v2.1.332) prints them.
+# task_started <id> <description> <subagent_type> <is_backgrounded>
+task_started() { printf '{"type":"system","subtype":"task_started","task_id":"%s","tool_use_id":"%s","description":"%s","subagent_type":"%s","is_backgrounded":%s,"task_type":"local_agent","session_id":"%s"}\n' "$1" "$1" "$2" "$3" "$4" "$sid"; }
+# task_progress <id> <description> <tool uses> <tokens>
+task_progress() { printf '{"type":"system","subtype":"task_progress","task_id":"%s","tool_use_id":"%s","description":"%s","usage":{"total_tokens":%s,"tool_uses":%s,"duration_ms":1000},"session_id":"%s"}\n' "$1" "$1" "$2" "$4" "$3" "$sid"; }
+# task_notification <id> <status>
+task_notification() { printf '{"type":"system","subtype":"task_notification","task_id":"%s","tool_use_id":"%s","status":"%s","summary":"done","session_id":"%s"}\n' "$1" "$1" "$2" "$sid"; }
 ok() { printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.0123,"modelUsage":{"%s":{"contextWindow":%s}}}\n' "${model%%\[*}" "${FAKE_CLAUDE_WINDOW:-1000000}"; }
 aborted() {
   echo '{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{"still_queued":[]}}}'
@@ -143,18 +155,52 @@ while IFS= read -r line; do
       delta "The dev server runs at http://localhost:5173. See the [Vite docs](https://vite.dev/guide/) for options."
       text "The dev server runs at http://localhost:5173. See the [Vite docs](https://vite.dev/guide/) for options."
       ok ;;
+    *links*)
+      init
+      delta 'Addresses: open localhost:3000/login, the API at `http://127.0.0.1:8000`, the Herd site klant-x.test, docs at www.rust-lang.org and https://vite.dev/guide/.\n\n```sh\ncurl localhost:3000\n```'
+      text 'Addresses: open localhost:3000/login, the API at `http://127.0.0.1:8000`, the Herd site klant-x.test, docs at www.rust-lang.org and https://vite.dev/guide/.\n\n```sh\ncurl localhost:3000\n```'
+      ok ;;
+    *subcalls*)
+      init
+      delta "I'll let a subagent look at this."
+      text "I'll let a subagent look at this."
+      tool a1 Agent '{"description":"Find the login form","prompt":"...","subagent_type":"Explore"}'
+      for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"s%s","name":"Read","input":{"file_path":"/tmp/fake/src/page_%s.php"}}]},"parent_tool_use_id":"a1"}\n' "$n" "$n"
+        sleep "${FAKE_CLAUDE_SUBCALL_SECONDS:-0.6}"
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"s%s","is_error":false,"content":"x"}]},"parent_tool_use_id":"a1"}\n' "$n"
+      done
+      tool_result a1
+      delta "Found it."
+      text "Found it."
+      ok ;;
     *subagent*)
       init
       delta "I'll let two subagents look at this."
       text "I'll let two subagents look at this."
       tool a1 Task '{"description":"Find the login form","prompt":"...","subagent_type":"Explore"}'
-      tool a2 Agent '{"description":"Review the API routes","prompt":"..."}'
-      sleep "${FAKE_CLAUDE_AGENT_SECONDS:-6}"
-      tool_result a1
+      task_started a1 "Find the login form" Explore false
+      tool a2 Agent '{"description":"Review the API routes","prompt":"...","run_in_background":true}'
+      task_started a2 "Review the API routes" general-purpose true
       tool_result a2
-      delta "Both are done."
-      text "Both are done."
-      ok ;;
+      # a call of the background one that is still running when the turn ends (its row must
+      # not turn "failed"); its result comes after the turn, with the task's end
+      printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"sleep 20"}}]},"parent_tool_use_id":"a2"}\n'
+      secs="${FAKE_CLAUDE_AGENT_SECONDS:-6}"
+      for n in $(seq 1 "$secs"); do
+        task_progress a1 "Running Reading pages/login_$n.vue" "$n" $((n * 2100))
+        task_progress a2 "Running Reading routes/api_$n.php" "$n" $((n * 1800))
+        sleep 1
+      done
+      task_notification a1 completed
+      tool_result a1
+      delta "Found the form; the route review goes on in the background."
+      text "Found the form; the route review goes on in the background."
+      ok
+      # the background one ends after the turn, as the real CLI's do
+      ( sleep "$secs"
+        printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b1","is_error":false,"content":"x"}]},"parent_tool_use_id":"a2"}\n'
+        task_notification a2 completed ) & ;;
     *)
       case "$line" in *slow*) sleep 4 ;; esac
       init

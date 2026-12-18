@@ -952,6 +952,11 @@ impl EditorPane {
         self.open_view_focused(key, icon, view, move |_, _| name.clone(), Some(focus), take_focus, window, cx);
     }
 
+    /// Whether a tab shows the local changes of a file (a diff against the file on disk).
+    pub fn diff_tab_open(&self) -> bool {
+        self.views.iter().any(|v| v.key.starts_with("diff:"))
+    }
+
     /// Whether any browser tab is open.
     #[cfg(target_os = "macos")]
     pub fn browser_tab_open(&self) -> bool {

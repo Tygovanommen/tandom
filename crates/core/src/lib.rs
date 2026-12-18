@@ -29,3 +29,4 @@ pub mod markdown;
 pub mod terminal;
 pub mod update;
 pub mod search;
+pub mod setup;

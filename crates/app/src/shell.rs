@@ -11,6 +11,7 @@ pub(crate) use rail::small_badge;
 mod status_bar;
 mod title_bar;
 mod vcs;
+mod welcome;
 
 pub(crate) use git_menu::change_word;
 
@@ -225,6 +226,8 @@ pub struct Shell {
     agentic_review: bool,
     /// The git workflow: branches popup and its dialogs (`shell/vcs.rs`).
     vcs: vcs::VcsState,
+    /// What is installed, for the welcome screen (`shell/welcome.rs`); `None` until checked.
+    setup: Option<tandom_core::setup::SetupCheck>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -246,6 +249,8 @@ impl Shell {
                     this.reload_workspaces(None, window, cx);
                     this.refresh_git(window, cx);
                     this.refresh_active_files(window, cx);
+                    // back from a terminal where the user installed or signed in to something
+                    this.check_setup(cx);
                 }
             }),
             cx.subscribe_in(&all_search, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -314,6 +319,7 @@ impl Shell {
             title_drag: false,
             agentic_review: false,
             vcs: vcs::VcsState::default(),
+            setup: None,
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -363,6 +369,7 @@ impl Shell {
                 if let Some(dir) = first {
                     this.activate(dir, window, cx);
                 }
+                this.check_setup(cx);
                 cx.notify();
             })
             .ok();
@@ -2160,6 +2167,7 @@ impl Render for Shell {
                     );
                 div().flex_1().min_w_0().h_full().overflow_hidden().child(rows).into_any_element()
             }
+            None if self.loaded => self.render_welcome(cx),
             None => div()
                 .flex_1()
                 .h_full()
@@ -2169,16 +2177,7 @@ impl Render for Shell {
                 .rounded(theme::radius_panel())
                 .bg(theme::panel())
                 .text_color(theme::muted())
-                .child(if !self.loaded {
-                    "Loading workspaces…".to_string()
-                } else if self.workspaces.is_empty() {
-                    format!(
-                        "No workspaces found in {}. The + at the bottom left makes one, the workspace menu at the top left opens or clones any folder; the gear sets the projects folder.",
-                        self.projects_dir.display()
-                    )
-                } else {
-                    "No workspace is open. Pick one, open a folder or clone a repository from the workspace menu at the top left.".to_string()
-                })
+                .child("Loading workspaces…")
                 .into_any_element(),
         };
 

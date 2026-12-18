@@ -50,6 +50,7 @@ use tandom_core::dev_server;
 
 use crate::theme::px;
 use crate::claude_contract::{AgentTask, ClaudePanelEvent, PanelContext};
+use crate::image_view::ImageView;
 use crate::{assets, file_icons, theme, ui};
 use logic::{ToolKind, ToolLine, NEW_SESSION_TITLE};
 use tokens::*;
@@ -320,7 +321,7 @@ pub struct ClaudePanel {
     /// The popover with the context and the usage limits.
     usage_open: bool,
     /// The picture of a tool row that was clicked, shown over the panel until closed.
-    image_preview: Option<PathBuf>,
+    image_preview: Option<Entity<ImageView>>,
     /// Counts popovers opened, so that each plays its enter animation.
     opened: u64,
     /// A line above the input: why something was not attached.
@@ -730,66 +731,57 @@ impl ClaudePanel {
         self.select(next.min(self.sessions.len() - 1), window, cx);
     }
 
-    /// Shows the picture of a clicked tool row over the panel.
-    fn show_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.image_preview = Some(path);
+    /// Shows the picture of a clicked tool row over the panel, in the same viewer as a picture's
+    /// tab, with the keys going to it.
+    fn show_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| ImageView::new(path, window, cx).compact());
+        view.read(cx).focus_handle().focus(window, cx);
+        self.image_preview = Some(view);
         self.opened += 1;
         cx.notify();
     }
 
-    fn close_image(&mut self, cx: &mut Context<Self>) {
+    fn close_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.image_preview.take().is_some() {
+            if let Some(session) = self.sessions.get(self.active) {
+                session.input.update(cx, |input, cx| input.focus(window, cx));
+            }
             cx.notify();
         }
     }
 
-    /// The picture a tool row was clicked for, fitted into the panel (small ones at their own
-    /// size), with its name, Open (the system's viewer) and close. A click outside the buttons
-    /// or Escape closes it.
+    /// The picture a tool row was clicked for, over the panel: its name and close above the
+    /// viewer (zoom, move, open in the system's app). Escape closes it too.
     fn render_image_preview(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let path = self.image_preview.clone()?;
+        let view = self.image_preview.clone()?;
+        let path = view.read(cx).path().to_path_buf();
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-        let open_path = path.clone();
         let header = h_flex()
             .flex_none()
             .gap_1()
+            .px(px(10.))
+            .pt(px(6.))
             .child(div().flex_1().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).child(name))
-            .child(
-                ghost("claude-image-open", control_size(), false, window, cx)
-                    .child("Open")
-                    .tooltip(tip("Open in the default app"))
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        cx.open_with_system(&open_path);
-                    }),
-            )
             .child(
                 ghost("claude-image-close", control_size(), false, window, cx)
                     .child(Icon::new(IconName::Close).small())
                     .tooltip(tip("Close (Esc)"))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        this.close_image(cx);
+                        this.close_image(window, cx);
                     })),
             );
-        let picture = img(path)
-            .size_full()
-            .object_fit(ObjectFit::ScaleDown)
-            .with_fallback(|| div().text_color(theme::muted()).child("This image could not be shown").into_any_element());
         let surface = v_flex()
             .id("claude-image-preview")
             .test_support()
             .absolute()
             .inset_0()
-            .p(px(10.))
-            .gap(px(8.))
+            .gap(px(4.))
             .bg(theme::panel())
             // The conversation underneath gets no clicks while this is shown.
             .occlude()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.close_image(cx)))
             .child(header)
-            .child(div().flex_1().min_h_0().flex().items_center().justify_center().child(picture));
+            .child(div().flex_1().min_h_0().child(view));
         Some(ui::fade_in(SharedString::from(format!("claude-image-in-{}", self.opened)), div().absolute().inset_0().child(surface)))
     }
 
@@ -1973,10 +1965,10 @@ impl Render for ClaudePanel {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
             // Escape closes a shown picture before the input or anything else sees it.
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.image_preview.is_some() && event.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    this.close_image(cx);
+                    this.close_image(window, cx);
                 }
             }))
             .relative()
@@ -2760,8 +2752,10 @@ impl ClaudePanel {
                 .into_any_element()
         };
         let attach = ghost("claude-attach", control_size(), false, window, cx)
+            .w(control_size())
+            .px_0()
+            .justify_center()
             .child(img(self.paperclip.clone()).size(px(13.)).flex_none())
-            .child("Attach")
             .tooltip(tip("Attach files or images"))
             .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
             .test_support();
@@ -3409,9 +3403,9 @@ fn render_item(
                             let panel = panel.clone();
                             el.cursor_pointer()
                                 .hover(|el| el.bg(hex(HOVER)))
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     let path = path.clone();
-                                    panel.update(cx, |this, cx| this.show_image(path, cx)).ok();
+                                    panel.update(cx, |this, cx| this.show_image(path, window, cx)).ok();
                                 })
                         });
                     motion::enter(

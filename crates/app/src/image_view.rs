@@ -1,6 +1,11 @@
 //! A picture opened from the file tree or Go to File, shown in a tab of its own instead of an
-//! editor: fitted into the tab, or at a zoom with scrolling. A bar on top has the zoom controls,
-//! the size and format of the picture and a button to open it in the system's own app.
+//! editor (and over the Claude panel, for a picture a tool row shows): fitted into its area, or
+//! at a zoom. A bar on top has the zoom controls, the size and format of the picture and a button
+//! to open it in the system's own app.
+//!
+//! As in Preview: pinch, or Cmd (Ctrl) with the scroll wheel, zooms around the pointer; scrolling
+//! or dragging moves a zoomed picture around; a double click toggles between fitted and actual
+//! size at the clicked spot; Cmd+= / Cmd+- zoom and Cmd+0 fits.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -13,19 +18,34 @@ use tandom_core::api::{self, ImageInfo};
 use crate::theme::{px, raw_px};
 use crate::{assets, theme, ui};
 
+actions!(image_view, [ZoomIn, ZoomOut, ZoomToFit]);
+
+/// The key context of the view, for the zoom keys (see `main.rs`).
+pub const KEY_CONTEXT: &str = "ImageView";
+
 /// The zoom steps of the zoom buttons, as a factor of the picture's own pixels.
 const ZOOM_STEPS: &[f32] = &[0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
+/// The range a pinch or Cmd+scroll can zoom in.
+const MIN_ZOOM: f32 = 0.02;
+const MAX_ZOOM: f32 = 32.0;
+/// The room kept around a fitted picture.
+const PADDING: f32 = 16.;
 
 pub struct ImageView {
     path: PathBuf,
     /// `None` while the file is being measured.
     info: Option<Result<ImageInfo, SharedString>>,
-    /// `None`: fitted into the tab (small pictures at their own size). Else a factor of the
+    /// `None`: fitted into the area (small pictures at their own size). Else a factor of the
     /// picture's pixels; only offered once the dimensions are known.
     zoom: Option<f32>,
-    /// The size the picture can take up when fitted, from the last layout (for the percentage
-    /// Fit comes down to).
-    area: Rc<Cell<Option<Size<Pixels>>>>,
+    /// The point of the picture (in its own pixels) at the middle of the area while zoomed.
+    center: Point<f32>,
+    /// Where the picture's area is in the window, from the last layout.
+    area: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the pointer was at the last step of a drag that moves the picture.
+    drag: Option<Point<Pixels>>,
+    /// In a narrow place (the Claude panel): "Open in Default App" is only its icon.
+    compact: bool,
     focus: FocusHandle,
     _load: Task<()>,
 }
@@ -41,7 +61,28 @@ impl ImageView {
             })
             .ok();
         });
-        Self { path, info: None, zoom: None, area: Rc::default(), focus: cx.focus_handle(), _load: load }
+        Self {
+            path,
+            info: None,
+            zoom: None,
+            center: Point::default(),
+            area: Rc::default(),
+            drag: None,
+            compact: false,
+            focus: cx.focus_handle(),
+            _load: load,
+        }
+    }
+
+    /// For a narrow place: the bar keeps the picture's size and format, and the button that opens
+    /// it in the system's app shows only its icon.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -52,33 +93,134 @@ impl ImageView {
         self.info.as_ref()?.as_ref().ok()?.dimensions
     }
 
+    /// The zoom a fitted picture comes down to: as big as the area allows, but never above its
+    /// own size. `None` before the first layout or while the dimensions are unknown.
+    fn fit_zoom(&self) -> Option<f32> {
+        let (w, h) = self.dimensions()?;
+        let area = self.area.get()?;
+        let room = (f32::from(area.size.width) - 2. * PADDING, f32::from(area.size.height) - 2. * PADDING);
+        Some((room.0 / w as f32).min(room.1 / h as f32).clamp(0.01, 1.0))
+    }
+
     /// The zoom shown in the bar: the set one, or what fitting comes down to (100% before the
     /// first layout). `None` while the dimensions are unknown.
     fn shown_zoom(&self) -> Option<f32> {
-        let (w, h) = self.dimensions()?;
-        if let Some(zoom) = self.zoom {
-            return Some(zoom);
-        }
-        let Some(area) = self.area.get() else {
-            return Some(1.0);
-        };
-        let fit = (f32::from(area.width) / w as f32).min(f32::from(area.height) / h as f32);
-        Some(fit.clamp(0.01, 1.0))
+        self.dimensions()?;
+        Some(self.zoom.or_else(|| self.fit_zoom()).unwrap_or(1.0))
     }
 
-    fn step_zoom(&mut self, bigger: bool, current: f32, cx: &mut Context<Self>) {
+    /// The point of the picture at the middle of the area: its own middle while fitted.
+    fn shown_center(&self) -> Point<f32> {
+        match (self.zoom, self.dimensions()) {
+            (None, Some((w, h))) => point(w as f32 / 2., h as f32 / 2.),
+            _ => self.center,
+        }
+    }
+
+    /// Whether the zoomed picture is bigger than its area, so there is something to move to.
+    fn can_pan(&self) -> bool {
+        let (Some(zoom), Some((w, h)), Some(area)) = (self.zoom, self.dimensions(), self.area.get()) else {
+            return false;
+        };
+        w as f32 * zoom > f32::from(area.size.width) || h as f32 * zoom > f32::from(area.size.height)
+    }
+
+    /// Keeps the zoomed picture over its area: a side smaller than the area is centred, a bigger
+    /// one can not be moved past its edges.
+    fn clamp_center(&mut self) {
+        let (Some(zoom), Some((w, h)), Some(area)) = (self.zoom, self.dimensions(), self.area.get()) else {
+            return;
+        };
+        let axis = |c: f32, len: f32, view: f32| {
+            let half = view / (2. * zoom);
+            if len <= 2. * half { len / 2. } else { c.clamp(half, len - half) }
+        };
+        self.center = point(
+            axis(self.center.x, w as f32, f32::from(area.size.width)),
+            axis(self.center.y, h as f32, f32::from(area.size.height)),
+        );
+    }
+
+    /// Sets the zoom (`None`: fitted), keeping the picture's point under `anchor` (a window
+    /// position; the middle of the area when `None`) where it is.
+    fn zoom_to(&mut self, zoom: Option<f32>, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let (Some(old), Some(area)) = (self.shown_zoom(), self.area.get()) else {
+            self.zoom = zoom;
+            cx.notify();
+            return;
+        };
+        let old_center = self.shown_center();
+        self.zoom = zoom.map(|zoom| zoom.clamp(MIN_ZOOM, MAX_ZOOM));
+        if let Some(new) = self.zoom {
+            let mid = area.center();
+            let anchor = anchor.unwrap_or(mid);
+            let off = point(f32::from(anchor.x - mid.x), f32::from(anchor.y - mid.y));
+            self.center = point(
+                old_center.x + off.x / old - off.x / new,
+                old_center.y + off.y / old - off.y / new,
+            );
+            self.clamp_center();
+        }
+        self.drag = None;
+        cx.notify();
+    }
+
+    /// Zooms by `factor` around `anchor` for a pinch or Cmd+scroll. These never make the picture
+    /// smaller than fitted: getting there fits it again.
+    fn zoom_by(&mut self, factor: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some(old), Some(fit)) = (self.shown_zoom(), self.fit_zoom()) else {
+            return;
+        };
+        let new = old * factor;
+        if new <= fit {
+            if self.zoom.is_some_and(|zoom| zoom > fit) || factor > 1. {
+                self.zoom_to(None, None, cx);
+            }
+            return;
+        }
+        self.zoom_to(Some(new), Some(anchor), cx);
+    }
+
+    /// Moves a zoomed picture by `delta` (window pixels; positive moves it right and down).
+    fn pan(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(zoom) = self.zoom else {
+            return;
+        };
+        let before = self.center;
+        self.center = point(self.center.x - f32::from(delta.x) / zoom, self.center.y - f32::from(delta.y) / zoom);
+        self.clamp_center();
+        if self.center != before {
+            cx.notify();
+        }
+    }
+
+    fn step_zoom(&mut self, bigger: bool, cx: &mut Context<Self>) {
+        let Some(current) = self.shown_zoom() else {
+            return;
+        };
         let next = if bigger {
             ZOOM_STEPS.iter().copied().find(|&z| z > current + 0.001).unwrap_or(*ZOOM_STEPS.last().unwrap())
         } else {
             ZOOM_STEPS.iter().rev().copied().find(|&z| z < current - 0.001).unwrap_or(ZOOM_STEPS[0])
         };
-        self.zoom = Some(next);
-        cx.notify();
+        self.zoom_to(Some(next), None, cx);
     }
 
     fn set_zoom(&mut self, zoom: Option<f32>, cx: &mut Context<Self>) {
-        self.zoom = zoom;
-        cx.notify();
+        self.zoom_to(zoom, None, cx);
+    }
+
+    /// A double click: actual size (twice that for a picture that already fits at its own size)
+    /// at the clicked spot, or back to fitted.
+    fn toggle_zoom(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(fit) = self.fit_zoom() else {
+            return;
+        };
+        if self.zoom.is_some() {
+            self.zoom_to(None, None, cx);
+        } else {
+            self.zoom_to(Some(if fit < 0.999 { 1.0 } else { 2.0 }), Some(at), cx);
+        }
     }
 
     /// "1200 × 800 PNG · 24.5 kB"
@@ -149,8 +291,8 @@ impl ImageView {
             .px(px(10.))
             .border_b_1()
             .border_color(theme::border())
-            .child(icon_button("image-zoom-out", assets::ICON_ZOOM_OUT, can_zoom).when_some(zoom, |b, zoom| {
-                b.on_click(cx.listener(move |this, _, _, cx| this.step_zoom(false, zoom, cx)))
+            .child(icon_button("image-zoom-out", assets::ICON_ZOOM_OUT, can_zoom).when(can_zoom, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| this.step_zoom(false, cx)))
             }))
             .child(
                 div()
@@ -161,8 +303,8 @@ impl ImageView {
                     .text_color(theme::text_soft())
                     .child(zoom.map(|z| format!("{:.0}%", z * 100.0)).unwrap_or_default()),
             )
-            .child(icon_button("image-zoom-in", assets::ICON_ZOOM_IN, can_zoom).when_some(zoom, |b, zoom| {
-                b.on_click(cx.listener(move |this, _, _, cx| this.step_zoom(true, zoom, cx)))
+            .child(icon_button("image-zoom-in", assets::ICON_ZOOM_IN, can_zoom).when(can_zoom, |b| {
+                b.on_click(cx.listener(|this, _, _, cx| this.step_zoom(true, cx)))
             }))
             .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(theme::border()))
             .child(segment("image-fit", "Fit", self.zoom.is_none(), true).on_click(cx.listener(|this, _, _, cx| this.set_zoom(None, cx))))
@@ -170,7 +312,7 @@ impl ImageView {
                 b.on_click(cx.listener(|this, _, _, cx| this.set_zoom(Some(1.0), cx)))
             }))
             .child(div().flex_1())
-            .child(div().text_size(theme::font_small()).text_color(theme::muted()).truncate().child(self.summary()))
+            .child(div().min_w_0().text_size(theme::font_small()).text_color(theme::muted()).truncate().child(self.summary()))
             .child(
                 ui::clickable("image-open-external")
                     .flex()
@@ -178,7 +320,7 @@ impl ImageView {
                     .items_center()
                     .gap(px(5.))
                     .h(px(22.))
-                    .px(px(8.))
+                    .px(px(if self.compact { 5. } else { 8. }))
                     .ml(px(6.))
                     .rounded(theme::radius_row())
                     .cursor_pointer()
@@ -186,7 +328,13 @@ impl ImageView {
                     .text_color(theme::text_soft())
                     .hover(|s| s.bg(theme::raised()))
                     .child(ui::glyph(assets::ICON_EXTERNAL, px(12.), theme::text_soft()))
-                    .child("Open in Default App")
+                    .map(|b| {
+                        if self.compact {
+                            b.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open in Default App").build(window, cx))
+                        } else {
+                            b.child("Open in Default App")
+                        }
+                    })
                     .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
             )
     }
@@ -200,18 +348,55 @@ impl Focusable for ImageView {
 
 impl Render for ImageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The area may have changed size since the picture was last moved.
+        self.clamp_center();
         let bar = self.render_bar(cx);
-        let padding = px(16.);
-        // Measures the fitted picture's room; a new size shows a new Fit percentage.
-        let (area, view) = (self.area.clone(), cx.entity_id());
+        // Measures the picture's area; a new size shows a new Fit percentage. While a drag moves
+        // the picture it follows the pointer outside the area as well, until the button is let go.
+        let (area, view, weak, dragging) = (self.area.clone(), cx.entity_id(), cx.entity().downgrade(), self.drag.is_some());
         let measure = canvas(
             move |bounds, _, cx| {
-                let room = size(bounds.size.width - padding * 2., bounds.size.height - padding * 2.);
-                if area.replace(Some(room)) != Some(room) {
+                if area.replace(Some(bounds)) != Some(bounds) {
                     cx.notify(view);
                 }
             },
-            |_, _, _, _| {},
+            move |_, _, window, _| {
+                if !dragging {
+                    return;
+                }
+                let moved = weak.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    moved
+                        .update(cx, |this, cx| {
+                            let Some(last) = this.drag else {
+                                return;
+                            };
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                this.drag = None;
+                                cx.notify();
+                                return;
+                            }
+                            this.drag = Some(event.position);
+                            this.pan(event.position - last, cx);
+                        })
+                        .ok();
+                });
+                let released = weak.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                        released
+                            .update(cx, |this, cx| {
+                                if this.drag.take().is_some() {
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                    }
+                });
+            },
         )
         .absolute()
         .inset_0();
@@ -219,9 +404,10 @@ impl Render for ImageView {
         let fallback = || {
             div().text_color(theme::muted()).text_size(theme::font_small()).child("This image could not be shown").into_any_element()
         };
-        let body = match (&self.info, self.zoom, self.dimensions()) {
-            (Some(Err(error)), _, _) => div()
-                .flex_1()
+        let padding = px(PADDING);
+        let picture = match (&self.info, self.dimensions(), self.area.get(), self.shown_zoom()) {
+            (Some(Err(error)), _, _, _) => div()
+                .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -230,47 +416,69 @@ impl Render for ImageView {
                 .text_size(theme::font_small())
                 .child(error.clone())
                 .into_any_element(),
-            (_, Some(zoom), Some((w, h))) => div()
-                .id("image-area")
-                .flex_1()
-                .min_h_0()
-                .overflow_scroll()
-                .flex()
-                .items_start()
-                .child(
-                    // Never narrower than the picture, so all of it can be scrolled to; centred
-                    // while it is smaller than the tab.
-                    div()
-                        .flex_none()
-                        .min_w(relative(1.))
-                        .min_h(relative(1.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p(padding)
-                        .child(
-                            img(self.path.clone())
-                                .flex_none()
-                                .w(raw_px(w as f32 * zoom))
-                                .h(raw_px(h as f32 * zoom))
-                                .with_fallback(fallback),
-                        ),
-                )
-                .into_any_element(),
+            // Placed by hand, so zooming and moving are the same at every size.
+            (_, Some((w, h)), Some(area), Some(zoom)) => {
+                let center = self.shown_center();
+                let left = f32::from(area.size.width) / 2. - center.x * zoom;
+                let top = f32::from(area.size.height) / 2. - center.y * zoom;
+                img(self.path.clone())
+                    .absolute()
+                    .left(raw_px(left))
+                    .top(raw_px(top))
+                    .w(raw_px(w as f32 * zoom))
+                    .h(raw_px(h as f32 * zoom))
+                    .with_fallback(fallback)
+                    .into_any_element()
+            }
+            // Before the first layout or while the file is being measured.
             _ => div()
-                .relative()
-                .flex_1()
-                .min_h_0()
+                .size_full()
                 .p(padding)
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(img(self.path.clone()).size_full().object_fit(ObjectFit::ScaleDown).with_fallback(fallback))
-                .child(measure)
                 .into_any_element(),
         };
+        let can_pan = self.can_pan();
+        let body = div()
+            .id("image-area")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .when(can_pan, |b| b.cursor(if self.drag.is_some() { CursorStyle::ClosedHand } else { CursorStyle::OpenHand }))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                let delta = event.delta.pixel_delta(window.line_height());
+                if event.modifiers.platform || event.modifiers.control {
+                    // About 10% per notch of a wheel, smoothly on a trackpad.
+                    let step = f32::from(if delta.y.abs() >= delta.x.abs() { delta.y } else { delta.x });
+                    this.zoom_by((step * 0.005).clamp(-0.5, 0.5).exp(), event.position, cx);
+                } else {
+                    this.pan(delta, cx);
+                }
+            }))
+            .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| this.zoom_by((1. + event.delta).max(0.1), event.position, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if event.click_count == 2 {
+                        this.toggle_zoom(event.position, cx);
+                    } else if this.can_pan() {
+                        this.drag = Some(event.position);
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(picture)
+            .child(measure);
         div()
             .track_focus(&self.focus)
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.step_zoom(true, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.step_zoom(false, cx)))
+            .on_action(cx.listener(|this, _: &ZoomToFit, _, cx| this.set_zoom(None, cx)))
             .size_full()
             .flex()
             .flex_col()

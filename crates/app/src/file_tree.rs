@@ -196,6 +196,108 @@ impl TreeModel {
     }
 }
 
+/// The selected rows of the tree, by path, so a selection outlives a reload. As in PhpStorm: a
+/// click selects one row, Cmd+click adds or removes one, Shift+click selects the rows between
+/// the anchor (the last row clicked without Shift) and the clicked one.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Selection {
+    paths: Vec<PathBuf>,
+    /// Where a Shift range starts.
+    anchor: Option<PathBuf>,
+    /// The row the keyboard moves from: the last one clicked or moved to.
+    lead: Option<PathBuf>,
+}
+
+impl Selection {
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.paths.iter().any(|p| p == path)
+    }
+
+    pub fn lead(&self) -> Option<&Path> {
+        self.lead.as_deref()
+    }
+
+    /// Only `path`.
+    pub fn select(&mut self, path: &Path) {
+        self.paths = vec![path.to_path_buf()];
+        self.anchor = Some(path.to_path_buf());
+        self.lead = Some(path.to_path_buf());
+    }
+
+    /// Cmd+click: adds `path`, or takes it out when it was in.
+    pub fn toggle(&mut self, path: &Path) {
+        if let Some(at) = self.paths.iter().position(|p| p == path) {
+            self.paths.remove(at);
+        } else {
+            self.paths.push(path.to_path_buf());
+        }
+        self.anchor = Some(path.to_path_buf());
+        self.lead = Some(path.to_path_buf());
+    }
+
+    /// Shift+click or Shift+arrow: the rows from the anchor to `path`, ends included.
+    pub fn extend(&mut self, rows: &[Row], path: &Path) {
+        let to = rows.iter().position(|r| r.path == path);
+        let from = self.anchor.as_ref().and_then(|a| rows.iter().position(|r| r.path == *a));
+        let (Some(from), Some(to)) = (from.or(to), to) else {
+            return;
+        };
+        let (start, end) = (from.min(to), from.max(to));
+        self.paths = rows[start..=end].iter().map(|r| r.path.clone()).collect();
+        self.anchor = Some(rows[from].path.clone());
+        self.lead = Some(path.to_path_buf());
+    }
+
+    /// Every row.
+    pub fn select_all(&mut self, rows: &[Row]) {
+        self.paths = rows.iter().map(|r| r.path.clone()).collect();
+        if self.lead.is_none() {
+            self.lead = rows.first().map(|r| r.path.clone());
+        }
+    }
+
+    /// Forgets what is no longer a row (closed into a folder, deleted, renamed).
+    pub fn retain_rows(&mut self, rows: &[Row]) {
+        let shown = |p: &PathBuf| rows.iter().any(|r| r.path == *p);
+        self.paths.retain(shown);
+        if !self.anchor.as_ref().is_some_and(shown) {
+            self.anchor = None;
+        }
+        if !self.lead.as_ref().is_some_and(shown) {
+            self.lead = self.paths.last().cloned();
+        }
+    }
+
+    /// The selected paths in the order of the rows, without those inside another selected
+    /// folder (deleting the folder takes them along) and without repo roots: what Delete and
+    /// the like act on.
+    pub fn top_level(&self, rows: &[Row]) -> Vec<PathBuf> {
+        rows.iter()
+            .filter(|r| !matches!(r.kind, RowKind::Root(_)) && self.contains(&r.path))
+            .map(|r| r.path.clone())
+            .filter(|p| !self.paths.iter().any(|other| other != p && p.starts_with(other) && !is_root(rows, other)))
+            .collect()
+    }
+
+    /// The row to select once the selected rows are deleted: the first one below them that is
+    /// not inside them, else the nearest one above.
+    pub fn after_delete(&self, rows: &[Row]) -> Option<PathBuf> {
+        let gone = self.top_level(rows);
+        let kept = |r: &&Row| !gone.iter().any(|g| r.path.starts_with(g));
+        let last = rows.iter().rposition(|r| gone.contains(&r.path))?;
+        let first = rows.iter().position(|r| gone.contains(&r.path))?;
+        rows[last + 1..].iter().find(kept).or_else(|| rows[..first].iter().rev().find(kept)).map(|r| r.path.clone())
+    }
+}
+
+fn is_root(rows: &[Row], path: &Path) -> bool {
+    rows.iter().any(|r| r.path == path && matches!(r.kind, RowKind::Root(_)))
+}
+
 /// How a file's name is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -242,7 +344,7 @@ impl Changes {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_dir, Change, Changes, Node, RepoRoot, RowKind, TreeModel};
+    use super::{load_dir, Change, Changes, Node, RepoRoot, RowKind, Selection, TreeModel};
     use std::fs;
     use std::path::{Path, PathBuf};
     use tandom_core::api::{FileChange, RepoStatus};
@@ -282,6 +384,48 @@ mod tests {
         assert_eq!(labels(&tree), ["backend", "frontend", "  nuxt.config.ts"]);
         // A closed root hides its open folders from refreshes.
         assert_eq!(tree.loaded(), [PathBuf::from("/t/frontend")]);
+    }
+
+    #[test]
+    fn selection_click_cmd_and_shift() {
+        let mut tree = model();
+        tree.toggle(Path::new("/t/backend/app"));
+        tree.set_children("/t/backend/app".into(), vec![node("/t/backend/app/User.php", "User.php", false)]);
+        // backend, app, User.php, a.php, frontend, nuxt.config.ts
+        let rows = tree.rows();
+        let p = |s: &str| PathBuf::from(s);
+        let mut sel = Selection::default();
+
+        sel.select(Path::new("/t/backend/app/User.php"));
+        sel.extend(&rows, Path::new("/t/frontend/nuxt.config.ts"));
+        assert_eq!(sel.paths(), [p("/t/backend/app/User.php"), p("/t/backend/a.php"), p("/t/frontend"), p("/t/frontend/nuxt.config.ts")]);
+        // Shift again starts from the same anchor.
+        sel.extend(&rows, Path::new("/t/backend/app"));
+        assert_eq!(sel.paths(), [p("/t/backend/app"), p("/t/backend/app/User.php")]);
+        assert_eq!(sel.lead(), Some(Path::new("/t/backend/app")));
+
+        sel.toggle(Path::new("/t/backend/a.php"));
+        sel.toggle(Path::new("/t/backend/app/User.php"));
+        assert_eq!(sel.paths(), [p("/t/backend/app"), p("/t/backend/a.php")]);
+
+        // A file inside a selected folder goes with the folder; roots are never deleted.
+        sel.select_all(&rows);
+        assert_eq!(sel.top_level(&rows), [p("/t/backend/app"), p("/t/backend/a.php"), p("/t/frontend/nuxt.config.ts")]);
+    }
+
+    #[test]
+    fn selection_after_delete_and_reload() {
+        let rows = model().rows(); // backend, app, a.php, frontend, nuxt.config.ts
+        let mut sel = Selection::default();
+        sel.select(Path::new("/t/backend/a.php"));
+        assert_eq!(sel.after_delete(&rows), Some(PathBuf::from("/t/frontend")));
+        sel.select(Path::new("/t/frontend/nuxt.config.ts"));
+        assert_eq!(sel.after_delete(&rows), Some(PathBuf::from("/t/frontend")));
+
+        sel.toggle(Path::new("/t/backend/app"));
+        sel.retain_rows(&rows[..3]);
+        assert_eq!(sel.paths(), [PathBuf::from("/t/backend/app")]);
+        assert_eq!(sel.lead(), Some(Path::new("/t/backend/app")));
     }
 
     #[test]

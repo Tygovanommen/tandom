@@ -747,10 +747,13 @@ impl Render for SettingsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let height = (window.viewport_size().height - px(96.)).clamp(px(320.), dialog_height());
         let page = self.render_page(cx);
+        // Dialogs draw in the root overlay, outside the shell, so they don't inherit its text size.
         let content = div()
             .flex()
             .w_full()
             .h(height)
+            .text_size(theme::font_size())
+            .line_height(px(18.))
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -844,7 +847,7 @@ impl SettingsDialog {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(self.page.title()))
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(self.page.title()))
                     .child(hint(self.page.intro(), theme::muted())),
             )
             .child(

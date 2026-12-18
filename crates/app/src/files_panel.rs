@@ -22,7 +22,7 @@ use crate::collapse::{self, Disclosure};
 use crate::commit_panel::{CommitPanel, CommitPanelEvent, CommitRequest};
 use crate::file_menu::{self, NameDialog, NameEvent, NewKind};
 use crate::git_log::LogTarget;
-use crate::file_tree::{self, Change, Changes, RepoRoot, Row, RowKind, TreeModel};
+use crate::file_tree::{self, Change, Changes, RepoRoot, Row, RowKind, Selection, TreeModel};
 use crate::search_view::{self, SearchResults, SearchRow, FILE_LIMIT, TEXT_LIMIT};
 use crate::{assets, file_icons, theme, ui};
 
@@ -34,8 +34,9 @@ const GHOST_ROWS: usize = 1 << 20;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(140);
 
 pub enum FilesEvent {
-    /// Open this file in the editor; with a 1-based line and column to jump to.
-    Open { path: PathBuf, at: Option<(usize, usize)> },
+    /// Open this file in the editor; with a 1-based line and column to jump to. `focus`: move
+    /// the cursor into it (a single click in the tree leaves it in the tree, as in PhpStorm).
+    Open { path: PathBuf, at: Option<(usize, usize)>, focus: bool },
     /// A folder was opened or closed (for remembering the tree between runs).
     TreeChanged,
     /// From the Commit view: show the diff of a changed file.
@@ -62,6 +63,8 @@ type MenuAction = Box<dyn Fn(&mut FilesPanel, &mut Window, &mut Context<FilesPan
 /// The right-click menu of a row of the tree.
 struct TreeMenu {
     path: PathBuf,
+    /// What the menu acts on when several rows are selected (the clicked one among them).
+    selection: Vec<PathBuf>,
     kind: RowKind,
     at: Point<Pixels>,
     /// The files on the clipboard when the menu opened, for Paste.
@@ -89,6 +92,10 @@ pub struct FilesPanel {
     statuses: Vec<Option<RepoStatus>>,
     changes: Rc<Changes>,
     active_file: Option<PathBuf>,
+    /// The selected rows; Backspace, Copy and the menu act on them.
+    selection: Selection,
+    /// Held by the tree while it takes the keyboard.
+    tree_focus: FocusHandle,
     tree_scroll: UniformListScrollHandle,
     /// A folder opening or closing, played over the rows.
     disclosure: Disclosure<Row>,
@@ -137,10 +144,10 @@ impl FilesPanel {
                     CommitPanelEvent::Rollback(files) => FilesEvent::Rollback(files.clone()),
                     CommitPanelEvent::Refresh => FilesEvent::RefreshGit,
                     CommitPanelEvent::MessageGenerated(result) => FilesEvent::CommitMessageGenerated(result.clone()),
-                    CommitPanelEvent::OpenFile(path) => FilesEvent::Open { path: path.clone(), at: None },
+                    CommitPanelEvent::OpenFile(path) => FilesEvent::Open { path: path.clone(), at: None, focus: true },
                     CommitPanelEvent::ShowGitLog(target) => FilesEvent::ShowGitLog(target.clone()),
                     CommitPanelEvent::AddToClaude(paths) => FilesEvent::AddToClaude(paths.clone()),
-                    CommitPanelEvent::Delete(path) => return this.request_delete(path.clone(), window, cx),
+                    CommitPanelEvent::Delete(path) => return this.request_delete(vec![path.clone()], window, cx),
                     CommitPanelEvent::Ignore { repo, path } => return this.ignore(repo.dir.clone(), path.clone(), window, cx),
                 })
             }),
@@ -158,6 +165,8 @@ impl FilesPanel {
             statuses,
             changes: Rc::new(Changes::default()),
             active_file: None,
+            selection: Selection::default(),
+            tree_focus: cx.focus_handle(),
             tree_scroll: UniformListScrollHandle::new(),
             disclosure: Disclosure::default(),
             opening: None,
@@ -243,6 +252,12 @@ impl FilesPanel {
         let before = self.rows.clone();
         self.tree.toggle(dir);
         self.rebuild_rows();
+        // Rows that closed into the folder are no longer selected; the folder is, in their place.
+        let hidden = self.selection.paths().iter().any(|p| p != dir && p.starts_with(dir));
+        self.selection.retain_rows(&self.rows);
+        if hidden && !self.selection.contains(dir) {
+            self.selection.toggle(dir);
+        }
         self.disclose(dir, &before);
         let missing = self.tree.missing();
         self.opening = missing.iter().any(|d| d == dir).then(|| dir.to_path_buf());
@@ -280,6 +295,11 @@ impl FilesPanel {
         }
         self.active_file = file;
         if let Some(file) = self.active_file.clone() {
+            // As PhpStorm's "Always Select Opened File"; a file opened by clicking its row is
+            // selected already, so a Cmd or Shift selection around it stays.
+            if !self.selection.contains(&file) {
+                self.selection.select(&file);
+            }
             self.tree.reveal(&file);
             self.rebuild_rows();
             self.load_missing(cx);
@@ -297,12 +317,150 @@ impl FilesPanel {
         }
     }
 
+    // ----- selection and keyboard ----------------------------------------------------------
+
+    /// A click on a row: Cmd adds or removes it, Shift selects up to it, a plain click selects
+    /// it and opens the file (the cursor stays in the tree until a double click) or the folder.
+    fn click_row(&mut self, path: &Path, kind: RowKind, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_focus.focus(window, cx);
+        let modifiers = event.modifiers();
+        if modifiers.secondary(cx) {
+            self.selection.toggle(path);
+        } else if modifiers.shift {
+            self.selection.extend(&self.rows, path);
+        } else {
+            self.selection.select(path);
+            match kind {
+                RowKind::File => {
+                    let focus = event.click_count() >= 2;
+                    cx.emit(FilesEvent::Open { path: path.to_path_buf(), at: None, focus });
+                }
+                // The second click of a double click would close the folder again.
+                _ if event.click_count() < 2 => self.toggle_dir(path, cx),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// The selected paths in the order of the rows.
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.rows.iter().filter(|row| self.selection.contains(&row.path)).map(|row| row.path.clone()).collect()
+    }
+
+    /// Selects row `ix` (or extends to it with Shift) and keeps it on screen.
+    fn select_row(&mut self, ix: usize, extend: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.rows.get(ix).map(|row| row.path.clone()) else {
+            return;
+        };
+        if extend {
+            self.selection.extend(&self.rows, &path);
+        } else {
+            self.selection.select(&path);
+        }
+        self.tree_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn on_tree_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let (cmd, shift) = (keystroke.modifiers.secondary(cx), keystroke.modifiers.shift);
+        let count = self.rows.len();
+        let lead = self.selection.lead().and_then(|lead| self.rows.iter().position(|row| row.path == lead));
+        match keystroke.key.as_str() {
+            _ if count == 0 => return,
+            "down" => self.select_row(lead.map_or(0, |ix| (ix + 1).min(count - 1)), shift, cx),
+            "up" => self.select_row(lead.map_or(count - 1, |ix| ix.saturating_sub(1)), shift, cx),
+            "home" => self.select_row(0, shift, cx),
+            "end" => self.select_row(count - 1, shift, cx),
+            // Closes an open folder, else goes to the folder above.
+            "left" => {
+                let Some(ix) = lead else { return };
+                let row = self.rows[ix].clone();
+                if row.kind != RowKind::File && row.expanded {
+                    self.selection.select(&row.path);
+                    self.toggle_dir(&row.path, cx);
+                } else if let Some(parent) = self.rows[..ix].iter().rposition(|r| r.depth < row.depth) {
+                    self.select_row(parent, false, cx);
+                }
+            }
+            // Opens a closed folder, else goes into it.
+            "right" => {
+                let Some(ix) = lead else { return };
+                let row = self.rows[ix].clone();
+                if row.kind == RowKind::File {
+                    return;
+                }
+                if !row.expanded {
+                    self.toggle_dir(&row.path, cx);
+                } else if self.rows.get(ix + 1).is_some_and(|next| next.depth > row.depth) {
+                    self.select_row(ix + 1, false, cx);
+                }
+            }
+            "enter" => {
+                let files: Vec<PathBuf> = self
+                    .rows
+                    .iter()
+                    .filter(|row| row.kind == RowKind::File && self.selection.contains(&row.path))
+                    .map(|row| row.path.clone())
+                    .collect();
+                match (files.is_empty(), lead) {
+                    (false, _) => {
+                        for path in files {
+                            cx.emit(FilesEvent::Open { path, at: None, focus: true });
+                        }
+                    }
+                    (true, Some(ix)) => {
+                        let dir = self.rows[ix].path.clone();
+                        self.toggle_dir(&dir, cx);
+                    }
+                    (true, None) => return,
+                }
+            }
+            "backspace" | "delete" => {
+                let paths = self.selection.top_level(&self.rows);
+                if paths.is_empty() {
+                    return;
+                }
+                self.request_delete(paths, window, cx);
+            }
+            "a" if cmd => {
+                self.selection.select_all(&self.rows);
+                cx.notify();
+            }
+            "c" if cmd => {
+                let paths = self.selected_paths();
+                if paths.is_empty() {
+                    return;
+                }
+                file_menu::copy_files(&paths, cx);
+            }
+            "v" if cmd => {
+                let Some(row) = lead.map(|ix| self.rows[ix].clone()) else { return };
+                let sources = file_menu::files_on_clipboard(cx);
+                if sources.is_empty() {
+                    return;
+                }
+                self.paste(Self::folder_for(&row.path, row.kind), sources, window, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
     // ----- right-click menu ----------------------------------------------------------------
 
+    /// Opens the menu of a row: of the selection when the row is in it, else of the row alone
+    /// (which becomes the selection).
     fn open_menu(&mut self, path: PathBuf, kind: RowKind, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.selection.contains(&path) {
+            self.selection.select(&path);
+        }
+        let selection = self.selected_paths();
+        let selection = if selection.len() > 1 { selection } else { Vec::new() };
         let paste = file_menu::files_on_clipboard(cx);
         let git = self.git_of(&path);
-        self.menu = Some(TreeMenu { path, kind, at, paste, git });
+        self.menu = Some(TreeMenu { path, selection, kind, at, paste, git });
         cx.notify();
     }
 
@@ -363,7 +521,7 @@ impl FilesPanel {
             window.close_dialog(cx);
             this.show_new(Some(path), cx);
             if path.is_file() {
-                cx.emit(FilesEvent::Open { path: path.clone(), at: None });
+                cx.emit(FilesEvent::Open { path: path.clone(), at: None, focus: true });
             }
         }));
         let content = dialog.clone();
@@ -393,11 +551,9 @@ impl FilesPanel {
         .detach();
     }
 
-    /// Asks, then moves `path` to the Trash.
-    fn request_delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let what =
-            if path.is_dir() { format!("the folder \"{name}\" and everything in it") } else { format!("\"{name}\"") };
+    /// Asks, then moves `paths` to the Trash.
+    fn request_delete(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let what = describe(&paths);
         let (title, text, confirm) = if file_menu::TRASH {
             ("Move to Trash", format!("Move {what} to the Trash?"), "Move to Trash")
         } else {
@@ -406,7 +562,7 @@ impl FilesPanel {
         let view = cx.entity();
         window.open_dialog(cx, move |dialog, _, _| {
             let view = view.clone();
-            let path = path.clone();
+            let paths = paths.clone();
             dialog.title(title).w(px(440.)).overlay_closable(false).child(
                 div()
                     .flex()
@@ -425,8 +581,8 @@ impl FilesPanel {
                             .child(ui::button("delete-confirm", confirm, ui::ButtonKind::Danger, false).on_click(
                                 move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let path = path.clone();
-                                    view.update(cx, |this, cx| this.delete(path, window, cx));
+                                    let paths = paths.clone();
+                                    view.update(cx, |this, cx| this.delete(paths, window, cx));
                                 },
                             )),
                     ),
@@ -450,12 +606,26 @@ impl FilesPanel {
         .detach();
     }
 
-    fn delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // The row below the deleted ones takes the selection, as in PhpStorm; the keyboard
+        // comes back to the tree when the deleted rows were selected there.
+        let deleting_selection = paths.iter().all(|p| self.selection.contains(p));
+        if deleting_selection {
+            match self.selection.after_delete(&self.rows) {
+                Some(next) => self.selection.select(&next),
+                None => self.selection = Selection::default(),
+            }
+            self.tree_focus.focus(window, cx);
+        }
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_spawn(async move { file_menu::move_to_trash(&path) }).await;
+            let errors = cx
+                .background_spawn(async move {
+                    paths.iter().filter_map(|path| file_menu::move_to_trash(path).err()).collect::<Vec<_>>()
+                })
+                .await;
             this.update_in(cx, |this, window, cx| {
                 this.show_new(None, cx);
-                if let Err(message) = result {
+                for message in errors {
                     window.push_notification(Notification::error(message), cx);
                 }
             })
@@ -641,7 +811,7 @@ impl FilesPanel {
         if let Some(results) = &mut self.results {
             Rc::make_mut(results).selected = Some(row);
         }
-        cx.emit(FilesEvent::Open { path, at });
+        cx.emit(FilesEvent::Open { path, at, focus: true });
         cx.notify();
     }
 
@@ -721,7 +891,9 @@ impl FilesPanel {
     fn render_tree(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.rows.clone();
         let changes = self.changes.clone();
-        let active = self.active_file.clone();
+        let selection = self.selection.clone();
+        // Blue while the tree has the keyboard, grey while it is elsewhere, as in PhpStorm.
+        let focused = self.tree_focus.contains_focused(window, cx);
         let branches: Vec<SharedString> = self
             .statuses
             .iter()
@@ -737,14 +909,18 @@ impl FilesPanel {
         let disclosure = self.disclosure.frame(window, cx);
 
         div()
+            .id("file-tree-box")
             .relative()
             .flex_1()
             .min_h_0()
+            .track_focus(&self.tree_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_tree_key(event, window, cx)))
             .child(
                 uniform_list("file-tree", rows.len(), move |range, _window, _cx| {
                     // Draws a row; `ix` is its number, which ids and clicks use.
                     let draw = |ix: usize, row: &Row| -> AnyElement {
-                        let is_active = active.as_deref() == Some(row.path.as_path());
+                        let is_selected = selection.contains(&row.path);
+                        let is_active = is_selected && focused;
                         let name_colour = match row.kind {
                             RowKind::File => match changes.of(&row.path) {
                                 Some(Change::Modified) => Some(theme::amber_text()),
@@ -784,6 +960,8 @@ impl FilesPanel {
                         let line = if is_active {
                             ui::fade(ui::eid("tree-row", ix), theme::selected(), theme::selected())
                                 .text_color(theme::white())
+                        } else if is_selected {
+                            ui::fade(ui::eid("tree-row", ix), theme::raised(), theme::raised())
                         } else {
                             ui::fade_row(ui::eid("tree-row", ix), theme::hover())
                         }
@@ -803,18 +981,18 @@ impl FilesPanel {
                             .child(icon)
                             .on_click({
                                 let path = path.clone();
-                                move |_, _window, cx| {
-                                    click_view.update(cx, |this, cx| match kind {
-                                        RowKind::File => cx.emit(FilesEvent::Open { path: path.clone(), at: None }),
-                                        _ => this.toggle_dir(&path, cx),
-                                    });
+                                move |event, window, cx| {
+                                    click_view.update(cx, |this, cx| this.click_row(&path, kind, event, window, cx));
                                 }
                             })
                             .on_mouse_down(MouseButton::Right, {
                                 let (view, path) = (view.clone(), path.clone());
-                                move |event, _window, cx| {
+                                move |event, window, cx| {
                                     let at = event.position;
-                                    view.update(cx, |this, cx| this.open_menu(path.clone(), kind, at, cx));
+                                    view.update(cx, |this, cx| {
+                                        this.tree_focus.focus(window, cx);
+                                        this.open_menu(path.clone(), kind, at, cx)
+                                    });
                                 }
                             });
                         let line = match row.kind {
@@ -975,14 +1153,23 @@ impl FilesPanel {
     }
 
     fn render_menu(&self, menu: &TreeMenu, cx: &mut Context<Self>) -> impl IntoElement {
-        let TreeMenu { path, kind, at, paste, git } = menu;
+        let TreeMenu { path, selection, kind, at, paste, git } = menu;
         let (kind, at) = (*kind, *at);
+        // Several rows selected: Copy, Copy Path, Add to Claude and Delete take them all; New
+        // and Paste go by the clicked row; Git is for one row only.
+        let many = !selection.is_empty();
+        let targets: Vec<PathBuf> = if many { selection.clone() } else { vec![path.clone()] };
         let title = match kind {
+            _ if many => format!("{} items", selection.len()),
             RowKind::Root(repo) => self.tree.roots().get(repo).map(|r| r.name.clone()).unwrap_or_default(),
             _ => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         };
         let folder = Self::folder_for(path, kind);
         let rel = self.root_of(path).and_then(|(_, root)| relative(path, &root.dir)).filter(|rel| !rel.is_empty());
+        let rels: Option<Vec<String>> = targets
+            .iter()
+            .map(|p| self.root_of(p).and_then(|(_, root)| relative(p, &root.dir)).filter(|rel| !rel.is_empty()))
+            .collect();
         let item = |id: &'static str, label: &'static str, hint: String, cx: &mut Context<Self>, action: MenuAction| {
             ui::menu_row(id, false).child(div().flex_1().child(label)).child(ui::menu_hint(hint)).on_click(cx.listener(
                 move |this, _, window, cx| {
@@ -1016,17 +1203,17 @@ impl FilesPanel {
             )
         };
         let copy = {
-            let path = path.clone();
+            let targets = targets.clone();
             item(
                 "tree-copy",
                 "Copy",
                 String::new(),
                 cx,
-                Box::new(move |_, _, cx| file_menu::copy_files(std::slice::from_ref(&path), cx)),
+                Box::new(move |_, _, cx| file_menu::copy_files(&targets, cx)),
             )
         };
         let copy_path = {
-            let text = path.display().to_string();
+            let text = targets.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
             item(
                 "tree-copy-path",
                 "Copy Path",
@@ -1035,7 +1222,7 @@ impl FilesPanel {
                 Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))),
             )
         };
-        let copy_relative = rel.clone().map(|rel| {
+        let copy_relative = rels.map(|rels| rels.join("\n")).map(|rel| {
             item(
                 "tree-copy-relative",
                 "Copy Relative Path",
@@ -1062,16 +1249,17 @@ impl FilesPanel {
             .into_any_element()
         };
         let add_to_claude = {
-            let path = path.clone();
+            let targets = targets.clone();
             item(
                 "tree-add-to-claude",
                 "Add to Claude",
                 String::new(),
                 cx,
-                Box::new(move |_, _, cx| cx.emit(FilesEvent::AddToClaude(vec![path.clone()]))),
+                Box::new(move |_, _, cx| cx.emit(FilesEvent::AddToClaude(targets.clone()))),
             )
         };
         let git_rows: Vec<AnyElement> = match git {
+            _ if many => Vec::new(),
             None => Vec::new(),
             Some((root, changes)) => {
                 let mut rows = Vec::new();
@@ -1140,15 +1328,19 @@ impl FilesPanel {
                 rows
             }
         };
-        let delete = (!matches!(kind, RowKind::Root(_))).then(|| {
-            let path = path.clone();
+        // Repo roots are never deleted; with several rows, what is inside a selected folder goes
+        // with the folder.
+        let doomed = if many { self.selection.top_level(&self.rows) } else { vec![path.clone()] };
+        let deletable = if many { !doomed.is_empty() } else { !matches!(kind, RowKind::Root(_)) };
+        let delete = deletable.then(|| {
             let label = if file_menu::TRASH { "Move to Trash…" } else { "Delete…" };
+            let hint = if many { doomed.len().to_string() } else { String::new() };
             item(
                 "tree-delete",
                 label,
-                String::new(),
+                hint,
                 cx,
-                Box::new(move |this, window, cx| this.request_delete(path.clone(), window, cx)),
+                Box::new(move |this, window, cx| this.request_delete(doomed.clone(), window, cx)),
             )
             .text_color(theme::red_text())
         });
@@ -1176,6 +1368,25 @@ impl FilesPanel {
             ),
         )
         .with_priority(1)
+    }
+}
+
+/// "\"a.php\"", "the folder \"app\" and everything in it", or "\"a.php\", \"b.php\" and 3 more
+/// items" for the delete dialog.
+fn describe(paths: &[PathBuf]) -> String {
+    let name = |path: &PathBuf| format!("\"{}\"", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
+    match paths {
+        [one] if one.is_dir() => format!("the folder {} and everything in it", name(one)),
+        [one] => name(one),
+        many => {
+            let shown: Vec<String> = many.iter().take(2).map(name).collect();
+            let rest = many.len() - shown.len();
+            let folders = if many.iter().any(|p| p.is_dir()) { ", with everything in the folders," } else { "" };
+            match rest {
+                0 => format!("{} and {}{folders}", shown[0], shown[1]),
+                _ => format!("{} and {rest} more item{}{folders}", shown.join(", "), if rest == 1 { "" } else { "s" }),
+            }
+        }
     }
 }
 

@@ -108,7 +108,8 @@ pub fn error(message: &str) {
 /// entry starts with its time.
 pub fn write(level: Level, message: &str) {
     let line = format!("{} {:5} {}\n", timestamp(SystemTime::now()), level.label(), message.trim_end().replace('\n', "\n    "));
-    eprint!("{line}");
+    // never `eprint!`: it panics when stderr is gone (the terminal that started the app closed)
+    let _ = std::io::stderr().write_all(line.as_bytes());
     let Some(dir) = DIR.lock().ok().and_then(|dir| dir.clone()) else {
         return;
     };

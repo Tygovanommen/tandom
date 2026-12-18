@@ -699,7 +699,9 @@ fn ignored_local_files(wt: &Path, main_repo: &Path) -> Vec<String> {
                 !there.is_dir()
             } else {
                 // a file that is the same in main loses nothing; a link is never followed
-                !(exists_no_follow(&there) && fs::read(&here).ok().is_some_and(|bytes| fs::read(&there).ok() == Some(bytes)))
+                // sizes first, so a big database is only read when it may be the same
+                let same_size = matches!((fs::metadata(&here), fs::metadata(&there)), (Ok(a), Ok(b)) if a.len() == b.len());
+                !(exists_no_follow(&there) && same_size && fs::read(&here).ok().is_some_and(|bytes| fs::read(&there).ok() == Some(bytes)))
             }
         })
         // the IDE's own files (PhpStorm makes `.idea/` in every worktree; its shelf is checked

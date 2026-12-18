@@ -537,8 +537,10 @@ impl CommitPanel {
                 let partial = paths
                     .iter()
                     .filter_map(|path| {
-                        let excluded = hunk_choices::excluded(&root.dir.join(path), cx);
-                        (!excluded.is_empty()).then(|| api::PartialFile { path: path.clone(), excluded })
+                        let file = root.dir.join(path);
+                        let excluded = hunk_choices::excluded(&file, cx);
+                        let seen = hunk_choices::seen(&file, cx);
+                        (!excluded.is_empty()).then(|| api::PartialFile { path: path.clone(), excluded, seen })
                     })
                     .collect();
                 (root, paths, partial)

@@ -319,6 +319,17 @@ pub struct PartialFile {
     /// The change blocks (of HEAD against the file on disk, as [`file_diff`] gives them) the
     /// user left out.
     pub excluded: Vec<crate::diff::Change>,
+    /// All change blocks the user saw when choosing. The commit is refused when the file's
+    /// changes are no longer these (edited since), so nothing unseen goes in.
+    pub seen: Vec<crate::diff::Change>,
+}
+
+/// Refuses what a part of a change can not be taken from: a symlink (its text is a path).
+fn refuse_link(repo: &Path, path: &str) -> Result<(), GitError> {
+    if std::fs::symlink_metadata(repo.join(path)).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is a link: take all of its change or none of it.")));
+    }
+    Ok(())
 }
 
 /// [`commit`] or [`amend`] in which the files of `partial` (each also in `paths`) only get the
@@ -361,12 +372,14 @@ pub fn commit_partial(repo: &Path, paths: &[String], partial: &[PartialFile], me
         if !paths.contains(&file.path) {
             continue;
         }
+        refuse_link(repo, &file.path)?;
         let head = file_text(repo, &file.path, &Version::Rev("HEAD".into()))?;
         let Some(work) = file_text(repo, &file.path, &Version::WorkTree)? else {
             return Err(GitError::new(GitErrorKind::Invalid, format!("{} is deleted: commit all of it or none of it.", file.path)));
         };
         let diff = crate::diff::diff_versions(&file.path, head.as_deref(), Some(&work));
-        if file.excluded.iter().any(|change| !diff.changes.contains(change)) {
+        let changed = !file.seen.is_empty() && file.seen != diff.changes;
+        if changed || file.excluded.iter().any(|change| !diff.changes.contains(change)) {
             return Err(GitError::new(
                 GitErrorKind::Invalid,
                 format!("{} changed since you picked its changes. Look at its diff again, then commit.", file.path),
@@ -385,8 +398,11 @@ pub fn commit_partial(repo: &Path, paths: &[String], partial: &[PartialFile], me
         return Err(GitError::new(GitErrorKind::Invalid, "Every change of the ticked files is unticked: there is nothing to commit."));
     }
 
-    let index = git_path(repo, "tandom-commit-index");
-    let blob = git_path(repo, "tandom-commit-blob");
+    // own names per commit, so two commits at once in one repo do not share them
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tag = format!("{}-{}", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let index = git_path(repo, &format!("tandom-commit-index-{tag}"));
+    let blob = git_path(repo, &format!("tandom-commit-blob-{tag}"));
     let index_text = index.to_string_lossy().into_owned();
     let env = [("GIT_INDEX_FILE", index_text.as_str())];
     let run = |args: &[&str]| git::run_with_env(repo, git::DEFAULT_TIMEOUT, args, &env);
@@ -449,6 +465,8 @@ pub fn commit_partial(repo: &Path, paths: &[String], partial: &[PartialFile], me
         Ok(String::new())
     })();
     let _ = std::fs::remove_file(&index);
+    // a git that was stopped (timeout) leaves its lock
+    let _ = std::fs::remove_file(index.with_file_name(format!("tandom-commit-index-{tag}.lock")));
     let _ = std::fs::remove_file(&blob);
     result?;
     // The real index: the committed paths as they are in the new HEAD, so what was left out
@@ -469,7 +487,11 @@ pub fn commit_partial(repo: &Path, paths: &[String], partial: &[PartialFile], me
 /// [`file_diff`] of HEAD against the file on disk) go back to what HEAD has, everything else in
 /// the file stays as it is. Refused when the file changed since the diff was read.
 pub fn revert_change(repo: &Path, path: &str, change: &crate::diff::Change) -> GitDone {
+    refuse_link(repo, path)?;
     let head = file_text(repo, path, &Version::Rev("HEAD".into()))?;
+    if head.is_none() {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is new: Rollback deletes it, after asking.")));
+    }
     let Some(work) = file_text(repo, path, &Version::WorkTree)? else {
         return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is not on disk.")));
     };
@@ -477,7 +499,7 @@ pub fn revert_change(repo: &Path, path: &str, change: &crate::diff::Change) -> G
     if !diff.changes.contains(change) {
         return Err(GitError::new(GitErrorKind::Invalid, format!("{path} changed in the meantime. Look at its diff again.")));
     }
-    let text = crate::diff::partial_text(head.as_deref().unwrap_or(""), &work, &diff.changes, |c| c != change);
+    let text = crate::diff::reverted_text(head.as_deref().unwrap_or(""), &work, &diff.changes, |c| c == change);
     crate::files::write_text(&repo.join(path), &text).map_err(|e| GitError::new(GitErrorKind::Other, e))?;
     Ok(format!("Reverted a change in {path}."))
 }
@@ -1737,7 +1759,7 @@ mod tests {
         git(&work, &["add", "staged.txt"]);
         let diff = file_diff(&work, "a.txt", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
         assert_eq!(diff.changes.len(), 2);
-        let partial = [PartialFile { path: "a.txt".into(), excluded: vec![diff.changes[1]] }];
+        let partial = [PartialFile { path: "a.txt".into(), excluded: vec![diff.changes[1]], seen: diff.changes.clone() }];
         let paths = vec!["a.txt".to_string(), "b.txt".to_string()];
         let done = commit_partial(&work, &paths, &partial, "part", false).unwrap();
         assert!(done.starts_with("Committed 2 files, 1 of them in part ("), "{done}");
@@ -1749,17 +1771,23 @@ mod tests {
         left.sort();
         assert_eq!(left, [" M a.txt", "A  staged.txt"].map(String::from));
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "ONE\n2\n3\n4\n5\n6\n7\nEIGHT\n");
-        assert!(!git_path(&work, "tandom-commit-index").exists());
+        let git_dir = work.join(".git");
+        assert!(!fs::read_dir(&git_dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("tandom-commit")));
 
         // the rest later; a file changed since its blocks were picked is refused
         let diff = file_diff(&work, "a.txt", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
-        let stale = [PartialFile { path: "a.txt".into(), excluded: vec![diff.changes[0]] }];
+        let stale = [PartialFile { path: "a.txt".into(), excluded: vec![diff.changes[0]], seen: Vec::new() }];
         fs::write(work.join("a.txt"), "ONE\n2\n3\n4\n5\n6\nseven\nEIGHT\n").unwrap();
         let err = commit_partial(&work, &["a.txt".into()], &stale, "x", false).unwrap_err();
         assert!(err.message.contains("changed since you picked"), "{}", err.message);
+        // a change made after the diff was read (a new block) is refused, not committed unseen
+        let diff = file_diff(&work, "a.txt", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
+        let picked = [PartialFile { path: "a.txt".into(), excluded: vec![diff.changes[0]], seen: diff.changes.clone() }];
+        fs::write(work.join("a.txt"), "ONE\nTWO\n3\n4\n5\n6\nseven\nEIGHT\n").unwrap();
+        assert!(commit_partial(&work, &["a.txt".into()], &picked, "x", false).unwrap_err().message.contains("changed since you picked"));
         // everything unticked: nothing to commit
         let diff = file_diff(&work, "a.txt", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
-        let none = [PartialFile { path: "a.txt".into(), excluded: diff.changes.clone() }];
+        let none = [PartialFile { path: "a.txt".into(), excluded: diff.changes.clone(), seen: diff.changes.clone() }];
         assert!(commit_partial(&work, &["a.txt".into()], &none, "x", false).unwrap_err().message.contains("nothing to commit"));
     }
 
@@ -1776,7 +1804,7 @@ mod tests {
         fs::write(work.join("new.sh"), "echo zero\necho one\necho two\n").unwrap();
         let diff = file_diff(&work, "new.sh", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
         assert_eq!(diff.changes.len(), 2);
-        let partial = [PartialFile { path: "new.sh".into(), excluded: vec![diff.changes[0]] }];
+        let partial = [PartialFile { path: "new.sh".into(), excluded: vec![diff.changes[0]], seen: diff.changes.clone() }];
         commit_partial(&work, &["new.sh".into()], &partial, "amended", true).unwrap();
         assert_eq!(git(&work, &["log", "--format=%s"]), "amended\ninit", "amend replaced the last commit");
         assert_eq!(git(&work, &["show", "HEAD:new.sh"]), "echo one\necho two");
@@ -1795,6 +1823,11 @@ mod tests {
         assert_eq!(diff.changes.len(), 2);
         revert_change(&work, "a.txt", &diff.changes[1]).unwrap();
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "ONE\n2\n3\n4\n5\n");
+        // a new file is not emptied: Rollback is the way to delete it
+        fs::write(work.join("new.txt"), "x\n").unwrap();
+        let new = file_diff(&work, "new.txt", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
+        assert!(revert_change(&work, "new.txt", &new.changes[0]).is_err());
+        assert_eq!(fs::read_to_string(work.join("new.txt")).unwrap(), "x\n");
         // the block is gone now: a second revert of it is refused, the file is left alone
         assert!(revert_change(&work, "a.txt", &diff.changes[1]).is_err());
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "ONE\n2\n3\n4\n5\n");

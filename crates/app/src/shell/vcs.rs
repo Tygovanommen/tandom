@@ -375,6 +375,8 @@ impl Shell {
     /// Cmd+K: the Commit view of the left panel, with the cursor in the message.
     pub(super) fn show_commit_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        // The Commit view lives in the left panel, which agentic mode does not show.
+        self.leave_agentic_mode(window, cx);
         if self.state.files_collapsed {
             self.state.files_collapsed = false;
             self.save_state(cx);

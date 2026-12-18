@@ -1511,6 +1511,14 @@ impl Shell {
         cx.notify();
     }
 
+    /// The terminal, Git and Commit tool windows are not part of agentic mode's layout: opening
+    /// one switches back to the normal layout so it shows.
+    pub(super) fn leave_agentic_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.agentic_mode {
+            self.toggle_agentic_mode(window, cx);
+        }
+    }
+
     // ----- terminal ------------------------------------------------------------------------
 
     /// Alt+F12 / Ctrl+`, as in PhpStorm: opens the terminal panel and focuses it; when it is
@@ -1519,7 +1527,7 @@ impl Shell {
         let Some(terminal) = self.active_view().map(|view| view.terminal.clone()) else {
             return;
         };
-        if self.state.terminal_open && self.bottom == BottomTool::Terminal && terminal.read(cx).is_focused(window, cx) {
+        if !self.state.agentic_mode && self.state.terminal_open && self.bottom == BottomTool::Terminal && terminal.read(cx).is_focused(window, cx) {
             self.hide_terminal(window, cx);
         } else {
             self.show_terminal(window, cx);
@@ -1528,7 +1536,7 @@ impl Shell {
 
     /// The title bar button: shows or hides the panel.
     pub(super) fn toggle_terminal_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.terminal_open && self.bottom == BottomTool::Terminal {
+        if !self.state.agentic_mode && self.state.terminal_open && self.bottom == BottomTool::Terminal {
             self.hide_terminal(window, cx);
         } else {
             self.show_terminal(window, cx);
@@ -1540,6 +1548,7 @@ impl Shell {
         let Some(terminal) = self.active_view().map(|view| view.terminal.clone()) else {
             return;
         };
+        self.leave_agentic_mode(window, cx);
         self.bottom = BottomTool::Terminal;
         self.open_terminal_panel(window, cx);
         terminal.update(cx, |terminal, cx| {
@@ -1552,6 +1561,7 @@ impl Shell {
     /// Opens the bottom panel for a Git Log at least [`GIT_PANEL_HEIGHT`] high: a log needs
     /// more room than a terminal.
     pub(super) fn open_bottom_panel_for_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_agentic_mode(window, cx);
         self.bottom = BottomTool::Git;
         if self.state.terminal_height() < GIT_PANEL_HEIGHT {
             self.state.terminal_height = GIT_PANEL_HEIGHT;

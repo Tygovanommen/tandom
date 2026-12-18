@@ -53,7 +53,9 @@ Never add `gpui` or `gpui-component` as direct dependencies.
 
 Languages: PHP, JavaScript, TypeScript, TSX, JSON, Markdown, CSS (also used for `.scss`), HTML all
 highlight (checked on screen with `crates/app/fixtures/samples/*`). **Vue has no grammar** in
-gpui-kit 1.0.0, and neither have Blade or SCSS. More grammars exist as features and are not enabled
+gpui-kit 1.0.0, and neither have Blade or SCSS. `crates/app/src/vue.rs` registers "vue" as the HTML
+grammar with Vue injections (TypeScript/JavaScript scripts, JavaScript directive values); the
+rest of this paragraph is the history before that. More grammars exist as features and are not enabled
 yet (`tree-sitter-yaml`, `-bash`, `-sql`, `-toml`, `-diff`, ...; each adds build time). The spike
 maps `.vue` to `"html"`: tags, attributes and the `<script>` body get colours, `{{ }}` and `lang="ts"`
 do not. A real Vue grammar could be added later with

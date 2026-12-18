@@ -32,6 +32,7 @@ fn language_label(language: &str) -> &'static str {
         "markdown" => "Markdown",
         "css" => "CSS",
         "html" => "HTML",
+        "vue" => "Vue",
         _ => "Plain text",
     }
 }

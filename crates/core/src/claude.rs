@@ -142,12 +142,25 @@
 //! `--allowedTools` / `permissions.allow` rule in the user's settings. Nothing blocks: Claude is
 //! told the call was denied and carries on.
 //!
-//! How the UI learns about it today: the denied call arrives as `ToolUse` followed by
-//! `ToolResult { ok: false, .. }`, and Claude usually says in its answer that it was not allowed.
-//! The docs also say the final result message lists the denials in `permission_denials`, and that
-//! `permission_denied` system messages appear in the stream (stated for
-//! `--permission-prompts none`). Neither is parsed yet; a permission UI would add a
-//! `ClaudeEvent` for them, or answer `can_use_tool` control requests over stdin.
+//! A call that is not pre-approved and not outright denied arrives instead as a `can_use_tool`
+//! control request on stdout (interleaved with the regular stream-json lines, same envelope as
+//! the `interrupt` request this app already sends, see [`interrupt_line`]):
+//! `{"type":"control_request","request_id":"...","request":{"subtype":"can_use_tool",
+//! "tool_name":"Bash","input":{"command":"..."}}}`. [`parse_control_request`] turns this into
+//! [`ClaudeEvent::PermissionRequest`]; [`Session::respond_permission`] answers it with a
+//! `control_response` line:
+//! `{"type":"control_response","response":{"subtype":"success","request_id":"...",
+//! "response":{"behavior":"allow","updatedInput":...}}}` (or `"behavior":"deny","message":"..."`).
+//! The `{"behavior":...}` shape is the Agent SDK's `canUseTool` callback return type (from the
+//! TypeScript SDK docs), not observed on the wire; `updatedInput` is always the original `input`
+//! sent back unchanged (this app does not let the user edit a call before allowing it). None of
+//! this was run against a real CLI (see the top of this file for why: nested `claude` runs here
+//! produced no output at all).
+//!
+//! A call still denied outright (nothing answers it in time, or a rule denies it with no prompt)
+//! still arrives as `ToolUse` followed by `ToolResult { ok: false, .. }`, with the tool named in
+//! the final result's `permission_denials` ([`denied_tools`]), and Claude usually says in its
+//! answer that it was not allowed.
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -157,12 +170,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use wait_timeout::ChildExt;
 
 use base64::Engine;
 
-use crate::api::{Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions, RateWindow};
+use crate::api::{Attachment, ClaudeConnection, ClaudeEvent, ClaudeOptions, McpServerConfig, RateWindow};
 
 /// The error when the `claude` program is not on the PATH.
 pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `claude` once to log in";
@@ -212,9 +225,29 @@ pub fn parse_line(line: &str) -> Vec<ClaudeEvent> {
         "user" => parse_user(&value),
         "result" => parse_result(&value),
         "rate_limit_event" => parse_rate_limits(&value),
+        "control_request" => parse_control_request(&value),
         "error" => vec![ClaudeEvent::Error(error_message(&value))],
         _ => Vec::new(),
     }
+}
+
+/// A `can_use_tool` control request (see the module docs' "Permissions" section) into
+/// [`ClaudeEvent::PermissionRequest`]. Any other `control_request` subtype (this app currently
+/// sends `interrupt` requests but does not expect to receive any) gives nothing.
+fn parse_control_request(value: &Value) -> Vec<ClaudeEvent> {
+    let Some(request) = value.get("request") else {
+        return Vec::new();
+    };
+    if str_field(request, "subtype") != Some("can_use_tool") {
+        return Vec::new();
+    }
+    let Some(request_id) = str_field(value, "request_id").map(String::from) else {
+        return Vec::new();
+    };
+    let tool_name = str_field(request, "tool_name").unwrap_or_default().to_string();
+    let input = request.get("input").cloned().unwrap_or(Value::Null);
+    let summary = tool_summary(&tool_name, &input);
+    vec![ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input }]
 }
 
 fn parse_system(value: &Value) -> Vec<ClaudeEvent> {
@@ -328,8 +361,10 @@ fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
         .filter(|block| str_field(block, "type") == Some("tool_result"))
         .map(|block| {
             let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-            let server_url = crate::dev_server::announced_url(&tool_result_text(block));
-            ClaudeEvent::ToolResult { ok: !is_error, server_url }
+            let text = tool_result_text(block);
+            let server_url = crate::dev_server::announced_url(&text);
+            let reason = is_error.then(|| one_line(&text, SUMMARY_CHARS)).filter(|r| !r.is_empty());
+            ClaudeEvent::ToolResult { ok: !is_error, server_url, reason }
         })
         .collect()
 }
@@ -520,7 +555,7 @@ pub fn env_to_remove(connection: ClaudeConnection) -> &'static [&'static str] {
 /// The arguments for the CLI with the default permission mode and effort, see
 /// [`build_args_with`].
 pub fn build_args(model: Option<&str>, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
-    build_args_with(&Launch { model: model.map(String::from), ..Launch::default() }, resume, add_dirs)
+    build_args_with(&Launch { model: model.map(String::from), ..Launch::default() }, resume, add_dirs, None, &[])
 }
 
 /// What a CLI process is started with, apart from the conversation and the folders. A change of
@@ -547,8 +582,18 @@ impl Launch {
 }
 
 /// The arguments for the CLI. The permission mode goes through [`permission_mode_arg`], the
-/// effort through [`effort_arg`]. `--add-dir` comes last because it takes a list.
-pub fn build_args_with(launch: &Launch, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
+/// effort through [`effort_arg`]. `system_prompt_addition` (trimmed; empty adds nothing) becomes
+/// `--append-system-prompt`; `mcp_servers` (empty: nothing) becomes `--mcp-config` with a JSON
+/// string in the standard `{"mcpServers": {name: {command, args, env}}}` shape, without
+/// `--strict-mcp-config` so the project's own MCP configuration still applies too. `--add-dir`
+/// comes last because it takes a list.
+pub fn build_args_with(
+    launch: &Launch,
+    resume: Option<&str>,
+    add_dirs: &[PathBuf],
+    system_prompt_addition: Option<&str>,
+    mcp_servers: &[McpServerConfig],
+) -> Vec<OsString> {
     let model = launch.model.as_deref();
     let permission_mode = launch.permission_mode.as_deref();
     let mut args: Vec<OsString> = [
@@ -577,11 +622,39 @@ pub fn build_args_with(launch: &Launch, resume: Option<&str>, add_dirs: &[PathBu
         args.push("--resume".into());
         args.push(id.into());
     }
+    if let Some(addition) = system_prompt_addition.map(str::trim).filter(|a| !a.is_empty()) {
+        args.push("--append-system-prompt".into());
+        args.push(addition.into());
+    }
+    if let Some(config) = mcp_config_json(mcp_servers) {
+        args.push("--mcp-config".into());
+        args.push(config.into());
+    }
     for dir in add_dirs {
         args.push("--add-dir".into());
         args.push(dir.into());
     }
     args
+}
+
+/// The `--mcp-config` value for `servers` (only the enabled ones): a JSON string in the standard
+/// `{"mcpServers": {name: {command, args, env}}}` shape (the same shape Claude Desktop and
+/// `.mcp.json` use). `None` when there is nothing enabled, so the flag is left out entirely.
+fn mcp_config_json(servers: &[McpServerConfig]) -> Option<String> {
+    let enabled: Vec<&McpServerConfig> = servers.iter().filter(|s| s.enabled && !s.name.trim().is_empty()).collect();
+    if enabled.is_empty() {
+        return None;
+    }
+    let servers: Map<String, Value> = enabled
+        .into_iter()
+        .map(|s| {
+            (
+                s.name.clone(),
+                json!({ "command": s.command, "args": s.args, "env": s.env }),
+            )
+        })
+        .collect();
+    Some(json!({ "mcpServers": servers }).to_string())
 }
 
 /// The stdin line (without the newline) that sends `prompt` with `attachments` as one user
@@ -694,6 +767,22 @@ fn interrupt_line(request_id: &str) -> String {
     .to_string()
 }
 
+/// The stdin line (without the newline) that answers a `can_use_tool` control request (see the
+/// module docs' "Permissions" section): `allow` runs the call with `input` sent back unchanged,
+/// else Claude is told the user did not allow it.
+fn permission_response_line(request_id: &str, allow: bool, input: &Value) -> String {
+    let response = if allow {
+        json!({ "behavior": "allow", "updatedInput": input })
+    } else {
+        json!({ "behavior": "deny", "message": "The user did not allow this tool call." })
+    };
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": response }
+    })
+    .to_string()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Session
 // ---------------------------------------------------------------------------------------------
@@ -720,6 +809,10 @@ struct Shared {
     cwd: PathBuf,
     add_dirs: Vec<PathBuf>,
     connection: ClaudeConnection,
+    /// Fixed for the session's whole life, like `add_dirs`: see [`ClaudeOptions::system_prompt_addition`].
+    system_prompt_addition: Option<String>,
+    /// Fixed for the session's whole life, like `add_dirs`: see [`ClaudeOptions::mcp_servers`].
+    mcp_servers: Vec<McpServerConfig>,
     on_event: Callback,
     state: Mutex<State>,
     /// Signalled whenever `state` changes in a way a waiting thread cares about.
@@ -808,6 +901,8 @@ impl Session {
             cwd: cwd.to_path_buf(),
             add_dirs: options.add_dirs.clone(),
             connection: options.connection,
+            system_prompt_addition: options.system_prompt_addition.clone().filter(|a| !a.trim().is_empty()),
+            mcp_servers: options.mcp_servers.clone(),
             on_event,
             state: Mutex::new(State {
                 process: None,
@@ -954,6 +1049,22 @@ impl Session {
             // No thread to wait on: stop the hard way now.
             Err(_) => shared.kill_turn(generation),
         }
+    }
+
+    /// Answers a `can_use_tool` control request reported as [`ClaudeEvent::PermissionRequest`]
+    /// (see the module docs' "Permissions" section): `allow` lets the call run, with `input` sent
+    /// back unchanged; otherwise Claude is told the user did not allow it and carries on. Returns
+    /// at once; does nothing if the process has since exited or restarted (the request_id was for
+    /// an earlier one) — the request is then simply never answered.
+    pub fn respond_permission(&self, request_id: &str, allow: bool, input: &Value) {
+        let stdin = {
+            let state = lock(&self.shared.state);
+            let Some(process) = &state.process else {
+                return;
+            };
+            process.stdin.clone()
+        };
+        let _ = write_line(&stdin, &permission_response_line(request_id, allow, input));
     }
 
     /// True when the CLI process is gone and the next [`Session::send`] would fail: it exited or
@@ -1151,7 +1262,13 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     let mut command = crate::env::command(&config.program);
     command
         .args(&config.pre_args)
-        .args(build_args_with(&state.launch, resume, &shared.add_dirs))
+        .args(build_args_with(
+            &state.launch,
+            resume,
+            &shared.add_dirs,
+            shared.system_prompt_addition.as_deref(),
+            &shared.mcp_servers,
+        ))
         .current_dir(&shared.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1332,6 +1449,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     // -- parser --------------------------------------------------------------------------------
 
@@ -1545,20 +1663,48 @@ mod tests {
     #[test]
     fn tool_result_gives_tool_result() {
         let ok = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":"{\n  \"name\": \"acme/backend\"\n}"}]"#);
-        assert_eq!(parse_line(&ok), vec![ClaudeEvent::ToolResult { ok: true, server_url: None }]);
+        assert_eq!(parse_line(&ok), vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None }]);
 
         let explicit = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":[{"type":"text","text":"done"}],"is_error":false}]"#);
-        assert_eq!(parse_line(&explicit), vec![ClaudeEvent::ToolResult { ok: true, server_url: None }]);
+        assert_eq!(parse_line(&explicit), vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None }]);
 
         let denied = user(
             r#"[{"type":"tool_result","content":"Claude requested permissions to use Bash, but you haven't granted it yet.","is_error":true,"tool_use_id":"toolu_02"}]"#,
         );
-        assert_eq!(parse_line(&denied), vec![ClaudeEvent::ToolResult { ok: false, server_url: None }]);
+        assert_eq!(
+            parse_line(&denied),
+            vec![ClaudeEvent::ToolResult {
+                ok: false,
+                server_url: None,
+                reason: Some("Claude requested permissions to use Bash, but you haven't granted it yet.".into()),
+            }]
+        );
 
         let two = user(
             r#"[{"type":"tool_result","tool_use_id":"a","content":"x"},{"type":"text","text":"note"},{"type":"tool_result","tool_use_id":"b","content":"y","is_error":true}]"#,
         );
-        assert_eq!(parse_line(&two), vec![ClaudeEvent::ToolResult { ok: true, server_url: None }, ClaudeEvent::ToolResult { ok: false, server_url: None }]);
+        assert_eq!(
+            parse_line(&two),
+            vec![
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None },
+                ClaudeEvent::ToolResult { ok: false, server_url: None, reason: Some("y".into()) },
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_result_reason_is_cut_to_one_line() {
+        let long = "x".repeat(120);
+        let line = user(&format!(r#"[{{"type":"tool_result","tool_use_id":"t","content":"{long}\nmore","is_error":true}}]"#));
+        let ClaudeEvent::ToolResult { reason: Some(reason), .. } = &parse_line(&line)[0] else {
+            panic!("expected a reason");
+        };
+        assert_eq!(*reason, one_line(&format!("{long}\nmore"), SUMMARY_CHARS));
+        assert!(reason.ends_with('…'));
+
+        // whitespace-only content gives no reason, not an empty one
+        let blank = user(r#"[{"type":"tool_result","tool_use_id":"t","content":"   ","is_error":true}]"#);
+        assert_eq!(parse_line(&blank), vec![ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None }]);
     }
 
     #[test]
@@ -1567,12 +1713,12 @@ mod tests {
             r#"[{"tool_use_id":"t","type":"tool_result","content":"  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/\n"}]"#,
         );
         let url = Some("http://localhost:5173/".to_string());
-        assert_eq!(parse_line(&vite), vec![ClaudeEvent::ToolResult { ok: true, server_url: url.clone() }]);
+        assert_eq!(parse_line(&vite), vec![ClaudeEvent::ToolResult { ok: true, server_url: url.clone(), reason: None }]);
 
         let in_parts = user(
             r#"[{"tool_use_id":"t","type":"tool_result","content":[{"type":"text","text":"<stdout>\n  ➜  Local:   http://localhost:5173/\n</stdout>"}]}]"#,
         );
-        assert_eq!(parse_line(&in_parts), vec![ClaudeEvent::ToolResult { ok: true, server_url: url }]);
+        assert_eq!(parse_line(&in_parts), vec![ClaudeEvent::ToolResult { ok: true, server_url: url, reason: None }]);
     }
 
     #[test]
@@ -1595,7 +1741,7 @@ mod tests {
         assert_eq!(parse_line(streamed), vec![]);
 
         let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"3 files"}]},"parent_tool_use_id":"toolu_parent","session_id":"s1"}"#;
-        assert_eq!(parse_line(result), vec![ClaudeEvent::ToolResult { ok: true, server_url: None }]);
+        assert_eq!(parse_line(result), vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None }]);
     }
 
     #[test]
@@ -1709,7 +1855,11 @@ mod tests {
     fn unknown_types_give_nothing() {
         for line in [
             r#"{"type":"control_response","response":{"subtype":"success","request_id":"ws-interrupt-1","response":{"still_queued":[]}}}"#,
-            r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf /"}}}"#,
+            // a control_request subtype other than can_use_tool (this app only ever sends
+            // "interrupt" ones; receiving one back would be unexpected, but still ignored)
+            r#"{"type":"control_request","request_id":"r1","request":{"subtype":"interrupt"}}"#,
+            r#"{"type":"control_request","request_id":"r1","request":{}}"#,
+            r#"{"type":"control_request"}"#,
             r#"{"type":"prompt_suggestion","suggestion":"run the tests"}"#,
             r#"{"type":"tool_progress","tool_use_id":"t","elapsed_time_seconds":3}"#,
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
@@ -1849,12 +1999,12 @@ mod tests {
             permission_mode: Some(mode.into()),
             ..Launch::default()
         };
-        let args = strings(&build_args_with(&launch(Some("opus"), "plan"), None, &[]));
+        let args = strings(&build_args_with(&launch(Some("opus"), "plan"), None, &[], None, &[]));
         assert_eq!(args[7..], ["--permission-mode", "plan", "--model", "opus"]);
-        let args = strings(&build_args_with(&launch(None, "bypassPermissions"), None, &[]));
+        let args = strings(&build_args_with(&launch(None, "bypassPermissions"), None, &[], None, &[]));
         assert_eq!(args[7..], ["--permission-mode", "bypassPermissions"]);
         assert!(!args.iter().any(|a| a.contains("dangerously")), "{args:?}");
-        assert_eq!(strings(&build_args_with(&launch(None, "nonsense"), None, &[])), BASE_ARGS);
+        assert_eq!(strings(&build_args_with(&launch(None, "nonsense"), None, &[], None, &[])), BASE_ARGS);
     }
 
     #[test]
@@ -1867,12 +2017,42 @@ mod tests {
         assert_eq!(effort_arg(Some("bogus")), None);
         assert_eq!(effort_arg(Some("--model")), None);
         let with = |effort: &str| Launch { effort: Some(effort.into()), ..Launch::default() };
-        let args = strings(&build_args_with(&with("max"), Some("abc"), &[PathBuf::from("/p/b")]));
+        let args = strings(&build_args_with(&with("max"), Some("abc"), &[PathBuf::from("/p/b")], None, &[]));
         assert_eq!(args[..9], BASE_ARGS);
         assert_eq!(args[9..], ["--effort", "max", "--resume", "abc", "--add-dir", "/p/b"]);
         let both = Launch { model: Some("opus".into()), effort: Some("low".into()), ..Launch::default() };
-        assert_eq!(strings(&build_args_with(&both, None, &[]))[9..], ["--model", "opus", "--effort", "low"]);
-        assert_eq!(strings(&build_args_with(&with("extreme"), None, &[])), BASE_ARGS);
+        assert_eq!(strings(&build_args_with(&both, None, &[], None, &[]))[9..], ["--model", "opus", "--effort", "low"]);
+        assert_eq!(strings(&build_args_with(&with("extreme"), None, &[], None, &[])), BASE_ARGS);
+    }
+
+    #[test]
+    fn system_prompt_addition_is_appended() {
+        let args = strings(&build_args_with(&Launch::default(), None, &[], Some("  Always use tabs.  "), &[]));
+        assert_eq!(args[9..], ["--append-system-prompt", "Always use tabs."]);
+        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], Some("   "), &[])), BASE_ARGS, "blank adds nothing");
+        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], None, &[])), BASE_ARGS);
+    }
+
+    #[test]
+    fn mcp_servers_become_mcp_config() {
+        let server = McpServerConfig {
+            name: "docs".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "docs-mcp".into()],
+            env: BTreeMap::from([("API_KEY".to_string(), "x".to_string())]),
+            enabled: true,
+        };
+        let args = strings(&build_args_with(&Launch::default(), None, &[], None, std::slice::from_ref(&server)));
+        assert_eq!(args[9], "--mcp-config");
+        let config: Value = serde_json::from_str(&args[10]).unwrap();
+        assert_eq!(config["mcpServers"]["docs"]["command"], "npx");
+        assert_eq!(config["mcpServers"]["docs"]["args"], json!(["-y", "docs-mcp"]));
+        assert_eq!(config["mcpServers"]["docs"]["env"]["API_KEY"], "x");
+        assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+
+        // a disabled server is left out entirely, and the flag disappears with it
+        let disabled = McpServerConfig { enabled: false, ..server };
+        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], None, &[disabled])), BASE_ARGS);
     }
 
     #[test]
@@ -2036,6 +2216,58 @@ mod tests {
     }
 
     #[test]
+    fn can_use_tool_is_a_permission_request() {
+        let line = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf /tmp/x"}}}"#;
+        assert_eq!(
+            parse_line(line),
+            vec![ClaudeEvent::PermissionRequest {
+                request_id: "r1".into(),
+                tool_name: "Bash".into(),
+                summary: "rm -rf /tmp/x".into(),
+                input: json!({"command": "rm -rf /tmp/x"}),
+            }]
+        );
+    }
+
+    #[test]
+    fn can_use_tool_without_input_has_no_summary() {
+        let line = r#"{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion"}}"#;
+        assert_eq!(
+            parse_line(line),
+            vec![ClaudeEvent::PermissionRequest {
+                request_id: "r2".into(),
+                tool_name: "AskUserQuestion".into(),
+                summary: String::new(),
+                input: Value::Null,
+            }]
+        );
+    }
+
+    #[test]
+    fn can_use_tool_without_a_request_id_gives_nothing() {
+        let line = r#"{"type":"control_request","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}"#;
+        assert_eq!(parse_line(line), vec![]);
+    }
+
+    #[test]
+    fn permission_response_lines_are_well_formed() {
+        let input = json!({"command": "rm -rf /tmp/x"});
+        let allow = permission_response_line("r1", true, &input);
+        assert!(!allow.contains('\n'));
+        let value: Value = serde_json::from_str(&allow).unwrap();
+        assert_eq!(value["type"], "control_response");
+        assert_eq!(value["response"]["subtype"], "success");
+        assert_eq!(value["response"]["request_id"], "r1");
+        assert_eq!(value["response"]["response"]["behavior"], "allow");
+        assert_eq!(value["response"]["response"]["updatedInput"], input);
+
+        let deny = permission_response_line("r1", false, &input);
+        let value: Value = serde_json::from_str(&deny).unwrap();
+        assert_eq!(value["response"]["response"]["behavior"], "deny");
+        assert!(value["response"]["response"]["message"].as_str().unwrap().contains("did not allow"));
+    }
+
+    #[test]
     fn session_can_cross_threads() {
         fn check<T: Send + Sync>() {}
         check::<Session>();
@@ -2102,6 +2334,20 @@ while IFS= read -r line; do
     *hang*)
       init
       delta "working " ;;
+    *permcheck*)
+      init
+      echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Bash","input":{"command":"rm -rf /tmp/x"}}]},"parent_tool_use_id":null}'
+      echo '{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf /tmp/x"}}}'
+      IFS= read -r reply
+      printf '%s\n' "$reply" >> "$dir/stdin.log"
+      case "$reply" in
+        *'"behavior":"allow"'*)
+          echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":"removed"}]},"parent_tool_use_id":null}'
+          echo '{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0.001}' ;;
+        *)
+          echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":"denied","is_error":true}]},"parent_tool_use_id":null}'
+          echo '{"type":"result","subtype":"success","is_error":false,"result":"not allowed","total_cost_usd":0.001,"permission_denials":[{"tool_name":"Bash"}]}' ;;
+      esac ;;
     *)
       init
       echo 'this line is not json'
@@ -2229,7 +2475,7 @@ done
                 ClaudeEvent::TextDelta("at the code.".into()),
                 ClaudeEvent::Text("Let me look at the code.".into()),
                 ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into() },
-                ClaudeEvent::ToolResult { ok: true, server_url: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None },
                 ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123), denied_tools: Vec::new() },
             ]
         }
@@ -2474,6 +2720,56 @@ done
             fake.assert_quiet();
             assert_eq!(fake.log("stdin.log").len(), 1); // no control request was written
             assert!(is_running(&fake.pid()));
+        }
+
+        #[test]
+        fn respond_permission_allow_writes_the_control_response_and_the_call_runs() {
+            let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            fake.session.send("permcheck", &[]).unwrap();
+            let request = fake.until(|e| matches!(e, ClaudeEvent::PermissionRequest { .. }));
+            let ClaudeEvent::PermissionRequest { request_id, tool_name, input, .. } = &request[2] else {
+                panic!("expected a PermissionRequest, got {request:?}");
+            };
+            assert_eq!(request_id, "perm-1");
+            assert_eq!(tool_name, "Bash");
+            assert_eq!(input, &json!({"command": "rm -rf /tmp/x"}));
+
+            fake.session.respond_permission(request_id, true, input);
+            assert_eq!(
+                fake.until_done(),
+                vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None }, ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: Vec::new() }]
+            );
+
+            let stdin = fake.log("stdin.log");
+            assert_eq!(stdin.len(), 2, "{stdin:?}");
+            let response: Value = serde_json::from_str(&stdin[1]).unwrap();
+            assert_eq!(response["type"], "control_response");
+            assert_eq!(response["response"]["request_id"], "perm-1");
+            assert_eq!(response["response"]["response"]["behavior"], "allow");
+            assert_eq!(response["response"]["response"]["updatedInput"], json!({"command": "rm -rf /tmp/x"}));
+        }
+
+        #[test]
+        fn respond_permission_deny_writes_the_control_response_and_the_call_is_refused() {
+            let fake = Fake::start(None, &[], INTERRUPT_GRACE);
+            fake.session.send("permcheck", &[]).unwrap();
+            let request = fake.until(|e| matches!(e, ClaudeEvent::PermissionRequest { .. }));
+            let ClaudeEvent::PermissionRequest { request_id, input, .. } = &request[2] else {
+                panic!("expected a PermissionRequest, got {request:?}");
+            };
+
+            fake.session.respond_permission(request_id, false, input);
+            assert_eq!(
+                fake.until_done(),
+                vec![
+                    ClaudeEvent::ToolResult { ok: false, server_url: None, reason: Some("denied".into()) },
+                    ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: vec!["Bash".into()] }
+                ]
+            );
+
+            let response: Value = serde_json::from_str(&fake.log("stdin.log")[1]).unwrap();
+            assert_eq!(response["response"]["response"]["behavior"], "deny");
+            assert!(response["response"]["response"]["message"].as_str().unwrap().contains("did not allow"));
         }
 
         #[test]

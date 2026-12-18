@@ -60,7 +60,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::api::{Attachment, ClaudeEvent, ClaudeOptions, PastSession, TranscriptItem};
+use crate::api::{Attachment, ClaudeEvent, ClaudeOptions, McpServerConfig, PastSession, TranscriptItem};
 use crate::claude::{collect_stderr, join_within, lock, IMAGE_MEDIA_TYPES, MAX_IMAGE_BYTES, TERM_GRACE};
 
 /// The error when no `codex` program can be found.
@@ -272,7 +272,7 @@ impl Parser {
                 Some("command_execution") => crate::dev_server::announced_url(str_field(item, "aggregated_output").unwrap_or_default()),
                 _ => None,
             };
-            events.extend((0..rows).map(|_| ClaudeEvent::ToolResult { ok, server_url: server_url.clone() }));
+            events.extend((0..rows).map(|_| ClaudeEvent::ToolResult { ok, server_url: server_url.clone(), reason: None }));
         }
         events
     }
@@ -392,8 +392,12 @@ impl Launch {
 }
 
 /// The arguments for one turn. `images` are files to attach. `add_dirs` are only passed with
-/// `workspace-write`: they are made writable, which means nothing in the other modes.
-pub fn build_args(launch: &Launch, resume: Option<&str>, add_dirs: &[PathBuf], images: &[PathBuf]) -> Vec<OsString> {
+/// `workspace-write`: they are made writable, which means nothing in the other modes. `mcp_servers`
+/// (only the enabled ones) become `-c mcp_servers.<name>.*` config overrides, the same way
+/// `approval_policy` and `model_reasoning_effort` already are below — **not verified against a
+/// real `codex` CLI** (none is installed where this was written; see the module docs' "What was
+/// checked" section, which this was not part of).
+pub fn build_args(launch: &Launch, resume: Option<&str>, add_dirs: &[PathBuf], images: &[PathBuf], mcp_servers: &[McpServerConfig]) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["exec".into()];
     // `-i` takes several values: each is ended by the next flag
     for image in images {
@@ -404,6 +408,7 @@ pub fn build_args(launch: &Launch, resume: Option<&str>, add_dirs: &[PathBuf], i
     for arg in ["--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"", "-s", sandbox] {
         args.push(arg.into());
     }
+    args.extend(mcp_server_overrides(mcp_servers));
     if let Some(model) = clean_model(launch.model.as_deref()) {
         args.push("-m".into());
         args.push(model.into());
@@ -424,6 +429,33 @@ pub fn build_args(launch: &Launch, resume: Option<&str>, add_dirs: &[PathBuf], i
     }
     args.push("-".into());
     args
+}
+
+/// `-c mcp_servers.<name>.command="..."` (and `.args`, `.env.<KEY>`) for each enabled, named
+/// server, using TOML value syntax (a quoted string or array of quoted strings) the same way
+/// `approval_policy="never"` already does above.
+fn mcp_server_overrides(servers: &[McpServerConfig]) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for server in servers.iter().filter(|s| s.enabled && !s.name.trim().is_empty()) {
+        let name = &server.name;
+        args.push("-c".into());
+        args.push(format!("mcp_servers.{name}.command={}", toml_string(&server.command)).into());
+        if !server.args.is_empty() {
+            let list = server.args.iter().map(|a| toml_string(a)).collect::<Vec<_>>().join(", ");
+            args.push("-c".into());
+            args.push(format!("mcp_servers.{name}.args=[{list}]").into());
+        }
+        for (key, value) in &server.env {
+            args.push("-c".into());
+            args.push(format!("mcp_servers.{name}.env.{key}={}", toml_string(value)).into());
+        }
+    }
+    args
+}
+
+/// `value` as a quoted TOML string: backslashes and quotes escaped.
+fn toml_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// The prompt text and the images of a message. Files are listed under "Attached files:" with
@@ -503,6 +535,12 @@ struct Shared {
     pre_args: Vec<OsString>,
     cwd: PathBuf,
     add_dirs: Vec<PathBuf>,
+    /// Fixed for the session's whole life, like `add_dirs`: see
+    /// [`ClaudeOptions::system_prompt_addition`]. `codex exec` has no system-prompt flag, so this
+    /// is prepended to every turn's prompt text instead (see [`Session::send`]).
+    system_prompt_addition: Option<String>,
+    /// Fixed for the session's whole life, like `add_dirs`: see [`ClaudeOptions::mcp_servers`].
+    mcp_servers: Vec<McpServerConfig>,
     stop_grace: Duration,
     on_event: Callback,
     state: Mutex<State>,
@@ -559,6 +597,8 @@ impl Session {
             pre_args,
             cwd: cwd.to_path_buf(),
             add_dirs: options.add_dirs.clone(),
+            system_prompt_addition: options.system_prompt_addition.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(String::from),
+            mcp_servers: options.mcp_servers.clone(),
             stop_grace,
             on_event,
             state: Mutex::new(State {
@@ -582,8 +622,15 @@ impl Session {
     /// Starts a turn with this prompt. Returns once the CLI runs; the answer arrives through
     /// `on_event`. Fails, sending nothing, when an attachment is refused, a turn is still
     /// running, or the CLI can not be started.
+    ///
+    /// `codex exec` has no system-prompt flag: [`Shared::system_prompt_addition`], when set, is
+    /// prepended to every turn's prompt (not just the first), since each turn is its own process.
     pub fn send(&self, prompt: &str, attachments: &[Attachment]) -> Result<(), String> {
-        let (text, images) = prompt_parts(prompt, attachments, &self.shared.cwd)?;
+        let prompt = match self.shared.system_prompt_addition.as_deref() {
+            Some(addition) => format!("{addition}\n\n{prompt}"),
+            None => prompt.to_string(),
+        };
+        let (text, images) = prompt_parts(&prompt, attachments, &self.shared.cwd)?;
         let mut state = lock(&self.shared.state);
         if state.closed {
             return Err("This Codex session was closed".to_string());
@@ -594,7 +641,7 @@ impl Session {
         let scratch = if images.is_empty() { None } else { Some(write_images(&images)?) };
         let image_paths = scratch.as_ref().map(|(_, paths)| paths.clone()).unwrap_or_default();
         let scratch_dir = scratch.map(|(dir, _)| dir);
-        let args = build_args(&state.launch, state.thread_id.as_deref(), &self.shared.add_dirs, &image_paths);
+        let args = build_args(&state.launch, state.thread_id.as_deref(), &self.shared.add_dirs, &image_paths, &self.shared.mcp_servers);
 
         let mut command = crate::env::command(&self.shared.program);
         command
@@ -681,6 +728,11 @@ impl Session {
     pub fn permission_mode(&self) -> String {
         lock(&self.shared.state).launch.sandbox.clone()
     }
+
+    /// A no-op: Codex always runs with `approval_policy="never"` (see the module docs), so it
+    /// never sends a `PermissionRequest` for this to answer. Exists only so
+    /// [`crate::api::ClaudeSession`]'s `both!` macro has a matching method on both variants.
+    pub fn respond_permission(&self, _request_id: &str, _allow: bool, _input: &Value) {}
 
     /// Interrupts the running turn (SIGINT, then a kill after the grace time); a
     /// `Done { ok: false, .. }` follows. Does nothing when idle. Returns at once.
@@ -1276,6 +1328,7 @@ fn first_prompt(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::mpsc;
 
     // Lines as codex-cli 0.177.4 printed them (see the module docs).
@@ -1308,13 +1361,13 @@ mod tests {
                 ClaudeEvent::SessionStarted { session_id: "01a28593-b11d-78f2-9c11-d96984d384d4".into(), model: None },
                 ClaudeEvent::Text("I’ll read `a.txt` and then run `ls` in the workspace.".into()),
                 tool("Bash", "cat a.txt"),
-                ClaudeEvent::ToolResult { ok: true, server_url: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None },
                 tool("Bash", "ls"),
-                ClaudeEvent::ToolResult { ok: false, server_url: None },
+                ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None },
                 tool("Write", "/private/tmp/codex-probe/b.txt"),
                 tool("Edit", "/private/tmp/codex-probe/a.txt"),
-                ClaudeEvent::ToolResult { ok: true, server_url: None },
-                ClaudeEvent::ToolResult { ok: true, server_url: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None },
                 ClaudeEvent::Text("hello".into()),
                 ClaudeEvent::Done { ok: true, cost_usd: None, denied_tools: Vec::new() },
             ]
@@ -1343,7 +1396,7 @@ mod tests {
         }
         // a tool item that only completes still gets its row
         let late = r#"{"type":"item.completed","item":{"id":"x","type":"file_change","changes":[{"path":"/a","kind":"delete"}],"status":"failed"}}"#;
-        assert_eq!(parser.line(late), vec![tool("Delete", "/a"), ClaudeEvent::ToolResult { ok: false, server_url: None }]);
+        assert_eq!(parser.line(late), vec![tool("Delete", "/a"), ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None }]);
         let search = r#"{"type":"item.started","item":{"id":"w","type":"web_search","query":"rust  gpui"}}"#;
         assert_eq!(parser.line(search), vec![tool("WebSearch", "rust gpui")]);
         let mcp = r#"{"type":"item.started","item":{"id":"m","type":"mcp_tool_call","server":"docs","tool":"search","status":"in_progress"}}"#;
@@ -1355,7 +1408,7 @@ mod tests {
         let mut parser = Parser::default();
         parser.line(r#"{"type":"item.started","item":{"id":"c","type":"command_execution","command":"/bin/zsh -lc 'npm run dev'","status":"in_progress"}}"#);
         let done = r#"{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"/bin/zsh -lc 'npm run dev'","aggregated_output":"  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/\n","exit_code":0,"status":"completed"}}"#;
-        assert_eq!(parser.line(done), vec![ClaudeEvent::ToolResult { ok: true, server_url: Some("http://localhost:5173/".into()) }]);
+        assert_eq!(parser.line(done), vec![ClaudeEvent::ToolResult { ok: true, server_url: Some("http://localhost:5173/".into()), reason: None }]);
     }
 
     #[test]
@@ -1371,7 +1424,7 @@ mod tests {
     #[test]
     fn arguments() {
         let launch = Launch { model: Some("gpt-6-luna".into()), effort: Some("High".into()), sandbox: "workspace-write".into() };
-        let args = build_args(&launch, Some("t1"), &[PathBuf::from("/p/main/frontend")], &[PathBuf::from("/tmp/i.png")]);
+        let args = build_args(&launch, Some("t1"), &[PathBuf::from("/p/main/frontend")], &[PathBuf::from("/tmp/i.png")], &[]);
         let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(
             args,
@@ -1383,12 +1436,35 @@ mod tests {
         );
         // unknown sandbox and effort fall back; add-dir only means something with workspace-write
         let odd = Launch { model: Some("  ".into()), effort: Some("huge".into()), sandbox: "nope".into() };
-        let args: Vec<String> = build_args(&odd, None, &[], &[]).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let args: Vec<String> = build_args(&odd, None, &[], &[], &[]).iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args.join(" "), "exec --json --skip-git-repo-check -c approval_policy=\"never\" -s workspace-write -");
         let read_only = Launch { sandbox: "read-only".into(), ..Launch::default() };
-        let args = build_args(&read_only, None, &[PathBuf::from("/x")], &[]);
+        let args = build_args(&read_only, None, &[PathBuf::from("/x")], &[], &[]);
         assert!(!args.iter().any(|a| a == "--add-dir"));
         assert_eq!(sandbox_arg(Some(" danger-full-access ")), FULL_ACCESS_MODE);
+    }
+
+    #[test]
+    fn mcp_servers_become_c_overrides() {
+        let server = McpServerConfig {
+            name: "docs".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "docs-mcp".into()],
+            env: BTreeMap::from([("API_KEY".to_string(), "x".to_string())]),
+            enabled: true,
+        };
+        let args: Vec<String> = build_args(&Launch::default(), None, &[], &[], std::slice::from_ref(&server))
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["-c", "mcp_servers.docs.command=\"npx\""]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-c", "mcp_servers.docs.args=[\"-y\", \"docs-mcp\"]"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-c", "mcp_servers.docs.env.API_KEY=\"x\""]), "{args:?}");
+
+        // a disabled server adds no overrides at all
+        let disabled = McpServerConfig { enabled: false, ..server };
+        let args = build_args(&Launch::default(), None, &[], &[], &[disabled]);
+        assert!(!args.iter().any(|a| a.to_string_lossy().contains("mcp_servers")));
     }
 
     #[test]

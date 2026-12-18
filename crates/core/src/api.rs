@@ -53,6 +53,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub use crate::git::{FileChange, RepoStatus};
 
@@ -662,10 +663,18 @@ pub fn git_last_commit_message(repo_dir: &Path) -> Option<String> {
     crate::gitops::last_commit_message(repo_dir)
 }
 
-/// Asks Claude (the `claude` CLI, one-shot, no tools) for a commit message for the ticked
-/// files of `repos`; with `amend` for the last commit with them added. Takes a few seconds.
-pub fn generate_commit_message(repos: &[CommitChanges], amend: bool, connection: ClaudeConnection) -> Result<String, String> {
-    crate::commit_message::generate(repos, amend, connection)
+/// Asks `provider`'s CLI (one-shot, no tools) for a commit message for the ticked files of
+/// `repos`; with `amend` for the last commit with them added. `system_prompt`: the stored
+/// [`ClaudeSettings::commit_message_instructions`], or empty to use the built-in default. Takes a
+/// few seconds.
+pub fn generate_commit_message(
+    repos: &[CommitChanges],
+    amend: bool,
+    connection: ClaudeConnection,
+    provider: Provider,
+    system_prompt: &str,
+) -> Result<String, String> {
+    crate::commit_message::generate(repos, amend, connection, provider, system_prompt)
 }
 
 pub use crate::commit_message::RepoChanges as CommitChanges;
@@ -880,11 +889,22 @@ pub enum ClaudeEvent {
     /// Claude calls a tool. `summary` is one line, e.g. the file path or the command; empty for
     /// tools without a rule.
     ToolUse { name: String, summary: String },
+    /// Claude asked whether it may use a tool and is waiting for an answer (the CLI's
+    /// `can_use_tool` control request; see the "Permissions" section of the `claude` module
+    /// docs). Answer with [`ClaudeSession::respond_permission`]. `summary` is built the same way
+    /// as [`ToolUse`]'s; `input` is the tool's raw input, sent back unchanged on allow. Only sent
+    /// for Claude Code: Codex always runs non-interactively (`approval_policy="never"`, see the
+    /// `codex` module docs) and never asks.
+    PermissionRequest { request_id: String, tool_name: String, summary: String, input: Value },
     /// The latest tool call finished. `ok` false: it failed or was not allowed. `server_url`:
     /// a local address its output announces a server on ("Local: http://localhost:5173/", see
     /// [`crate::dev_server::announced_url`]); only meaningful for tools that show a command's
-    /// output ([`crate::dev_server::shows_command_output`]).
-    ToolResult { ok: bool, server_url: Option<String> },
+    /// output ([`crate::dev_server::shows_command_output`]). `reason`: one line of why it failed,
+    /// when `ok` is false and the CLI said why (its `tool_result`'s own text, not a permission
+    /// denial, which is reported separately through [`Done`](ClaudeEvent::Done)'s
+    /// `denied_tools`); `None` when it succeeded or said nothing. Always `None` for Codex, which
+    /// does not carry this text through yet.
+    ToolResult { ok: bool, server_url: Option<String>, reason: Option<String> },
     /// The turn ended. A new prompt can be sent. `ok` false: it failed (an `Error` came just
     /// before) or was stopped. `denied_tools`: names of the tools Claude wanted to use in this
     /// turn but was not allowed to (the CLI's `permission_denials`), each once; usually empty.
@@ -947,6 +967,12 @@ pub struct ClaudeOptions {
     /// The CLI to run instead of the `claude` (or `codex`) found on the PATH (tests and demos
     /// point this at a fake). `None` is the normal lookup.
     pub program: Option<PathBuf>,
+    /// [`ClaudeSettings::general_instructions`] joined with the workspace's project instructions,
+    /// already resolved by the caller; `None` or empty adds nothing. Claude:
+    /// `--append-system-prompt`; Codex: prepended to the prompt text.
+    pub system_prompt_addition: Option<String>,
+    /// MCP servers to add to the session, already filtered to the enabled ones.
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 /// One entry of the permissions picker.
@@ -1212,6 +1238,14 @@ impl ClaudeSession {
         both!(self, session => session.permission_mode())
     }
 
+    /// Answers a [`ClaudeEvent::PermissionRequest`]: `allow` lets the call run, with `input` sent
+    /// back unchanged; otherwise Claude is told the user did not allow it. Returns at once; does
+    /// nothing if the process has since exited or restarted (the request is then never answered).
+    /// A no-op for Codex, which never sends a `PermissionRequest`.
+    pub fn respond_permission(&self, request_id: &str, allow: bool, input: &Value) {
+        both!(self, session => session.respond_permission(request_id, allow, input))
+    }
+
     /// True when the CLI process has exited by itself (it crashed, or quit): `send` would fail
     /// and no `Done` will come. Start a new session with `resume`. Always false for Codex, which
     /// runs a process per turn and ends every turn with `Done`. Returns at once. Already
@@ -1343,10 +1377,18 @@ pub struct AppState {
     pub active_session: BTreeMap<String, usize>,
     /// Settings of the Claude panel.
     pub claude: ClaudeSettings,
+    /// Instructions added to every session of a workspace, on top of
+    /// [`ClaudeSettings::general_instructions`); the key is [`AppState::key`] of
+    /// [`Workspace::root`]. Missing: no project instructions for that workspace.
+    #[serde(deserialize_with = "crate::state::lenient")]
+    pub project_instructions: BTreeMap<String, String>,
     /// The Files panel is hidden.
     pub files_collapsed: bool,
     /// The Claude panel is hidden.
     pub claude_collapsed: bool,
+    /// Agentic mode: the body shows only the active ticket's Claude conversation, centered, with
+    /// the files panel, editor and terminal hidden. A global toggle, not per ticket.
+    pub agentic_mode: bool,
     /// App settings (the gear at the bottom of the rail).
     #[serde(deserialize_with = "crate::state::lenient")]
     pub ui: UiSettings,
@@ -1383,6 +1425,11 @@ pub struct UiSettings {
     pub reduce_motion: bool,
     /// Look for a newer release of Tandom at start and every few hours (see [`crate::update`]).
     pub check_updates: bool,
+    /// Agentic mode ([`AppState::agentic_mode`]: just the ticket's conversation, centered, with
+    /// the files panel, editor and terminal hidden) starts on. Applied only when this setting
+    /// itself changes; the title bar's own toggle still freely overrides it after that, and that
+    /// stays in effect across restarts.
+    pub default_agentic_mode: bool,
 }
 
 impl UiSettings {
@@ -1408,6 +1455,7 @@ impl Default for UiSettings {
             notify_native: true,
             reduce_motion: false,
             check_updates: true,
+            default_agentic_mode: false,
         }
     }
 }
@@ -1452,6 +1500,30 @@ pub struct ClaudeSettings {
     /// Open a dev server an agent started (`npm run dev`, `php artisan serve`, ...) in a browser
     /// tab; see [`crate::dev_server`].
     pub open_dev_servers: bool,
+    /// Appended to the system prompt of every session, every workspace, every agent (Claude:
+    /// `--append-system-prompt`; Codex: prepended to the prompt text, which has no separate
+    /// system-prompt channel). Empty: nothing is added.
+    pub general_instructions: String,
+    /// Replaces the commit-message system prompt entirely (see
+    /// [`crate::commit_message::SYSTEM_PROMPT`]); empty means "use the built-in default".
+    pub commit_message_instructions: String,
+    /// MCP servers added from Settings, merged into every session of every agent in addition to
+    /// whatever the project or the CLI's own user config already configures.
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+/// One MCP server configured from Settings. Passed to Claude via `--mcp-config` (a JSON string in
+/// the standard `{"mcpServers": {name: {command, args, env}}}` shape) and to Codex via
+/// `-c mcp_servers.<name>.*` overrides (unverified against a real `codex` CLI, see the `codex`
+/// module docs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub enabled: bool,
 }
 
 /// What new sessions of one agent start with.
@@ -1545,6 +1617,9 @@ impl Default for ClaudeSettings {
             sound_done: true,
             sound_question: false,
             open_dev_servers: true,
+            general_instructions: String::new(),
+            commit_message_instructions: String::new(),
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -1558,11 +1633,13 @@ impl Default for AppState {
             sessions: BTreeMap::new(),
             active_session: BTreeMap::new(),
             claude: ClaudeSettings::default(),
+            project_instructions: BTreeMap::new(),
             ui: UiSettings::default(),
             rail: Vec::new(),
             folders: Vec::new(),
             files_collapsed: false,
             claude_collapsed: false,
+            agentic_mode: false,
             terminal_open: false,
             terminal_height: AppState::DEFAULT_TERMINAL_HEIGHT,
         }
@@ -1617,6 +1694,11 @@ impl AppState {
         let count = self.sessions_for(ticket_dir).len();
         let stored = self.active_session.get(&AppState::key(ticket_dir)).copied().unwrap_or(0);
         (count > 0).then_some(if stored < count { stored } else { 0 })
+    }
+
+    /// The instructions added to every session of a workspace; empty when there are none.
+    pub fn project_instructions_for(&self, workspace_root: &Path) -> &str {
+        self.project_instructions.get(&AppState::key(workspace_root)).map(String::as_str).unwrap_or_default()
     }
 }
 

@@ -155,6 +155,21 @@ fn terminal_bindings(cx: &mut App) {
     }
 }
 
+/// Keys of the in-app browser panel (macOS only): zoom and find-on-page, as in a regular browser.
+/// Scoped the same way as `terminal_bindings`, so they only fire while a browser tab has focus.
+#[cfg(target_os = "macos")]
+fn browser_bindings(cx: &mut App) {
+    use browser_panel::{FindOnPage, ZoomIn, ZoomOut, ZoomReset};
+    const CONTEXT: Option<&str> = Some("Browser");
+    cx.bind_keys([
+        KeyBinding::new("cmd-=", ZoomIn, CONTEXT),
+        KeyBinding::new("cmd-shift-=", ZoomIn, CONTEXT),
+        KeyBinding::new("cmd--", ZoomOut, CONTEXT),
+        KeyBinding::new("cmd-0", ZoomReset, CONTEXT),
+        KeyBinding::new("cmd-f", FindOnPage, CONTEXT),
+    ]);
+}
+
 fn main() {
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
         // Must come first: registers the component library (theme, inputs, dialogs, ...).
@@ -193,6 +208,8 @@ fn main() {
         #[cfg(not(target_os = "macos"))]
         cx.bind_keys([KeyBinding::new("ctrl-k", GitCommit, Some("Input"))]);
         terminal_bindings(cx);
+        #[cfg(target_os = "macos")]
+        browser_bindings(cx);
         cx.on_action(|_: &ToggleTerminal, cx| with_shell(cx, |shell, window, cx| shell.toggle_terminal(window, cx)));
         // Tests inject Claude panel events through a file (see `Shell::debug_inject`).
         if std::env::var_os("WS_DEBUG_INJECT").is_some() {

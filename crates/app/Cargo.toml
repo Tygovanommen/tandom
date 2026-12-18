@@ -8,6 +8,7 @@ authors.workspace = true
 
 [dependencies]
 ws_core = { path = "../core" }
+serde_json = { version = "1", features = ["preserve_order"] }
 gpui-kit = { version = "=1.0.0", features = [
     "tree-sitter",
     "tree-sitter-php",
@@ -30,6 +31,9 @@ objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
 objc2-web-kit = "0.3"
+block2 = "0.6"
+futures = "0.3"
+dirs = "6"
 
 [features]
 # Lets a script click, type and take screenshots in the running app (debug builds only).

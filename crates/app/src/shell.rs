@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizablePanel, ResizablePanelEvent, ResizableState};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::{h_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use ws_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
@@ -429,7 +429,7 @@ impl Shell {
         let accent = WorkspaceAccent::for_index(ws_ix);
         theme::set_active_accent(accent, cx);
         if !self.views.contains_key(&dir) {
-            let view = self.build_view(&ticket, accent, window, cx);
+            let view = self.build_view(&ticket, &ws_root, accent, window, cx);
             self.views.insert(dir.clone(), view);
         }
         self.active = Some(dir.clone());
@@ -460,7 +460,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn build_view(&mut self, ticket: &Ticket, accent: WorkspaceAccent, window: &mut Window, cx: &mut Context<Self>) -> TicketView {
+    fn build_view(&mut self, ticket: &Ticket, ws_root: &Path, accent: WorkspaceAccent, window: &mut Window, cx: &mut Context<Self>) -> TicketView {
         let roots = Self::repo_roots(ticket);
         let saved = self.ui_state.get(&ticket.dir).cloned().unwrap_or_default();
         let dir = ticket.dir.clone();
@@ -477,6 +477,7 @@ impl Shell {
                     sessions: self.state.sessions_for(&dir).to_vec(),
                     active_session: self.state.active_session_for(&dir),
                     settings: self.state.claude.clone(),
+                    project_instructions: self.state.project_instructions_for(ws_root).to_string(),
                 },
                 window,
                 cx,
@@ -1155,12 +1156,16 @@ impl Shell {
         self.menu = None;
         let (settings, claude) = (self.state.ui.clone(), self.state.claude.clone());
         let (dir, count) = (self.projects_dir.clone(), self.workspaces.len());
-        let dialog = cx.new(|cx| SettingsDialog::new(settings, claude, dir, count, window, cx));
+        let workspace = self.active_workspace().map(|(_, ws)| {
+            (ws.root.clone(), ws.name.clone(), self.state.project_instructions_for(&ws.root).to_string())
+        });
+        let dialog = cx.new(|cx| SettingsDialog::new(settings, claude, dir, count, workspace, window, cx));
         self.settings_dialog = Some(dialog.downgrade());
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &SettingsEvent, window, cx| match event {
-            SettingsEvent::Ui(settings) => this.set_ui_settings(settings.clone(), cx),
+            SettingsEvent::Ui(settings) => this.set_ui_settings(settings.clone(), window, cx),
             SettingsEvent::ProjectsDir(dir) => this.set_projects_dir(dir.clone(), window, cx),
             SettingsEvent::Claude(settings) => this.set_claude_settings(settings.clone(), cx),
+            SettingsEvent::ProjectInstructions { root, text } => this.set_project_instructions(root.clone(), text.clone(), cx),
         }));
         // `on_ok` false: Enter in the folder field applies the folder, it does not close the dialog.
         // No padding, title or close button: the dialog draws its own tree, page and footer.
@@ -1170,9 +1175,15 @@ impl Shell {
         cx.notify();
     }
 
-    fn set_ui_settings(&mut self, settings: UiSettings, cx: &mut Context<Self>) {
+    fn set_ui_settings(&mut self, settings: UiSettings, window: &Window, cx: &mut Context<Self>) {
         if self.state.ui == settings {
             return;
+        }
+        // The default only takes hold when it is itself what changed: it is a starting point, not
+        // a leash, so the title bar's own toggle keeps full say over `agentic_mode` otherwise.
+        if settings.default_agentic_mode != self.state.ui.default_agentic_mode {
+            self.state.agentic_mode = settings.default_agentic_mode;
+            self.claude_session_seen(window, cx);
         }
         self.state.ui = settings;
         self.apply_ui_settings(cx);
@@ -1189,6 +1200,30 @@ impl Shell {
         self.save_state(cx);
         for view in self.views.values() {
             view.claude.update(cx, |panel, cx| panel.set_settings(settings.clone(), cx));
+        }
+    }
+
+    /// A workspace's instructions changed in the Settings dialog: saved (keyed by
+    /// [`ws_core::api::AppState::key`] of `root`, empty means "none"), and passed to every open
+    /// panel of that workspace's tickets.
+    fn set_project_instructions(&mut self, root: PathBuf, text: String, cx: &mut Context<Self>) {
+        let key = ws_core::api::AppState::key(&root);
+        let text = text.trim().to_string();
+        let changed = if text.is_empty() {
+            self.state.project_instructions.remove(&key).is_some()
+        } else {
+            self.state.project_instructions.insert(key, text.clone()) != Some(text.clone())
+        };
+        if !changed {
+            return;
+        }
+        self.save_state(cx);
+        if let Some(ws) = self.workspaces.iter().find(|ws| ws.root == root) {
+            for ticket in &ws.tickets {
+                if let Some(view) = self.views.get(&ticket.dir) {
+                    view.claude.update(cx, |panel, cx| panel.set_project_instructions(text.clone(), cx));
+                }
+            }
         }
     }
 
@@ -1414,6 +1449,15 @@ impl Shell {
 
     pub(super) fn toggle_claude_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.claude_collapsed = !self.state.claude_collapsed;
+        self.claude_session_seen(window, cx);
+        self.save_state(cx);
+        cx.notify();
+    }
+
+    /// Agentic mode: the body shows only the active ticket's Claude conversation, centered. A
+    /// global toggle (top right, next to the browser toggle), not remembered per ticket.
+    pub(super) fn toggle_agentic_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.agentic_mode = !self.state.agentic_mode;
         self.claude_session_seen(window, cx);
         self.save_state(cx);
         cx.notify();
@@ -1880,7 +1924,39 @@ impl Render for Shell {
             None
         };
         let body = match self.active_view().zip(slides) {
+            // Agentic mode: just the active ticket's conversation, full-bleed like a regular chat
+            // screen (the panel itself centres and narrows its content; see `ClaudePanel::wide`).
+            // No files or terminal; a browser tab Claude or the user opened still shows, to the
+            // conversation's left as it would in the normal layout. The slides above still
+            // animate (unused here) so the panels are back at the right width the moment agentic
+            // mode is turned off.
+            //
+            // The conversation's own Hide button (and the title bar's matching toggle) still
+            // collapses it here: there is nothing else to show in its place, so the body is just
+            // left empty until it is shown again.
+            Some((_, _)) if self.state.agentic_mode && self.state.claude_collapsed => {
+                div().flex_1().min_w_0().h_full().into_any_element()
+            }
+            Some((view, _)) if self.state.agentic_mode => {
+                view.claude.update(cx, |panel, cx| panel.set_wide(true, cx));
+                #[cfg(target_os = "macos")]
+                let browser_open = view.editor.read(cx).browser_tab_open();
+                #[cfg(not(target_os = "macos"))]
+                let browser_open = false;
+                let island = || div().size_full().bg(theme::panel()).rounded(theme::RADIUS_PANEL).overflow_hidden();
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap(theme::GAP)
+                    .when(browser_open, |row| {
+                        row.child(div().flex_1().min_w(px(360.)).h_full().child(island().child(view.editor.clone())))
+                    })
+                    .child(div().flex_1().min_w_0().h_full().child(view.claude.clone()))
+                    .into_any_element()
+            }
             Some((view, (files, claude, terminal))) => {
+                view.claude.update(cx, |panel, cx| panel.set_wide(false, cx));
                 let island = || div().size_full().bg(theme::panel()).rounded(theme::RADIUS_PANEL).overflow_hidden();
                 // The appearance paints an empty element: returning `None` would fall back to
                 // base's built-in hairline. The drag band itself stays.

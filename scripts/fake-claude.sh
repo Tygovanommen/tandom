@@ -8,6 +8,8 @@
 #   ...crash...   the process writes to stderr and exits
 #   ...long...    streams text for about a minute; stop it with the Stop button
 #   ...deny...    a Bash call that is denied (permission_denials in the result)
+#   ...ask...     a Bash call that asks first (can_use_tool control_request); waits for the real
+#                 control_response (allow or deny) before finishing the turn
 #   ...fail...    a tool call whose result is an error
 #   ...slow...    like the default, but waits 4 s first (a turn long enough to count seconds)
 #   ...devserver... a Bash call that starts Vite (its output announces http://localhost:5173/),
@@ -102,6 +104,28 @@ while IFS= read -r line; do
       delta "I was not allowed to run that command."
       text "I was not allowed to run that command."
       echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.004,"permission_denials":[{"tool_name":"Bash","tool_use_id":"t1","tool_input":{}}]}' ;;
+    *ask*)
+      init
+      delta "I need to run a command first."
+      text "I need to run a command first."
+      tool t1 Bash '{"command":"rm -rf /tmp/does-not-exist-xyz"}'
+      echo '{"type":"control_request","request_id":"perm-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf /tmp/does-not-exist-xyz"}}}'
+      # No timeout: this waits for the real control_response the app sends when the user clicks
+      # Allow or Deny.
+      IFS= read -r reply
+      printf '%s\n' "$reply" >> "$log/stdin.log"
+      case "$reply" in
+        *'"behavior":"allow"'*)
+          tool_result t1
+          delta "Done, I ran it."
+          text "Done, I ran it."
+          ok ;;
+        *)
+          tool_result t1 true
+          delta "Understood, I will not run that."
+          text "Understood, I will not run that."
+          echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.002,"permission_denials":[{"tool_name":"Bash","tool_use_id":"t1","tool_input":{}}]}' ;;
+      esac ;;
     *fail*)
       init
       tool t1 Read "{\"file_path\":\"$PWD/backend/missing.php\"}"

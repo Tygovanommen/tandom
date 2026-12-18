@@ -58,6 +58,10 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
 /// OpenAI). Only the path data was kept.
 const PROVIDER_ICONS: &[(&str, &[u8])] = embed!("icons", ["claude", "openai"]);
 
+/// More of gpui-kit's own Lucide set (ISC licence) that its default bundle leaves out, needed by
+/// the in-app browser: zoom, downloads, clearing the cache.
+const BROWSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["zoom-in", "zoom-out", "download", "trash"]);
+
 /// The Symbols files that `file_icons.rs` maps to.
 const FILE_ICONS: &[(&str, &[u8])] = embed!(
     "file-icons",
@@ -78,6 +82,7 @@ impl AssetSource for AppAssets {
             .iter()
             .chain(GIT_ICONS)
             .chain(PROVIDER_ICONS)
+            .chain(BROWSER_ICONS)
             .chain(FILE_ICONS)
             .find(|(p, _)| *p == path)
         {
@@ -93,6 +98,7 @@ impl AssetSource for AppAssets {
                 .iter()
                 .chain(GIT_ICONS)
                 .chain(PROVIDER_ICONS)
+                .chain(BROWSER_ICONS)
                 .chain(FILE_ICONS)
                 .filter(|(p, _)| p.starts_with(path))
                 .map(|(p, _)| SharedString::from(*p)),
@@ -138,6 +144,18 @@ pub const ICON_ARROW_RIGHT: &str = "icons/arrow-right.svg";
 pub const ICON_REFRESH: &str = "icons/refresh-cw.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_GLOBE: &str = "icons/globe.svg";
+#[cfg(target_os = "macos")] // only the browser panel uses it
+pub const ICON_ZOOM_IN: &str = "icons/zoom-in.svg";
+#[cfg(target_os = "macos")] // only the browser panel uses it
+pub const ICON_ZOOM_OUT: &str = "icons/zoom-out.svg";
+#[cfg(target_os = "macos")] // only the browser panel uses it
+pub const ICON_DOWNLOAD: &str = "icons/download.svg";
+#[cfg(target_os = "macos")] // only the browser panel uses it
+pub const ICON_TRASH: &str = "icons/trash.svg";
+#[cfg(target_os = "macos")] // only the browser panel uses it
+pub const ICON_ALERT_TRIANGLE: &str = "icons/triangle-alert.svg";
+#[cfg(target_os = "macos")] // only the browser panel uses it
+pub const ICON_CHEVRON_UP: &str = "icons/chevron-up.svg";
 // More of gpui-kit's Lucide set, served by the fallback in `load`.
 pub const ICON_PLUS: &str = "icons/plus.svg";
 #[allow(dead_code)]

@@ -657,6 +657,14 @@ pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
                 message: format!("{} commit(s) not pushed to any remote", st.unpushed),
             });
         }
+        let ignored = ignored_local_files(wt, &ctx.main_repo_dir(name));
+        if !ignored.is_empty() {
+            problems.push(Problem {
+                repo: name.clone(),
+                kind: ProblemKind::Ignored,
+                message: format!("ignored by git, will be deleted: {}", name_list(&ignored, 5)),
+            });
+        }
     }
     // a single-repo ticket folder is the worktree: everything in it is the repo's
     if !ctx.single_repo {
@@ -671,6 +679,44 @@ pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
         }
     }
     problems
+}
+
+/// Files and folders in worktree `wt` that git ignores and that are not the same in `main_repo`
+/// (the clone the ticket's copies came from): a file that differs or is not there, a folder
+/// that is not there. Sorted, relative to `wt`, folders with a trailing `/`.
+fn ignored_local_files(wt: &Path, main_repo: &Path) -> Vec<String> {
+    let listed = git::run(wt, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
+    if !listed.ok() {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = listed
+        .stdout
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            let (here, there) = (wt.join(entry), main_repo.join(entry));
+            if entry.ends_with('/') {
+                !there.is_dir()
+            } else {
+                // a file that is the same in main loses nothing; a link is never followed
+                !(exists_no_follow(&there) && fs::read(&here).ok().is_some_and(|bytes| fs::read(&there).ok() == Some(bytes)))
+            }
+        })
+        // the IDE's own files (PhpStorm makes `.idea/` in every worktree; its shelf is checked
+        // on its own) and Finder's
+        .filter(|entry| *entry != ".idea/" && !entry.rsplit('/').find(|part| !part.is_empty()).is_some_and(|name| name == ".DS_Store"))
+        .map(str::to_string)
+        .collect();
+    found.sort();
+    found
+}
+
+/// "a, b, c and 4 more".
+fn name_list(names: &[String], show: usize) -> String {
+    if names.len() <= show {
+        return names.join(", ");
+    }
+    format!("{} and {} more", names[..show].join(", "), names.len() - show)
 }
 
 /// Everything [`finish_ticket_logged`] did and did not do.
@@ -1260,6 +1306,29 @@ mod tests {
         write(&t.dir.join("backend/new.txt"), "hi\n");
         commit_all(&t.dir.join("backend"), "work");
         (fx, t)
+    }
+
+    #[test]
+    fn check_names_ignored_files_that_would_be_lost() {
+        let (fx, t) = with_ticket();
+        // the exclude file is shared by the clone and its worktrees
+        write(&fx.root.join("main/backend/.git/info/exclude"), ".env\n*.sqlite\nnode_modules/\ncache/\n");
+        write(&fx.root.join("main/backend/.env"), "APP_KEY=1\n");
+        fs::create_dir_all(fx.root.join("main/backend/node_modules/x")).unwrap();
+        // the same as in main: nothing lost
+        write(&t.dir.join("backend/.env"), "APP_KEY=1\n");
+        fs::create_dir_all(t.dir.join("backend/node_modules/x")).unwrap();
+        write(&t.dir.join("backend/.DS_Store"), "");
+        let ignored = |t: &Ticket| -> Vec<String> {
+            check_before_finish(t).into_iter().filter(|p| p.kind == ProblemKind::Ignored).map(|p| format!("{}: {}", p.repo, p.message)).collect()
+        };
+        assert!(ignored(&t).is_empty());
+        // changed in the ticket, or only there
+        write(&t.dir.join("backend/.env"), "APP_KEY=2\n");
+        write(&t.dir.join("backend/database.sqlite"), "db");
+        write(&t.dir.join("backend/cache/a.txt"), "a");
+        assert_eq!(ignored(&t), vec!["backend: ignored by git, will be deleted: .env, cache/, database.sqlite"]);
+        assert_eq!(name_list(&["a".into(), "b".into(), "c".into()], 2), "a, b and 1 more");
     }
 
     #[test]

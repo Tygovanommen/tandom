@@ -98,7 +98,8 @@ impl FinishDialog {
 
     fn problem_rows(&self) -> impl IntoElement {
         div().flex().flex_col().gap(px(6.)).children(self.problems.iter().map(|problem| {
-            let blocking = matches!(problem.kind, ProblemKind::Uncommitted | ProblemKind::Error);
+            // amber: work that is lost or stops the finish (ignored files are deleted with it)
+            let blocking = matches!(problem.kind, ProblemKind::Uncommitted | ProblemKind::Error | ProblemKind::Ignored);
             div()
                 .flex()
                 .items_start()
@@ -118,7 +119,7 @@ impl FinishDialog {
     }
 
     fn uncommitted(&self) -> Vec<&Problem> {
-        self.problems.iter().filter(|p| p.kind == ProblemKind::Uncommitted).collect()
+        self.problems.iter().filter(|p| matches!(p.kind, ProblemKind::Uncommitted | ProblemKind::Ignored)).collect()
     }
 }
 

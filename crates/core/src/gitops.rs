@@ -465,6 +465,23 @@ pub fn commit_partial(repo: &Path, paths: &[String], partial: &[PartialFile], me
     Ok(format!("Committed {}{parts} ({short}): {subject}", plural(committed.len() as u32, "file")))
 }
 
+/// Undoes one change block of `path` in the working tree: the lines of `change` (from
+/// [`file_diff`] of HEAD against the file on disk) go back to what HEAD has, everything else in
+/// the file stays as it is. Refused when the file changed since the diff was read.
+pub fn revert_change(repo: &Path, path: &str, change: &crate::diff::Change) -> GitDone {
+    let head = file_text(repo, path, &Version::Rev("HEAD".into()))?;
+    let Some(work) = file_text(repo, path, &Version::WorkTree)? else {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is not on disk.")));
+    };
+    let diff = crate::diff::diff_versions(path, head.as_deref(), Some(&work));
+    if !diff.changes.contains(change) {
+        return Err(GitError::new(GitErrorKind::Invalid, format!("{path} changed in the meantime. Look at its diff again.")));
+    }
+    let text = crate::diff::partial_text(head.as_deref().unwrap_or(""), &work, &diff.changes, |c| c != change);
+    crate::files::write_text(&repo.join(path), &text).map_err(|e| GitError::new(GitErrorKind::Other, e))?;
+    Ok(format!("Reverted a change in {path}."))
+}
+
 /// A path in the repo's git folder (for a worktree: its own one), absolute.
 fn git_path(repo: &Path, name: &str) -> PathBuf {
     let found = git::run(repo, &["rev-parse", "--git-path", name]).out();
@@ -1766,6 +1783,21 @@ mod tests {
         #[cfg(unix)]
         assert!(git(&work, &["ls-tree", "HEAD", "new.sh"]).starts_with("100755"), "the mode is kept");
         assert_eq!(git::run(&work, &["status", "--porcelain"]).out(), "M new.sh");
+    }
+
+    #[test]
+    fn revert_change_undoes_one_block() {
+        let (_tmp, _origin, work, _other) = fixture();
+        fs::write(work.join("a.txt"), "1\n2\n3\n4\n5\n").unwrap();
+        git(&work, &["commit", "-qam", "five"]);
+        fs::write(work.join("a.txt"), "ONE\n2\n3\n4\nFIVE\nsix\n").unwrap();
+        let diff = file_diff(&work, "a.txt", &Version::Rev("HEAD".into()), &Version::WorkTree).unwrap();
+        assert_eq!(diff.changes.len(), 2);
+        revert_change(&work, "a.txt", &diff.changes[1]).unwrap();
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "ONE\n2\n3\n4\n5\n");
+        // the block is gone now: a second revert of it is refused, the file is left alone
+        assert!(revert_change(&work, "a.txt", &diff.changes[1]).is_err());
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "ONE\n2\n3\n4\n5\n");
     }
 
     #[test]

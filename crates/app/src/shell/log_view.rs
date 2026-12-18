@@ -122,9 +122,10 @@ impl Shell {
         }
         let diff = cx.new(|cx| DiffView::new(source, cx));
         cx.subscribe_in(&diff, window, |this, _, event: &DiffViewEvent, window, cx| {
-            if let DiffViewEvent::OpenFile(path) = event {
+            if let DiffViewEvent::OpenFile(path, line) = event {
                 if let Some(view) = this.active_view() {
-                    view.editor.update(cx, |editor, cx| editor.open(path.clone(), None, true, window, cx));
+                    let at = line.map(|line| (line, 1));
+                    view.editor.update(cx, |editor, cx| editor.open(path.clone(), at, true, window, cx));
                 }
             }
         })

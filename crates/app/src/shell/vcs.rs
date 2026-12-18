@@ -604,10 +604,15 @@ impl Shell {
         }
         let diff = cx.new(|cx| DiffView::new(source, cx));
         cx.subscribe_in(&diff, window, |this, _, event: &DiffViewEvent, window, cx| match event {
-            DiffViewEvent::OpenFile(path) => {
+            DiffViewEvent::OpenFile(path, line) => {
                 if let Some(view) = this.active_view() {
-                    view.editor.update(cx, |editor, cx| editor.open(path.clone(), None, true, window, cx));
+                    let at = line.map(|line| (line, 1));
+                    view.editor.update(cx, |editor, cx| editor.open(path.clone(), at, true, window, cx));
                 }
+            }
+            DiffViewEvent::Changed => {
+                this.refresh_git(window, cx);
+                this.refresh_active_files(window, cx);
             }
             DiffViewEvent::Rollback(source) => {
                 let file = this.statuses.get(&source.repo.dir).and_then(|s| s.files.iter().find(|f| f.path == source.path).cloned());

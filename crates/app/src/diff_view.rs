@@ -7,7 +7,10 @@
 //! blocks come from `tandom_core` (`api::git_file_diff`).
 //!
 //! A diff of local changes has a check box in the gutter at each change, as PhpStorm's commit
-//! diff: an unticked change stays out of the next commit (`hunk_choices.rs`).
+//! diff: an unticked change stays out of the next commit (`hunk_choices.rs`). A click on a line
+//! selects its change (F7 steps through them); "Revert change" puts the selected one back as in
+//! HEAD, and a double click on a line opens the file in the editor at that line. The text
+//! itself is edited in the editor: gpui-kit's diff component only shows.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -129,8 +132,10 @@ impl DiffSource {
 }
 
 pub enum DiffViewEvent {
-    /// "Open in editor".
-    OpenFile(PathBuf),
+    /// "Open in editor", or a double click on a line: the file, and the 1-based line to show.
+    OpenFile(PathBuf, Option<usize>),
+    /// A change was reverted: the file on disk is different now.
+    Changed,
     /// "Rollback": the shell asks first, then rolls back.
     Rollback(DiffSource),
 }
@@ -155,6 +160,10 @@ pub struct DiffView {
     /// The new side does not exist (a deleted file): nothing to open.
     right_missing: bool,
     focus: FocusHandle,
+    /// The change a click on a line (or F7) selected: index into `changes`.
+    current: Option<usize>,
+    /// Why "Revert change" did not work.
+    revert_error: Option<SharedString>,
     /// Redraws the check boxes when the Commit view ticks a file again.
     _choices: Subscription,
 }
@@ -181,6 +190,8 @@ impl DiffView {
             folded: false,
             right_missing: false,
             focus,
+            current: None,
+            revert_error: None,
             _choices: cx.observe_global::<hunk_choices::HunkChoices>(|_, cx| cx.notify()),
         };
         this.reload(cx);
@@ -260,6 +271,9 @@ impl DiffView {
                         if this.source.is_local() {
                             hunk_choices::prune(&this.source.abs_path(), &diff.changes, cx);
                         }
+                        // the selection stays on a change that is still there
+                        let kept = this.current.and_then(|ix| this.changes.get(ix)).and_then(|old| diff.changes.iter().position(|c| c == old));
+                        this.current = kept;
                         this.changes = diff.changes;
                         this.added = diff.added;
                         this.deleted = diff.deleted;
@@ -285,9 +299,88 @@ impl DiffView {
         cx.notify();
     }
 
+    /// Selects the next or previous change and scrolls to it (wrapping around).
     fn step(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| if next { state.next_change(cx) } else { state.previous_change(cx) });
+        let count = self.changes.len();
+        if count == 0 {
+            return;
+        }
+        let ix = match (self.current, next) {
+            (None, true) => 0,
+            (None, false) => count - 1,
+            (Some(ix), true) => (ix + 1) % count,
+            (Some(ix), false) => (ix + count - 1) % count,
+        };
+        self.select_change(ix, true, cx);
         self.focus.focus(window, cx);
+    }
+
+    fn select_change(&mut self, ix: usize, scroll: bool, cx: &mut Context<Self>) {
+        self.current = Some(ix);
+        self.revert_error = None;
+        if scroll {
+            let position = self.change_position(&self.changes[ix]);
+            self.state.update(cx, |state, cx| state.scroll_to_line(position, cx));
+        }
+        cx.notify();
+    }
+
+    /// Where a change starts: on the new side, or the old side for lines that were deleted.
+    fn change_position(&self, change: &DiffChange) -> DiffLinePosition {
+        if change.new_len > 0 {
+            DiffLinePosition::new(self.file_path.clone(), DiffSide::Modified, change.new_start)
+        } else {
+            DiffLinePosition::new(self.file_path.clone(), DiffSide::Original, change.old_start)
+        }
+    }
+
+    /// A click on a line: selects the change it is in; a double click opens the file there.
+    fn line_clicked(&mut self, position: &DiffLinePosition, clicks: usize, cx: &mut Context<Self>) {
+        let line = position.line();
+        let side = position.side();
+        let hit = self.changes.iter().position(|c| match side {
+            DiffSide::Modified => line >= c.new_start && line < c.new_start + c.new_len,
+            DiffSide::Original => line >= c.old_start && line < c.old_start + c.old_len,
+        });
+        if clicks >= 2 && self.source.right == Version::WorkTree && !self.right_missing {
+            let new_line = match side {
+                DiffSide::Modified => line,
+                DiffSide::Original => new_line_of(&self.changes, line),
+            };
+            cx.emit(DiffViewEvent::OpenFile(self.source.abs_path(), Some(new_line)));
+            return;
+        }
+        match hit {
+            Some(ix) => self.select_change(ix, false, cx),
+            None if self.current.is_some() => {
+                self.current = None;
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    /// Puts the selected change back as HEAD has it.
+    fn revert_current(&mut self, cx: &mut Context<Self>) {
+        let Some(change) = self.current.and_then(|ix| self.changes.get(ix)).copied() else {
+            return;
+        };
+        let (dir, path) = (self.source.repo.dir.clone(), self.source.path.clone());
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { api::git_revert_change(&dir, &path, &change) }).await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        this.revert_error = None;
+                        cx.emit(DiffViewEvent::Changed);
+                    }
+                    Err(error) => this.revert_error = Some(error.message.into()),
+                }
+                this.reload(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// PhpStorm's colours: green for added lines, grey-red for deleted ones, blue for modified
@@ -298,7 +391,9 @@ impl DiffView {
         let range = |side: DiffSide, start: usize, len: usize| DiffLineRange::new(path.clone(), side, start, start + len - 1);
         let unified = self.mode == DiffMode::Unified;
         let mut out = Vec::new();
-        for change in &self.changes {
+        for (ix, change) in self.changes.iter().enumerate() {
+            // the selected change a little stronger
+            let fill = |hex: u32| if Some(ix) == self.current { theme::hsla(hex).opacity(0.55) } else { fill(hex) };
             let (old, new) = match change.kind {
                 ChangeKind::Added => (DELETED, ADDED),
                 ChangeKind::Deleted => (DELETED, ADDED),
@@ -353,6 +448,8 @@ impl DiffView {
             "Reading…".to_string()
         } else if self.message.is_some() {
             String::new()
+        } else if let Some(ix) = self.current.filter(|ix| *ix < count) {
+            format!("Change {} of {count} · +{} −{}", ix + 1, self.added, self.deleted)
         } else if left_out > 0 {
             format!("{} of {count} changes ticked for the commit · +{} −{}", count - left_out, self.added, self.deleted)
         } else {
@@ -396,7 +493,8 @@ impl DiffView {
             })
             .when(exists_on_disk, |bar| {
                 bar.child(tool("diff-open", assets::ICON_EXTERNAL, "Open in editor", false, false).on_click(cx.listener(|this, _, _, cx| {
-                    cx.emit(DiffViewEvent::OpenFile(this.source.abs_path()));
+                    let line = this.current.and_then(|ix| this.changes.get(ix)).map(|c| c.new_start.max(1));
+                    cx.emit(DiffViewEvent::OpenFile(this.source.abs_path(), line));
                 })))
             })
             .child(
@@ -404,6 +502,18 @@ impl DiffView {
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
             .child(div().ml(px(8.)).flex_none().text_color(theme::muted()).child(summary))
+            .when(local && exists_on_disk && self.current.is_some(), |bar| {
+                bar.child(
+                    div().ml(px(8.)).child(
+                        ui::button("diff-revert-change", "Revert change", ui::ButtonKind::Secondary, false)
+                            .h(px(22.))
+                            .px(px(8.))
+                            .tooltip(|window, cx| Tooltip::new("Put the selected change back as in the last commit").build(window, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.revert_current(cx))),
+                    ),
+                )
+            })
+            .when_some(self.revert_error.clone(), |bar, error| bar.child(div().ml(px(8.)).min_w_0().truncate().text_color(theme::red_text()).child(error)))
             .child(div().flex_1())
             .child(
                 div()
@@ -436,6 +546,22 @@ impl DiffView {
                 }
             })
     }
+}
+
+/// The line on the new side that line `old_line` of the old side became (for a deleted line: the
+/// line where it was).
+fn new_line_of(changes: &[DiffChange], old_line: usize) -> usize {
+    let mut shift: isize = 0;
+    for change in changes {
+        if old_line < change.old_start {
+            break;
+        }
+        if old_line < change.old_start + change.old_len {
+            return change.new_start.max(1);
+        }
+        shift += change.new_len as isize - change.old_len as isize;
+    }
+    (old_line as isize + shift).max(1) as usize
 }
 
 /// The check box of a change in the gutter, a little smaller than the line.
@@ -502,7 +628,12 @@ impl Render for DiffView {
                 .into_any_element(),
             None if self.loading => div().flex_1().into_any_element(),
             None => {
+                let view = cx.entity().downgrade();
                 let mut diff = Diff::new(&self.state)
+                    .on_line_click(move |position, event, _, cx| {
+                        let clicks = event.click_count();
+                        view.update(cx, |this, cx| this.line_clicked(position, clicks, cx)).ok();
+                    })
                     .header_visible(false)
                     .hunk_separator(DiffHunkSeparator::Simple)
                     .change_indicator(DiffChangeIndicator::Bars)

@@ -689,6 +689,11 @@ pub fn git_compare_with(repo_dir: &Path, branch: &str) -> Result<Vec<FileChange>
 
 pub use crate::gitops::PartialFile;
 
+/// Undoes one change of a file on disk (back to HEAD); see [`crate::gitops::revert_change`].
+pub fn git_revert_change(repo_dir: &Path, path: &str, change: &DiffChange) -> Result<String, GitError> {
+    crate::gitops::revert_change(repo_dir, path, change)
+}
+
 /// [`git_commit`] / [`git_amend`] where the files in `partial` only get some of their changes;
 /// see [`crate::gitops::commit_partial`].
 pub fn git_commit_partial(repo_dir: &Path, paths: &[String], partial: &[PartialFile], message: &str, amend: bool) -> Result<String, GitError> {

@@ -415,7 +415,7 @@ impl Shell {
         Some(summary)
     }
 
-    /// Subagents still running, over every open ticket, oldest first.
+    /// Subagents and background commands still running, over every open ticket, oldest first.
     fn background_tasks(&self, cx: &App) -> Vec<BackgroundTask> {
         let mut tasks: Vec<BackgroundTask> = self
             .views

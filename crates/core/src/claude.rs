@@ -277,20 +277,32 @@ fn parse_system(value: &Value) -> Vec<ClaudeEvent> {
 /// - `task_notification`: `task_id`, `status` (`completed`, and per the SDK's types `failed` or
 ///   `stopped`), `summary`, `usage`. Shells get one too.
 ///
-/// Only subagents start an [`ClaudeEvent::AgentStarted`]; progress and ends are passed on for
-/// any task, and the panel ignores ids it never saw start.
+/// A background shell (checked on 2026-12-18): `task_started` with `task_type` `local_bash`,
+/// `is_backgrounded` true and the `description` of its `Bash` call; its `task_notification` has
+/// `status` `completed` and a summary such as `Background command "…" completed (exit code 0)`.
+/// A long foreground command gets a task too (`is_backgrounded` false); its tool row shows it.
+///
+/// Subagents start an [`ClaudeEvent::AgentStarted`], background shells of the session (not of a
+/// subagent) a [`ClaudeEvent::CommandStarted`]; progress and ends are passed on for any task,
+/// and the panel ignores ids it never saw start. A task that says it completed but whose summary
+/// names a non-zero exit code failed.
 fn parse_task(value: &Value) -> Vec<ClaudeEvent> {
     let Some(task_id) = str_field(value, "task_id").filter(|id| !id.is_empty()).map(String::from) else {
         return Vec::new();
     };
     let event = match str_field(value, "subtype") {
         Some("task_started") => {
+            let background = value.get("is_backgrounded").and_then(Value::as_bool).unwrap_or(false);
+            let of_subagent = value.get("owned_by_subagent").and_then(Value::as_bool).unwrap_or(false);
+            if str_field(value, "task_type") == Some("local_bash") && background && !of_subagent {
+                let description = one_line(str_field(value, "description").unwrap_or_default(), SUMMARY_CHARS);
+                return vec![ClaudeEvent::CommandStarted { task_id, description }];
+            }
             if str_field(value, "task_type") != Some("local_agent") {
                 return Vec::new();
             }
             let description = one_line(str_field(value, "description").unwrap_or_default(), SUMMARY_CHARS);
             let kind = str_field(value, "subagent_type").map(str::trim).filter(|k| !k.is_empty()).map(String::from);
-            let background = value.get("is_backgrounded").and_then(Value::as_bool).unwrap_or(false);
             let tool_use_id = str_field(value, "tool_use_id").filter(|id| !id.is_empty()).map(String::from);
             ClaudeEvent::AgentStarted { task_id, description, kind, background, tool_use_id }
         }
@@ -307,6 +319,7 @@ fn parse_task(value: &Value) -> Vec<ClaudeEvent> {
             let outcome = match str_field(value, "status") {
                 Some("failed") | Some("error") => AgentOutcome::Failed,
                 Some("stopped") | Some("killed") | Some("cancelled") => AgentOutcome::Stopped,
+                _ if exit_code(str_field(value, "summary").unwrap_or_default()).is_some_and(|code| code != 0) => AgentOutcome::Failed,
                 _ => AgentOutcome::Completed,
             };
             ClaudeEvent::AgentEnded { task_id, outcome }
@@ -314,6 +327,12 @@ fn parse_task(value: &Value) -> Vec<ClaudeEvent> {
         _ => return Vec::new(),
     };
     vec![event]
+}
+
+/// The exit code a task's summary names: `… completed (exit code 2)` gives 2.
+fn exit_code(summary: &str) -> Option<i64> {
+    let (_, after) = summary.rsplit_once("(exit code ")?;
+    after.split(')').next()?.trim().parse().ok()
 }
 
 fn parse_stream_event(value: &Value, from_subagent: bool) -> Vec<ClaudeEvent> {
@@ -1874,13 +1893,33 @@ mod tests {
         let failed = done.replace(r#""status":"completed""#, r#""status":"failed""#);
         assert_eq!(parse_line(&failed), vec![ClaudeEvent::AgentEnded { task_id: "a41a689d456e78724".into(), outcome: AgentOutcome::Failed }]);
 
-        // a shell a subagent runs is a task too, but not an agent
+        // a shell a subagent runs is a task too, but not an agent, nor a command of the session
         let shell = r#"{"type":"system","subtype":"task_started","task_id":"bdufvaf05","owned_by_subagent":true,"tool_use_id":"toolu_012R","description":"Pause for 4 seconds","is_backgrounded":false,"parent_task_id":"a5ac1d89210f47e3f","task_type":"local_bash","session_id":"s1"}"#;
         assert_eq!(parse_line(shell), vec![]);
         // and lines the panel has no use for give nothing
         assert_eq!(parse_line(r#"{"type":"system","subtype":"task_updated","task_id":"a","patch":{"status":"completed"}}"#), vec![]);
         assert_eq!(parse_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#), vec![]);
         assert_eq!(parse_line(r#"{"type":"system","subtype":"task_started","task_type":"local_agent"}"#), vec![]);
+    }
+
+    #[test]
+    fn background_command_tasks() {
+        // as the CLI printed them for `Bash` with `run_in_background`, on 2026-12-18
+        let started = r#"{"type":"system","subtype":"task_started","task_id":"bqaq1l7ht","run_id":"0mxtcqt5q-6f678d99","tool_use_id":"toolu_011X","description":"Background sleep then echo done","is_backgrounded":true,"task_type":"local_bash","uuid":"8609","session_id":"s1"}"#;
+        assert_eq!(
+            parse_line(started),
+            vec![ClaudeEvent::CommandStarted { task_id: "bqaq1l7ht".into(), description: "Background sleep then echo done".into() }]
+        );
+        let done = r#"{"type":"system","subtype":"task_notification","task_id":"bqaq1l7ht","run_id":"0mxtcqt5q-6f678d99","tool_use_id":"toolu_011X","status":"completed","output_file":"/tmp/b.output","summary":"Background command \"Background sleep then echo done\" completed (exit code 0)","uuid":"1f67","session_id":"s1"}"#;
+        assert_eq!(parse_line(done), vec![ClaudeEvent::AgentEnded { task_id: "bqaq1l7ht".into(), outcome: AgentOutcome::Completed }]);
+        let failed = done.replace("(exit code 0)", "(exit code 101)");
+        assert_eq!(parse_line(&failed), vec![ClaudeEvent::AgentEnded { task_id: "bqaq1l7ht".into(), outcome: AgentOutcome::Failed }]);
+        // a long command in the foreground is a task as well, but its tool row shows it
+        let foreground = started.replace(r#""is_backgrounded":true"#, r#""is_backgrounded":false"#);
+        assert_eq!(parse_line(&foreground), vec![]);
+        // and so is a background shell of a subagent
+        let of_subagent = started.replace(r#""task_type""#, r#""owned_by_subagent":true,"task_type""#);
+        assert_eq!(parse_line(&of_subagent), vec![]);
     }
 
     #[test]

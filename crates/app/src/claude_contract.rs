@@ -12,8 +12,8 @@
 //!   shell calls it on every open panel of a workspace when that workspace's instructions change
 //!   in the Settings dialog)
 //! - `pub fn is_running(&self) -> bool` (a turn is in progress; the shell may show it on the tab)
-//! - `pub fn running_agent_tasks(&self) -> Vec<AgentTask>` (subagents in progress, for the
-//!   shell's background tasks list)
+//! - `pub fn running_agent_tasks(&self) -> Vec<AgentTask>` (subagents and background commands
+//!   in progress, for the shell's background tasks list)
 //! - `pub fn active_session_key(&self) -> Option<u64>` (the session whose tab is shown)
 //! - `pub fn show_session(&mut self, key: u64, window, cx)` (a notification was clicked)
 //! - `pub fn mark_seen(&mut self, cx)` (the shown session is in view: clear its tab's dot)
@@ -23,10 +23,11 @@ use std::time::Instant;
 
 use tandom_core::api::{ClaudeSettings, Provider, SessionInfo};
 
-/// A subagent (`Task`/`Agent` tool call) still running in a panel.
+/// A subagent (`Task`/`Agent` tool call) or background command (`Bash` with
+/// `run_in_background`) still running in a panel.
 #[derive(Debug, Clone)]
 pub struct AgentTask {
-    /// The subagent's own description, as given to the tool.
+    /// Its own description, as given to the tool.
     pub label: String,
     pub started: Instant,
 }

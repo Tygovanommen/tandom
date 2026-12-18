@@ -978,16 +978,21 @@ pub enum ClaudeEvent {
     /// `tool_use_id` the id of the `Agent`/`Task` call that started it: the `parent` of the
     /// [`ToolUse`](ClaudeEvent::ToolUse)s it makes. Only sent by Claude Code.
     AgentStarted { task_id: String, description: String, kind: Option<String>, background: bool, tool_use_id: Option<String> },
+    /// A shell command started in the background (a `Bash` call with `run_in_background`; the
+    /// CLI's `task_started` line with `task_type` `local_bash` and `is_backgrounded`).
+    /// `description` is the one the call was given ("Build the release app"). It ends with an
+    /// [`AgentEnded`](ClaudeEvent::AgentEnded) of the same `task_id`. Only sent by Claude Code.
+    CommandStarted { task_id: String, description: String },
     /// What a running subagent does now (`system`/`task_progress`): `activity` is the step it
     /// is on ("Pause for 4 seconds"), `tool_uses` and `tokens` its totals so far. A `task_id`
     /// that was never started (a shell of a subagent) is to be ignored.
     AgentProgress { task_id: String, activity: Option<String>, tool_uses: Option<u64>, tokens: Option<u64> },
-    /// A subagent finished (`system`/`task_notification`). Also sent for background shells and
-    /// other tasks: ignore a `task_id` no `AgentStarted` named.
+    /// A subagent or background command finished (`system`/`task_notification`). Also sent for
+    /// other tasks: ignore a `task_id` no `AgentStarted` or `CommandStarted` named.
     AgentEnded { task_id: String, outcome: AgentOutcome },
 }
 
-/// How a subagent ended.
+/// How a subagent or background command ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentOutcome {
     Completed,

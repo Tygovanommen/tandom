@@ -526,16 +526,17 @@ impl ClaudePanel {
         }
     }
 
-    /// Subagents still running, over every session of this ticket.
+    /// Subagents and background commands still running, over every session of this ticket.
     pub fn running_agent_tasks(&self) -> Vec<AgentTask> {
         self.sessions
             .iter()
             .flat_map(|session| -> Vec<AgentTask> {
+                let run = |run: &agents::AgentRun| AgentTask { label: run.description.to_string(), started: run.started };
                 if session.agents.reported {
-                    let runs = session.agents.running();
-                    runs.map(|run| AgentTask { label: run.description.to_string(), started: run.started }).collect()
+                    session.agents.running().map(run).collect()
                 } else {
-                    Self::agent_rows(session).map(|row| AgentTask { label: row.line.detail.clone(), started: row.started }).collect()
+                    let rows = Self::agent_rows(session).map(|row| AgentTask { label: row.line.detail.clone(), started: row.started });
+                    rows.chain(session.agents.commands().filter(|c| c.ended.is_none()).map(run)).collect()
                 }
             })
             .collect()
@@ -565,11 +566,13 @@ impl ClaudePanel {
                 description: row.line.detail.clone().into(),
                 kind: None,
                 background: false,
+                shell: false,
                 activity: None,
                 took: row.started.elapsed(),
                 tool_uses: 0,
                 ended: None,
             })
+            .chain(session.agents.commands().map(agents::CardRow::of))
             .collect()
     }
 
@@ -1513,6 +1516,9 @@ impl ClaudePanel {
             }
             ClaudeEvent::AgentStarted { task_id, description, kind, background, tool_use_id } => {
                 session.agents.started(task_id, description, kind, background, tool_use_id);
+            }
+            ClaudeEvent::CommandStarted { task_id, description } => {
+                session.agents.command_started(task_id, description);
             }
             ClaudeEvent::AgentProgress { task_id, activity, tool_uses, tokens } => {
                 session.agents.progress(&task_id, activity, tool_uses, tokens);

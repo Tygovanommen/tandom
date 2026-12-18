@@ -24,7 +24,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, 
 use gpui_kit::component::{h_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
-use ws_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
+use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
 
 use crate::claude_contract::{ClaudePanelEvent, PanelContext};
 use crate::collapse::{PanelSlide, SidePanel};
@@ -82,9 +82,8 @@ enum BottomTool {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Menu {
-    Workspaces,
     Tickets,
-    /// The searchable list of every workspace, opened from the rail.
+    /// The workspace switcher's menu: every workspace, searchable, and the workspace actions.
     AllWorkspaces,
     /// The git menu of a repo of the active ticket (index into its repos).
     Git(usize),
@@ -193,7 +192,7 @@ pub struct Shell {
     rail_scroll: ScrollHandle,
     /// The rail position of the badge under the mouse.
     rail_hover: Option<usize>,
-    /// The search box and selection of the All workspaces list.
+    /// The search box and selection of the workspace switcher's list.
     all_search: Entity<InputState>,
     all_selected: usize,
     all_scroll: UniformListScrollHandle,
@@ -213,7 +212,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let all_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all workspaces"));
+        let all_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search workspaces"));
         let rows = cx.new(|_| ResizableState::default());
         let subscriptions = vec![
             // The terminal's height is remembered when the user drags it.
@@ -306,9 +305,9 @@ impl Shell {
             let (state, ui_state, projects_dir, workspaces) = cx
                 .background_spawn(async move {
                     let state = AppState::load();
-                    // WS_PROJECTS_DIR points the app at another projects folder (tests, demos)
+                    // TANDOM_PROJECTS_DIR points the app at another projects folder (tests, demos)
                     // without changing the saved one.
-                    let projects_dir = std::env::var_os("WS_PROJECTS_DIR")
+                    let projects_dir = std::env::var_os("TANDOM_PROJECTS_DIR")
                         .filter(|dir| !dir.is_empty())
                         .map(PathBuf::from)
                         .unwrap_or_else(|| state.projects_dir.clone());
@@ -323,13 +322,10 @@ impl Shell {
                 this.workspaces = workspaces;
                 this.loaded = true;
                 this.apply_ui_settings(cx);
-                // A state file from before the rail was saved: the workspaces of the open tabs.
-                if this.state.rail.is_empty() {
-                    let rail = rail::rail_from_tabs(&this.state.open_tabs, |dir| {
-                        this.find_ticket(dir).map(|(ws, _)| this.workspaces[ws].root.clone())
-                    });
-                    this.state.rail = rail;
-                }
+                // The rail is for this session: it starts with the workspace shown below and gets
+                // the ones opened from the workspace switcher. The last ticket per workspace is
+                // still remembered, so reopening one goes back to where it was.
+                this.state.rail.clear();
 
                 // The last ticket per workspace: open tabs are kept in most-recently-used order.
                 for dir in this.state.open_tabs.clone() {
@@ -483,7 +479,7 @@ impl Shell {
                 cx,
             )
         });
-        let terminal = cx.new(|_| TerminalPanel::new(dir.clone()));
+        let terminal = cx.new(|_| TerminalPanel::new(dir.clone(), roots.clone()));
         let git = cx.new(|_| GitPanel::new());
 
         let subscriptions = vec![
@@ -533,7 +529,7 @@ impl Shell {
         TicketView { ticket: ticket.clone(), files, editor, claude, terminal, git, _subscriptions: subscriptions }
     }
 
-    /// Rail, workspace menu and All workspaces: go to the ticket of the workspace in which
+    /// Rail and workspace menu: go to the ticket of the workspace in which
     /// Claude finished unseen, else its last ticket, else its main folder.
     fn switch_workspace(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ws) = self.workspaces.get(ix) else {
@@ -903,7 +899,7 @@ impl Shell {
                 self.reload_diffs(dir, cx);
             }
             EditorEvent::RunInTerminal { cwd, title, commands } => {
-                self.run_in_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
+                self.run_in_repo_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
             }
         }
     }
@@ -1074,12 +1070,11 @@ impl Shell {
         }
         let in_front = window.is_window_active();
         if self.state.ui.notify_in_app && in_front {
-            let badge = self.badge_for(dir);
-            let action = Some(cards::CardAction::Show(dir.to_path_buf(), Some(session)));
+            let action = Some(cards::CardAction::Session(session));
             if sticky {
-                self.push_sticky_card(badge, title.to_string(), &body, action, cx);
+                self.push_sticky_card(Some(dir), title.to_string(), &body, action, cx);
             } else {
-                self.push_card(badge, title.to_string(), &body, cards::Tone::Info, action, cx);
+                self.push_card(Some(dir), title.to_string(), &body, cards::Tone::Info, action, cx);
             }
         }
         // The desktop notification while Tandom is in the background (or when cards are off).
@@ -1204,10 +1199,10 @@ impl Shell {
     }
 
     /// A workspace's instructions changed in the Settings dialog: saved (keyed by
-    /// [`ws_core::api::AppState::key`] of `root`, empty means "none"), and passed to every open
+    /// [`tandom_core::api::AppState::key`] of `root`, empty means "none"), and passed to every open
     /// panel of that workspace's tickets.
     fn set_project_instructions(&mut self, root: PathBuf, text: String, cx: &mut Context<Self>) {
-        let key = ws_core::api::AppState::key(&root);
+        let key = tandom_core::api::AppState::key(&root);
         let text = text.trim().to_string();
         let changed = if text.is_empty() {
             self.state.project_instructions.remove(&key).is_some()
@@ -1228,7 +1223,7 @@ impl Shell {
     }
 
     /// Another projects folder: saved, and the workspaces are looked for there. This also
-    /// replaces a folder given with `WS_PROJECTS_DIR` for the rest of this run.
+    /// replaces a folder given with `TANDOM_PROJECTS_DIR` for the rest of this run.
     ///
     /// The open tickets leave the window but are not forgotten: their tabs, conversations and
     /// place on the rail stay in the saved state and are there again when the folder is set
@@ -1287,7 +1282,7 @@ impl Shell {
                 })
                 .await;
             if let Err(message) = result {
-                this.update(cx, |_, _| eprintln!("workspaces: {message}")).ok();
+                this.update(cx, |_, _| eprintln!("tandom: {message}")).ok();
             }
         }));
     }
@@ -1536,7 +1531,7 @@ impl Shell {
     }
 
     /// Runs commands in a new terminal tab of a ticket, opening the panel when it is hidden.
-    /// Used by the Run buttons of the Markdown preview.
+    /// Used by the login of the Clone repository dialog.
     pub fn run_in_terminal(&mut self, dir: &Path, cwd: &Path, title: String, commands: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(terminal) = self.views.get(dir).map(|view| view.terminal.clone()) else {
             return;
@@ -1546,6 +1541,20 @@ impl Shell {
             self.open_terminal_panel(window, cx);
         }
         terminal.update(cx, |terminal, cx| terminal.run(cwd, title, commands, window, cx));
+        cx.notify();
+    }
+
+    /// Runs a file's commands (the Run buttons of the Markdown preview) in the terminal of the
+    /// repo the file is in, opening the panel when it is hidden.
+    fn run_in_repo_terminal(&mut self, dir: &Path, cwd: &Path, title: String, commands: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = self.views.get(dir).map(|view| view.terminal.clone()) else {
+            return;
+        };
+        if self.active.as_deref() == Some(dir) {
+            self.bottom = BottomTool::Terminal;
+            self.open_terminal_panel(window, cx);
+        }
+        terminal.update(cx, |terminal, cx| terminal.run_in_repo(cwd, title, commands, window, cx));
         cx.notify();
     }
 
@@ -1567,11 +1576,30 @@ impl Shell {
 
     /// Shows the active ticket's browser tab, next to its file tabs in the editor.
     #[cfg(target_os = "macos")]
-    pub(super) fn toggle_browser_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.active_view().map(|view| view.editor.clone()) else {
+    /// A new browser tab in the editor (the + next to the editor tabs, Cmd+Shift+B).
+    pub fn new_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(editor) = self.active_view().map(|view| view.editor.clone()) {
+            editor.update(cx, |editor, cx| editor.new_browser_tab(None, window, cx));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, cx);
+    }
+
+    /// New File… (the + next to the editor tabs, Cmd+N): asks for a name, in the folder of the
+    /// open file, else in the ticket's first repo.
+    pub fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view() else {
             return;
         };
-        editor.update(cx, |editor, cx| editor.show_browser_tab(window, cx));
+        let (files, editor) = (view.files.clone(), view.editor.clone());
+        let dir = editor
+            .read(cx)
+            .active_file()
+            .and_then(|file| file.path.parent().map(Path::to_path_buf))
+            .or_else(|| Self::repo_roots(&view.ticket).first().map(|repo| repo.dir.clone()))
+            .unwrap_or_else(|| view.ticket.dir.clone());
+        files.update(cx, |files, cx| files.new_entry(crate::file_menu::NewKind::File, dir, window, cx));
     }
 
     fn open_new_ticket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1594,7 +1622,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The New workspace dialog (All workspaces list, workspace menu, rail). When it is done the
+    /// The New workspace dialog (workspace menu, rail). When it is done the
     /// new workspace's main folder opens.
     pub(super) fn open_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
@@ -1607,7 +1635,7 @@ impl Shell {
                 return;
             };
             // as discovery will name it, so the ticket is found
-            let main = this.projects_dir.join(workspace.root.file_name().unwrap_or_default()).join(ws_core::model::MAIN);
+            let main = this.projects_dir.join(workspace.root.file_name().unwrap_or_default()).join(tandom_core::model::MAIN);
             this.reload_workspaces(Some(main), window, cx);
         }));
         let content = dialog.clone();
@@ -1673,8 +1701,8 @@ impl Shell {
     }
 
     /// Open ticket views whose repos changed on disk (Edit workspace, Clone repository into a
-    /// workspace) get the new list: a new Files panel and the editor's repos. Their terminals and
-    /// Claude sessions stay as they are.
+    /// workspace) get the new list: a new Files panel, the editor's repos and the repos the
+    /// terminal opens shells in. Shells already running and Claude sessions stay as they are.
     fn sync_view_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let changed: Vec<(PathBuf, Ticket)> = self
             .views
@@ -1699,6 +1727,7 @@ impl Shell {
             let Some(view) = self.views.get_mut(&dir) else {
                 continue;
             };
+            view.terminal.update(cx, |terminal, _| terminal.set_repos(roots.clone()));
             view.editor.update(cx, |editor, _| editor.set_repos(roots));
             view.files = files;
             view.ticket = ticket;
@@ -1708,7 +1737,7 @@ impl Shell {
         self.refresh_git(window, cx);
     }
 
-    /// The Clone repository dialog (workspace menu, All workspaces, File menu): a URL, or
+    /// The Clone repository dialog (workspace menu, File menu): a URL, or
     /// a repo of the GitHub or GitLab account, cloned into a new workspace or added to one.
     /// When it is done the workspace's main folder opens.
     pub fn open_clone_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1721,7 +1750,7 @@ impl Shell {
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &CloneEvent, window, cx| match event {
             CloneEvent::Cloned(workspace) => {
                 // as discovery will name it, so the ticket is found
-                let main = this.projects_dir.join(workspace.root.file_name().unwrap_or_default()).join(ws_core::model::MAIN);
+                let main = this.projects_dir.join(workspace.root.file_name().unwrap_or_default()).join(tandom_core::model::MAIN);
                 this.reload_workspaces(Some(main), window, cx);
             }
             CloneEvent::Login(command) => {
@@ -1751,7 +1780,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// "Open folder…" (workspace menu, All workspaces, File menu): the system's folder
+    /// "Open folder…" (workspace menu, File menu): the system's folder
     /// picker, then the folder opens on its own, without a workspace around it. A folder that
     /// is a workspace or one of its tickets opens as that.
     pub fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {

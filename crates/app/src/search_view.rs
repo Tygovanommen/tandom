@@ -1,11 +1,11 @@
 //! Search results in the Files panel: the rows that replace the tree while a query is typed,
-//! and how they are drawn. The searching itself is `ws_core::search`.
+//! and how they are drawn. The searching itself is `tandom_core::search`.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::search::{FileHit, TextHit};
+use tandom_core::search::{FileHit, TextHit};
 
 use crate::{file_icons, theme, ui};
 
@@ -209,7 +209,7 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
 mod tests {
     use super::{SearchResults, SearchRow};
     use std::path::PathBuf;
-    use ws_core::search::{FileHit, TextHit};
+    use tandom_core::search::{FileHit, TextHit};
 
     fn file(rel: &str) -> FileHit {
         FileHit { path: PathBuf::from("/r").join(rel), root: 0, rel: rel.into(), score: 1, positions: vec![] }

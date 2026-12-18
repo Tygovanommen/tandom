@@ -28,7 +28,7 @@ use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, BranchOverview, GitPrefs};
+use tandom_core::api::{self, BranchOverview, GitPrefs};
 
 use crate::file_tree::RepoRoot;
 use crate::collapse::{self, Disclosure};

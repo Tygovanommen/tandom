@@ -5,7 +5,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::base::motion::{transition, Transition};
+use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
+use gpui_kit::component::Selectable;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -404,3 +406,39 @@ pub fn shortcut(key: &str) -> SharedString {
         format!("Ctrl+{key}").into()
     }
 }
+
+/// Our own button as the trigger of a library dropdown menu (which takes only its `Button`
+/// otherwise).
+pub struct MenuTrigger<E>(pub E);
+
+impl<E: Styled> Styled for MenuTrigger<E> {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.0.style()
+    }
+}
+
+impl<E: InteractiveElement> InteractiveElement for MenuTrigger<E> {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.0.interactivity()
+    }
+}
+
+impl<E> Selectable for MenuTrigger<E> {
+    fn selected(self, _: bool) -> Self {
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        false
+    }
+}
+
+impl<E: IntoElement> IntoElement for MenuTrigger<E> {
+    type Element = E::Element;
+
+    fn into_element(self) -> Self::Element {
+        self.0.into_element()
+    }
+}
+
+impl<E: Styled + InteractiveElement + IntoElement + 'static> DropdownMenu for MenuTrigger<E> {}

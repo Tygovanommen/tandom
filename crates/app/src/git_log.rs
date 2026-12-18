@@ -20,7 +20,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit::component::WindowExt as _;
-use ws_core::gitlog::{self, CommitDetails, CommitFile, GraphRow, LogCommit, LogQuery, RefKind, ResetMode};
+use tandom_core::gitlog::{self, CommitDetails, CommitFile, GraphRow, LogCommit, LogQuery, RefKind, ResetMode};
 
 use crate::diff_view::DiffSource;
 use crate::file_tree::RepoRoot;
@@ -194,7 +194,7 @@ impl GitLogView {
                     let head = gitlog::head(&dir);
                     let days = gitlog::local_days(commits.first());
                     let more = commits.len() >= query.limit;
-                    Ok::<_, ws_core::gitops::GitError>(LogData { commits, graph, in_head, head, days, more })
+                    Ok::<_, tandom_core::gitops::GitError>(LogData { commits, graph, in_head, head, days, more })
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -744,8 +744,8 @@ impl GitLogView {
                         let source = DiffSource {
                             repo: self.target.repo.clone(),
                             path: path.clone(),
-                            left: ws_core::api::Version::Rev(hash.clone()),
-                            right: ws_core::api::Version::WorkTree,
+                            left: tandom_core::api::Version::Rev(hash.clone()),
+                            right: tandom_core::api::Version::WorkTree,
                             left_path: commit.path.clone().filter(|p| p != path),
                         };
                         rows.push(item("log-compare", "Compare with Local".into(), cx, Box::new(move |_, cx| cx.emit(GitLogEvent::OpenDiff(source.clone())))).into_any_element());
@@ -811,8 +811,8 @@ impl GitLogView {
                     let source = DiffSource {
                         repo: self.target.repo.clone(),
                         path: file.path.clone(),
-                        left: ws_core::api::Version::Rev(commit.hash.clone()),
-                        right: ws_core::api::Version::WorkTree,
+                        left: tandom_core::api::Version::Rev(commit.hash.clone()),
+                        right: tandom_core::api::Version::WorkTree,
                         left_path: None,
                     };
                     rows.push(item("log-file-local", "Compare with Local".into(), cx, Box::new(move |_, cx| cx.emit(GitLogEvent::OpenDiff(source.clone())))).into_any_element());
@@ -1245,7 +1245,7 @@ mod tests {
     fn changed_files_form_a_compact_tree() {
         use super::{file_tree, FileRowKind};
         use std::collections::HashSet;
-        use ws_core::gitlog::CommitFile;
+        use tandom_core::gitlog::CommitFile;
         let f = |p: &str| CommitFile { path: p.into(), old_path: None, kind: "M".into() };
         let files = vec![f("crates/app/src/shell/rail.rs"), f("crates/app/src/main.rs"), f("crates/app/assets/icons/git.svg"), f("README.md")];
         let rows = file_tree(&files, &HashSet::new());
@@ -1267,7 +1267,7 @@ mod tests {
     #[test]
     fn local_and_remote_branch_share_a_label() {
         use super::ref_labels;
-        use ws_core::gitlog::{RefKind, RefLabel};
+        use tandom_core::gitlog::{RefKind, RefLabel};
         let refs = vec![
             RefLabel { name: "main".into(), kind: RefKind::Local { current: true } },
             RefLabel { name: "v1".into(), kind: RefKind::Tag },

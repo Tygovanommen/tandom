@@ -97,7 +97,8 @@ impl Shell {
             .items_center()
             // 16 px between items as in the mockup; the repo buttons bring 6 px of their own.
             .gap(px(16.))
-            .pl(theme::RAIL_WIDTH + theme::GAP)
+            // From the window edge, under the rail, as PhpStorm: the rail ends above the bar.
+            .pl(px(6.))
             .pr(px(12.))
             .text_size(theme::FONT_SMALL)
             .text_color(theme::muted())

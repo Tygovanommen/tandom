@@ -1,12 +1,16 @@
 //! The terminal panel of one ticket: a row of terminal tabs over the active terminal, like
 //! PhpStorm's Terminal tool window. Each tab is a shell of its own; all of them keep running
 //! while another ticket is shown, and stop when their tab closes or the ticket is closed.
+//!
+//! Opening the panel starts one shell per repo of the ticket, already in that repo's folder and
+//! named after it, so there is never a need to `cd` into a repo first.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::file_tree::RepoRoot;
 use crate::terminal_view::{CloseTerminalTab, NewTerminalTab, TerminalView, TerminalViewEvent};
 use crate::{assets, theme, ui};
 
@@ -18,39 +22,59 @@ pub enum TerminalPanelEvent {
 struct TerminalTab {
     view: Entity<TerminalView>,
     label: SharedString,
+    /// The folder the shell started in, and the name a sibling started from `+` builds on:
+    /// the repo's name, or "Local" for the ticket folder.
+    dir: PathBuf,
+    base: String,
     _subscription: Subscription,
 }
 
 pub struct TerminalPanel {
-    /// Where a new plain tab starts (the ticket folder).
+    /// Where a tab starts when the ticket has no repos (the ticket folder).
     cwd: PathBuf,
+    /// The ticket's repos: opening the panel starts a shell in each.
+    repos: Vec<RepoRoot>,
     tabs: Vec<TerminalTab>,
     active: usize,
-    /// For "Local", "Local 2", ...
-    opened: usize,
     tab_scroll: ScrollHandle,
 }
 
 impl EventEmitter<TerminalPanelEvent> for TerminalPanel {}
 
 impl TerminalPanel {
-    pub fn new(cwd: PathBuf) -> Self {
-        TerminalPanel { cwd, tabs: Vec::new(), active: 0, opened: 0, tab_scroll: ScrollHandle::new() }
+    pub fn new(cwd: PathBuf, repos: Vec<RepoRoot>) -> Self {
+        TerminalPanel { cwd, repos, tabs: Vec::new(), active: 0, tab_scroll: ScrollHandle::new() }
     }
 
-    /// Opens a first shell when there is none.
+    /// The ticket's repos changed. Shells already running stay; the next opening uses the new list.
+    pub fn set_repos(&mut self, repos: Vec<RepoRoot>) {
+        self.repos = repos;
+    }
+
+    /// When no shell runs: one per repo, each in its repo's folder, the first one shown.
+    /// A ticket without repos gets one shell in the ticket folder.
     pub fn ensure_tab(&mut self, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() {
-            self.new_tab(None, None, cx);
+        if !self.tabs.is_empty() {
+            return;
         }
+        let repos: Vec<RepoRoot> = self.repos.iter().filter(|repo| repo.dir.is_dir()).cloned().collect();
+        if repos.is_empty() {
+            self.new_tab(None, None, cx);
+        } else {
+            for repo in repos {
+                self.new_tab(Some(repo.dir), Some(repo.name), cx);
+            }
+        }
+        self.active = 0;
     }
 
-    /// Opens a new shell in `cwd` (the ticket folder when `None`) and shows it.
+    /// Opens a new shell in `cwd` (the ticket folder when `None`) and shows it. Its tab is named
+    /// `label` ("Local" when `None`), with a number added when a tab of that name is open.
     pub fn new_tab(&mut self, cwd: Option<PathBuf>, label: Option<String>, cx: &mut Context<Self>) -> Entity<TerminalView> {
         let cwd = cwd.filter(|dir| dir.is_dir()).unwrap_or_else(|| self.cwd.clone());
-        let view = cx.new(|cx| TerminalView::new(cwd, cx));
-        self.opened += 1;
-        let label = label.unwrap_or_else(|| if self.opened == 1 { "Local".into() } else { format!("Local {}", self.opened) });
+        let view = cx.new(|cx| TerminalView::new(cwd.clone(), cx));
+        let base = label.unwrap_or_else(|| "Local".into());
+        let label = unique_label(&base, self.tabs.iter().map(|tab| tab.label.as_ref()));
         let subscription = cx.subscribe(&view, |this, view, event: &TerminalViewEvent, cx| match event {
             // A shell that ended (`exit`, Ctrl+D) closes its tab, unless it failed right away:
             // then its tab stays to show what went wrong.
@@ -61,7 +85,7 @@ impl TerminalPanel {
             }
             TerminalViewEvent::Exited { quick_failure: true } => {}
         });
-        self.tabs.push(TerminalTab { view: view.clone(), label: label.into(), _subscription: subscription });
+        self.tabs.push(TerminalTab { view: view.clone(), label: label.into(), dir: cwd, base, _subscription: subscription });
         self.active = self.tabs.len() - 1;
         cx.notify();
         view
@@ -70,6 +94,36 @@ impl TerminalPanel {
     /// Runs commands in a new tab named `label`, started in `cwd`.
     pub fn run(&mut self, cwd: &Path, label: String, commands: String, window: &mut Window, cx: &mut Context<Self>) {
         let view = self.new_tab(Some(cwd.to_path_buf()), Some(label), cx);
+        view.update(cx, |view, cx| {
+            view.run_when_ready(commands, cx);
+            view.focus(window, cx);
+        });
+    }
+
+    /// Runs the commands of a file in folder `cwd` (a README's Run button) in the terminal of
+    /// the repo holding that folder: its tab when that shell waits at its prompt, else a new tab
+    /// for the repo, so a running dev server or editor is never typed into. A folder below the
+    /// repo root gets a `cd` first. A folder outside every repo gets a tab of its own, `label`.
+    pub fn run_in_repo(&mut self, cwd: &Path, label: String, commands: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = repo_of(&self.repos, cwd).cloned() else {
+            self.run(cwd, label, commands, window, cx);
+            return;
+        };
+        self.ensure_tab(cx);
+        let commands = if cwd == repo.dir { commands } else { format!("cd {}\n{commands}", shell_quote(cwd)) };
+        let reusable = |tab: &TerminalTab| tab.dir == repo.dir && tab.view.read(cx).takes_commands();
+        let ix = match self.tabs.get(self.active).filter(|tab| reusable(tab)) {
+            Some(_) => Some(self.active),
+            None => self.tabs.iter().position(reusable),
+        };
+        let view = match ix {
+            Some(ix) => {
+                self.active = ix;
+                cx.notify();
+                self.tabs[ix].view.clone()
+            }
+            None => self.new_tab(Some(repo.dir.clone()), Some(repo.name.clone()), cx),
+        };
         view.update(cx, |view, cx| {
             view.run_when_ready(commands, cx);
             view.focus(window, cx);
@@ -114,7 +168,6 @@ impl TerminalPanel {
             self.active = self.active.saturating_sub(1);
         }
         if self.tabs.is_empty() {
-            self.opened = 0;
             cx.emit(TerminalPanelEvent::Hide);
         }
         cx.notify();
@@ -125,8 +178,17 @@ impl TerminalPanel {
         self.close(active, window, cx);
     }
 
+    /// `+` (and its shortcut): another shell in the folder of the tab shown, so a second shell
+    /// for a repo needs no `cd` either.
     fn new_tab_action(&mut self, _: &NewTerminalTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_tab(None, None, cx);
+        let (dir, base) = match self.tabs.get(self.active) {
+            Some(tab) => (Some(tab.dir.clone()), Some(tab.base.clone())),
+            None => match self.repos.iter().find(|repo| repo.dir.is_dir()) {
+                Some(repo) => (Some(repo.dir.clone()), Some(repo.name.clone())),
+                None => (None, None),
+            },
+        };
+        self.new_tab(dir, base, cx);
         self.focus_active(window, cx);
     }
 
@@ -263,5 +325,60 @@ impl Render for TerminalPanel {
             .on_action(cx.listener(Self::new_tab_action))
             .child(self.render_header(cx))
             .child(body)
+    }
+}
+
+/// The repo holding `dir`: the deepest root it is in.
+fn repo_of<'a>(repos: &'a [RepoRoot], dir: &Path) -> Option<&'a RepoRoot> {
+    repos.iter().filter(|repo| dir.starts_with(&repo.dir)).max_by_key(|repo| repo.dir.components().count())
+}
+
+/// `path` as one shell word: single-quoted, with `'` written as `'\''`.
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// `base` when no tab is named that, else `base 2`, `base 3`, ... (the first one free).
+fn unique_label<'a>(base: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
+    if !taken.clone().any(|label| label == base) {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base} {n}")).find(|label| !taken.clone().any(|t| t == label)).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{repo_of, shell_quote, unique_label};
+    use crate::file_tree::RepoRoot;
+
+    fn root(name: &str, dir: &str) -> RepoRoot {
+        RepoRoot { name: name.into(), dir: PathBuf::from(dir) }
+    }
+
+    #[test]
+    fn a_folder_belongs_to_the_deepest_repo_holding_it() {
+        let repos = [root("main", "/ws/main"), root("api", "/ws/t-1/api"), root("web", "/ws/t-1/web")];
+        assert_eq!(repo_of(&repos, Path::new("/ws/t-1/api")).map(|r| r.name.as_str()), Some("api"));
+        assert_eq!(repo_of(&repos, Path::new("/ws/t-1/web/docs")).map(|r| r.name.as_str()), Some("web"));
+        assert_eq!(repo_of(&repos, Path::new("/ws/t-1/apiary")).map(|r| r.name.as_str()), None);
+        assert_eq!(repo_of(&repos, Path::new("/ws/t-1")).map(|r| r.name.as_str()), None);
+        let nested = [root("outer", "/ws/main"), root("inner", "/ws/main/inner")];
+        assert_eq!(repo_of(&nested, Path::new("/ws/main/inner/x")).map(|r| r.name.as_str()), Some("inner"));
+    }
+
+    #[test]
+    fn paths_are_quoted_for_the_shell() {
+        assert_eq!(shell_quote(Path::new("/a b/c")), "'/a b/c'");
+        assert_eq!(shell_quote(Path::new("/it's")), r"'/it'\''s'");
+    }
+
+    #[test]
+    fn labels_get_the_first_free_number() {
+        assert_eq!(unique_label("api", [].into_iter()), "api");
+        assert_eq!(unique_label("api", ["web", "api"].into_iter()), "api 2");
+        assert_eq!(unique_label("api", ["api", "api 3"].into_iter()), "api 2");
+        assert_eq!(unique_label("api", ["api", "api 2"].into_iter()), "api 3");
     }
 }

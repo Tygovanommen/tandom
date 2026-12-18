@@ -1,13 +1,13 @@
 //! The git menu behind each repo of the status bar: commit, push, pull, fetch, branches, the
 //! list of changed files (a click opens the diff), and pull/push for all repos of the ticket.
-//! The work itself is in `ws_core::gitops`; here it is run in the background and ends in a
+//! The work itself is in `tandom_core::gitops`; here it is run in the background and ends in a
 //! notification card. Nothing in this menu forces a push, resets, or discards changes.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, GitError, GitErrorKind};
+use tandom_core::api::{self, GitError, GitErrorKind};
 
 use super::cards::{CardAction, Tone};
 use super::{ahead_of, Menu, Shell};
@@ -95,10 +95,9 @@ impl Shell {
         let Some(ticket_dir) = self.active.clone() else {
             return;
         };
-        let badge = self.badge_for(&ticket_dir);
         if let Some(running) = &self.git_running {
             let text = format!("{running} Wait for it to finish.");
-            self.push_card(badge, "Git is busy", &text, Tone::Info, None, cx);
+            self.push_card(Some(&ticket_dir), "Git is busy", &text, Tone::Info, None, cx);
             return;
         }
         let all = repos.len() > 1;
@@ -122,13 +121,13 @@ impl Shell {
                             let action = (op == GitOp::Pull && error.kind == GitErrorKind::CannotFastForward)
                                 .then(|| CardAction::PullRebase(repo.clone()));
                             let title = format!("{} failed · {}", op.name(), repo.name);
-                            this.push_card(badge.clone(), title, &error.message, Tone::Error, action, cx);
+                            this.push_card(Some(&ticket_dir), title, &error.message, Tone::Error, action, cx);
                         }
                     }
                 }
                 if !done.is_empty() {
                     let title = if all { format!("{} all repos", op.name()) } else { format!("{} · {what}", op.name()) };
-                    this.push_card(badge.clone(), title, &done.join("  ·  "), Tone::Info, None, cx);
+                    this.push_card(Some(&ticket_dir), title, &done.join("  ·  "), Tone::Info, None, cx);
                 }
                 // Branch heads, ahead/behind and (after a pull) files changed.
                 this.refresh_files_of(&ticket_dir, window, cx);
@@ -170,8 +169,7 @@ impl Shell {
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, move |this, _, event: &BranchEvent, window, cx| {
             let BranchEvent::Done(summary) = event;
             window.close_dialog(cx);
-            let badge = this.badge_for(&ticket_dir);
-            this.push_card(badge, format!("Branch · {names}"), summary, Tone::Info, None, cx);
+            this.push_card(Some(&ticket_dir), format!("Branch · {names}"), summary, Tone::Info, None, cx);
             // Another branch means other files.
             this.refresh_files_of(&ticket_dir, window, cx);
             this.refresh_git(window, cx);

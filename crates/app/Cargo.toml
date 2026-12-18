@@ -1,5 +1,5 @@
 [package]
-name = "workspaces"
+name = "tandom"
 description = "Multi-repo workspaces with git worktrees and a Claude panel"
 version.workspace = true
 edition.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-ws_core = { path = "../core" }
+tandom_core = { path = "../core" }
 serde_json = { version = "1", features = ["preserve_order"] }
 gpui-kit = { version = "=1.0.0", features = [
     "tree-sitter",

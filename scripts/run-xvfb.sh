@@ -10,12 +10,12 @@ if ! xdpyinfo >/dev/null 2>&1; then
   Xvfb "$DISPLAY" -screen 0 1440x900x24 >/tmp/xvfb.log 2>&1 &
   sleep 1
 fi
-cargo build -p workspaces --features driver
+cargo build -p tandom --features driver
 projects="${1:-/tmp/ws-projects}"
 home="${2:-/tmp/ws-home}"
 mkdir -p "$home/.config"
 rm -f /tmp/ws.sock
-HOME="$home" XDG_CONFIG_HOME="$home/.config" WS_PROJECTS_DIR="$projects" \
+HOME="$home" XDG_CONFIG_HOME="$home/.config" TANDOM_PROJECTS_DIR="$projects" \
   GPUI_KIT_DRIVER=socket:/tmp/ws.sock GPUI_KIT_DRIVER_SIZE="${WS_SIZE:-1440x900}" \
-  nohup target/debug/workspaces >/tmp/workspaces.log 2>&1 &
-echo "started pid $!, log /tmp/workspaces.log, socket /tmp/ws.sock, state in $home/.config/workspaces-app"
+  nohup target/debug/tandom >/tmp/tandom.log 2>&1 &
+echo "started pid $!, log /tmp/tandom.log, socket /tmp/ws.sock, state in $home/.config/tandom"

@@ -26,7 +26,7 @@ jobs:
         run: |
           git config --global user.name ci
           git config --global user.email ci@example.com
-          cargo test -p ws_core
+          cargo test -p tandom_core
 
   build:
     strategy:
@@ -45,12 +45,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --release -p workspaces --bin workspaces
+        run: cargo build --release -p tandom --bin tandom
       # The file names are what the app's updater looks for (crates/core/src/update.rs).
       - name: Disk image (macOS)
         if: runner.os == 'macOS'
         run: |
-          scripts/bundle-macos.sh target/release/workspaces build-app
+          scripts/bundle-macos.sh target/release/tandom build-app
           mkdir dmg
           ditto build-app/Tandom.app dmg/Tandom.app
           ln -s /Applications dmg/Applications
@@ -61,7 +61,7 @@ jobs:
         shell: bash
         run: |
           mkdir dist
-          cp target/release/workspaces.exe dist/Tandom-${{ matrix.name }}.exe
+          cp target/release/tandom.exe dist/Tandom-${{ matrix.name }}.exe
       - uses: actions/upload-artifact@v4
         with:
           name: Tandom-${{ matrix.name }}

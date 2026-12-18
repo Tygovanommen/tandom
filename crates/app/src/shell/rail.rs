@@ -1,14 +1,14 @@
-//! The workspace rail: one coloured badge per workspace that was opened (the newest on top, the
+//! The workspace rail: one coloured badge per workspace opened this session (the newest on top, the
 //! active one ringed, a dot when Claude finished there; clicking the active one reopens a
 //! collapsed Files panel), the "New workspace" (+), Terminal and Git buttons and the settings gear.
-//! Open folder, Clone repository and All workspaces live in the workspace switcher's menu. Hovering a badge shows a card with the workspace's name, tickets and repos;
+//! Every workspace, Open folder and Clone repository are in the workspace switcher's menu. Hovering a badge shows a card with the workspace's name, tickets and repos;
 //! right-clicking it offers to close the workspace.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::Workspace;
+use tandom_core::api::Workspace;
 
 use super::title_bar::badge;
 use super::{BottomTool, Menu, Shell};
@@ -21,19 +21,6 @@ const RAIL_PAD_TOP: Pixels = px(6.);
 const RAIL_PAD_BOTTOM: Pixels = px(28.);
 /// How many tickets a hover card lists before it says "+N more".
 const CARD_TICKETS: usize = 8;
-
-/// The rail order for a state file from before the rail was saved: the workspaces of the open
-/// ticket tabs, the most recently used first. `root_of` gives the workspace folder of a ticket
-/// folder (`None` when the ticket is gone).
-pub(super) fn rail_from_tabs(open_tabs: &[PathBuf], root_of: impl Fn(&Path) -> Option<PathBuf>) -> Vec<PathBuf> {
-    let mut rail: Vec<PathBuf> = Vec::new();
-    for root in open_tabs.iter().rev().filter_map(|dir| root_of(dir)) {
-        if !rail.contains(&root) {
-            rail.push(root);
-        }
-    }
-    rail
-}
 
 impl Shell {
     /// Indexes into `workspaces` of the workspaces on the rail, top to bottom. Folders that are
@@ -87,7 +74,7 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .size(theme::RAIL_BADGE)
-                .rounded(px(8.))
+                .rounded(px(7.))
                 .cursor_pointer()
                 .text_color(accent.badge_fg())
                 .text_size(px(10.))
@@ -96,7 +83,7 @@ impl Shell {
                 .child(ui::initials(&ws.name))
                 // The ring of the active workspace: a 2 px gap in the ground colour, then the accent.
                 .when(is_active, |b| {
-                    b.child(div().absolute().inset(px(-3.5)).rounded(px(11.)).border(px(1.5)).border_color(accent.color()))
+                    b.child(div().absolute().inset(px(-3.5)).rounded(px(10.)).border(px(1.5)).border_color(accent.color()))
                 })
                 .when(self.workspace_unread(ws), |b| {
                     b.child(
@@ -106,7 +93,7 @@ impl Shell {
                             .absolute()
                             .top(px(-2.))
                             .right(px(-2.))
-                            .size(px(12.))
+                            .size(px(10.))
                             .rounded_full()
                             .bg(theme::accent())
                             .border(px(2.))
@@ -159,10 +146,10 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .size(theme::RAIL_BADGE)
-                .rounded(px(8.))
+                .rounded(px(7.))
                 .cursor_pointer()
                 .active(|s| s.opacity(0.8))
-                .child(ui::glyph(icon, px(15.), theme::text_soft()))
+                .child(ui::glyph(icon, px(14.), theme::text_soft()))
         };
 
         div()
@@ -314,22 +301,4 @@ impl Shell {
 /// The square with a workspace's initials at rail size, for cards.
 pub(crate) fn small_badge(name: &str, accent: WorkspaceAccent) -> Div {
     badge(name, accent, px(24.), px(7.), px(9.))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::rail_from_tabs;
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn rail_of_an_old_state_is_the_workspaces_of_the_open_tabs_newest_first() {
-        let root_of = |dir: &Path| match dir.to_str() {
-            Some("/p/gone/main") => None,
-            _ => dir.parent().map(Path::to_path_buf),
-        };
-        let tabs: Vec<PathBuf> =
-            ["/p/acme/main", "/p/chat/main", "/p/gone/main", "/p/acme/LOGIN-42"].iter().map(PathBuf::from).collect();
-        assert_eq!(rail_from_tabs(&tabs, root_of), [PathBuf::from("/p/acme"), PathBuf::from("/p/chat")]);
-        assert!(rail_from_tabs(&[], root_of).is_empty());
-    }
 }

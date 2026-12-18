@@ -12,8 +12,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api::{self, NewRepo, RepoKind, RepoSource, Workspace};
-use ws_core::model;
+use tandom_core::api::{self, NewRepo, RepoKind, RepoSource, Workspace};
+use tandom_core::model;
 
 use crate::{assets, theme, ui};
 

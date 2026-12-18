@@ -72,8 +72,8 @@ impl Shell {
                             .flex_none()
                             .items_center()
                             .gap(theme::GAP)
-                            // Always there, also with no workspace open: its menu is the way to
-                            // All workspaces, New workspace, Open folder and Clone repository.
+                            // Always there, also with no workspace open: its menu lists every
+                            // workspace, then New workspace, Open folder and Clone repository.
                             .child(
                                 div()
                                     .relative()
@@ -93,9 +93,8 @@ impl Shell {
                                                     .child(div().text_color(theme::text_soft()).child("Open workspace")),
                                             })
                                             .child(chevron())
-                                            .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Workspaces, window, cx))),
-                                    )
-                                    .when(self.menu == Some(Menu::Workspaces), |anchor| anchor.child(self.render_workspace_menu(cx))),
+                                            .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::AllWorkspaces, window, cx))),
+                                    ),
                             )
                             .when_some(ticket, |bar, name| {
                                 bar.child(
@@ -134,14 +133,6 @@ impl Shell {
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_agentic_mode(window, cx))),
                             )
                         });
-                        #[cfg(target_os = "macos")]
-                        let browser_open = self.active_view().is_some_and(|view| view.editor.read(cx).browser_tab_open());
-                        #[cfg(target_os = "macos")]
-                        let right = right.child(
-                            toggle("toggle-browser-panel", assets::ICON_GLOBE)
-                                .when(browser_open, |b| b.bg(theme::switcher_bg()))
-                                .on_click(cx.listener(|this, _, window, cx| this.toggle_browser_panel(window, cx))),
-                        );
                         // An open Claude panel hides itself from its own header; collapsed, it
                         // comes back from here.
                         right.when(self.state.claude_collapsed, |right| {
@@ -269,91 +260,6 @@ impl Shell {
         let anchor = div().absolute().top(px(30.)).left_0();
         let surface = ui::popup().w(width).on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)));
         (anchor, surface)
-    }
-
-    /// The workspaces on the rail (the ones that were opened), and the way to all others.
-    fn render_workspace_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.active_workspace().map(|(ix, _)| ix);
-        let (anchor, surface) = self.menu_surface(px(260.), cx);
-        let rows = self.rail_workspaces().into_iter().enumerate().map(|(row, ix)| {
-            let ws = &self.workspaces[ix];
-            let selected = active == Some(ix);
-            ui::menu_row(ui::eid("workspace-item", row), selected)
-                .child(badge(&ws.name, WorkspaceAccent::for_index(ix), px(20.), px(5.), px(10.)))
-                .child(div().flex_1().min_w_0().truncate().when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(ws.name.clone()))
-                .child(
-                    div()
-                        .text_size(theme::FONT_SMALL)
-                        .text_color(if selected { theme::white() } else { theme::text_soft() })
-                        .child(if self.workspace_unread(ws) {
-                            "Claude finished".to_string()
-                        } else if ws.folder {
-                            "folder".to_string()
-                        } else {
-                            match ws.tickets.len().saturating_sub(1) {
-                                0 => "no tickets".to_string(),
-                                1 => "1 ticket".to_string(),
-                                n => format!("{n} tickets"),
-                            }
-                        }),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| this.switch_workspace(ix, window, cx)))
-        });
-        let total = self.workspaces.len();
-        let any_open = !self.rail_workspaces().is_empty();
-        // a plain folder has no repos to manage
-        let editable = self.active_workspace().is_some_and(|(_, ws)| !ws.folder);
-        anchor.child(
-            deferred(ui::pop_in(
-                "workspace-menu",
-                surface
-                    .when(any_open, |menu| {
-                        menu.child(ui::menu_title("Open workspaces"))
-                            .child(div().id("workspace-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows))
-                            .child(ui::menu_separator())
-                    })
-                    .when(editable, |menu| {
-                        menu.child(
-                            ui::menu_row("workspace-edit", false)
-                                .child(ui::glyph(assets::ICON_PENCIL, px(14.), theme::text_soft()))
-                                .child(div().flex_1().child("Edit workspace…"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_edit_workspace(window, cx)
-                                })),
-                        )
-                        .child(ui::menu_separator())
-                    })
-                    .child(
-                        ui::menu_row("workspace-all", false)
-                            .child(ui::glyph(assets::ICON_GRID, px(14.), theme::text_soft()))
-                            .child(div().flex_1().child("All workspaces…"))
-                            .child(ui::menu_hint(total.to_string()))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.menu = None;
-                                this.toggle_menu(Menu::AllWorkspaces, window, cx);
-                            })),
-                    )
-                    .child(
-                        ui::menu_row("workspace-new", false)
-                            .child(ui::glyph(assets::ICON_PLUS, px(14.), theme::text_soft()))
-                            .child(div().flex_1().child("New workspace…"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
-                    )
-                    .child(
-                        ui::menu_row("workspace-open-folder", false)
-                            .child(ui::glyph(assets::ICON_FOLDER_OPEN, px(14.), theme::text_soft()))
-                            .child(div().flex_1().child("Open folder…"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
-                    )
-                    .child(
-                        ui::menu_row("workspace-clone-repo", false)
-                            .child(ui::glyph(assets::ICON_GIT, px(14.), theme::text_soft()))
-                            .child(div().flex_1().child("Clone repository…"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
-                    ),
-            ))
-            .with_priority(1),
-        )
     }
 
     fn render_ticket_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {

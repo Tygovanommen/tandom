@@ -1,4 +1,4 @@
-//! Design tokens (docs/UI_BRIEF.md). Every view takes its colours, sizes and fonts from here;
+//! Design tokens. Every view takes its colours, sizes and fonts from here;
 //! no raw hex in views.
 //!
 //! Two ways to use them:
@@ -69,8 +69,8 @@ pub const TREE_INDENT: Pixels = px(16.);
 pub const BRANCH_MIN_WIDTH: Pixels = px(44.);
 pub const ICON_SIZE: Pixels = px(16.);
 pub const CHEVRON_SIZE: Pixels = px(10.);
-pub const RAIL_WIDTH: Pixels = px(40.);
-pub const RAIL_BADGE: Pixels = px(28.);
+pub const RAIL_WIDTH: Pixels = px(34.);
+pub const RAIL_BADGE: Pixels = px(24.);
 pub const RAIL_GAP: Pixels = px(7.);
 pub const BAR_HEIGHT: Pixels = TITLE_BAR_HEIGHT;
 /// Room for the traffic lights on macOS.

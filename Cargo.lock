@@ -7078,6 +7078,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "tandom"
+version = "0.4.0"
+dependencies = [
+ "async-channel",
+ "block2 0.6.2",
+ "dirs 6.0.0",
+ "futures",
+ "gpui-kit",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
+ "serde_json",
+ "tandom_core",
+]
+
+[[package]]
+name = "tandom_core"
+version = "0.4.0"
+dependencies = [
+ "alacritty_terminal",
+ "base64 0.22.1",
+ "dirs 6.0.0",
+ "regex",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "wait-timeout",
+]
+
+[[package]]
 name = "target-features"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8865,43 +8898,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
-name = "workspaces"
-version = "0.4.0"
-dependencies = [
- "async-channel",
- "block2 0.6.2",
- "dirs 6.0.0",
- "futures",
- "gpui-kit",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
- "objc2-web-kit",
- "serde_json",
- "ws_core",
-]
-
-[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "ws_core"
-version = "0.4.0"
-dependencies = [
- "alacritty_terminal",
- "base64 0.22.1",
- "dirs 6.0.0",
- "regex",
- "serde",
- "serde_json",
- "similar",
- "tempfile",
- "wait-timeout",
-]
 
 [[package]]
 name = "x11"

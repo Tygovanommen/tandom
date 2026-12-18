@@ -94,16 +94,26 @@ pub fn show(notice: Notice, display: Option<DisplayId>, cx: &mut App) {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
-        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-            // A window without a title bar still gets the traffic lights on macOS.
-            #[cfg(target_os = "macos")]
-            window.set_native_titlebar_visibility(false);
-            #[cfg(not(target_os = "macos"))]
-            let _ = window;
-            cx.new(|_| Toast { notice, clicks, hovered: false })
+        // Not `gpui_kit::open_window`: under the UI test driver that gives every window the
+        // driver's size (`GPUI_KIT_DRIVER_SIZE`), which made this a window as big as the app.
+        let built = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let opened = cx.open_window(options, {
+            let built = built.clone();
+            move |window, cx| {
+                // A window without a title bar still gets the traffic lights on macOS.
+                #[cfg(target_os = "macos")]
+                window.set_native_titlebar_visibility(false);
+                let toast = cx.new(|_| Toast { notice, clicks, hovered: false });
+                *built.borrow_mut() = Some(toast.clone());
+                cx.new(|cx| gpui_kit::base::Root::new(toast, window, cx))
+            }
         });
         cx.spawn(async move |cx| {
-            let Ok((handle, toast)) = opened.await else {
+            let Ok(handle) = opened.await else {
+                return;
+            };
+            let handle: AnyWindowHandle = handle.into();
+            let Some(toast) = built.borrow_mut().take() else {
                 return;
             };
             let current = cx.update(|cx| {

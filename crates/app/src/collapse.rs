@@ -36,6 +36,26 @@ pub fn openness(id: impl Into<ElementId>, open: bool, window: &mut Window, cx: &
     transition(id.into(), if open { 1f32 } else { 0. }, Transition::new(COLLAPSE), window, cx)
 }
 
+/// How long a control shown on hover (a panel's hide button) takes to fade in or out.
+pub const REVEAL: Duration = Duration::from_millis(140);
+
+/// The opacity of a control that shows only while the pointer is over its panel, as PhpStorm's
+/// tool window buttons: it fades to 1 while `hovered` and back to 0 after. Pair it with
+/// [`revealed`] so the control keeps its place (nothing moves) and cannot be clicked unseen.
+/// `id` must be unique in the window.
+pub fn reveal(id: impl Into<ElementId>, hovered: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let target = if hovered { 1f32 } else { 0. };
+    if cx.reduce_motion() {
+        return target;
+    }
+    transition(id.into(), target, Transition::new(REVEAL).ease(ease_out_cubic), window, cx)
+}
+
+/// `element` at the opacity [`reveal`] gave; fully faded it is hidden (it keeps its space).
+pub fn revealed<E: Styled>(element: E, opacity: f32) -> E {
+    if opacity <= 0. { element.invisible() } else { element.opacity(opacity) }
+}
+
 /// A disclosure chevron that turns from pointing right (closed) to pointing down (open).
 /// `id` must stay with the folder it belongs to (its path, not its row number, where rows move).
 #[derive(IntoElement)]

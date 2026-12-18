@@ -106,8 +106,8 @@ pub struct SuggestedNames {
     pub repo: String,
 }
 
-/// Names for a URL or folder, as the plugin suggests them: `…/billebly-api.git` gives workspace
-/// `billebly` and repo `api` (split at the last '-' or '_'); without one both are the whole
+/// Names for a URL or folder, as the plugin suggests them: `…/shop-api.git` gives workspace
+/// `shop` and repo `api` (split at the last '-' or '_'); without one both are the whole
 /// name. Characters a folder name can not have become '-'. Empty strings when nothing is usable.
 pub fn suggest_names(source: &str) -> SuggestedNames {
     let base = source_base_name(source);
@@ -1540,7 +1540,7 @@ mod tests {
         }
 
         let s = |text: &str| suggest_names(text);
-        assert_eq!(s("git@github.com:netonic/billebly-api.git"), SuggestedNames { workspace: "billebly".into(), repo: "api".into() });
+        assert_eq!(s("git@github.com:example/shop-api.git"), SuggestedNames { workspace: "shop".into(), repo: "api".into() });
         assert_eq!(s("https://github.com/org/tandom/"), SuggestedNames { workspace: "tandom".into(), repo: "tandom".into() });
         assert_eq!(s("/Users/me/PhpstormProjects/klant_x_backend"), SuggestedNames { workspace: "klant_x".into(), repo: "backend".into() });
         assert_eq!(s("git@x:my repo.git"), SuggestedNames { workspace: "my".into(), repo: "repo".into() });

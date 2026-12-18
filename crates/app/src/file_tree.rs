@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ws_core::api::{self, FileChange, RepoStatus};
+use tandom_core::api::{self, FileChange, RepoStatus};
 
 /// How many single-folder levels are joined into one row ("app / Http / Controllers").
 const MAX_CHAIN: usize = 8;
@@ -226,7 +226,7 @@ mod tests {
     use super::{load_dir, Change, Changes, Node, RepoRoot, RowKind, TreeModel};
     use std::fs;
     use std::path::{Path, PathBuf};
-    use ws_core::api::{FileChange, RepoStatus};
+    use tandom_core::api::{FileChange, RepoStatus};
 
     fn node(path: &str, label: &str, is_dir: bool) -> Node {
         Node { path: PathBuf::from(path), label: label.into(), is_dir }

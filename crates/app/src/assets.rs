@@ -50,6 +50,7 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
         "git",
         "sparkles",
         "pencil",
+        "clock",
     ]
 );
 
@@ -195,7 +196,6 @@ pub const ICON_STAR: &str = "icons/star.svg";
 pub const ICON_STAR_FILL: &str = "icons/star-fill.svg";
 pub const ICON_FOLD: &str = "icons/fold-vertical.svg";
 pub const ICON_RELOAD: &str = "icons/refresh-cw.svg";
-#[allow(dead_code)]
 pub const ICON_HISTORY: &str = "icons/clock.svg";
 pub const ICON_MINUS: &str = "icons/minus.svg";
 pub const ICON_FILE_TEXT: &str = "icons/file-text.svg";

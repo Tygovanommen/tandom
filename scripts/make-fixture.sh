@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Creates a projects folder with workspaces in the plugin's disk format, to run the app
-# against by hand or under Xvfb (WS_PROJECTS_DIR=<dir>):
+# against by hand or under Xvfb (TANDOM_PROJECTS_DIR=<dir>):
 #
 #   acme/  two repos (backend: Laravel-like, frontend: Nuxt-like) in main/, each with a bare
 #         "origin" under .remotes/, and ticket LOGIN-42 with a worktree per repo, one commit

@@ -17,7 +17,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::api;
+use tandom_core::api;
 
 use crate::file_tree::RepoRoot;
 #[cfg(target_os = "macos")]
@@ -126,6 +126,8 @@ pub struct EditorPane {
     tab_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// The list of every tab, opened from the chevron at the end of an overflowing tab row.
     tab_list_open: bool,
+    /// The menu of the + after the tabs (New File, New Browser Tab).
+    add_menu_open: bool,
     /// The right-click menu of a tab, and where it was opened.
     tab_menu: Option<(TabId, Point<Pixels>)>,
     /// The right-click menu inside an editor, drawn like the other menus instead of the
@@ -168,6 +170,7 @@ impl EditorPane {
             tab_scroll: ScrollHandle::new(),
             tab_bounds: Rc::default(),
             tab_list_open: false,
+            add_menu_open: false,
             tab_menu: None,
             text_menu: None,
             closed: Vec::new(),
@@ -623,6 +626,7 @@ impl EditorPane {
     }
 
     /// The key of the active tab when it is a view tab.
+    #[allow(dead_code)] // part of the view tab API
     pub fn active_view_key(&self) -> Option<SharedString> {
         match self.active {
             Some(Tab::View(ix)) => self.views.get(ix).map(|v| v.key.clone()),
@@ -861,18 +865,6 @@ impl EditorPane {
 
     // ----- browser tabs (macOS) -----------------------------------------------------------
 
-    /// The globe in the title bar: opens a browser tab when there is none or a browser tab is
-    /// already in front (so pressing it again gives another one), else shows the last one.
-    #[cfg(target_os = "macos")]
-    pub fn show_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let in_front = self.active_view_key().is_some_and(|key| key.starts_with("browser-"));
-        let last = self.views.iter().rposition(|v| v.key.starts_with("browser-"));
-        match last {
-            Some(ix) if !in_front => self.activate_tab(Tab::View(ix), true, window, cx),
-            _ => self.new_browser_tab(None, window, cx),
-        }
-    }
-
     /// Opens a new browser tab, optionally loading `url` right away.
     #[cfg(target_os = "macos")]
     pub fn new_browser_tab(&mut self, url: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -890,7 +882,7 @@ impl EditorPane {
                 .downcast::<BrowserPanel>()
                 .ok()
                 .and_then(|browser| browser.read(cx).url(cx))
-                .is_some_and(|open| ws_core::dev_server::same_server(&open, &url))
+                .is_some_and(|open| tandom_core::dev_server::same_server(&open, &url))
         });
         if !shown {
             self.open_browser_tab(Some(url), false, window, cx);
@@ -1299,7 +1291,8 @@ impl EditorPane {
             .items_center()
             .gap(px(2.))
             .h_full()
-            .flex_1()
+            // As wide as its tabs (the + follows the last one), narrower when they do not fit.
+            .flex_shrink(1.)
             .min_w_0()
             .px(px(6.))
             .overflow_x_scroll()
@@ -1360,7 +1353,86 @@ impl EditorPane {
             .border_b_1()
             .border_color(theme::border())
             .child(row)
+            .child(self.render_add_button(cx))
+            .child(div().flex_1())
             .children(list_button)
+    }
+
+    /// The + after the tabs and its menu: New File, New Browser Tab.
+    fn render_add_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = |id: &'static str, label: &'static str, hint: SharedString, action: Box<dyn Action>, cx: &mut Context<Self>| {
+            ui::menu_row(id, false).child(div().flex_1().child(label)).child(ui::menu_hint(hint)).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.add_menu_open = false;
+                    window.dispatch_action(action.boxed_clone(), cx);
+                    cx.notify();
+                },
+            ))
+        };
+        let menu = self.add_menu_open.then(|| {
+            let surface = ui::popup()
+                .w(px(240.))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.add_menu_open = false;
+                    cx.notify();
+                }))
+                .child(item("editor-add-file", "New File…", ui::shortcut("N"), Box::new(crate::NewFile), cx))
+                .when(cfg!(target_os = "macos"), |menu| {
+                    menu.child(item("editor-add-browser", "New Browser Tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab), cx))
+                });
+            div().absolute().top(px(28.)).left_0().child(deferred(ui::pop_in("editor-add-popup", surface)).with_priority(1))
+        });
+        div().relative().flex_none().pl(px(2.)).child(
+            ui::clickable("editor-add")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded(theme::RADIUS)
+                .cursor_pointer()
+                .when(self.add_menu_open, |b| b.bg(theme::raised()))
+                .hover(|s| s.bg(theme::raised()))
+                .child(ui::glyph(assets::ICON_PLUS, px(14.), theme::muted()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.add_menu_open = !this.add_menu_open;
+                    cx.notify();
+                })),
+        )
+        .children(menu)
+    }
+
+    /// What the empty editor shows: the things to start with and their keys, as PhpStorm's
+    /// empty editor. Each row also works as a button.
+    fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows: Vec<(&'static str, &'static str, SharedString, Box<dyn Action>)> = vec![
+            ("editor-empty-search", "Search Files and Text", ui::search_shortcut(), Box::new(crate::FocusSearch)),
+            ("editor-empty-new-file", "New File", ui::shortcut("N"), Box::new(crate::NewFile)),
+        ];
+        if cfg!(target_os = "macos") {
+            rows.push(("editor-empty-browser", "New Browser Tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab)));
+        }
+        rows.push((
+            "editor-empty-terminal",
+            "Terminal",
+            if cfg!(target_os = "macos") { "⌥F12".into() } else { "Alt+F12".into() },
+            Box::new(crate::ToggleTerminal),
+        ));
+        rows.push(("editor-empty-commit", "Commit", ui::shortcut("K"), Box::new(crate::GitCommit)));
+        let rows = rows.into_iter().map(|(id, label, keys, action)| {
+            ui::clickable(id)
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(theme::RADIUS)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::raised()))
+                .child(div().w(px(170.)).flex().justify_end().text_color(theme::muted()).child(label))
+                .child(div().w(px(110.)).text_color(theme::text_soft()).child(keys))
+                .on_click(cx.listener(move |_, _, window, cx| window.dispatch_action(action.boxed_clone(), cx)))
+        });
+        div().flex_1().flex().items_center().justify_center().child(div().flex().flex_col().gap(px(2.)).children(rows)).into_any_element()
     }
 
     /// The right-click menu of a tab, as PhpStorm's: the close variants, the file's path, and
@@ -1578,17 +1650,13 @@ impl Render for EditorPane {
         let message = |text: SharedString| {
             div().flex_1().flex().items_center().justify_center().px(px(24.)).text_color(theme::muted()).child(text)
         };
-        let empty = || {
-            message("Open a file from the Files panel, or search with ".to_string().into())
-                .child(div().ml(px(4.)).text_color(theme::text_soft()).child(ui::search_shortcut()))
-                .into_any_element()
-        };
+        let empty = self.render_empty(cx);
         let file = match self.active {
             Some(Tab::File(ix)) => self.tabs.get(ix).map(|tab| (ix, tab)),
             _ => None,
         };
         let body = match file {
-            None => empty(),
+            None => empty,
             Some((ix, tab)) => match &tab.error {
                 Some(error) => message(error.clone()).into_any_element(),
                 None => {

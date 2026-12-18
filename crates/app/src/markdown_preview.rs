@@ -13,7 +13,7 @@ use gpui_kit::base::text::CodeBlock;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ws_core::markdown::{self, FencedBlock};
+use tandom_core::markdown::{self, FencedBlock};
 
 use crate::{assets, theme, ui};
 

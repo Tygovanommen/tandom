@@ -1,16 +1,16 @@
 //! What the window remembers per ticket besides `AppState`: the open editor tabs, the active
 //! one and the open folders of the tree. Kept in its own small file next to the app state
-//! (`<config dir>/workspaces-app/ui-state.txt`) because `AppState` has no place for it.
+//! (`<config dir>/tandom/ui-state.txt`) because `AppState` has no place for it.
 //!
 //! The format is one record per line, `kind<TAB>path`, where a `ticket` line starts a ticket
 //! and the `file`, `active` and `dir` lines after it belong to it. Paths that contain a tab or
-//! a line break are left out. Reading and writing go through `ws_core::api` (blocking: call
+//! a line break are left out. Reading and writing go through `tandom_core::api` (blocking: call
 //! from the background executor).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ws_core::api::{self, AppState};
+use tandom_core::api::{self, AppState};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TicketUi {

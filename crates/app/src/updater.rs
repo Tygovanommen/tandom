@@ -1,4 +1,4 @@
-//! Updates in the app, on top of `ws_core::update`.
+//! Updates in the app, on top of `tandom_core::update`.
 //!
 //! An installed Tandom looks for a newer release a little after it starts and then every few
 //! hours (the "Check for updates" setting), and on request (menu, Settings). A newer version is
@@ -20,7 +20,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
-use ws_core::update::{self, Release};
+use tandom_core::update::{self, Release};
 
 /// The first automatic check, after the start has settled.
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(20);

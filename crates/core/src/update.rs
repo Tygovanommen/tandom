@@ -162,9 +162,9 @@ fn parse_release(json: &str, asset: Option<&str>) -> Result<Release, String> {
     Ok(Release { version, tag, page: text("html_url"), asset })
 }
 
-/// Where updates are downloaded and unpacked: `<OS cache dir>/workspaces-app/updates`.
+/// Where updates are downloaded and unpacked: `<OS cache dir>/tandom/updates`.
 pub fn cache_dir() -> PathBuf {
-    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("workspaces-app").join("updates")
+    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("tandom").join("updates")
 }
 
 /// *blocking* (downloads tens of MB). Downloads the release's file for this system into

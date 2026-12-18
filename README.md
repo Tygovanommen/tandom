@@ -8,160 +8,175 @@
   <b>One window for all your projects. Backend and frontend side by side. A ticket is a tab, and Claude sits next to your code.</b>
 </p>
 
-![Tandom with the file tree, editor and Claude panel](docs/shots/full-with-claude.png)
+<p align="center">
+  <a href="https://github.com/Tygovanommen/tandom/releases/latest">Download</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="#first-use">First use</a> ·
+  <a href="LICENSE">MIT license</a>
+</p>
+
+![Tandom with the file tree, editor and Claude panel](docs/screenshot.png)
 
 Working on several tickets that each touch a backend and a frontend repo usually means stashing,
-switching branches, or juggling a pile of editor windows. Tandom gives every client a workspace,
+switching branches, or juggling a pile of editor windows. Tandom gives every project a workspace,
 every ticket its own folder with a [git worktree](https://git-scm.com/docs/git-worktree) of each
 repo, and one Claude panel that can read and change all of them.
 
 It is a small native app written in Rust with [GPUI](https://gpui.rs). It is not a full IDE: it has
 a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy work.
 
-> **Status: early.** Built and tested on Linux. The macOS and Windows builds are new and need
-> feedback. Expect rough edges.
+> [!NOTE]
+> Tandom is early-stage software. macOS is the main platform; the Windows build is less tested.
+> Expect rough edges, and please [open an issue](https://github.com/Tygovanommen/tandom/issues)
+> when you hit one.
 
-## What it does
+## Features
 
-- **Workspaces in one window.** A coloured badge per workspace in the left rail. Click to switch;
+- **Workspaces in one window.** A coloured badge in the left rail for each workspace you open
+  in a session; the others are a click away in the workspace switcher. Click a badge to switch;
   open files and Claude sessions stay as you left them.
 - **Several repos per workspace.** One file tree, one search and one Claude conversation across
   backend and frontend.
-- **Clone a repository.** *Clone repository…* (rail, workspace menu, File menu) works like
-  PhpStorm's Get from Version Control: paste any git URL (HTTPS, `git@host:…`,
-  `ssh://user@host:port/…`) and Test it, or pick one of your repos on GitHub or GitLab, also
-  GitHub Enterprise and self-hosted GitLab. The account comes from the `gh` or `glab` CLI, so
-  Tandom stores no tokens. The clone becomes a new workspace or is added to one with several repos.
 - **Tickets as worktrees.** *New ticket* creates a worktree in every repo you tick, on
   `feature/<ticket>`, and copies `.env`, `vendor/` and `node_modules/` from your main checkout.
   *Finish ticket* removes them again and refuses while there is uncommitted work.
-- **Git state at a glance.** Branch and changes per repo in the status bar and the ticket menu;
-  changed files are coloured in the tree.
-- **Git like PhpStorm.** Next to the ticket in the title bar: PhpStorm's VCS widget, the branch
-  (or "2 branches") with a blue ↙ and a green ↗ when there are commits to pull or to push. It
-  opens the branches popup as PhpStorm 2026 has it: search with a Fetch button (the popup stays
-  open), Update Project, Commit, Push, New Branch, Checkout Tag or Revision, then per repo the
-  Local and Remote nodes, which fold like folders (Local names the checked-out branch; Remote
-  is folded every time the popup opens), with the branches as a tree (`feature/` is a folder,
-  remote branches sit under `origin`). Rows show the tracked branch and the commits to pull and
-  push; the checked-out branch is in bold accent with the tag icon, favourites have a star
-  (click the icon; `main` and `master` start starred). A branch's submenu has Checkout, New
-  Branch from, Checkout and Rebase onto current, Compare with current, Show Diff with Working
-  Tree, Rebase current onto, Merge into current, Update, Push…, Pull into current using rebase or
-  merge (remote branches), Rename… and Delete. Update Project (Cmd+T) fetches and fast-forwards
-  without asking; only when a branch and its remote both have new commits does it ask merge or
-  rebase (the last choice is preselected).
-  The left panel has a *Commit* view next to *Project*: changed files per repo with check boxes,
-  message, Amend, Commit and Commit and Push, Rollback. A changed file opens as a side-by-side
-  or unified diff with syntax colours (green added, red deleted, blue modified), F7 / Shift+F7
-  to step through changes, Rollback and Open in editor. Nothing is ever forced: merges and
-  rebases do not start with uncommitted changes and are undone on a conflict, branch delete
-  refuses unmerged branches, and Rollback asks first and names the files it deletes.
-  Right-click in the tree, under *Git*: *Show Git Log* (repo) or *Show Git History* (file or
-  folder) opens it in the Git panel (the branch button at the bottom left of the rail, under
-  Terminal). It sits at the bottom at the full width in the terminal's place; one of the two
-  shows at a time. It has the commit graph (lanes, merges, branch and tag labels), All branches / Current branch, and a
-  filter. A commit's changed files show as a folder tree ("crates/app · 6 files") over its
-  message and details; click a file for its diff in the editor's preview tab, double-click to
-  open it in a tab of its own. A commit's menu has
-  Copy Revision Number, Checkout Revision, New Branch from Here, Compare with Local,
-  Cherry-Pick, Revert Commit, Undo Commit (unpushed last commit), Reset Current Branch to
-  Here (soft, mixed, keep or hard, asked first) and, for a file, Get This Revision.
-- **Search.** Double `Shift` (or `Cmd/Ctrl+Shift+O`) finds files by name and text across all repos of the ticket.
-- **Terminal.** A real terminal along the bottom of the window: your login shell, colours,
-  `vim`, `htop`, `npm run dev`, Ctrl+C. Several tabs per ticket; they keep running while you
-  look at another ticket.
-- **Markdown preview with Run buttons.** A `.md` file opens as a preview (switch to Editor or
-  Split at the top right). Code blocks tagged `bash`, `sh`, `zsh`, `shell` or `console` get a
-  **Run** button that types them into a new terminal tab in the file's folder, so README
-  install steps are one click.
-- **Claude panel, with Claude or Codex.** Runs the Claude Code CLI or OpenAI's Codex CLI
-  (ChatGPT login) you already have. Each session picks its provider in the dropdown at the bottom left
-  (Claude or Codex logo), then its model and effort in the dropdown next to it; switching the
-  provider of a conversation that has begun opens a new session with your draft. Several sessions per ticket, history of both, model, effort
-  and permission (Codex: sandbox) pickers per session, attach or paste files and images, stop, and
-  settings for the default provider, login or API key, defaults per provider and sounds.
+- **Clone a repository.** Paste any git URL (HTTPS, `git@host:…`, `ssh://user@host:port/…`) or pick
+  one of your repos on GitHub or GitLab, including GitHub Enterprise and self-hosted GitLab. The
+  account comes from the `gh` or `glab` CLI, so Tandom stores no tokens.
+- **Git, PhpStorm style.** A VCS widget with the branch and incoming/outgoing commits, a branches
+  popup, a Commit view with side-by-side or unified diffs, and a Git Log with the commit graph.
+  See [Git in detail](#git-in-detail) below.
+- **Search.** Double `Shift` (or `Cmd/Ctrl+Shift+O`) finds files by name and text across all repos
+  of the ticket.
+- **Terminal.** A real terminal along the bottom of the window: your login shell, colours, `vim`,
+  `htop`, `npm run dev`, Ctrl+C. Opening it starts one tab per repo, already in that repo's folder
+  and named after it, so you never have to `cd`; `+` opens another shell in the repo of the tab
+  you're on. The tabs keep running while you look at another ticket.
+- **Markdown preview with Run buttons.** A `.md` file opens as a preview (switch to Editor or Split
+  at the top right). Code blocks tagged `bash`, `sh`, `zsh`, `shell` or `console` get a **Run**
+  button that types them into the terminal of the repo the file is in (a new tab for that repo when
+  its shell is busy), so README install steps are one click.
+- **Claude panel, with Claude or Codex.** Runs the [Claude Code CLI](https://code.claude.com) or
+  OpenAI's [Codex CLI](https://github.com/openai/codex) you already have. Several sessions per
+  ticket, history, model, effort and permission pickers per session, file and image attachments,
+  and settings for the default provider, login or API key, and sounds.
 - **Works with the PhpStorm plugin.** Same folders and the same `.workspace.json` as
   [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so you can use both
   on the same projects.
 
+<details id="git-in-detail">
+<summary><b>Git in detail</b></summary>
+
+- **VCS widget.** Next to the ticket in the title bar: the branch (or "2 branches") with a blue ↙
+  and a green ↗ when there are commits to pull or to push.
+- **Branches popup.** Search with a Fetch button, Update Project, Commit, Push, New Branch,
+  Checkout Tag or Revision, then per repo the Local and Remote branches as a tree (`feature/` is a
+  folder, remote branches sit under `origin`). Rows show the tracked branch and the commits to pull
+  and push; favourites have a star (`main` and `master` start starred).
+- **Branch actions.** Checkout, New Branch from, Checkout and Rebase onto current, Compare with
+  current, Show Diff with Working Tree, Rebase current onto, Merge into current, Update, Push…,
+  Pull into current using rebase or merge, Rename… and Delete.
+- **Update Project** (`Cmd/Ctrl+T`) fetches and fast-forwards without asking; only when a branch
+  and its remote both have new commits does it ask merge or rebase (the last choice is preselected).
+- **Commit view** next to *Project* in the left panel: changed files per repo with check boxes,
+  message, Amend, Commit and Commit and Push, Rollback. A changed file opens as a side-by-side or
+  unified diff with syntax colours; `F7` / `Shift+F7` step through changes.
+- **Git Log.** Right-click in the tree, under *Git*: *Show Git Log* (repo) or *Show Git History*
+  (file or folder). It has the commit graph (lanes, merges, branch and tag labels), All branches /
+  Current branch, and a filter. A commit shows its changed files as a folder tree; click a file for
+  its diff. A commit's menu has Copy Revision Number, Checkout Revision, New Branch from Here,
+  Compare with Local, Cherry-Pick, Revert Commit, Undo Commit, Reset Current Branch to Here and,
+  for a file, Get This Revision.
+- **Nothing is ever forced.** Merges and rebases do not start with uncommitted changes and are
+  undone on a conflict, branch delete refuses unmerged branches, and Rollback asks first and names
+  the files it deletes.
+
+</details>
+
 ## Download
 
-Every release on the [Releases page](https://github.com/Tygovanommen/tandom/releases) has
-`Tandom-macos-arm64.dmg` (Apple silicon), `Tandom-macos-x64.dmg` (Intel) and
-`Tandom-windows-x64.exe`. Open the disk image and drag Tandom to Applications.
+Every [release](https://github.com/Tygovanommen/tandom/releases) has:
 
-The app is not notarized by Apple, so macOS refuses the first start of a copy downloaded with a
-browser: right-click Tandom in Applications and choose **Open**, or run
-`xattr -dr com.apple.quarantine /Applications/Tandom.app` once.
+| File | System |
+|---|---|
+| `Tandom-macos-arm64.dmg` | macOS, Apple silicon |
+| `Tandom-macos-x64.dmg` | macOS, Intel |
+| `Tandom-windows-x64.exe` | Windows, x64 |
+
+On macOS, open the disk image and drag Tandom to Applications. The app is not notarized by Apple,
+so macOS blocks the first start of a downloaded copy: right-click Tandom in Applications and choose
+**Open**, or run `xattr -dr com.apple.quarantine /Applications/Tandom.app` once. On Windows,
+SmartScreen warns about the unsigned executable in the same way.
 
 **Updates.** Tandom looks for a newer release at start and every few hours (Settings → Check for
-updates; also *Tandom → Check for Updates…* in the menu bar). A new version shows a notification:
-**Update** downloads it, **Restart** puts it in place and starts it. While the repository is
-private this needs the [GitHub CLI](https://cli.github.com) logged in (`gh auth login`) with
-access to it.
+updates, or *Tandom → Check for Updates…* in the menu bar). A new version shows a notification:
+**Update** downloads it, **Restart** puts it in place and starts it.
 
-### Releasing (maintainers)
+## Requirements
+
+- git
+- For the Claude panel, at least one of:
+  - the [Claude Code CLI](https://code.claude.com), logged in once by running `claude` in a terminal;
+  - the [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`, or the copy
+    inside the ChatGPT app, which Tandom finds by itself), logged in once with `codex login`.
+- Optional: the [`gh`](https://cli.github.com) or [`glab`](https://gitlab.com/gitlab-org/cli) CLI
+  to browse your repositories in the clone dialog.
+
+## Build from source
+
+You need a current stable Rust ([rustup.rs](https://rustup.rs)).
+
+### macOS
+
+Also needs the Xcode command line tools (`xcode-select --install`).
 
 ```bash
-scripts/release.sh 0.2.0    # sets the version, commits, tags v0.2.0 and offers to push
-```
-
-Pushing the tag makes CI build all three files and publish them as the GitHub release.
-
-## Build on macOS
-
-You need git, the Xcode command line tools, a current stable Rust, and for the Claude panel the
-[Claude Code CLI](https://code.claude.com), logged in once by running `claude` in a terminal,
-and/or the [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`, or the
-copy inside the ChatGPT app, which Tandom finds by itself), logged in once with `codex login`.
-
-```bash
-xcode-select --install                                           # skip if already installed
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # or: rustup update
-
 git clone https://github.com/Tygovanommen/tandom.git
 cd tandom
-cargo build --release -p workspaces --bin workspaces             # first build takes a few minutes
-scripts/bundle-macos.sh target/release/workspaces dist
+cargo build --release -p tandom --bin tandom             # first build takes a few minutes
+scripts/bundle-macos.sh target/release/tandom dist
 cp -R dist/Tandom.app /Applications/
 open /Applications/Tandom.app
 ```
 
-To update later: `git pull`, then the last four commands again.
+To update later: `git pull`, then the last four commands again. To try it without installing:
+`cargo run --release -p tandom --bin tandom`.
 
-To try it without installing: `cargo run --release -p workspaces --bin workspaces`.
+### Windows
 
-## Build on Windows
-
-Needs git, Rust (from [rustup.rs](https://rustup.rs)) and the Visual Studio C++ build tools with a
-Windows SDK.
+Also needs the Visual Studio C++ build tools with a Windows SDK.
 
 ```powershell
 git clone https://github.com/Tygovanommen/tandom.git
 cd tandom
-cargo build --release -p workspaces --bin workspaces
-.\target\release\workspaces.exe
+cargo build --release -p tandom --bin tandom
+.\target\release\tandom.exe
 ```
 
 Symlinks for Herd/Valet need Developer Mode on Windows; without it they are skipped with a warning.
 
+### Linux
+
+Builds and runs, but there is no packaged release. The system packages are listed in
+[docs/GPUI_NOTES.md](docs/GPUI_NOTES.md#linux-system-packages).
+
 ## First use
 
-Tandom looks for workspaces in `~/PhpstormProjects`. A workspace is a folder like this:
+Tandom looks for workspaces in `~/PhpstormProjects`. To use another folder, change it in Settings
+or start the app with `TANDOM_PROJECTS_DIR=/path/to/projects`. A workspace is a folder like this:
 
 ```
-~/PhpstormProjects/acme/        a workspace
+~/PhpstormProjects/acme/       a workspace
   .workspace.json              repos, base branches, branch pattern
   main/backend  main/frontend  your real clones
   LOGIN-42/backend  frontend   a ticket: worktrees on feature/LOGIN-42
 ```
 
 Workspaces made with the PhpStorm plugin show up right away. To add one in Tandom, click **+** at
-the bottom of the left rail (or *New workspace…* in the workspace menu or the All workspaces
-list). Give it a name and add its repos; for each repo paste a git URL to clone, or pick a folder
-with a clone you already have. Names are filled in from the URL or folder (`shop-api` gives
-workspace `shop`, repo `api`), so usually you only paste. Tandom then:
+the bottom of the left rail (or *New workspace…* in the workspace menu). Give it a name and add its
+repos; for each repo paste a git URL to clone, or pick a folder with a clone you already have.
+Names are filled in from the URL or folder (`shop-api` gives workspace `shop`, repo `api`), so
+usually you only paste. Tandom then:
 
 - creates `~/PhpstormProjects/<name>/` with `main/` and a `.workspace.json`;
 - clones each URL into `main/<repo>`, or **moves** an existing clone there (its worktrees keep
@@ -173,18 +188,19 @@ It refuses a name that is taken and folders it must not move (a worktree, a link
 another workspace). If a clone fails, everything it did is undone.
 
 To work in a folder without making a workspace, click the folder button under **+** (or *Open
-folder…* in the workspace menu, the All workspaces list or the File menu) and pick any folder.
-It opens on its own: the file tree, editor, terminal, git and Claude all work, but there are no
-tickets. A folder with a `.workspace.json` opens as that workspace, also outside the projects
-folder, and a ticket folder of a known workspace opens that ticket. Opened folders stay listed
-with your workspaces until you close them from the rail (right-click the badge > Close); nothing
-on disk changes.
+folder…* in the workspace menu or the File menu) and pick any folder. The file tree, editor,
+terminal, git and Claude all work, but there are no tickets. A folder with a `.workspace.json`
+opens as that workspace, and a ticket folder of a known workspace opens that ticket. Opened folders
+stay listed until you close them from the rail (right-click the badge > Close); nothing on disk
+changes.
 
-To use another projects folder, start the app with `WS_PROJECTS_DIR=/path/to/projects`.
+## Keyboard shortcuts
 
 | Key | Action |
 |---|---|
 | Double `Shift`, `Cmd/Ctrl+Shift+O` | Search files and text |
+| `Cmd/Ctrl+N` | New file (in the folder of the open file) |
+| `Cmd+Shift+B` | New browser tab (macOS) |
 | `Cmd/Ctrl+S` | Save |
 | `Cmd/Ctrl+W` | Close editor tab |
 | `Ctrl+Tab` | Next editor tab |
@@ -199,37 +215,55 @@ To use another projects folder, start the app with `WS_PROJECTS_DIR=/path/to/pro
 
 ## Good to know
 
-- **Claude edits files without asking by default.** The permission setting starts on
-  "Accept edits". Change the default in Settings (the gear at the bottom left), or per session with the
-  shield button under the input (next to the model and effort). "Full access" runs every tool
-  without asking, shell commands included; the button turns red while a session uses it. In a
-  `main` tab Claude works in your real clones.
+- **Claude edits files without asking by default.** The permission setting starts on "Accept
+  edits". Change the default in Settings (the gear at the bottom left), or per session with the
+  shield button under the input. "Full access" runs every tool without asking, shell commands
+  included; the button turns red while a session uses it. In a `main` tab Claude works in your
+  real clones.
 - **Finish ticket removes the ticket folder.** Uncommitted and untracked files block it, and
   commits stay on the branch in `main/`. Files that git ignores (a locally edited `.env`, a sqlite
   file) are removed with the folder without a warning.
-- **The app is unsigned.** A build you make yourself opens normally. A downloaded build will be
-  stopped by Gatekeeper or SmartScreen until signing is set up.
+- **The app is unsigned.** A build you make yourself opens normally. A downloaded build is stopped
+  by Gatekeeper or SmartScreen until signing is set up (see [Download](#download)).
 
 ## Not there yet
 
-Editing in the diff view, partial (line) commits, git log; adding a repo to an existing workspace; code intelligence (go to
-definition, completion); Vue syntax highlighting beyond HTML; keyboard navigation in the file tree.
+Editing in the diff view, partial (line) commits, adding a repo to an existing workspace, code
+intelligence (go to definition, completion), Vue syntax highlighting beyond HTML, and keyboard
+navigation in the file tree.
 
-## Develop
+## Development
 
 ```bash
-cargo test -p ws_core                                  # logic, no GUI
+cargo test -p tandom_core                                  # logic, no GUI
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/verify-ui.sh                                   # Linux: drives the real UI on a virtual display
 ```
 
-`crates/core` holds all logic (git, tickets, Claude CLI, search) and has no GUI code.
-`crates/app` is the interface. `PLAN.md` has the scope, `docs/GPUI_NOTES.md` the GPUI patterns used.
+- `crates/core` holds all logic (git, tickets, Claude and Codex CLIs, search) and has no GUI code.
+- `crates/app` is the interface, built on [gpui-kit](https://github.com/longbridge/gpui-kit).
+- `docs/GPUI_NOTES.md` collects the GPUI patterns and pitfalls the app relies on.
+
+### Releasing
+
+```bash
+scripts/release.sh 0.5.0    # sets the version, commits, tags v0.5.0 and offers to push
+```
+
+Pushing the tag makes CI build the macOS and Windows files and publish them as a GitHub release,
+where the in-app updater finds them.
+
+## Contributing
+
+Bug reports and pull requests are welcome. For anything bigger than a small fix, please open an
+issue first to talk about the approach. Before sending a pull request, make sure `cargo test -p
+tandom_core` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
 
 ## Credits and license
 
-File icons from [Symbols](https://github.com/miguelsolorio/vscode-symbols) by Miguel Solorio
-(MIT). Folder and interface icons from Lucide (ISC, bundled with gpui-kit). Fonts: Inter and
-JetBrains Mono (OFL). Their licences are next to the files in `crates/app/assets/`.
+File icons from [Symbols](https://github.com/miguelsolorio/vscode-symbols) by Miguel Solorio (MIT).
+Folder and interface icons from [Lucide](https://lucide.dev) (ISC, bundled with gpui-kit). Fonts:
+[Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) (OFL).
+Their licences are next to the files in `crates/app/assets/`.
 
-Tandom is MIT licensed. Made by [Netonic](https://netonic.nl).
+Tandom is released under the [MIT license](LICENSE).

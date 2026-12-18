@@ -6,10 +6,14 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 use std::sync::OnceLock;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use wait_timeout::ChildExt;
 
 static PATH: OnceLock<OsString> = OnceLock::new();

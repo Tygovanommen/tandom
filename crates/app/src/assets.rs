@@ -151,7 +151,6 @@ pub const ICON_ZOOM_IN: &str = "icons/zoom-in.svg";
 pub const ICON_ZOOM_OUT: &str = "icons/zoom-out.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_DOWNLOAD: &str = "icons/download.svg";
-#[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_TRASH: &str = "icons/trash.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_ALERT_TRIANGLE: &str = "icons/triangle-alert.svg";

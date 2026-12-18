@@ -128,11 +128,7 @@ impl FilesPanel {
                 InputEvent::Change => this.query_changed(cx),
                 InputEvent::PressEnter { .. } => this.open_selected(window, cx),
                 // Clicking away from an empty box puts it away again.
-                InputEvent::Blur => {
-                    if this.search_input.read(cx).value().trim().is_empty() {
-                        this.close_search(cx);
-                    }
-                }
+                InputEvent::Blur if this.search_input.read(cx).value().trim().is_empty() => this.close_search(cx),
                 _ => {}
             }),
             cx.subscribe_in(&commit, window, |this, _, event: &CommitPanelEvent, window, cx| {

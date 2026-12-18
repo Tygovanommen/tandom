@@ -91,6 +91,7 @@ fn run_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            crate::log::error(&format!("could not run git {}: {e}", args.join(" ")));
             return GitResult { code: Some(-1), stdout: String::new(), stderr: format!("could not run git: {e}") }
         }
     };
@@ -111,6 +112,7 @@ fn run_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) 
         _ => {
             let _ = child.kill();
             let _ = child.wait();
+            crate::log::warn(&format!("git {} timed out after {} s in {}", args.join(" "), timeout.as_secs(), dir.display()));
             None
         }
     };

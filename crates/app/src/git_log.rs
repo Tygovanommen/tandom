@@ -135,6 +135,9 @@ pub struct GitLogView {
 
 impl EventEmitter<GitLogEvent> for GitLogView {}
 
+/// What a row of the commit menu does.
+type MenuAction = Box<dyn Fn(&mut GitLogView, &mut Context<GitLogView>)>;
+
 impl GitLogView {
     pub fn new(target: LogTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by message, author or hash"));
@@ -715,7 +718,7 @@ impl GitLogView {
     }
 
     fn render_menu(&self, menu: &LogMenu, cx: &mut Context<Self>) -> impl IntoElement {
-        let item = |id: &'static str, label: String, cx: &mut Context<Self>, action: Box<dyn Fn(&mut GitLogView, &mut Context<GitLogView>)>| {
+        let item = |id: &'static str, label: String, cx: &mut Context<Self>, action: MenuAction| {
             ui::menu_row(id, false).child(div().flex_1().child(label)).on_click(cx.listener(move |this, _, _, cx| {
                 this.menu = None;
                 action(this, cx);
@@ -953,7 +956,7 @@ fn push_folder(folder: &Folder, prefix: &str, depth: usize, folded: &HashSet<Str
         }
     }
     let mut files = folder.files.clone();
-    files.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+    files.sort_by_key(|a| a.path.to_lowercase());
     rows.extend(files.into_iter().map(|file| FileRow { depth, kind: FileRowKind::File(file) }));
 }
 

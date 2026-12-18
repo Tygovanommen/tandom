@@ -136,7 +136,8 @@ impl Shell {
     }
 
     fn run_log_action(&mut self, repo: RepoRoot, action: LogAction, window: &mut Window, cx: &mut Context<Self>) {
-        let job = |repo: &RepoRoot, f: Box<dyn FnOnce(&Path) -> Result<String, tandom_core::gitops::GitError> + Send>| {
+        type Git = Box<dyn FnOnce(&Path) -> Result<String, tandom_core::gitops::GitError> + Send>;
+        let job = |repo: &RepoRoot, f: Git| {
             let repo = repo.clone();
             move || {
                 let result = f(&repo.dir);

@@ -693,9 +693,9 @@ impl Shell {
 
     fn update_title(&self, window: &mut Window, _cx: &mut Context<Self>) {
         let title = match (self.active_workspace(), self.active_ticket()) {
-            (Some((_, ws)), Some(_)) if ws.folder => format!("{} — Workspaces", ws.name),
-            (Some((_, ws)), Some(ticket)) => format!("{} · {} — Workspaces", ws.name, ticket.name),
-            _ => "Workspaces".to_string(),
+            (Some((_, ws)), Some(_)) if ws.folder => format!("{} — Tandom", ws.name),
+            (Some((_, ws)), Some(ticket)) => format!("{} · {} — Tandom", ws.name, ticket.name),
+            _ => "Tandom".to_string(),
         };
         window.set_window_title(&title);
     }
@@ -1374,7 +1374,7 @@ impl Shell {
                 })
                 .await;
             if let Err(message) = result {
-                this.update(cx, |_, _| eprintln!("tandom: {message}")).ok();
+                this.update(cx, |_, _| tandom_core::log::error(&format!("saving the app state: {message}"))).ok();
             }
         }));
     }

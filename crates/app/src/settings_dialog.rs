@@ -72,7 +72,7 @@ impl Page {
             Page::Notifications => "Notifications",
             Page::Agents => "AI agents",
             Page::Integrations => "Integrations",
-            Page::Updates => "Updates",
+            Page::Updates => "About",
         }
     }
 
@@ -84,7 +84,7 @@ impl Page {
             Page::Notifications => "How you hear that a ticket is done or waiting for you.",
             Page::Agents => "The coding agents that work in your tickets: how each signs in, what a new session starts with, and what every session is told on top of what you type.",
             Page::Integrations => "MCP servers every session can use, and skills Claude can call on.",
-            Page::Updates => "Stay on the latest Tandom.",
+            Page::Updates => "Your version, updates, and what to send when something goes wrong.",
         }
     }
 
@@ -95,7 +95,7 @@ impl Page {
             Page::Notifications => "icons/bell.svg",
             Page::Agents => assets::ICON_SPARKLES,
             Page::Integrations => assets::ICON_LINK,
-            Page::Updates => "icons/refresh-cw.svg",
+            Page::Updates => "icons/info.svg",
         }
     }
 
@@ -148,7 +148,7 @@ impl Page {
                 "CLAUDE.md",
             ],
             Page::Integrations => &["MCP", "MCP servers", "Skills", "SKILL.md", "plugins", "tools"],
-            Page::Updates => &["Check automatically", "Check now", "version", "GitHub"],
+            Page::Updates => &["Updates", "Check automatically", "Check now", "version", "GitHub", "Diagnostics", "log", "crash", "bug", "Report a problem", "issue"],
         }
     }
 
@@ -698,6 +698,19 @@ fn picker(id: impl Into<ElementId>, label: String) -> Button {
 }
 
 /// The rounded box of a card, with a line between its rows.
+/// A row of a card: a title with a line under it on the left, `control` on the right.
+fn setting_row(title: &'static str, about: impl Into<SharedString>, control: impl IntoElement) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .px(px(14.))
+        .py(px(10.))
+        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(title).child(hint(about, theme::muted())))
+        .child(control)
+        .into_any_element()
+}
+
 fn rows_box(rows: Vec<AnyElement>) -> Div {
     div()
         .flex()
@@ -1555,20 +1568,44 @@ impl SettingsDialog {
             )
             .child(ui::button("settings-check-now", "Check now", ui::ButtonKind::Secondary, false).on_click(|_, _, cx| crate::updater::check_now(cx)))
             .into_any_element();
-        vec![card(
-            "Version",
-            vec![
-                version,
-                self.ui_switch(
-                    "settings-check-updates",
-                    self.settings.check_updates,
-                    "Check automatically",
-                    "Looks on GitHub at launch and every few hours.",
-                    |s| s.check_updates = !s.check_updates,
-                    cx,
-                ),
-            ],
-        )]
+        let log_dir = tandom_core::log::dir();
+        let diagnostics = vec![
+            setting_row(
+                "Report a problem",
+                "Opens a new issue on GitHub. Paste the diagnostics into it.",
+                ui::button("settings-report-problem", "Open GitHub", ui::ButtonKind::Secondary, false)
+                    .on_click(|_, _, cx| crate::diagnostics::open_issue(cx)),
+            ),
+            setting_row(
+                "Copy diagnostics",
+                "Your version, system, which tools Tandom found, the last crash and the end of the log.",
+                ui::button("settings-copy-diagnostics", "Copy", ui::ButtonKind::Secondary, false)
+                    .on_click(|_, _, cx| crate::diagnostics::copy(cx)),
+            ),
+            setting_row(
+                "Log",
+                tandom_core::log::file().display().to_string(),
+                ui::button("settings-open-log", "Show in folder", ui::ButtonKind::Secondary, false)
+                    .on_click(move |_, _, cx| cx.reveal_path(&log_dir.join("tandom.log"))),
+            ),
+        ];
+        vec![
+            card(
+                "Version",
+                vec![
+                    version,
+                    self.ui_switch(
+                        "settings-check-updates",
+                        self.settings.check_updates,
+                        "Check automatically",
+                        "Looks on GitHub at launch and every few hours.",
+                        |s| s.check_updates = !s.check_updates,
+                        cx,
+                    ),
+                ],
+            ),
+            card("Diagnostics", diagnostics),
+        ]
     }
 }
 

@@ -236,7 +236,7 @@ pub fn row_detail(row: &CardRow) -> String {
     if row.shell {
         return ["background command"].into_iter().chain(state).collect::<Vec<_>>().join(" · ");
     }
-    let activity = row.ended.is_none().then(|| row.activity.as_deref()).flatten();
+    let activity = row.ended.is_none().then_some(row.activity.as_deref()).flatten();
     // "general-purpose" is what a subagent is when nothing else was asked for: not worth a word
     let kind = row.kind.as_deref().filter(|kind| *kind != "general-purpose");
     [kind, row.background.then_some("background"), state, activity]

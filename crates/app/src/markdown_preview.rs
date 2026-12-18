@@ -108,6 +108,85 @@ impl MarkdownDoc {
     pub fn runnable(&self) -> Vec<&FencedBlock> {
         self.blocks.iter().filter(|block| block.is_runnable()).collect()
     }
+
+    /// The commands of every runnable block, top to bottom, for Run all; `None` when there are
+    /// none.
+    pub fn all_commands(&self) -> Option<String> {
+        let commands: Vec<String> = self.runnable().iter().map(|block| block.commands()).filter(|c| !c.trim().is_empty()).collect();
+        (!commands.is_empty()).then(|| commands.join("\n"))
+    }
+}
+
+/// The row above a Markdown tab: Run all (`on_run_all`), and the Editor / Split / Preview switch
+/// (`on_mode`).
+pub fn toolbar(
+    doc: &MarkdownDoc,
+    on_mode: impl Fn(MdMode, &mut Window, &mut App) + Clone + 'static,
+    on_run_all: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let runnable = doc.runnable().len();
+    let segment = |mode: MdMode| {
+        let active = doc.mode == mode;
+        let icon = match mode {
+            MdMode::Editor => assets::ICON_FILE_TEXT,
+            MdMode::Split => assets::ICON_PANEL_RIGHT_CLOSE,
+            MdMode::Preview => assets::ICON_EYE,
+        };
+        ui::clickable(mode.id())
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .h(px(22.))
+            .px(px(8.))
+            .rounded(theme::radius_row())
+            .cursor_pointer()
+            .text_size(theme::font_small())
+            .map(|el| if active { el.bg(theme::raised()).text_color(theme::text()) } else { el.text_color(theme::muted()).hover(|s| s.text_color(theme::text())) })
+            .child(ui::glyph(icon, px(13.), if active { theme::text_soft() } else { theme::muted() }))
+            .child(mode.label())
+            .on_click({
+                let on_mode = on_mode.clone();
+                move |_, window, cx| on_mode(mode, window, cx)
+            })
+    };
+    div()
+        .h(px(32.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(10.))
+        .border_b_1()
+        .border_color(theme::border())
+        .when(runnable > 0 && doc.mode.shows_preview(), |row| {
+            row.child(
+                ui::clickable("md-run-all")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded(theme::radius_row())
+                    .cursor_pointer()
+                    .text_size(theme::font_small())
+                    .text_color(theme::green_text())
+                    .hover(|s| s.bg(theme::raised()))
+                    .child(ui::glyph(assets::ICON_PLAY, px(12.), theme::green_text()))
+                    .child(if runnable == 1 { "Run block".to_string() } else { format!("Run all {runnable} blocks") })
+                    .on_click(move |_, window, cx| on_run_all(window, cx)),
+            )
+        })
+        .child(div().flex_1())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(theme::radius())
+                .bg(theme::switcher_bg())
+                .children(MdMode::ALL.map(segment)),
+        )
 }
 
 /// The tab title of a run: the file, and the heading the block is under.

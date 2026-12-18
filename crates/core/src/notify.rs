@@ -12,6 +12,8 @@
 
 use std::process::Stdio;
 
+use crate::text::one_line;
+
 pub use crate::sound::Os;
 
 /// The name notifications are sent under.
@@ -23,19 +25,6 @@ pub struct NotifyCommand {
     pub program: &'static str,
     pub args: Vec<String>,
     pub env: Vec<(&'static str, String)>,
-}
-
-/// One line of at most `max` characters: line breaks and control characters become spaces.
-fn one_line(text: &str, max: usize) -> String {
-    let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > max {
-        let mut cut: String = flat.chars().take(max.saturating_sub(1)).collect();
-        cut.push('…');
-        cut
-    } else {
-        flat
-    }
 }
 
 /// `text` as an AppleScript string literal, quotes included. AppleScript knows two escapes

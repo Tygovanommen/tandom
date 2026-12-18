@@ -1,7 +1,7 @@
 //! Search across the repos of a ticket: files by name (fuzzy) and text in files (literal).
 //!
-//! Both searches are bounded so a huge repo can not hang the app: the walk skips the folders
-//! that hold generated or third-party files, stops after [`MAX_WALKED`] entries, and every
+//! Both searches are bounded so a huge repo can not hang the app: the walk skips what git
+//! ignores and the folders that hold generated or third-party files, stops after [`MAX_WALKED`] entries, and every
 //! function has a `_cancellable` form that gives up as soon as a flag is set (the UI sets it
 //! when the query changes). Nothing here panics; unreadable folders and files are skipped.
 
@@ -9,6 +9,8 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use ignore::WalkBuilder;
 
 use crate::api::HIDDEN_NAMES;
 
@@ -148,71 +150,63 @@ fn skip_file(name: &str) -> bool {
     HIDDEN_NAMES.contains(&name)
 }
 
-/// Calls `visit(root index, path, relative path)` for every file under the roots, folders in
-/// name order. Stops when `visit` returns false, `cancel` is set or [`MAX_WALKED`] is reached.
-/// Links to folders are not followed (no cycles, and nothing outside the roots).
+/// Calls `visit(root index, path, relative path)` for every file under the roots, in name order.
+/// Stops when `visit` returns false, `cancel` is set or [`MAX_WALKED`] is reached. In a git repo
+/// what git ignores is not entered (`target/`, `coverage/`, …), as in ripgrep; the skipped names
+/// above apply everywhere. Links to folders are not followed (no cycles, and nothing outside the
+/// roots).
 fn walk(roots: &[PathBuf], cancel: &AtomicBool, mut visit: impl FnMut(usize, &Path, &str) -> bool) {
     let mut walked = 0usize;
     for (root_ix, root) in roots.iter().enumerate() {
-        // (folder, its path relative to the root, depth)
-        let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.clone(), String::new(), 0)];
-        while let Some((dir, rel_dir, depth)) = stack.pop() {
-            let Ok(read) = fs::read_dir(&dir) else {
+        let filter_root = root.clone();
+        let entries = WalkBuilder::new(root)
+            // Dot-files are searched (.env), dot-folders are not: `skip_dir` decides.
+            .hidden(false)
+            // Only what git ignores, not ripgrep's own .ignore files.
+            .ignore(false)
+            .follow_links(false)
+            .max_depth(Some(MAX_DEPTH + 1))
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .filter_entry(move |entry| {
+                if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                !skip_dir(&name, &rel_path(&filter_root, entry.path()))
+            })
+            .build();
+        for entry in entries {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(entry) = entry else {
                 continue;
             };
-            let mut files: Vec<(String, PathBuf)> = Vec::new();
-            let mut dirs: Vec<(String, PathBuf)> = Vec::new();
-            for entry in read.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                if kind.is_dir() {
-                    dirs.push((name, entry.path()));
-                } else if kind.is_file() || (kind.is_symlink() && entry.path().is_file()) {
-                    files.push((name, entry.path()));
-                }
+            if entry.depth() == 0 {
+                continue;
             }
-            files.sort();
-            dirs.sort();
-            for (name, path) in files {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                walked += 1;
-                if walked > MAX_WALKED {
-                    return;
-                }
-                if skip_file(&name) {
-                    continue;
-                }
-                let rel = join_rel(&rel_dir, &name);
-                if !visit(root_ix, &path, &rel) {
-                    return;
-                }
-            }
-            // Pushed in reverse so the stack pops them in name order.
-            for (name, path) in dirs.into_iter().rev() {
-                walked += 1;
-                let rel = join_rel(&rel_dir, &name);
-                if depth + 1 > MAX_DEPTH || skip_dir(&name, &rel) {
-                    continue;
-                }
-                stack.push((path, rel, depth + 1));
-            }
+            walked += 1;
             if walked > MAX_WALKED {
+                return;
+            }
+            let Some(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if !(kind.is_file() || (kind.is_symlink() && path.is_file())) || skip_file(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            if !visit(root_ix, path, &rel_path(root, path)) {
                 return;
             }
         }
     }
 }
 
-fn join_rel(dir: &str, name: &str) -> String {
-    if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    }
+/// `path` relative to `root`, with `/` separators.
+fn rel_path(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -611,6 +605,33 @@ mod tests {
         let cancel = AtomicBool::new(true);
         assert!(find_files_cancellable(&roots, "login", 50, &cancel).is_empty());
         assert!(find_text_cancellable(&roots, "login", 50, &cancel).is_empty());
+    }
+
+    #[test]
+    fn what_git_ignores_is_not_searched_in_a_repo_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let plain = tmp.path().join("plain");
+        write(&repo, ".git/HEAD", "ref: refs/heads/main\n");
+        write(&repo, ".gitignore", "target/\ncoverage\n*.log\n");
+        write(&repo, "src/login.rs", "fn login() {}\n");
+        write(&repo, "target/debug/login.rs", "fn login() {}\n");
+        write(&repo, "coverage/login.html", "login\n");
+        write(&repo, "web/coverage/login.html", "login\n");
+        write(&repo, "login.log", "login\n");
+        write(&repo, ".env", "LOGIN=1\n");
+        // Not a repo: its .gitignore means nothing, the skipped names still apply.
+        write(&plain, ".gitignore", "target/\n");
+        write(&plain, "target/login.rs", "fn login() {}\n");
+        write(&plain, "node_modules/x/login.js", "login\n");
+        let roots = vec![repo, plain];
+
+        let mut found: Vec<(usize, String)> = find_files(&roots, "login", 50).into_iter().map(|h| (h.root, h.rel)).collect();
+        found.sort();
+        assert_eq!(found, vec![(0, "src/login.rs".to_string()), (1, "target/login.rs".to_string())]);
+        let mut texts: Vec<(usize, String)> = find_text(&roots, "login", 50).into_iter().map(|h| (h.root, h.rel)).collect();
+        texts.sort();
+        assert_eq!(texts, vec![(0, ".env".to_string()), (0, "src/login.rs".to_string()), (1, "target/login.rs".to_string())]);
     }
 
     #[test]

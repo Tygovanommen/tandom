@@ -37,7 +37,8 @@ use std::time::Duration;
 
 use wait_timeout::ChildExt;
 
-use crate::api::{ClaudeConnection, ClaudeEvent, Provider};
+use crate::agent::{ClaudeEvent, Provider};
+use crate::state::ClaudeConnection;
 use crate::{claude, env, git};
 
 /// The model that writes the message: fast and cheap, and good enough for a summary.
@@ -141,7 +142,7 @@ fn build_prompt(repos: &[&RepoChanges], amend: bool) -> String {
 /// One repo's part of the prompt.
 fn repo_context(repo: &RepoChanges, amend: bool) -> String {
     let dir = &repo.dir;
-    let has_head = git::run(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok();
+    let has_head = git::ref_ok(dir, "HEAD");
     let mut text = format!("# Repository {}\n", repo.name);
     let branch = git::run(dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
     if branch.ok() && !branch.out().is_empty() && branch.out() != "HEAD" {
@@ -444,23 +445,16 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let r = git::run(dir, args);
-        assert!(r.ok(), "git {args:?}: {}", r.message());
-        r.out()
-    }
+    use crate::test_support::{commit_all, git, init_repo};
 
     /// A repo with one commit (`a.txt`, `b.txt`), then `a.txt` changed and `new/c.txt` added.
     fn repo() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = fs::canonicalize(tmp.path()).unwrap();
-        git(&dir, &["init", "-q", "-b", "main"]);
-        git(&dir, &["config", "user.name", "t"]);
-        git(&dir, &["config", "user.email", "t@t"]);
+        init_repo(&dir, "main");
         fs::write(dir.join("a.txt"), "one\n").unwrap();
         fs::write(dir.join("b.txt"), "b\n").unwrap();
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-q", "-m", "feat: first thing"]);
+        commit_all(&dir, "feat: first thing");
         fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
         fs::write(dir.join("b.txt"), "b changed\n").unwrap();
         fs::create_dir(dir.join("new")).unwrap();
@@ -542,7 +536,6 @@ mod tests {
     }
 
     /// A fake CLI that checks its arguments and stdin, then answers like `--output-format json`.
-    #[cfg(unix)]
     #[test]
     fn the_cli_gets_the_prompt_on_stdin() {
         let (_tmp, dir) = repo();
@@ -573,7 +566,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
 
     /// An empty (or blank) `system_prompt` falls back to the built-in default; a non-empty one
     /// fully replaces it (not appended).
-    #[cfg(unix)]
     #[test]
     fn a_custom_system_prompt_replaces_the_default() {
         let (_tmp, dir) = repo();
@@ -600,7 +592,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
         assert_eq!(message, "feat: llamas");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_failing_cli_reports_its_error() {
         let (_tmp, dir) = repo();
@@ -622,7 +613,6 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
 
     /// A fake `codex exec`: its JSONL output is read through [`crate::codex::Parser`], the same
     /// way the Codex panel reads it.
-    #[cfg(unix)]
     #[test]
     fn codex_provider_runs_codex_exec_and_parses_its_jsonl() {
         let (_tmp, dir) = repo();
@@ -652,7 +642,6 @@ printf '%s\n' '{"type":"turn.completed"}'
         assert_eq!(message, "feat: count to two");
     }
 
-    #[cfg(unix)]
     #[test]
     fn codex_turn_failed_reports_its_error() {
         let (_tmp, dir) = repo();

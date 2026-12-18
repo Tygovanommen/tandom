@@ -25,9 +25,10 @@ use std::time::Duration;
 use crate::config::{self, RepoConfig, WorkspaceConfig, DEFAULT_BRANCH_PATTERN, FILE_NAME};
 use crate::copy::{self, exists_no_follow, remove_link};
 use crate::git;
+use crate::fsutil::{exists_other_case, is_empty_dir, is_real_dir};
 use crate::links::{self, normalize, LinkScope};
 use crate::model::{is_valid_name, MAIN};
-use crate::api::RepoKind;
+use crate::model::RepoKind;
 use crate::ops::Log;
 
 /// One repo for a new workspace (or for [`add_repos`]).
@@ -69,11 +70,7 @@ pub fn parse_source(text: &str) -> Option<RepoSource> {
     if looks_like_url(text) {
         return Some(RepoSource::Url(text.to_string()));
     }
-    let expanded = match text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
-        Some(rest) => dirs::home_dir().map(|home| home.join(rest)),
-        None if text == "~" => dirs::home_dir(),
-        None => Some(PathBuf::from(text)),
-    };
+    let expanded = expand_tilde(text);
     // only absolute paths: the app's working folder means nothing to the user
     if let Some(path) = expanded.filter(|p| p.is_absolute()) {
         let path = normalize(&path);
@@ -86,6 +83,36 @@ pub fn parse_source(text: &str) -> Option<RepoSource> {
         }
     }
     text.ends_with(".git").then(|| RepoSource::Url(text.to_string()))
+}
+
+/// `~` and `~/x` (or `~\x`) mean the home folder, as in a terminal; other text is a path as it
+/// is (`~other/x` too). `None` only for a `~` path while the home folder is unknown.
+pub fn expand_tilde(text: &str) -> Option<PathBuf> {
+    expand_tilde_in(text, dirs::home_dir())
+}
+
+fn expand_tilde_in(text: &str, home: Option<PathBuf>) -> Option<PathBuf> {
+    match text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+        Some(rest) => home.map(|home| home.join(rest)),
+        None if text == "~" => home,
+        None => Some(PathBuf::from(text)),
+    }
+}
+
+#[cfg(test)]
+mod tilde_tests {
+    use super::expand_tilde_in;
+    use std::path::PathBuf;
+
+    #[test]
+    fn tilde_means_the_home_folder() {
+        let home = || Some(PathBuf::from("/home/u"));
+        assert_eq!(expand_tilde_in("~", home()), Some(PathBuf::from("/home/u")));
+        assert_eq!(expand_tilde_in("~/Projects", home()), Some(PathBuf::from("/home/u/Projects")));
+        assert_eq!(expand_tilde_in("/abs/path", home()), Some(PathBuf::from("/abs/path")));
+        assert_eq!(expand_tilde_in("~other/x", home()), Some(PathBuf::from("~other/x")));
+        assert_eq!(expand_tilde_in("~/x", None), None);
+    }
 }
 
 fn looks_like_url(text: &str) -> bool {
@@ -143,53 +170,19 @@ fn source_base_name(source: &str) -> String {
 // Checks
 // ---------------------------------------------------------------------------------------------
 
-fn is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)
-}
-
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).map(|m| m.file_type().is_dir()).unwrap_or(false)
-}
-
-fn is_empty_dir(dir: &Path) -> bool {
-    is_real_dir(dir) && fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(false)
-}
-
 fn is_workspace_root(dir: &Path) -> bool {
     dir.join(FILE_NAME).is_file()
 }
 
-/// True if `parent` has an entry called `name` in another letter case only.
-fn exists_other_case(parent: &Path, name: &str) -> bool {
-    let wanted = name.to_lowercase();
-    match fs::read_dir(parent) {
-        Ok(entries) => entries.flatten().any(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n != name && n.to_lowercase() == wanted
-        }),
-        Err(_) => false,
-    }
-}
-
 /// Both are the same real folder (also when only the letter case differs on macOS), neither a link.
 pub fn is_same_folder(a: &Path, b: &Path) -> bool {
-    if is_symlink(a) || is_symlink(b) || !a.is_dir() || !b.is_dir() {
+    if a.is_symlink() || b.is_symlink() || !a.is_dir() || !b.is_dir() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match (fs::metadata(a), fs::metadata(b)) {
-            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-            _ => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        match (fs::canonicalize(a), fs::canonicalize(b)) {
-            (Ok(x), Ok(y)) => x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
-            _ => false,
-        }
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
     }
 }
 
@@ -212,7 +205,7 @@ fn containing_workspace(path: &Path) -> Option<String> {
 /// Refuses what must never be moved: a link, a folder that is not a clone, a worktree, and a
 /// checkout of another workspace (moving it would break that workspace's worktrees).
 pub fn check_adoptable(source: &Path) -> Result<(), String> {
-    if is_symlink(source) {
+    if source.is_symlink() {
         return Err(format!("{} is a link; adopt the folder it points to", source.display()));
     }
     if !source.is_dir() {
@@ -322,7 +315,7 @@ impl Undo {
     fn rollback(self) -> Vec<String> {
         let mut problems = Vec::new();
         for link in self.links.iter().rev() {
-            if is_symlink(link) {
+            if link.is_symlink() {
                 if let Err(e) = remove_link(link) {
                     problems.push(format!("could not remove link {}: {e}", link.display()));
                 }
@@ -594,7 +587,7 @@ pub fn edit_workspace_logged(root: &Path, remove: &[String], add: &[NewRepo], lo
         if let Some(repo) = add.iter().find(|r| r.name().trim().eq_ignore_ascii_case(&single_key)) {
             return Err(format!("The workspace already has a repo called {}", repo.name().trim()));
         }
-        if !git::is_git_dir(&root.join(MAIN)) || is_symlink(&root.join(MAIN)) {
+        if !git::is_git_dir(&root.join(MAIN)) || root.join(MAIN).is_symlink() {
             return Err(format!("{} is not a clone that can be moved", root.join(MAIN).display()));
         }
     }
@@ -603,7 +596,7 @@ pub fn edit_workspace_logged(root: &Path, remove: &[String], add: &[NewRepo], lo
     let mut problems = Vec::new();
     for name in &removing {
         let clone = if single { root.join(MAIN) } else { root.join(MAIN).join(name) };
-        if is_symlink(&clone) {
+        if clone.is_symlink() {
             return Err(format!("{} is a link, not a clone; remove it by hand", rel(&root, &clone)));
         }
         for ticket in ws.tickets.iter().filter(|t| !t.is_main) {
@@ -690,7 +683,7 @@ fn remove_repos(
     root: &Path,
     ws_name: &str,
     single: bool,
-    ws: &crate::api::Workspace,
+    ws: &crate::model::Workspace,
     names: &[&str],
     notes: &mut Vec<String>,
     changed: &mut bool,
@@ -714,7 +707,7 @@ fn remove_one(
     root: &Path,
     ws_name: &str,
     single: bool,
-    ws: &crate::api::Workspace,
+    ws: &crate::model::Workspace,
     name: &str,
     changed: &mut bool,
     log: &mut dyn Log,
@@ -1017,11 +1010,8 @@ fn register(
 /// The remote's default branch: origin/HEAD, else asked from the remote, else main / master /
 /// develop if one exists, else the branch checked out, else "main".
 pub fn detect_default_branch(checkout: &Path) -> String {
-    let head = git::run(checkout, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
-    if head.ok() {
-        if let Some(branch) = head.out().strip_prefix("origin/") {
-            return branch.to_string();
-        }
+    if let Some(branch) = git::origin_head(checkout) {
+        return branch;
     }
     if git::remotes(checkout).iter().any(|r| r == "origin") {
         let ls = git::run_timeout(checkout, Duration::from_secs(20), &["ls-remote", "--symref", "origin", "HEAD"]);
@@ -1043,11 +1033,7 @@ pub fn detect_default_branch(checkout: &Path) -> String {
             return candidate.to_string();
         }
     }
-    let current = git::run(checkout, &["branch", "--show-current"]);
-    if current.ok() && !current.out().is_empty() {
-        return current.out();
-    }
-    "main".to_string()
+    git::current_branch(checkout).unwrap_or_else(|| "main".to_string())
 }
 
 /// `<path>.moving`, or `.moving-2`, ... when that is taken.
@@ -1076,25 +1062,14 @@ mod tests {
     use crate::ops::CollectLog;
     use serde_json::Value;
 
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let r = git::run(dir, args);
-        assert!(r.ok(), "git {args:?} in {}: {}", dir.display(), r.message());
-        r.out()
-    }
-
-    fn write(path: &Path, text: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-    }
+    use crate::test_support::{commit_all, git, init_repo, write};
 
     /// A local bare repo with one commit on `branch`: the "origin".
     fn bare_repo(base: &Path, name: &str, branch: &str) -> PathBuf {
         let seed = base.join(format!("{name}-seed"));
-        fs::create_dir_all(&seed).unwrap();
-        git(&seed, &["init", "-q", "-b", branch]);
+        init_repo(&seed, branch);
         write(&seed.join("README.md"), &format!("# {name}\n"));
-        git(&seed, &["add", "-A"]);
-        git(&seed, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+        commit_all(&seed, "init");
         let bare = base.join(format!("{name}.git"));
         git(base, &["clone", "-q", "--bare", &seed.to_string_lossy(), &bare.to_string_lossy()]);
         bare
@@ -1234,7 +1209,7 @@ mod tests {
         assert_eq!(cfg["repos"]["backend"]["url"], url(&fx.backend));
         assert_eq!(cfg["repos"]["backend"]["baseBranch"], "develop");
         // the link lands on the old path, so tools that knew it keep working
-        assert!(is_symlink(&old));
+        assert!(old.is_symlink());
         assert_eq!(link_target(&old), moved);
     }
 
@@ -1264,7 +1239,6 @@ mod tests {
         clone_to(&fx.backend, &clone);
         let wt = fx.base.join("wt");
         git(&clone, &["worktree", "add", "-q", "-b", "w", &wt.to_string_lossy()]);
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&clone, fx.base.join("link")).unwrap();
         let before_p = listing(p);
         let before_base = listing(&fx.base);
@@ -1290,11 +1264,8 @@ mod tests {
             let err = create_workspace_logged(p, name, &repos, &mut CollectLog::default()).unwrap_err();
             assert!(err.contains(expected), "{name}: {err}");
         }
-        #[cfg(unix)]
-        {
-            let err = create_workspace_logged(p, "new", &[adopt("x", &fx.base.join("link"))], &mut CollectLog::default()).unwrap_err();
-            assert!(err.contains("is a link"), "{err}");
-        }
+        let err = create_workspace_logged(p, "new", &[adopt("x", &fx.base.join("link"))], &mut CollectLog::default()).unwrap_err();
+        assert!(err.contains("is a link"), "{err}");
         // the projects folder itself (and so anything above the workspace) is never moved into it
         git(p, &["init", "-q"]);
         let err = create_workspace_logged(p, "new", &[adopt("x", p)], &mut CollectLog::default()).unwrap_err();
@@ -1382,7 +1353,7 @@ mod tests {
         let ws = crate::model::load_workspace(root).unwrap();
         let choices: Vec<crate::api::RepoChoice> =
             repos.iter().map(|r| crate::api::RepoChoice { repo: r.to_string(), worktree: true, base_branch: None }).collect();
-        crate::ops::create_ticket(&ws, key, &format!("feature/{key}"), &choices).unwrap().dir
+        crate::ops::create_ticket_logged(&ws, key, &format!("feature/{key}"), &choices, &mut crate::ops::NoLog).unwrap().dir
     }
 
     fn edit(root: &Path, remove: &[&str], add: &[NewRepo]) -> Result<(Vec<String>, CollectLog), String> {

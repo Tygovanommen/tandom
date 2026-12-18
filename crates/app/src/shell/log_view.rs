@@ -16,8 +16,9 @@ use crate::branch_dialog::BranchMode;
 use crate::editor_pane::TabIcon;
 use crate::file_tree::RepoRoot;
 use crate::diff_view::{DiffSource, DiffView, DiffViewEvent};
-use crate::git_log::{GitLogEvent, GitLogView, LogAction, LogTarget, ResetDialog, ResetEvent};
-use crate::{assets, theme, ui};
+use crate::git_log::{GitLogEvent, GitLogView, LogAction, LogTarget};
+use crate::vcs_dialogs::{ResetDialog, ResetEvent};
+use crate::{assets, ui};
 
 impl Shell {
     /// Opens (or shows and refreshes) the log tab of `target` in the active ticket's bottom
@@ -215,40 +216,24 @@ impl Shell {
             short_subject(&subject)
         );
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let (view, repo, hash) = (view.clone(), repo.clone(), hash.clone());
-            dialog.title("Drop Commit").w(px(460.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(div().text_color(theme::text_soft()).child(text.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(ui::button("drop-commit-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
-                            .child(ui::button("drop-commit-confirm", "Drop", ui::ButtonKind::Danger, false).on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let (repo, hash) = (repo.clone(), hash.clone());
-                                view.update(cx, |this, cx| {
-                                    this.run_git_job(
-                                        format!("Dropping {}…", gitlog::short(&hash)),
-                                        "Drop Commit".into(),
-                                        move || {
-                                            let result = gitlog::drop_commit(&repo.dir, &hash);
-                                            vec![(repo, result)]
-                                        },
-                                        |_, _, _, _| {},
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            })),
-                    ),
-            )
-        });
+        ui::confirm("Drop Commit", text, "drop-commit-cancel")
+            .action("drop-commit-confirm", "Drop", ui::ButtonKind::Danger, move |window, cx| {
+                let (repo, hash) = (repo.clone(), hash.clone());
+                view.update(cx, |this, cx| {
+                    this.run_git_job(
+                        format!("Dropping {}…", gitlog::short(&hash)),
+                        "Drop Commit".into(),
+                        move || {
+                            let result = gitlog::drop_commit(&repo.dir, &hash);
+                            vec![(repo, result)]
+                        },
+                        |_, _, _, _| {},
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .open(window, cx);
         cx.notify();
     }
 
@@ -261,44 +246,25 @@ impl Shell {
             format!("{target} gets its content from commit {}. The change shows up in the Commit view, where you can roll it back.", gitlog::short(&hash))
         };
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let (view, repo, hash, rev_path, target) = (view.clone(), repo.clone(), hash.clone(), rev_path.clone(), target.clone());
-            dialog.title("Get This Revision").w(px(460.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(div().text_color(theme::text_soft()).child(text.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(ui::button("get-revision-cancel", "Cancel", ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx)))
-                            .child(
-                                ui::button("get-revision-confirm", "Get Revision", if changed { ui::ButtonKind::Danger } else { ui::ButtonKind::Secondary }, false).on_click(
-                                    move |_, window, cx| {
-                                        window.close_dialog(cx);
-                                        let (repo, hash, rev_path, target) = (repo.clone(), hash.clone(), rev_path.clone(), target.clone());
-                                        view.update(cx, |this, cx| {
-                                            this.run_git_job(
-                                                format!("Getting {target} from {}…", gitlog::short(&hash)),
-                                                "Get This Revision".into(),
-                                                move || {
-                                                    let result = gitlog::get_revision(&repo.dir, &hash, &rev_path, &target);
-                                                    vec![(repo, result)]
-                                                },
-                                                |_, _, _, _| {},
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                ),
-                            ),
-                    ),
-            )
-        });
+        let kind = if changed { ui::ButtonKind::Danger } else { ui::ButtonKind::Secondary };
+        ui::confirm("Get This Revision", text, "get-revision-cancel")
+            .action("get-revision-confirm", "Get Revision", kind, move |window, cx| {
+                let (repo, hash, rev_path, target) = (repo.clone(), hash.clone(), rev_path.clone(), target.clone());
+                view.update(cx, |this, cx| {
+                    this.run_git_job(
+                        format!("Getting {target} from {}…", gitlog::short(&hash)),
+                        "Get This Revision".into(),
+                        move || {
+                            let result = gitlog::get_revision(&repo.dir, &hash, &rev_path, &target);
+                            vec![(repo, result)]
+                        },
+                        |_, _, _, _| {},
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .open(window, cx);
         cx.notify();
     }
 }

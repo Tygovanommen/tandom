@@ -2,7 +2,31 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::api::{FileEntry, ImageInfo, HIDDEN_NAMES, IMAGE_EXTENSIONS, MAX_TEXT_BYTES};
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
+/// Names never shown in the file tree.
+pub const HIDDEN_NAMES: &[&str] = &[".git", "node_modules", "vendor", ".DS_Store", ".idea"];
+
+/// Files larger than this are not opened in the editor.
+pub const MAX_TEXT_BYTES: u64 = 5 * 1024 * 1024;
+
+/// File extensions (lower case) shown as a picture instead of as text.
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg"];
+
+/// What the image viewer shows under a picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// Width and height in pixels; `None` when the header could not be read.
+    pub dimensions: Option<(usize, usize)>,
+    pub bytes: u64,
+}
 
 /// The entries of one folder (not recursive): folders first, then files, each sorted by name
 /// ignoring case. [`HIDDEN_NAMES`] are left out. A symlink to a folder counts as a folder.
@@ -85,7 +109,6 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        #[cfg(unix)]
         if let Ok(meta) = std::fs::metadata(&target) {
             std::fs::set_permissions(&tmp, meta.permissions())?;
         }
@@ -310,7 +333,6 @@ mod tests {
         assert!(list_dir(&dir.path().join("b.txt")).is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn list_dir_reports_links() {
         use std::os::unix::fs::symlink;
@@ -379,7 +401,6 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn write_text_keeps_permissions_and_symlinks() {
         use std::os::unix::fs::{symlink, PermissionsExt};

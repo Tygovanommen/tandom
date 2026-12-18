@@ -104,16 +104,6 @@ impl WorkspaceConfig {
         self.branch_pattern.replace("{ticket}", key)
     }
 
-    /// The branch ticket folder `ticket` was created on, else the one the pattern gives.
-    pub fn ticket_branch(&self, ticket: &str) -> String {
-        self.tickets
-            .get(ticket)
-            .and_then(|t| t.get("branch"))
-            .and_then(|b| b.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| self.branch_for(ticket))
-    }
-
     pub fn set_ticket_branch(&mut self, ticket: &str, branch: &str) {
         let entry = self.tickets.entry(ticket.to_string());
         entry.insert("branch".into(), Value::String(branch.to_string()));
@@ -272,8 +262,8 @@ mod tests {
         let cfg = WorkspaceConfig::load(&f).unwrap();
         assert_eq!(cfg.repos.keys().cloned().collect::<Vec<_>>(), vec!["frontend", "backend"]);
         assert_eq!(cfg.repos.get("backend").unwrap().copy, default_copy());
-        assert_eq!(cfg.ticket_branch("LOGIN-42"), "feature/LOGIN-42");
-        assert_eq!(cfg.ticket_branch("OTHER-1"), "feature/OTHER-1");
+        assert_eq!(cfg.tickets.get("LOGIN-42").unwrap()["branch"], "feature/LOGIN-42");
+        assert_eq!(cfg.branch_for("OTHER-1"), "feature/OTHER-1");
         cfg.save(&f).unwrap();
         let again: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
         assert_eq!(again["newerField"]["a"], true);
@@ -299,9 +289,9 @@ mod tests {
             true
         })
         .unwrap();
-        assert_eq!(cfg.ticket_branch("B-2"), "b2");
+        assert_eq!(cfg.tickets.get("B-2").unwrap()["branch"], "b2");
         let cfg = update(&f, |c| c.remove_ticket("A-1")).unwrap();
-        assert_eq!(cfg.ticket_branch("A-1"), "feature/A-1", "back to the pattern");
+        assert!(cfg.tickets.get("A-1").is_none());
         let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
         assert_eq!(on_disk["other"], 1);
         assert_eq!(on_disk["tickets"]["B-2"]["branch"], "b2");

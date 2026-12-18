@@ -31,6 +31,7 @@ use crate::theme::px;
 use crate::claude_contract::{ClaudePanelEvent, PanelContext};
 use crate::collapse::{PanelSlide, SidePanel};
 use crate::claude_panel::ClaudePanel;
+use crate::diff_view::DiffView;
 use crate::editor_pane::{EditorEvent, EditorPane};
 use crate::file_tree::RepoRoot;
 use crate::files_panel::{FilesEvent, FilesPanel};
@@ -46,6 +47,8 @@ use crate::ui_state::{self, TicketUi, UiState};
 
 /// How often git state is read again while the window has focus.
 const GIT_POLL: Duration = Duration::from_secs(5);
+/// Coming back to the window sooner than this after the last time does not read everything again.
+const ACTIVATION_REFRESH: Duration = Duration::from_secs(2);
 /// How long after a change the tab and folder state is written.
 const UI_SAVE_DELAY: Duration = Duration::from_millis(600);
 /// The least height of the bottom panel when it shows a Git Log.
@@ -150,6 +153,13 @@ fn ahead_of(status: &RepoStatus) -> u32 {
     }
 }
 
+/// Whether HEAD, the branch and what it is compared with are where they were: when not, the
+/// commits in a log may differ.
+fn same_head(old: &RepoStatus, new: &RepoStatus) -> bool {
+    (&old.oid, &old.branch, &old.upstream, old.ahead, old.behind, old.unpushed)
+        == (&new.oid, &new.branch, &new.upstream, new.ahead, new.behind, new.unpushed)
+}
+
 /// The workspaces of the projects folder, then the folders opened with "Open folder…" that are
 /// not one of them (in the order they were opened, so the accents of the others stay put).
 /// Folders that are gone are left out (and kept in the state, in case they come back).
@@ -197,6 +207,8 @@ pub struct Shell {
     bottom: BottomTool,
     git_busy: bool,
     git_again: bool,
+    /// When coming back to the window last read workspaces, git and files again.
+    activation_refresh: Option<Instant>,
     state_save: Option<Task<()>>,
     ui_save: Option<Task<()>>,
     dialog_subscription: Option<Subscription>,
@@ -245,10 +257,13 @@ impl Shell {
                     // Back in Tandom: the desktop notification has done its job.
                     crate::notifications::close(cx);
                 }
-                if window.is_window_active() && this.loaded {
+                let recent = this.activation_refresh.is_some_and(|at| at.elapsed() < ACTIVATION_REFRESH);
+                if window.is_window_active() && this.loaded && !recent {
+                    this.activation_refresh = Some(Instant::now());
                     this.reload_workspaces(None, window, cx);
                     this.refresh_git(window, cx);
-                    this.refresh_active_files(window, cx);
+                    // Git changes (a commit made in a terminal) reach the logs through refresh_git.
+                    this.refresh_changed_files(window, cx, &[]);
                     // back from a terminal where the user installed or signed in to something
                     this.check_setup(cx);
                 }
@@ -301,6 +316,7 @@ impl Shell {
             bottom: BottomTool::default(),
             git_busy: false,
             git_again: false,
+            activation_refresh: None,
             state_save: None,
             ui_save: None,
             dialog_subscription: None,
@@ -605,34 +621,11 @@ impl Shell {
             text.push_str("Claude is still working there; closing stops it.");
         }
         let view = cx.entity();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let view = view.clone();
-            dialog.title(SharedString::from(format!("Close {name}"))).w(px(460.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(div().text_color(theme::text_soft()).child(text.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                crate::ui::button("close-ws-cancel", "Cancel", crate::ui::ButtonKind::Secondary, false)
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(
-                                crate::ui::button("close-ws-discard", "Discard and close", crate::ui::ButtonKind::Danger, false).on_click(
-                                    move |_, window, cx| {
-                                        window.close_dialog(cx);
-                                        view.update(cx, |this, cx| this.close_workspace(ws_ix, window, cx));
-                                    },
-                                ),
-                            ),
-                    ),
-            )
-        });
+        crate::ui::confirm(format!("Close {name}"), text, "close-ws-cancel")
+            .action("close-ws-discard", "Discard and close", crate::ui::ButtonKind::Danger, move |window, cx| {
+                view.update(cx, |this, cx| this.close_workspace(ws_ix, window, cx));
+            })
+            .open(window, cx);
     }
 
     /// Takes a workspace off the rail: its tickets' panels (editor tabs, Claude sessions in
@@ -845,10 +838,17 @@ impl Shell {
                     this.active_ticket().map(Self::repo_roots).unwrap_or_default().into_iter().map(|r| r.dir).collect();
                 let mut changed = false;
                 let mut active_changed = false;
+                // Repos of the active ticket whose HEAD, branch or upstream moved: their logs are read again.
+                let mut moved: Vec<PathBuf> = Vec::new();
                 for (status, dir) in read {
                     if this.statuses.get(&dir) != Some(&status) {
                         // The first reading is not a change on disk.
-                        active_changed |= this.statuses.contains_key(&dir) && active_dirs.contains(&dir);
+                        if let Some(old) = this.statuses.get(&dir).filter(|_| active_dirs.contains(&dir)) {
+                            active_changed = true;
+                            if !same_head(old, &status) {
+                                moved.push(dir.clone());
+                            }
+                        }
                         this.statuses.insert(dir, status);
                         changed = true;
                     }
@@ -863,7 +863,7 @@ impl Shell {
                 this.push_statuses(cx);
                 if active_changed {
                     // Files were added, removed or edited by another program: show that.
-                    this.refresh_active_files(window, cx);
+                    this.refresh_changed_files(window, cx, &moved);
                 }
                 if changed {
                     cx.notify();
@@ -903,6 +903,39 @@ impl Shell {
         view.editor.update(cx, |editor, cx| editor.reload_unmodified(window, cx));
         self.reload_diffs(dir, cx);
         self.reload_git_logs(dir, cx);
+    }
+
+    /// The light version of `refresh_files_of` for the active ticket, for when another program may
+    /// have changed files (the git poll, back in the window, Claude's edits): folders and tabs are
+    /// read again only when something changed (the panels compare), diff tabs only when their file
+    /// changed on disk or the HEAD of their repo moved, logs only of the repos in `moved`.
+    fn refresh_changed_files(&mut self, window: &mut Window, cx: &mut Context<Self>, moved: &[PathBuf]) {
+        let Some(dir) = self.active.clone() else {
+            return;
+        };
+        self.refresh_changed_files_of(&dir, window, cx, moved);
+    }
+
+    fn refresh_changed_files_of(&mut self, dir: &Path, window: &mut Window, cx: &mut Context<Self>, moved: &[PathBuf]) {
+        let Some(view) = self.views.get(dir) else {
+            return;
+        };
+        view.files.update(cx, |files, cx| files.refresh(cx));
+        view.editor.update(cx, |editor, cx| editor.reload_unmodified(window, cx));
+        let editor = view.editor.clone();
+        let diffs: Vec<Entity<DiffView>> = editor.read(cx).view_keys().iter().filter_map(|key| editor.read(cx).view::<DiffView>(key)).collect();
+        for diff in diffs {
+            diff.update(cx, |diff, cx| diff.reload_if_stale(moved, cx));
+        }
+        if !moved.is_empty() {
+            for log in view.git.read(cx).logs() {
+                log.update(cx, |log, cx| {
+                    if moved.contains(&log.repo_dir()) {
+                        log.reload(cx);
+                    }
+                });
+            }
+        }
     }
 
     // ----- events from the panels ----------------------------------------------------------
@@ -974,7 +1007,8 @@ impl Shell {
                 self.save_state(cx);
             }
             ClaudePanelEvent::FilesTouched => {
-                self.refresh_files_of(dir, window, cx);
+                // A commit Claude made reaches the logs through refresh_git.
+                self.refresh_changed_files_of(dir, window, cx, &[]);
                 if self.active.as_deref() == Some(dir) {
                     self.refresh_git(window, cx);
                 }
@@ -1478,29 +1512,9 @@ impl Shell {
             unsaved.len(),
             unsaved.join(", ")
         );
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title("Unsaved changes").w(px(460.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .child(div().text_color(theme::text_soft()).child(text.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                crate::ui::button("quit-cancel", "Cancel", crate::ui::ButtonKind::Secondary, false)
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(
-                                crate::ui::button("quit-discard", "Discard and quit", crate::ui::ButtonKind::Danger, false)
-                                    .on_click(|_, _, cx| cx.quit()),
-                            ),
-                    ),
-            )
-        });
+        crate::ui::confirm("Unsaved changes", text, "quit-cancel")
+            .action("quit-discard", "Discard and quit", crate::ui::ButtonKind::Danger, |_, cx| cx.quit())
+            .open(window, cx);
         false
     }
 

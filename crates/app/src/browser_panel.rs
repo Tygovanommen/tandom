@@ -55,6 +55,9 @@ actions!(browser, [ZoomIn, ZoomOut, ZoomReset, FindOnPage]);
 
 /// How often the toolbar re-reads the webview's loading/back/forward/URL/progress state.
 const POLL: Duration = Duration::from_millis(200);
+/// How often a browser that is not on screen (another tab, another ticket) looks whether it is
+/// shown again; it reads nothing else meanwhile.
+const HIDDEN_POLL: Duration = Duration::from_secs(1);
 /// How long a "Cache cleared" (or a failed clear) notice stays up, in [`POLL`] ticks.
 const NOTICE: Duration = Duration::from_secs(3);
 /// Standard browser zoom steps (Safari's and Chrome's), as a fraction of 100%.
@@ -238,11 +241,22 @@ impl BrowserPanel {
             }
         }));
 
-        let poll = cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(POLL).await;
-            let alive = this.update_in(cx, |this, window, cx| this.sync_from_webview(window, cx));
-            if alive.is_err() {
-                break;
+        let poll = cx.spawn_in(window, async move |this, cx| {
+            let mut wait = POLL;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let shown = this.update_in(cx, |this, window, cx| {
+                    // GPUI hides the view's container while it is not painted.
+                    let shown = !this.webview.isHiddenOrHasHiddenAncestor();
+                    if shown {
+                        this.sync_from_webview(window, cx);
+                    }
+                    shown
+                });
+                match shown {
+                    Ok(shown) => wait = if shown { POLL } else { HIDDEN_POLL },
+                    Err(_) => break,
+                }
             }
         });
         let bridge = cx.spawn_in(window, async move |this, cx| {
@@ -1020,9 +1034,7 @@ impl Render for BrowserPanel {
                         .shadow_md()
                         .when(done, |row| row.cursor_pointer().hover(|s| s.bg(theme::raised())))
                         .when(done, |row| {
-                            row.on_click(move |_, _, _| {
-                                std::process::Command::new("open").arg("-R").arg(&path).spawn().ok();
-                            })
+                            row.on_click(move |_, _, cx| cx.reveal_path(&path))
                         })
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .child(match icon {

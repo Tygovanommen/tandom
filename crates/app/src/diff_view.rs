@@ -31,6 +31,7 @@ use gpui_kit::*;
 use tandom_core::api::{self, ChangeKind, DiffChange, FileDiff, Version};
 
 use crate::theme::px;
+use crate::editor_pane::FileStamp;
 use crate::file_tree::RepoRoot;
 use crate::{assets, hunk_choices, theme, ui};
 
@@ -169,6 +170,9 @@ pub struct DiffView {
     focus: FocusHandle,
     /// The change a click on a line (or F7) selected: index into `changes`.
     current: Option<usize>,
+    /// The file on disk when it was last read, for a working tree side: a refresh that finds it
+    /// the same skips the git call.
+    stamp: Option<FileStamp>,
     /// Why "Revert change" did not work.
     revert_error: Option<SharedString>,
     /// The editors of the editable layout, once the file was read.
@@ -203,6 +207,7 @@ impl DiffView {
             right_missing: false,
             focus,
             current: None,
+            stamp: None,
             revert_error: None,
             edit: None,
             pending: None,
@@ -242,9 +247,21 @@ impl DiffView {
         }
     }
 
+    /// Reads both versions again when they may have changed: the file on disk changed (or came
+    /// or went), or the HEAD of the repo moved (`moved`, which can change what `HEAD` or a branch
+    /// is). The changes of a commit never change.
+    pub fn reload_if_stale(&mut self, moved: &[PathBuf], cx: &mut Context<Self>) {
+        let disk = self.source.right == Version::WorkTree && FileStamp::of(&self.source.abs_path()) != self.stamp;
+        if disk || (self.source.commit_hash().is_none() && moved.contains(&self.source.repo.dir)) {
+            self.reload(cx);
+        }
+    }
+
     /// Reads both versions again (after a save, a rollback, a pull).
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let source = self.source.clone();
+        // Before git reads it: a write in between is seen by the next refresh.
+        self.stamp = if source.right == Version::WorkTree { FileStamp::of(&source.abs_path()) } else { None };
         self.spin.start();
         cx.notify();
         cx.spawn(async move |this, cx| {

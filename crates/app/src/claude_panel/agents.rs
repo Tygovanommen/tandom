@@ -268,12 +268,11 @@ impl ClaudePanel {
         let running = rows.iter().any(|row| row.ended.is_none());
         let failed = rows.iter().any(|row| row.ended == Some(AgentOutcome::Failed));
         let marker: AnyElement = if running {
-            let dot = div().flex_none().size(px(6.)).rounded_full().bg(accent);
-            motion::pulse(dot, SharedString::from(format!("claude-agents-dot-{key}")), 0., cx)
+            motion::pulse_dot(px(6.), accent).into_any_element()
         } else if failed {
-            Icon::new(IconName::Close).xsmall().flex_none().text_color(hex(ERROR_TEXT)).into_any_element()
+            Icon::new(IconName::Close).xsmall().flex_none().text_color(theme::red_text()).into_any_element()
         } else {
-            Icon::new(IconName::Check).xsmall().flex_none().text_color(hex(GREEN_TEXT)).into_any_element()
+            Icon::new(IconName::Check).xsmall().flex_none().text_color(theme::green_text()).into_any_element()
         };
         let header = h_flex()
             .id(SharedString::from(format!("claude-agents-header-{key}")))
@@ -285,7 +284,7 @@ impl ClaudePanel {
             .cursor_pointer()
             .hover(|el| el.bg(hex(CONTROL_BG)))
             .child(div().w(px(12.)).flex_none().flex().justify_center().child(marker))
-            .child(div().flex_1().min_w_0().truncate().text_color(hex(TEXT_SOFT)).child(card_title(&rows)))
+            .child(div().flex_1().min_w_0().truncate().text_color(theme::text_soft()).child(card_title(&rows)))
             .child(
                 Icon::new(if folded { IconName::ChevronUp } else { IconName::ChevronDown })
                     .xsmall()
@@ -323,8 +322,8 @@ impl ClaudePanel {
 fn render_row(key: u64, ix: usize, row: &CardRow, mono: &SharedString) -> AnyElement {
     let status: AnyElement = match row.ended {
         None => Spinner::new().xsmall().color(theme::muted()).into_any_element(),
-        Some(AgentOutcome::Completed) => Icon::new(IconName::Check).xsmall().text_color(hex(GREEN_TEXT)).into_any_element(),
-        Some(AgentOutcome::Failed) => Icon::new(IconName::Close).xsmall().text_color(hex(ERROR_TEXT)).into_any_element(),
+        Some(AgentOutcome::Completed) => Icon::new(IconName::Check).xsmall().text_color(theme::green_text()).into_any_element(),
+        Some(AgentOutcome::Failed) => Icon::new(IconName::Close).xsmall().text_color(theme::red_text()).into_any_element(),
         Some(AgentOutcome::Stopped) => Icon::new(IconName::Close).xsmall().text_color(theme::muted()).into_any_element(),
     };
     let detail = row_detail(row);
@@ -350,10 +349,10 @@ fn render_row(key: u64, ix: usize, row: &CardRow, mono: &SharedString) -> AnyEle
                 .gap(px(1.))
                 .child(div().truncate().child(row.description.clone()))
                 .when(!detail.is_empty(), |col| {
-                    col.child(div().truncate().text_size(small_size()).text_color(theme::muted()).child(detail))
+                    col.child(div().truncate().text_size(theme::font_small()).text_color(theme::muted()).child(detail))
                 }),
         )
-        .child(div().flex_none().mt(px(1.)).font_family(mono.clone()).text_size(small_size()).text_color(theme::muted()).child(stats))
+        .child(div().flex_none().mt(px(1.)).font_family(mono.clone()).text_size(theme::font_small()).text_color(theme::muted()).child(stats))
         .into_any_element()
 }
 

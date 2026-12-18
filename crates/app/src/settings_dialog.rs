@@ -195,7 +195,7 @@ pub struct SettingsDialog {
     commit_message_instructions: Entity<TextareaState>,
     mcp_rows: Vec<McpServerRow>,
     next_mcp_row: u64,
-    skills: Vec<SkillEntry>,
+    skills: Vec<api::SkillEntry>,
     skills_error: Option<SharedString>,
     new_skill_name: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -237,26 +237,7 @@ impl McpServerRow {
     }
 }
 
-/// A skill found under `~/.claude/skills/*/SKILL.md` ([`list_skills`]).
-struct SkillEntry {
-    /// The folder name, e.g. `code-review`.
-    name: String,
-    dir: PathBuf,
-    /// Its frontmatter `description:`, else the first non-empty, non-heading line of the body.
-    description: String,
-}
-
 impl EventEmitter<SettingsEvent> for SettingsDialog {}
-
-/// `~/x` and `~` mean the home folder, as in a terminal.
-pub fn expand_home(text: &str, home: Option<PathBuf>) -> PathBuf {
-    let text = text.trim();
-    match (text.strip_prefix('~'), home) {
-        (Some(""), Some(home)) => home,
-        (Some(rest), Some(home)) if rest.starts_with('/') || rest.starts_with('\\') => home.join(&rest[1..]),
-        _ => PathBuf::from(text),
-    }
-}
 
 impl SettingsDialog {
     /// `workspace`: the open workspace's root, name and its stored instructions text, when a
@@ -397,7 +378,9 @@ impl SettingsDialog {
     }
 
     fn typed_dir(&self, cx: &App) -> PathBuf {
-        expand_home(self.dir_input.read(cx).value().as_ref(), std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
+        // `~/x` and `~` mean the home folder, as in a terminal
+        let text = self.dir_input.read(cx).value().trim().to_string();
+        api::expand_tilde(&text).unwrap_or_else(|| PathBuf::from(text))
     }
 
     fn apply_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -547,7 +530,7 @@ impl SettingsDialog {
     fn reload_skills(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.skills_error = None;
         cx.spawn_in(window, async move |this, cx| {
-            let skills = cx.background_spawn(async move { list_skills() }).await;
+            let skills = cx.background_spawn(async move { api::list_skills(&api::claude_skills_dir()) }).await;
             this.update(cx, |this, cx| {
                 this.skills = skills;
                 cx.notify();
@@ -564,7 +547,7 @@ impl SettingsDialog {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_spawn(async move { write_new_skill(&name) }).await;
+            let result = cx.background_spawn(async move { api::write_new_skill(&api::claude_skills_dir(), &name) }).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
                     this.new_skill_name.update(cx, |input, cx| input.set_value("", window, cx));
@@ -582,9 +565,7 @@ impl SettingsDialog {
 
     fn delete_skill(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
-            let result =
-                cx.background_spawn(async move { std::fs::remove_dir_all(&dir).map_err(|e| format!("Could not remove {}: {e}", dir.display())) })
-                    .await;
+            let result = cx.background_spawn(async move { api::delete_skill(&dir) }).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => this.reload_skills(window, cx),
                 Err(error) => {
@@ -596,82 +577,6 @@ impl SettingsDialog {
         })
         .detach();
     }
-}
-
-/// `~/.claude/skills`, where Claude Code looks for the user's own skills (project skills live in
-/// the repo itself, under `.claude/skills`, and need no app support: they are just files).
-fn claude_skills_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
-    home.join(".claude").join("skills")
-}
-
-/// Every skill found directly under [`claude_skills_dir`], by name. Empty when the folder does
-/// not exist or can not be read.
-fn list_skills() -> Vec<SkillEntry> {
-    let Ok(entries) = std::fs::read_dir(claude_skills_dir()) else {
-        return Vec::new();
-    };
-    let mut skills: Vec<SkillEntry> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|entry| {
-            let dir = entry.path();
-            let text = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            Some(SkillEntry { name, dir, description: skill_description(&text) })
-        })
-        .collect();
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
-    skills
-}
-
-/// A `SKILL.md`'s frontmatter `description:`, else its first non-empty, non-heading line.
-fn skill_description(text: &str) -> String {
-    if let Some(rest) = text.strip_prefix("---\n") {
-        if let Some((frontmatter, _)) = rest.split_once("\n---") {
-            for line in frontmatter.lines() {
-                if let Some(value) = line.strip_prefix("description:") {
-                    return value.trim().trim_matches('"').to_string();
-                }
-            }
-        }
-    }
-    text.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#')).unwrap_or_default().to_string()
-}
-
-/// `name` as a folder-safe slug: lower case, runs of anything but letters and digits become one
-/// `-`, no leading or trailing `-`.
-fn slugify(name: &str) -> String {
-    let mut slug = String::new();
-    let mut at_dash = true;
-    for ch in name.to_ascii_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch);
-            at_dash = false;
-        } else if !at_dash {
-            slug.push('-');
-            at_dash = true;
-        }
-    }
-    slug.trim_end_matches('-').to_string()
-}
-
-/// Writes `~/.claude/skills/<slugified name>/SKILL.md` from a minimal template. Refuses a name
-/// that slugifies to nothing, or a skill that already exists.
-fn write_new_skill(name: &str) -> Result<(), String> {
-    let slug = slugify(name);
-    if slug.is_empty() {
-        return Err("Give the skill a name.".to_string());
-    }
-    let dir = claude_skills_dir().join(&slug);
-    if dir.exists() {
-        return Err(format!("A skill named \"{slug}\" already exists."));
-    }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let template = format!(
-        "---\nname: {slug}\ndescription: {name}\n---\n\n# {name}\n\nDescribe when Claude should use this skill, and what it should do.\n"
-    );
-    std::fs::write(dir.join("SKILL.md"), template).map_err(|e| format!("Could not write SKILL.md: {e}"))
 }
 
 // ----- building blocks of a page -----------------------------------------------------------------
@@ -724,19 +629,6 @@ fn rows_box(rows: Vec<AnyElement>) -> Div {
                 .when(ix > 0, |d| d.border_t_1().border_color(theme::border()))
                 .child(row)
         }))
-}
-
-/// A square icon button, e.g. to remove a row.
-fn icon_button(id: ElementId, icon: &'static str, disabled: bool) -> ui::Fade {
-    ui::fade(id, theme::border_input(), if disabled { theme::border_input() } else { theme::border_popover() })
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(28.))
-        .rounded(theme::radius())
-        .map(|b| if disabled { b.opacity(0.45) } else { b.cursor_pointer().active(|s| s.opacity(0.82)) })
-        .child(ui::glyph(icon, px(14.), theme::text_soft()))
 }
 
 /// A rounded card holding rows, with a line between the rows and `title` above it.
@@ -1468,7 +1360,7 @@ impl SettingsDialog {
                             .child(div().flex_1().min_w_0().child(Input::new(&row.name).id(ui::eid("settings-mcp-name", ix)).small()))
                             .child(div().flex_1().min_w_0().child(Input::new(&row.command).id(ui::eid("settings-mcp-command", ix)).small()))
                             .child(
-                                icon_button(ui::eid("settings-mcp-remove", ix), assets::ICON_TRASH, false)
+                                ui::icon_button(ui::eid("settings-mcp-remove", ix), assets::ICON_TRASH, false)
                                     .on_click(cx.listener(move |this, _, _, cx| this.remove_mcp_row(id, cx))),
                             ),
                     )
@@ -1517,7 +1409,7 @@ impl SettingsDialog {
                             .on_click(move |_, _, cx| cx.reveal_path(&open_dir)),
                     )
                     .child(
-                        icon_button(ui::eid("settings-skill-delete", ix), assets::ICON_TRASH, false)
+                        ui::icon_button(ui::eid("settings-skill-delete", ix), assets::ICON_TRASH, false)
                             .on_click(cx.listener(move |this, _, window, cx| this.delete_skill(remove_dir.clone(), window, cx))),
                     )
                     .into_any_element()
@@ -1611,18 +1503,7 @@ impl SettingsDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_home, Page};
-    use std::path::PathBuf;
-
-    #[test]
-    fn tilde_means_home() {
-        let home = || Some(PathBuf::from("/home/u"));
-        assert_eq!(expand_home("~", home()), PathBuf::from("/home/u"));
-        assert_eq!(expand_home(" ~/Projects ", home()), PathBuf::from("/home/u/Projects"));
-        assert_eq!(expand_home("/abs/path", home()), PathBuf::from("/abs/path"));
-        assert_eq!(expand_home("~other/x", home()), PathBuf::from("~other/x"));
-        assert_eq!(expand_home("~/x", None), PathBuf::from("~/x"));
-    }
+    use super::Page;
 
     #[test]
     fn search_finds_pages_by_title_and_words() {

@@ -161,8 +161,13 @@ impl TreeModel {
         }
     }
 
-    pub fn set_children(&mut self, dir: PathBuf, nodes: Vec<Node>) {
+    /// Whether the folder's contents differ from what it had.
+    pub fn set_children(&mut self, dir: PathBuf, nodes: Vec<Node>) -> bool {
+        if self.children.get(&dir) == Some(&nodes) {
+            return false;
+        }
         self.children.insert(dir, nodes);
+        true
     }
 
     /// Open folders that are on screen but whose contents were not read yet.

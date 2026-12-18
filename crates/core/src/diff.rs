@@ -41,12 +41,6 @@ pub struct FileDiff {
     pub patch: String,
 }
 
-impl FileDiff {
-    pub fn is_identical(&self) -> bool {
-        self.changes.is_empty()
-    }
-}
-
 /// The lines of a text without their line endings. A final line ending does not start another
 /// (empty) line.
 fn lines(text: &str) -> Vec<&str> {
@@ -282,10 +276,10 @@ mod tests {
     #[test]
     fn identical_versions_have_no_changes_and_no_patch() {
         let d = diff_versions("a.txt", Some("a\nb\n"), Some("a\nb\n"));
-        assert!(d.is_identical());
+        assert!(d.changes.is_empty());
         assert_eq!(d.patch, "");
         // CRLF against LF is not a change of the text.
-        assert!(diff_versions("a.txt", Some("a\r\nb\r\n"), Some("a\nb\n")).is_identical());
+        assert!(diff_versions("a.txt", Some("a\r\nb\r\n"), Some("a\nb\n")).changes.is_empty());
     }
 
     #[test]
@@ -312,7 +306,7 @@ mod tests {
         assert_eq!(deleted.patch, "--- a/d.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-one\n");
         // A new empty file is a change without lines.
         let empty = diff_versions("e.txt", None, Some(""));
-        assert!(empty.is_identical());
+        assert!(empty.changes.is_empty());
         assert_eq!(empty.patch, "--- /dev/null\n+++ b/e.txt\n");
     }
 }

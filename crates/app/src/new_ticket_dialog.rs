@@ -182,9 +182,6 @@ impl NewTicketDialog {
         .detach();
     }
 
-    fn label(text: &'static str) -> Div {
-        div().text_size(theme::font_small()).text_color(theme::muted()).child(text)
-    }
 }
 
 impl Render for NewTicketDialog {
@@ -252,7 +249,7 @@ impl Render for NewTicketDialog {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(Self::label("Ticket key"))
+                    .child(ui::field_label("Ticket key"))
                     .child(Input::new(&self.key).id("new-ticket-key").disabled(busy)),
             )
             .child(
@@ -260,7 +257,7 @@ impl Render for NewTicketDialog {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(Self::label("Branch"))
+                    .child(ui::field_label("Branch"))
                     .child(div().font_family(mono).text_size(theme::font_small()).text_color(theme::text_soft()).child(branch)),
             )
             .child(
@@ -268,7 +265,7 @@ impl Render for NewTicketDialog {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(Self::label(if single { "Repo and base branch" } else { "Repos to branch, and from which branch" }))
+                    .child(ui::field_label(if single { "Repo and base branch" } else { "Repos to branch, and from which branch" }))
                     .children(repo_rows)
                     .when(!single, |col| {
                         col.child(
@@ -284,19 +281,12 @@ impl Render for NewTicketDialog {
                     .text_size(theme::font_small())
                     .text_color(theme::text_soft())
                     .child("Creating worktrees… fetching from the remote can take a moment."),
-                (Phase::Failed(message), _) => div().text_size(theme::font_small()).text_color(theme::red_text()).child(message.clone()),
+                (Phase::Failed(message), _) => ui::error_text(message.clone()),
                 (_, Some(problem)) => div().text_size(theme::font_small()).text_color(theme::amber_text()).child(problem.clone()),
                 _ => div(),
             })
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        ui::button("new-ticket-cancel", "Cancel", ui::ButtonKind::Secondary, busy)
-                            .when(!busy, |b| b.on_click(|_, window, cx| window.close_dialog(cx))),
-                    )
+                ui::dialog_footer(ui::cancel_button("new-ticket-cancel", "Cancel", busy))
                     .child({
                         let disabled = busy || problem.is_some();
                         ui::button(

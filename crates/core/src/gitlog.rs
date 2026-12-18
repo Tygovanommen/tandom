@@ -20,7 +20,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::git;
-use crate::gitops::{self, GitDone, GitError, GitErrorKind};
+use crate::gitops::{self, GitDone, GitError, GitErrorKind, Undoable};
 
 /// Hooks can make a commit (revert, cherry-pick) slow.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
@@ -125,7 +125,7 @@ pub fn log(repo: &Path, query: &LogQuery) -> Result<Vec<LogCommit>, GitError> {
     }
     let result = git::run_timeout(repo, Duration::from_secs(60), &args);
     if !result.ok() {
-        if !git::run(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok() {
+        if !git::ref_ok(repo, "HEAD") {
             return Ok(Vec::new());
         }
         return Err(gitops::failure(&result, "log", repo));
@@ -361,7 +361,7 @@ fn valid_rev(rev: &str) -> Result<(), GitError> {
 
 fn commit_exists(repo: &Path, rev: &str) -> Result<(), GitError> {
     valid_rev(rev)?;
-    if !git::run(repo, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).ok() {
+    if !git::ref_ok(repo, &format!("{rev}^{{commit}}")) {
         return Err(GitError::new(GitErrorKind::Invalid, format!("There is no commit {}.", short(rev))));
     }
     Ok(())
@@ -457,16 +457,12 @@ pub fn unpushed_commits(repo: &Path, limit: usize) -> HashSet<String> {
     result.stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
 }
 
-/// The hash HEAD points to.
-pub fn head(repo: &Path) -> Option<String> {
-    let result = git::run(repo, &["rev-parse", "HEAD"]);
-    Some(result.out()).filter(|h| result.ok() && !h.is_empty())
-}
+pub use crate::git::head;
 
 // ----- actions ---------------------------------------------------------------------------------------
 
 fn sequencer_in_progress(repo: &Path) -> bool {
-    ["CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|name| git::run(repo, &["rev-parse", "--verify", "--quiet", name]).ok())
+    ["CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|name| git::ref_ok(repo, name))
 }
 
 fn refuse_busy(repo: &Path, what: &str) -> Result<(), GitError> {
@@ -494,33 +490,24 @@ fn parent_count(repo: &Path, hash: &str) -> usize {
 /// Runs a revert or cherry-pick (`command`); on a conflict it is aborted and the checkout is as
 /// it was.
 fn run_sequencer(repo: &Path, command: &str, hash: &str, doing: &str) -> GitDone {
-    let before = head(repo);
-    let result = git::run_timeout(repo, COMMIT_TIMEOUT, &[command, "--no-edit", hash]);
-    if result.ok() {
-        return Ok(String::new());
-    }
-    let output = format!("{}\n{}", result.stderr, result.stdout).to_lowercase();
-    if sequencer_in_progress(repo) {
-        let aborted = git::run(repo, &[command, "--abort"]);
-        let empty = output.contains("is now empty") || output.contains("nothing to commit");
-        if !aborted.ok() {
-            return Err(GitError::new(
-                GitErrorKind::Conflict,
-                format!("{doing} {} stopped and could not be undone ({}). Finish it in a terminal: `git {command} --abort`.", short(hash), aborted.message()),
-            ));
-        }
-        if empty {
-            return Err(GitError::new(GitErrorKind::Invalid, format!("{doing} {} changes nothing: the branch has these changes already. Nothing was changed.", short(hash))));
-        }
-        return Err(GitError::new(
+    match gitops::run_undoable(repo, COMMIT_TIMEOUT, &[command, "--no-edit", hash], command, sequencer_in_progress) {
+        Undoable::Done { .. } | Undoable::Failed { moved: true, .. } => Ok(String::new()),
+        Undoable::Stopped { undone: Err(message), .. } => Err(GitError::new(
             GitErrorKind::Conflict,
-            format!("{doing} {} ran into conflicts and was undone; your branch is as it was. Do it in a terminal or your IDE to solve the conflicts.", short(hash)),
-        ));
+            format!("{doing} {} stopped and could not be undone ({message}). Finish it in a terminal: `git {command} --abort`.", short(hash)),
+        )),
+        Undoable::Stopped { undone: Ok(()), output } => {
+            let output = output.to_lowercase();
+            if output.contains("is now empty") || output.contains("nothing to commit") {
+                return Err(GitError::new(GitErrorKind::Invalid, format!("{doing} {} changes nothing: the branch has these changes already. Nothing was changed.", short(hash))));
+            }
+            Err(GitError::new(
+                GitErrorKind::Conflict,
+                format!("{doing} {} ran into conflicts and was undone; your branch is as it was. Do it in a terminal or your IDE to solve the conflicts.", short(hash)),
+            ))
+        }
+        Undoable::Failed { result, moved: false } => Err(gitops::failure(&result, command, repo)),
     }
-    if head(repo) != before {
-        return Ok(String::new());
-    }
-    Err(gitops::failure(&result, command, repo))
 }
 
 /// PhpStorm's "Revert Commit": a new commit that undoes `hash`. Merge commits are refused.
@@ -542,13 +529,13 @@ pub fn cherry_pick(repo: &Path, hash: &str) -> GitDone {
     if parent_count(repo, hash) > 1 {
         return Err(GitError::new(GitErrorKind::Invalid, "Cherry-picking a merge commit is not supported here; use `git cherry-pick -m 1` in a terminal."));
     }
-    if gitops::current_branch(repo).is_none() {
+    if git::current_branch(repo).is_none() {
         return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached). Check out a branch first."));
     }
     refuse_busy(repo, "cherry-pick")?;
     let subject = subject_of(repo, hash);
     run_sequencer(repo, "cherry-pick", hash, "Cherry-picking")?;
-    let branch = gitops::current_branch(repo).unwrap_or_default();
+    let branch = git::current_branch(repo).unwrap_or_default();
     Ok(format!("Cherry-picked {} ({subject}) onto {branch}.", short(hash)))
 }
 
@@ -592,7 +579,7 @@ pub fn reset(repo: &Path, hash: &str, mode: ResetMode) -> GitDone {
     if sequencer_in_progress(repo) {
         return Err(GitError::new(GitErrorKind::Invalid, "A cherry-pick or revert is in progress here. Finish it in a terminal first."));
     }
-    let what = gitops::current_branch(repo).unwrap_or_else(|| "HEAD".into());
+    let what = git::current_branch(repo).unwrap_or_else(|| "HEAD".into());
     let result = git::run(repo, &["reset", "-q", mode.flag(), hash, "--"]);
     if !result.ok() {
         let mut error = gitops::failure(&result, "reset", repo);
@@ -645,7 +632,7 @@ pub fn undo_commit(repo: &Path) -> GitDone {
 /// into a conflict the rebase is aborted, so the branch is exactly as it was.
 pub fn drop_commit(repo: &Path, hash: &str) -> GitDone {
     commit_exists(repo, hash)?;
-    let Some(branch) = gitops::current_branch(repo) else {
+    let Some(branch) = git::current_branch(repo) else {
         return Err(GitError::new(GitErrorKind::Invalid, "HEAD is not on a branch (detached). Check out a branch first."));
     };
     if !git::run(repo, &["merge-base", "--is-ancestor", hash, "HEAD"]).ok() {
@@ -768,25 +755,18 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let r = git::run(dir, args);
-        assert!(r.ok(), "git {args:?}: {}", r.message());
-        r.out()
-    }
+    use crate::test_support::{commit_all, git, init_repo};
 
     fn commit(dir: &Path, file: &str, text: &str, message: &str) -> String {
         fs::write(dir.join(file), text).unwrap();
-        git(dir, &["add", "-A"]);
-        git(dir, &["commit", "-q", "-m", message]);
+        commit_all(dir, message);
         git(dir, &["rev-parse", "HEAD"])
     }
 
     fn repo() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let dir = fs::canonicalize(tmp.path()).unwrap();
-        git(&dir, &["init", "-q", "-b", "main"]);
-        git(&dir, &["config", "user.name", "t"]);
-        git(&dir, &["config", "user.email", "t@t"]);
+        init_repo(&dir, "main");
         (tmp, dir)
     }
 

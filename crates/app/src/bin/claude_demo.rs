@@ -12,7 +12,7 @@
 //! - `WS_CODEX_CLI`: the same for `codex` (Codex sessions; pick a Codex model in the picker).
 //! - `WS_DEMO_RESTORE`: saved sessions as `id=title;id=title` (shown as restored tabs).
 //! - `WS_DEMO_RESOLVED`: the model id the restored sessions remember for "Default".
-//! - `WS_DEMO_REDUCE_MOTION=1`: sets the `ReduceMotion` global, as the shell would.
+//! - `WS_DEMO_REDUCE_MOTION=1`: turns animations off (`cx.set_reduce_motion(true)`), as the setting does.
 //! - `WS_DEMO_ATTACH`: paths separated by `:` for the "attach" test button.
 //! - `WS_DEMO_ACCENT`: the accent colour as RRGGBB (default e2a53a).
 //! - `WS_DEMO_API_KEY_CONNECTION=1`: start with "API key from environment" chosen.
@@ -26,8 +26,12 @@ mod assets;
 #[path = "../claude_contract.rs"]
 #[allow(dead_code)]
 mod claude_contract;
-#[path = "../claude_panel.rs"]
+#[path = "../collapse.rs"]
 #[allow(dead_code)]
+mod collapse;
+// The panel's API for the shell (and its re-exports) is mostly unused here.
+#[path = "../claude_panel.rs"]
+#[allow(dead_code, unused_imports)]
 mod claude_panel;
 #[path = "../image_view.rs"]
 #[allow(dead_code)]
@@ -198,7 +202,7 @@ fn main() {
         gpui_kit::init(cx);
         theme::apply(cx);
         if std::env::var_os("WS_DEMO_REDUCE_MOTION").is_some() {
-            cx.set_global(claude_panel::ReduceMotion(true));
+            cx.set_reduce_motion(true);
         }
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {

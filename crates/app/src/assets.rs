@@ -25,7 +25,7 @@ macro_rules! embed {
 /// Add a name per SVG file. These must use `currentColor`-style strokes/fills.
 const ICONS: &[(&str, &[u8])] = embed!(
     "icons",
-    ["git-branch", "branch", "chevron-down", "chevron-right", "search", "close", "more", "check", "grid"]
+    ["git-branch", "branch", "chevron-down", "chevron-right", "search", "close", "more", "check", "grid", "dot"]
 );
 
 /// Lucide icons of the git workflow that gpui-kit's default bundle (`default-icons.txt`) leaves
@@ -118,7 +118,6 @@ pub fn file_icon_path(name: &str) -> &'static str {
         .unwrap_or("file-icons/document.svg")
 }
 
-#[allow(dead_code)] // used by the Claude panel
 pub const ICON_GIT_BRANCH: &str = "icons/git-branch.svg";
 pub const ICON_BRANCH: &str = "icons/branch.svg";
 pub const ICON_CHEVRON_DOWN: &str = "icons/chevron-down.svg";
@@ -133,6 +132,8 @@ pub const ICON_FOLDER_OPEN: &str = "icons/folder-open.svg";
 pub const ICON_GRID: &str = "icons/grid.svg";
 pub const ICON_MORE: &str = "icons/more.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";
+/// A filled circle, for dots that pulse (`claude_panel::motion::pulse_dot`).
+pub const ICON_DOT: &str = "icons/dot.svg";
 // Bundled with gpui-kit's default Lucide set, not embedded here: served by the fallback in `load`.
 pub const ICON_PANEL_LEFT_CLOSE: &str = "icons/panel-left-close.svg";
 pub const ICON_PANEL_RIGHT_OPEN: &str = "icons/panel-right-open.svg";
@@ -156,18 +157,13 @@ pub const ICON_ALERT_TRIANGLE: &str = "icons/triangle-alert.svg";
 pub const ICON_CHEVRON_UP: &str = "icons/chevron-up.svg";
 // More of gpui-kit's Lucide set, served by the fallback in `load`.
 pub const ICON_PLUS: &str = "icons/plus.svg";
-#[allow(dead_code)]
 pub const ICON_TERMINAL: &str = "icons/square-terminal.svg";
-#[allow(dead_code)]
 pub const ICON_PLAY: &str = "icons/play.svg";
-#[allow(dead_code)]
 pub const ICON_EYE: &str = "icons/eye.svg";
 pub const ICON_DIFF: &str = "icons/file-diff.svg";
 /// PhpStorm's "Update project" is a blue arrow pointing down-left; push points up-right.
 pub const ICON_PULL: &str = "icons/arrow-down-left.svg";
 pub const ICON_PUSH: &str = "icons/arrow-up-right.svg";
-#[allow(dead_code)]
-pub const ICON_COMMIT: &str = "icons/git-commit-horizontal.svg";
 pub const ICON_ROLLBACK: &str = "icons/undo-2.svg";
 // The git workflow (embedded in `GIT_ICONS`, or in gpui-kit's default bundle).
 pub const ICON_ARROW_UP: &str = "icons/arrow-up.svg";

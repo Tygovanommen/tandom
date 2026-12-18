@@ -3,10 +3,418 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::api::{AppState, Provider, SessionInfo};
+use crate::agent::Provider;
+#[cfg(doc)]
+use crate::{agent::ClaudeEvent, api::load_folder, model::{Ticket, Workspace}};
+
+/// One Claude conversation of a ticket, as remembered between runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionInfo {
+    /// Which CLI the conversation runs on. Missing in state files from before Codex: Claude.
+    pub provider: Provider,
+    /// The CLI's session id; `None` for a conversation in which nothing was sent yet.
+    pub id: Option<String>,
+    /// What the session tab shows; empty until the UI names it (e.g. after the first prompt).
+    pub title: String,
+    /// The model chosen for it; `None` is the CLI's default.
+    pub model: Option<String>,
+    /// Claude section: the model id the CLI last reported for this conversation
+    /// ([`ClaudeEvent::SessionStarted`]), so the picker can say "Default Opus 5.5" before the
+    /// first reply of a restored session. `None` until the CLI named one.
+    pub resolved_model: Option<String>,
+    /// The effort chosen for it; `None` is the CLI's default.
+    pub effort: Option<String>,
+    /// The permission mode chosen for it in the composer; `None` follows the default of its
+    /// provider in the settings ([`ClaudeSettings::permission_mode_for`]).
+    pub permission_mode: Option<String>,
+}
+
+/// What the app remembers between runs. Stored as JSON in the OS config folder. Unknown fields
+/// in the file are ignored (and dropped on the next save).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppState {
+    /// Where workspaces are looked for.
+    pub projects_dir: PathBuf,
+    /// Ticket folders (`Ticket::dir`) of the open tabs, in tab order.
+    pub open_tabs: Vec<PathBuf>,
+    /// Index into `open_tabs`.
+    pub active_tab: Option<usize>,
+    /// The Claude conversations per ticket folder; the key is [`AppState::key`] of
+    /// [`Ticket::dir`]. A state file from before there were several sessions per ticket (the
+    /// value was one session id) is read as a list of one.
+    #[serde(deserialize_with = "sessions_from_any")]
+    pub sessions: BTreeMap<String, Vec<SessionInfo>>,
+    /// Index into the ticket's list in `sessions` of the conversation that is shown; same keys.
+    /// May be missing or out of range: use [`AppState::active_session_for`].
+    #[serde(deserialize_with = "indexes_from_any")]
+    pub active_session: BTreeMap<String, usize>,
+    /// Settings of the Claude panel.
+    pub claude: ClaudeSettings,
+    /// Instructions added to every session of a workspace, on top of
+    /// [`ClaudeSettings::general_instructions`); the key is [`AppState::key`] of
+    /// [`Workspace::root`]. Missing: no project instructions for that workspace.
+    #[serde(deserialize_with = "lenient")]
+    pub project_instructions: BTreeMap<String, String>,
+    /// The Files panel is hidden.
+    pub files_collapsed: bool,
+    /// The Claude panel is hidden.
+    pub claude_collapsed: bool,
+    /// Agentic mode: the body shows only the active ticket's Claude conversation, centered, with
+    /// the files panel, editor and terminal hidden. A global toggle, not per ticket.
+    pub agentic_mode: bool,
+    /// App settings (the gear at the bottom of the rail).
+    #[serde(deserialize_with = "lenient")]
+    pub ui: UiSettings,
+    /// The workspaces on the rail, as workspace folders ([`Workspace::root`]), the one opened
+    /// last first. Empty in a state file from before the rail showed only opened workspaces:
+    /// the UI then derives it from `open_tabs`.
+    #[serde(deserialize_with = "lenient")]
+    pub rail: Vec<PathBuf>,
+    /// Folders opened with "Open folder…" ([`load_folder`]), in the order they were opened.
+    /// They are listed with the workspaces of the projects folder until closed from the rail.
+    #[serde(deserialize_with = "lenient")]
+    pub folders: Vec<PathBuf>,
+    /// The terminal panel under the files and the editor is shown.
+    #[serde(deserialize_with = "lenient")]
+    pub terminal_open: bool,
+    /// Height of the terminal panel in pixels; use [`AppState::terminal_height`], which
+    /// keeps it in range.
+    #[serde(deserialize_with = "lenient")]
+    pub terminal_height: f32,
+}
+
+/// App settings, stored in [`AppState`]. Fields missing from the file get their default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UiSettings {
+    /// Font size of the code editor in pixels ([`UiSettings::MIN_FONT_SIZE`] to
+    /// [`UiSettings::MAX_FONT_SIZE`]; use [`UiSettings::font_size`], which clamps).
+    pub editor_font_size: f32,
+    /// Zoom of the whole interface in percent: text, rows, icons and spacing
+    /// ([`UiSettings::MIN_ZOOM`] to [`UiSettings::MAX_ZOOM`]; use [`UiSettings::zoom`], which clamps).
+    pub ui_zoom: f32,
+    /// Show a card inside the window when Claude finishes or needs the user.
+    pub notify_in_app: bool,
+    /// Show a notification of the operating system when the window is not active.
+    pub notify_native: bool,
+    /// Skip the fade and slide animations.
+    pub reduce_motion: bool,
+    /// Look for a newer release of Tandom at start and every few hours (see [`crate::update`]).
+    pub check_updates: bool,
+    /// Agentic mode ([`AppState::agentic_mode`]: just the ticket's conversation, centered, with
+    /// the files panel, editor and terminal hidden) starts on. Applied only when this setting
+    /// itself changes; the title bar's own toggle still freely overrides it after that, and that
+    /// stays in effect across restarts.
+    pub default_agentic_mode: bool,
+}
+
+impl UiSettings {
+    pub const MIN_FONT_SIZE: f32 = 9.0;
+    pub const MAX_FONT_SIZE: f32 = 28.0;
+    pub const DEFAULT_FONT_SIZE: f32 = 13.0;
+    pub const MIN_ZOOM: f32 = 80.0;
+    pub const MAX_ZOOM: f32 = 200.0;
+    pub const DEFAULT_ZOOM: f32 = 100.0;
+    /// The steps of Zoom In and Zoom Out, in percent.
+    pub const ZOOM_STEPS: [f32; 10] = [80.0, 90.0, 100.0, 110.0, 125.0, 140.0, 150.0, 165.0, 180.0, 200.0];
+
+    /// The editor font size, within the allowed range whatever the file said.
+    pub fn font_size(&self) -> f32 {
+        if self.editor_font_size.is_finite() {
+            self.editor_font_size.clamp(Self::MIN_FONT_SIZE, Self::MAX_FONT_SIZE)
+        } else {
+            Self::DEFAULT_FONT_SIZE
+        }
+    }
+
+    /// The interface zoom in percent, within the allowed range whatever the file said.
+    pub fn zoom(&self) -> f32 {
+        if self.ui_zoom.is_finite() {
+            self.ui_zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        } else {
+            Self::DEFAULT_ZOOM
+        }
+    }
+
+    /// The zoom step after the current zoom (`up`) or before it; the same zoom at the ends.
+    pub fn zoom_step(&self, up: bool) -> f32 {
+        let zoom = self.zoom();
+        let next = if up {
+            Self::ZOOM_STEPS.iter().copied().find(|&step| step > zoom + 0.01)
+        } else {
+            Self::ZOOM_STEPS.iter().rev().copied().find(|&step| step < zoom - 0.01)
+        };
+        next.unwrap_or(zoom)
+    }
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        UiSettings {
+            editor_font_size: Self::DEFAULT_FONT_SIZE,
+            ui_zoom: Self::DEFAULT_ZOOM,
+            notify_in_app: true,
+            notify_native: true,
+            reduce_motion: false,
+            check_updates: true,
+            default_agentic_mode: false,
+        }
+    }
+}
+
+/// How the app talks to Claude, chosen in the Claude panel's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClaudeConnection {
+    /// The Claude Code CLI's own login (the user's Claude subscription).
+    #[default]
+    Login,
+    /// An API key from the `ANTHROPIC_API_KEY` environment variable (pay per use).
+    ApiKeyEnv,
+}
+
+/// Settings of the Claude panel (the AI agents panel), stored in [`AppState`]. What a new
+/// session of an agent starts with is in [`ClaudeSettings::defaults_for`]: Claude's own fields
+/// stay at the top level, as before there were more agents (so older state files keep them);
+/// every other agent has an entry in `agents`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClaudeSettings {
+    /// The agent of new sessions.
+    #[serde(deserialize_with = "lenient")]
+    pub provider: Provider,
+    /// How Claude Code signs in.
+    pub connection: ClaudeConnection,
+    /// Claude: model for new sessions; `None` = the CLI's default.
+    pub default_model: Option<String>,
+    /// Claude: effort for new sessions; `None` = the CLI's default.
+    pub default_effort: Option<String>,
+    /// Claude: passed as `--permission-mode` for every session that has no mode of its own.
+    pub permission_mode: String,
+    /// The defaults of the other agents. Entries of agents this version does not know are
+    /// dropped when the file is read.
+    #[serde(deserialize_with = "agents_from_any")]
+    pub agents: BTreeMap<Provider, ProviderDefaults>,
+    /// Play a sound when an agent finishes a turn.
+    pub sound_done: bool,
+    /// Play a sound when an agent needs an answer or a permission.
+    pub sound_question: bool,
+    /// Open a dev server an agent started (`npm run dev`, `php artisan serve`, ...) in a browser
+    /// tab; see [`crate::dev_server`].
+    pub open_dev_servers: bool,
+    /// Appended to the system prompt of every session, every workspace, every agent (Claude:
+    /// `--append-system-prompt`; Codex: prepended to the prompt text, which has no separate
+    /// system-prompt channel). Empty: nothing is added.
+    pub general_instructions: String,
+    /// Replaces the commit-message system prompt entirely (see
+    /// [`crate::commit_message::SYSTEM_PROMPT`]); empty means "use the built-in default".
+    pub commit_message_instructions: String,
+    /// MCP servers added from Settings, merged into every session of every agent in addition to
+    /// whatever the project or the CLI's own user config already configures.
+    pub mcp_servers: Vec<McpServerConfig>,
+}
+
+/// One MCP server configured from Settings. Passed to Claude via `--mcp-config` (a JSON string in
+/// the standard `{"mcpServers": {name: {command, args, env}}}` shape) and to Codex via
+/// `-c mcp_servers.<name>.*` overrides (unverified against a real `codex` CLI, see the `codex`
+/// module docs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub enabled: bool,
+}
+
+/// What new sessions of one agent start with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProviderDefaults {
+    /// Model for new sessions; `None` = the CLI's default.
+    pub default_model: Option<String>,
+    /// Effort for new sessions; `None` = the CLI's default.
+    pub default_effort: Option<String>,
+    /// The permission mode of every session that has no mode of its own; empty, or a mode the
+    /// agent does not have, is its [`Provider::default_permission_mode`].
+    pub permission_mode: String,
+}
+
+impl ClaudeSettings {
+    /// What new sessions of `provider` start with, as stored.
+    pub fn defaults_for(&self, provider: Provider) -> ProviderDefaults {
+        match provider {
+            Provider::Claude => ProviderDefaults {
+                default_model: self.default_model.clone(),
+                default_effort: self.default_effort.clone(),
+                permission_mode: self.permission_mode.clone(),
+            },
+            other => self.agents.get(&other).cloned().unwrap_or_default(),
+        }
+    }
+
+    /// Changes what new sessions of `provider` start with.
+    pub fn change_defaults(&mut self, provider: Provider, change: impl FnOnce(&mut ProviderDefaults)) {
+        let mut defaults = self.defaults_for(provider);
+        change(&mut defaults);
+        match provider {
+            Provider::Claude => {
+                self.default_model = defaults.default_model;
+                self.default_effort = defaults.default_effort;
+                self.permission_mode = defaults.permission_mode;
+            }
+            other => {
+                self.agents.insert(other, defaults);
+            }
+        }
+    }
+
+    /// The model new sessions of `provider` get; `None` = the CLI's default.
+    pub fn default_model_for(&self, provider: Provider) -> Option<String> {
+        self.defaults_for(provider).default_model
+    }
+
+    /// The effort new sessions of `provider` get; `None` = the CLI's default.
+    pub fn default_effort_for(&self, provider: Provider) -> Option<String> {
+        self.defaults_for(provider).default_effort
+    }
+
+    /// The permission mode of `provider`'s sessions that have no mode of their own; the
+    /// provider's own default when the stored one is not one of its modes.
+    pub fn permission_mode_for(&self, provider: Provider) -> String {
+        let stored = self.defaults_for(provider).permission_mode;
+        if provider.knows_permission_mode(&stored) {
+            stored
+        } else {
+            provider.default_permission_mode().to_string()
+        }
+    }
+
+    /// Sets the default model of `provider`.
+    pub fn set_default_model(&mut self, provider: Provider, model: Option<String>) {
+        self.change_defaults(provider, |d| d.default_model = model);
+    }
+
+    /// Sets the default effort of `provider`.
+    pub fn set_default_effort(&mut self, provider: Provider, effort: Option<String>) {
+        self.change_defaults(provider, |d| d.default_effort = effort);
+    }
+
+    /// Sets the default permission mode of `provider`.
+    pub fn set_permission_mode(&mut self, provider: Provider, mode: String) {
+        self.change_defaults(provider, |d| d.permission_mode = mode);
+    }
+}
+
+impl Default for ClaudeSettings {
+    fn default() -> Self {
+        ClaudeSettings {
+            provider: Provider::Claude,
+            agents: BTreeMap::new(),
+            connection: ClaudeConnection::Login,
+            default_model: None,
+            default_effort: None,
+            permission_mode: "acceptEdits".into(),
+            sound_done: true,
+            sound_question: false,
+            open_dev_servers: true,
+            general_instructions: String::new(),
+            commit_message_instructions: String::new(),
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        AppState {
+            projects_dir: dirs::home_dir().unwrap_or_default().join("PhpstormProjects"),
+            open_tabs: Vec::new(),
+            active_tab: None,
+            sessions: BTreeMap::new(),
+            active_session: BTreeMap::new(),
+            claude: ClaudeSettings::default(),
+            project_instructions: BTreeMap::new(),
+            ui: UiSettings::default(),
+            rail: Vec::new(),
+            folders: Vec::new(),
+            files_collapsed: false,
+            claude_collapsed: false,
+            agentic_mode: false,
+            terminal_open: false,
+            terminal_height: AppState::DEFAULT_TERMINAL_HEIGHT,
+        }
+    }
+}
+
+impl AppState {
+    pub const DEFAULT_TERMINAL_HEIGHT: f32 = 260.0;
+    pub const MIN_TERMINAL_HEIGHT: f32 = 100.0;
+    pub const MAX_TERMINAL_HEIGHT: f32 = 2000.0;
+
+    /// The terminal panel's height, within range whatever the file said (0 or missing gives
+    /// the default).
+    pub fn terminal_height(&self) -> f32 {
+        if self.terminal_height.is_finite() && self.terminal_height > 0.0 {
+            self.terminal_height.clamp(Self::MIN_TERMINAL_HEIGHT, Self::MAX_TERMINAL_HEIGHT)
+        } else {
+            Self::DEFAULT_TERMINAL_HEIGHT
+        }
+    }
+
+    /// `<OS config dir>/tandom/state.json`.
+    pub fn file() -> PathBuf {
+        default_file()
+    }
+
+    /// *blocking*. Moves the settings of before the rename to Tandom (`<OS config
+    /// dir>/workspaces-app`) to the folder of [`AppState::file`] when that has none yet. Call
+    /// once at startup, before anything reads the state.
+    pub fn move_old_folder() {
+        move_old_folder()
+    }
+
+    /// Loads the state from [`AppState::file`]. A missing, unreadable or invalid file gives the
+    /// default; fields missing from the file get their default value. Never fails.
+    pub fn load() -> AppState {
+        load_from(&AppState::file())
+    }
+
+    /// Saves the state to [`AppState::file`], creating the folder when needed. The file is
+    /// replaced in one step.
+    pub fn save(&self) -> Result<(), String> {
+        save_to(self, &AppState::file())
+    }
+
+    /// The key of a ticket folder in `sessions` and `active_session`: the path as text.
+    pub fn key(ticket_dir: &Path) -> String {
+        ticket_dir.to_string_lossy().into_owned()
+    }
+
+    /// The remembered conversations of a ticket folder; empty when there are none.
+    pub fn sessions_for(&self, ticket_dir: &Path) -> &[SessionInfo] {
+        self.sessions.get(&AppState::key(ticket_dir)).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// The index of the conversation to show for a ticket folder: the stored one when it is in
+    /// range, else the first. `None` when the ticket has no conversations.
+    pub fn active_session_for(&self, ticket_dir: &Path) -> Option<usize> {
+        let count = self.sessions_for(ticket_dir).len();
+        let stored = self.active_session.get(&AppState::key(ticket_dir)).copied().unwrap_or(0);
+        (count > 0).then_some(if stored < count { stored } else { 0 })
+    }
+
+    /// The instructions added to every session of a workspace; empty when there are none.
+    pub fn project_instructions_for(&self, workspace_root: &Path) -> &str {
+        self.project_instructions.get(&AppState::key(workspace_root)).map(String::as_str).unwrap_or_default()
+    }
+}
 
 /// Reads `sessions` in any shape it ever had, and never fails on its contents: per ticket
 /// folder a list of sessions (now), or one session id as a string (before there were several
@@ -55,7 +463,7 @@ fn session_from(value: &Value) -> Option<SessionInfo> {
 /// know, and entries that are not an object, are left out; anything that is not a map gives none.
 pub(crate) fn agents_from_any<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<Provider, crate::api::ProviderDefaults>, D::Error> {
+) -> Result<BTreeMap<Provider, ProviderDefaults>, D::Error> {
     let Value::Object(map) = Value::deserialize(deserializer)? else {
         return Ok(BTreeMap::new());
     };
@@ -248,7 +656,6 @@ mod tests {
 
     #[test]
     fn state_from_before_settings_and_rail_still_loads() {
-        use crate::api::UiSettings;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("state.json");
         // Round 1 wrote exactly these fields.
@@ -316,7 +723,6 @@ mod tests {
 
     #[test]
     fn zoom_steps_stop_at_the_ends() {
-        use crate::api::UiSettings;
         let at = |ui_zoom| UiSettings { ui_zoom, ..UiSettings::default() };
         assert_eq!((at(100.0).zoom_step(true), at(100.0).zoom_step(false)), (110.0, 90.0));
         assert_eq!((at(115.0).zoom_step(true), at(115.0).zoom_step(false)), (125.0, 110.0));

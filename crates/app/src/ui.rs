@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::motion::{transition, Transition};
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
-use gpui_kit::component::Selectable;
+use gpui_kit::component::{Selectable, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -44,13 +44,20 @@ pub struct Fade {
     base: Stateful<Div>,
     rest: Hsla,
     hover: Hsla,
+    pressed: Option<Hsla>,
     on_hover: Option<HoverListener>,
 }
 
 /// A [`Fade`] with the given resting and hover background.
 pub fn fade(id: impl Into<ElementId>, rest: Hsla, hover: Hsla) -> Fade {
     let id = id.into();
-    Fade { base: div().id(id.clone()), id, rest, hover, on_hover: None }
+    fade_on(div().id(id.clone()), id, rest, hover)
+}
+
+/// A [`Fade`] around an element that already has its id; `key` keeps the fade's state and must
+/// be unique in the window (usually the element's id).
+pub fn fade_on(base: Stateful<Div>, key: impl Into<ElementId>, rest: Hsla, hover: Hsla) -> Fade {
+    Fade { base, id: key.into(), rest, hover, pressed: None, on_hover: None }
 }
 
 /// A [`Fade`] without a resting background (rows of lists and menus).
@@ -60,6 +67,12 @@ pub fn fade_row(id: impl Into<ElementId>, hover: Hsla) -> Fade {
 }
 
 impl Fade {
+    /// The background while the left button is held down on the box (it fades there too).
+    pub fn pressed(mut self, color: Hsla) -> Self {
+        self.pressed = Some(color);
+        self
+    }
+
     /// Called when the mouse enters (`true`) or leaves (`false`).
     pub fn on_hover_change(mut self, listener: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
         self.on_hover = Some(Rc::new(listener));
@@ -87,30 +100,52 @@ impl InteractiveElement for Fade {
 
 impl StatefulInteractiveElement for Fade {}
 
+const HOVERED: u8 = 1;
+const PRESSED: u8 = 2;
+
 impl RenderOnce for Fade {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // Whether the mouse is over the box lives in element state keyed by the id; changing
-        // it re-renders the view the box is in.
-        let hovered = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
-        let target = if *hovered.read(cx) { self.hover } else { self.rest };
-        let color = if self.rest == self.hover {
+        // Whether the mouse is over the box (and holds it down) lives in element state keyed by
+        // the id; changing it re-renders the view the box is in.
+        let pointer = window.use_keyed_state(self.id.clone(), cx, |_, _| 0u8);
+        let bits = *pointer.read(cx);
+        let target = match self.pressed {
+            Some(pressed) if bits & PRESSED != 0 => pressed,
+            _ if bits & HOVERED != 0 => self.hover,
+            _ => self.rest,
+        };
+        // A box that never changes colour needs no transition; one with a press colour may
+        // still change its resting colour (a tab that gets selected) and eases then.
+        let color = if self.rest == self.hover && self.pressed.is_none() {
             self.rest
         } else {
             transition(self.id.clone(), target, Transition::new(HOVER_FADE), window, cx)
         };
+        let set = |pointer: &Entity<u8>, mask: u8, on: bool, cx: &mut App| {
+            pointer.update(cx, |bits, cx| {
+                let next = if on { *bits | mask } else { *bits & !mask };
+                if next != *bits {
+                    *bits = next;
+                    cx.notify();
+                }
+            });
+        };
         let listener = self.on_hover;
+        let hover_state = pointer.clone();
         self.base
             .bg(color)
             .on_hover(move |is_hovered, window, cx| {
-                hovered.update(cx, |state, cx| {
-                    if *state != *is_hovered {
-                        *state = *is_hovered;
-                        cx.notify();
-                    }
-                });
+                // Leaving also ends a press that is let go of elsewhere.
+                let mask = if *is_hovered { HOVERED } else { HOVERED | PRESSED };
+                set(&hover_state, mask, *is_hovered, cx);
                 if let Some(listener) = &listener {
                     listener(*is_hovered, window, cx);
                 }
+            })
+            .when(self.pressed.is_some(), |base| {
+                let (down, up) = (pointer.clone(), pointer);
+                base.on_mouse_down(MouseButton::Left, move |_, _, cx| set(&down, PRESSED, true, cx))
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| set(&up, PRESSED, false, cx))
             })
             .test_support()
     }
@@ -187,7 +222,7 @@ impl Spin {
         let Some(since) = self.since else {
             return glyph.into_any_element();
         };
-        if crate::claude_panel::motion::reduced(cx) {
+        if cx.reduce_motion() {
             return glyph.opacity(0.45).into_any_element();
         }
         // The angle comes from the start time, not from the animation's own clock, so the stop
@@ -262,6 +297,55 @@ pub fn menu_hint(text: impl Into<SharedString>) -> Div {
     div().flex_none().text_size(theme::font_small()).font_weight(FontWeight::NORMAL).text_color(theme::text_soft()).child(text.into())
 }
 
+/// A view with a right-click menu: what closes it (a click outside, a click on a row).
+pub trait MenuOwner: Sized + 'static {
+    fn close_menu(&mut self);
+}
+
+/// What a row of a [`context_menu`] does, run on the view after the menu is closed.
+pub type MenuAction<V> = Box<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
+
+/// A row of a right-click menu: `label`, `hint` at its right end (none when empty); a click
+/// closes the menu and runs `action`.
+pub fn menu_item<V: MenuOwner>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    cx: &mut Context<V>,
+    action: MenuAction<V>,
+) -> Fade {
+    let hint = hint.into();
+    menu_row(id, false)
+        .child(div().flex_1().child(label.into()))
+        .when(!hint.is_empty(), |row| row.child(menu_hint(hint)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.close_menu();
+            action(this, window, cx);
+            cx.notify();
+        }))
+}
+
+/// A row of a right-click menu that can not be used right now, with why at its right end (none
+/// when empty).
+pub fn menu_item_disabled(id: impl Into<ElementId>, label: impl Into<SharedString>, why: impl Into<SharedString>) -> Fade {
+    let why = why.into();
+    menu_row_disabled(id).child(div().flex_1().child(label.into())).when(!why.is_empty(), |row| row.child(menu_hint(why)))
+}
+
+/// The surface of a right-click menu, `width` wide; a click outside it closes the menu.
+pub fn menu_popup<V: MenuOwner>(width: Pixels, cx: &mut Context<V>) -> Div {
+    popup().w(width).on_mouse_down_out(cx.listener(|this: &mut V, _, _, cx| {
+        this.close_menu();
+        cx.notify();
+    }))
+}
+
+/// A right-click menu (`menu`, usually a [`menu_popup`]) at `at`, over everything else and kept
+/// inside the window.
+pub fn context_menu(at: Point<Pixels>, priority: usize, menu: impl IntoElement) -> Deferred {
+    deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(priority)
+}
+
 /// How a [`button`] looks.
 #[derive(Clone, Copy, PartialEq)]
 pub enum ButtonKind {
@@ -303,6 +387,139 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Bu
             }
         })
         .child(label.into())
+}
+
+/// The Cancel button of a dialog: closes it. Dimmed and not clickable while `busy`.
+pub fn cancel_button(id: impl Into<ElementId>, label: impl Into<SharedString>, busy: bool) -> Fade {
+    button(id, label, ButtonKind::Secondary, busy).when(!busy, |b| b.on_click(|_, window, cx| window.close_dialog(cx)))
+}
+
+/// The row of buttons at the bottom of a dialog, right-aligned, starting with `cancel` (usually
+/// a [`cancel_button`]). Add the other buttons as children.
+pub fn dialog_footer(cancel: impl IntoElement) -> Div {
+    div().flex().justify_end().gap(px(8.)).child(cancel)
+}
+
+type ConfirmRun = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// A dialog that asks before doing something: a title, a line of text and a row of buttons,
+/// Cancel first. Every other button closes the dialog, then runs its action. A click beside the
+/// dialog does not close it. Build it with [`confirm`], open it with [`Confirm::open`].
+pub struct Confirm {
+    title: SharedString,
+    text: SharedString,
+    width: Pixels,
+    cancel: (ElementId, SharedString),
+    actions: Vec<(ElementId, SharedString, ButtonKind, ConfirmRun)>,
+}
+
+/// A [`Confirm`] dialog 460 px wide whose Cancel button has the id `cancel_id`.
+pub fn confirm(title: impl Into<SharedString>, text: impl Into<SharedString>, cancel_id: impl Into<ElementId>) -> Confirm {
+    Confirm { title: title.into(), text: text.into(), width: px(460.), cancel: (cancel_id.into(), "Cancel".into()), actions: Vec::new() }
+}
+
+impl Confirm {
+    pub fn width(mut self, width: Pixels) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// Another label for the Cancel button ("Keep open").
+    pub fn cancel_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.cancel.1 = label.into();
+        self
+    }
+
+    /// A button after Cancel: it closes the dialog and runs `run`.
+    pub fn action(
+        mut self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        kind: ButtonKind,
+        run: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.actions.push((id.into(), label.into(), kind, Rc::new(run)));
+        self
+    }
+
+    pub fn open(self, window: &mut Window, cx: &mut App) {
+        let this = Rc::new(self);
+        window.open_dialog(cx, move |dialog, _, _| {
+            let buttons = this.actions.iter().map(|(id, label, kind, run)| {
+                let run = run.clone();
+                button(id.clone(), label.clone(), *kind, false).on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    run(window, cx);
+                })
+            });
+            dialog.title(this.title.clone()).w(this.width).overlay_closable(false).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(div().text_color(theme::text_soft()).child(this.text.clone()))
+                    .child(dialog_footer(cancel_button(this.cancel.0.clone(), this.cancel.1.clone(), false)).children(buttons)),
+            )
+        });
+    }
+}
+
+/// The small muted label above a field of a dialog.
+pub fn field_label(text: impl Into<SharedString>) -> Div {
+    div().text_size(theme::font_small()).text_color(theme::muted()).child(text.into())
+}
+
+/// The red line under a form that says what went wrong.
+pub fn error_text(text: impl Into<SharedString>) -> Div {
+    div().text_size(theme::font_small()).text_color(theme::red_text()).child(text.into())
+}
+
+/// The sunken, bordered box of a list or a search field inside a dialog or panel.
+pub fn well() -> Div {
+    div().rounded(theme::radius()).bg(theme::input_bg()).border_1().border_color(theme::border_input())
+}
+
+/// A square button with an icon, 28 px (removing a row, picking a folder). `disabled` buttons are
+/// dimmed and must not get an `on_click`.
+pub fn icon_button(id: impl Into<ElementId>, icon: &'static str, disabled: bool) -> Fade {
+    fade(id, theme::border_input(), if disabled { theme::border_input() } else { theme::border_popover() })
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(theme::radius())
+        .map(|b| if disabled { b.opacity(0.45) } else { b.cursor_pointer().active(|s| s.opacity(0.82)) })
+        .child(glyph(icon, px(14.), theme::text_soft()))
+}
+
+/// The round mark of a radio button: a ring, filled in the middle while `on`.
+pub fn radio_mark(on: bool, accent: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded_full()
+        .border_1()
+        .border_color(if on { accent } else { theme::border_popover() })
+        .bg(theme::input_bg())
+        .when(on, |r| r.child(div().size(px(8.)).rounded_full().bg(accent)))
+}
+
+/// A radio button with `label` to its right (a title, or a column with a title and a line of
+/// detail); the whole row is the click target. `disabled` rows are dimmed and must not get an
+/// `on_click`.
+pub fn radio(id: impl Into<ElementId>, on: bool, disabled: bool, accent: Hsla, label: impl IntoElement) -> impl Clickable {
+    clickable(id)
+        .flex()
+        .items_start()
+        .gap(px(8.))
+        .py(px(4.))
+        .map(|r| if disabled { r.opacity(0.45) } else { r.cursor_pointer() })
+        .child(radio_mark(on, accent).mt(px(1.)))
+        .child(label)
 }
 
 /// A small quiet button for inside rows and cards (24 px high).

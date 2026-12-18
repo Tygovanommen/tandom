@@ -452,23 +452,17 @@ impl CloneDialog {
             None => return Some(format!("{url} does not look like a git URL.").into()),
         }
         let repo = self.repo_name.read(cx).value().trim().to_string();
-        if repo.is_empty() {
-            return Some("Give the repo a name.".into());
-        }
-        if !model::is_valid_name(&repo) {
-            return Some(format!("Repo name {repo}: use letters, digits, '-', '_' and '.'.").into());
+        if let Err(problem) = api::check_repo_name(&repo) {
+            return Some(problem.into());
         }
         match &self.into {
             Target::NewWorkspace => {
                 let name = self.ws_name.read(cx).value().trim().to_string();
-                if name.is_empty() {
-                    return Some("Give the workspace a name.".into());
-                }
-                if !model::is_valid_name(&name) {
-                    return Some("Workspace name: use letters, digits, '-', '_' and '.'.".into());
-                }
-                if self.workspaces.iter().any(|ws| ws.name.eq_ignore_ascii_case(&name) || ws.root.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(&name))) {
-                    return Some(format!("A workspace called {name} already exists. Choose another name, or add the repo to it.").into());
+                let folders: Vec<String> =
+                    self.workspaces.iter().filter_map(|ws| ws.root.file_name()).map(|f| f.to_string_lossy().into_owned()).collect();
+                let taken = self.workspaces.iter().map(|ws| ws.name.as_str()).chain(folders.iter().map(String::as_str));
+                if let Err(problem) = api::check_workspace_name(&name, taken) {
+                    return Some(problem.into());
                 }
             }
             Target::Existing(root) => {
@@ -545,34 +539,6 @@ impl CloneDialog {
         .detach();
     }
 
-    fn label(text: impl Into<SharedString>) -> Div {
-        div().text_size(theme::font_small()).text_color(theme::muted()).child(text.into())
-    }
-
-    fn radio(id: &'static str, on: bool, disabled: bool, accent: Hsla, title: &'static str) -> impl ui::Clickable {
-        ui::clickable(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .h(px(28.))
-            .map(|r| if disabled { r.opacity(0.45) } else { r.cursor_pointer() })
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(16.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if on { accent } else { theme::border_popover() })
-                    .bg(theme::input_bg())
-                    .when(on, |r| r.child(div().size(px(8.)).rounded_full().bg(accent))),
-            )
-            .child(title)
-    }
-
     /// A two-way switch such as SSH | HTTPS.
     fn segment(id: ElementId, label: &'static str, on: bool) -> ui::Fade {
         ui::fade(id, if on { theme::selected() } else { theme::border_input() }, if on { theme::selected() } else { theme::border_popover() })
@@ -629,7 +595,7 @@ impl CloneDialog {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(Self::label("URL"))
+            .child(ui::field_label("URL"))
             .child(
                 div()
                     .flex()
@@ -674,7 +640,7 @@ impl CloneDialog {
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(Self::label("Host"))
+            .child(ui::field_label("Host"))
             .child(div().w(px(200.)).child(Input::new(&pane.host).id(ui::eid("clone-host", forge as usize)).disabled(busy)))
             .child(
                 ui::small_button(ui::eid("clone-refresh", forge as usize), "Refresh")
@@ -814,7 +780,7 @@ impl CloneDialog {
                                     .flex_1()
                                     .child(Input::new(&self.search).id(ui::eid("clone-search", forge as usize)).prefix(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted())).disabled(busy)),
                             )
-                            .child(Self::label(format!("{user} · {}", if count == total { total.to_string() } else { format!("{count} of {total}") }))),
+                            .child(ui::field_label(format!("{user} · {}", if count == total { total.to_string() } else { format!("{count} of {total}") }))),
                     )
                     .child(if count == 0 {
                         div()
@@ -868,7 +834,7 @@ impl CloneDialog {
             .pt(px(12.))
             .border_t_1()
             .border_color(theme::border())
-            .child(Self::label("Clone into"))
+            .child(ui::field_label("Clone into"))
             .child(
                 div()
                     .flex()
@@ -876,7 +842,7 @@ impl CloneDialog {
                     .gap(px(10.))
                     .child(
                         div().w(px(170.)).flex_none().child(
-                            Self::radio("clone-into-new", self.into == Target::NewWorkspace, busy, accent, "New workspace")
+                            ui::radio("clone-into-new", self.into == Target::NewWorkspace, busy, accent, "New workspace")
                                 .when(!busy, |r| r.on_click(cx.listener(|this, _, window, cx| this.set_into(Target::NewWorkspace, window, cx)))),
                         ),
                     )
@@ -889,7 +855,7 @@ impl CloneDialog {
                     .gap(px(10.))
                     .child(
                         div().w(px(170.)).flex_none().child(
-                            Self::radio("clone-into-existing", matches!(self.into, Target::Existing(_)), busy || none, accent, "Add to workspace").when(
+                            ui::radio("clone-into-existing", matches!(self.into, Target::Existing(_)), busy || none, accent, "Add to workspace").when(
                                 !busy && !none,
                                 |r| {
                                     r.on_click(cx.listener(|this, _, window, cx| {
@@ -932,7 +898,7 @@ impl CloneDialog {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(div().w(px(170.)).flex_none().pl(px(24.)).child(Self::label("Repo name")))
+                    .child(div().w(px(170.)).flex_none().pl(px(24.)).child(ui::field_label("Repo name")))
                     .child(div().w(px(200.)).child(Input::new(&self.repo_name).id("clone-repo-name").disabled(busy)))
                     .child(
                         div()
@@ -1011,16 +977,12 @@ impl Render for CloneDialog {
             .child(self.render_destination(accent, cx))
             .child(match (&self.phase, &problem) {
                 (Phase::Cloning(step), _) => div().id("clone-progress").text_size(theme::font_small()).text_color(theme::text_soft()).truncate().child(step.clone()),
-                (Phase::Failed(message), _) => div().id("clone-error").text_size(theme::font_small()).text_color(theme::red_text()).child(message.clone()),
+                (Phase::Failed(message), _) => ui::error_text(message.clone()).id("clone-error"),
                 (_, Some(problem)) => div().id("clone-problem").text_size(theme::font_small()).text_color(theme::amber_text()).child(problem.clone()),
                 _ => div().id("clone-status"),
             })
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(ui::button("clone-cancel", "Cancel", ui::ButtonKind::Secondary, busy).when(!busy, |b| b.on_click(|_, window, cx| window.close_dialog(cx))))
+                ui::dialog_footer(ui::cancel_button("clone-cancel", "Cancel", busy))
                     .child({
                         let disabled = busy || problem.is_some();
                         ui::button("clone-go", if busy { "Cloning…" } else { "Clone" }, ui::ButtonKind::Primary(accent), disabled)

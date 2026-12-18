@@ -893,9 +893,9 @@ impl Shell {
 
     fn on_files_event(&mut self, dir: &Path, event: &FilesEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            FilesEvent::Open { path, at } => {
+            FilesEvent::Open { path, at, focus } => {
                 if let Some(view) = self.views.get(dir) {
-                    view.editor.update(cx, |editor, cx| editor.open(path.clone(), *at, true, window, cx));
+                    view.editor.update(cx, |editor, cx| editor.open(path.clone(), *at, *focus, window, cx));
                 }
             }
             FilesEvent::TreeChanged => self.remember_ui(dir, cx),

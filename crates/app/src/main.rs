@@ -229,6 +229,16 @@ fn main() {
         terminal_bindings(cx);
         #[cfg(target_os = "macos")]
         browser_bindings(cx);
+        // In a picture the zoom keys zoom the picture, and the "reset" one fits it.
+        {
+            use image_view::{ZoomIn, ZoomOut, ZoomToFit, KEY_CONTEXT};
+            cx.bind_keys([
+                KeyBinding::new(key("shift-="), ZoomIn, Some(KEY_CONTEXT)),
+                KeyBinding::new(key("="), ZoomIn, Some(KEY_CONTEXT)),
+                KeyBinding::new(key("-"), ZoomOut, Some(KEY_CONTEXT)),
+                KeyBinding::new(key("0"), ZoomToFit, Some(KEY_CONTEXT)),
+            ]);
+        }
         cx.on_action(|_: &ToggleTerminal, cx| with_shell(cx, |shell, window, cx| shell.toggle_terminal(window, cx)));
         // Tests inject Claude panel events through a file (see `Shell::debug_inject`).
         if std::env::var_os("WS_DEBUG_INJECT").is_some() {

@@ -32,6 +32,8 @@ objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
 objc2-web-kit = "0.3"
 block2 = "0.6"
+# The NSView behind a GPUI window (`notifications.rs` hides the notification before closing it).
+raw-window-handle = "0.6"
 futures = "0.3"
 dirs = "6"
 

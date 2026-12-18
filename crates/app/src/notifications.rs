@@ -159,13 +159,51 @@ pub fn show(notice: Notice, display: Option<DisplayId>, cx: &mut App) {
     });
 }
 
+/// How long a closed notification's window lives on, hidden, before it is destroyed. See [`close`].
+const REMOVE_AFTER: Duration = Duration::from_secs(2);
+
 /// Closes the notification on screen, if any.
+///
+/// macOS: the window is hidden at once but destroyed only [`REMOVE_AFTER`] later. A click on the
+/// notification makes its panel the key window and then activates Tandom; AppKit's Touch Bar
+/// finder observes the key window (KVO) and drops that observation on a later display cycle.
+/// When the panel was already deallocated by then, removing the observer throws and AppKit
+/// aborts the app (`-[_NSTouchBarFinderObservation invalidate]`, seen on a MacBook Pro with a
+/// Touch Bar). Kept alive until activation has settled, the observation is dropped normally.
 pub fn close(cx: &mut App) {
     let Some(window) = cx.try_global::<Notifier>().and_then(|n| n.window) else {
         return;
     };
     cx.global_mut::<Notifier>().window = None;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window.update(cx, |_, window, _| hide_native(window));
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(REMOVE_AFTER).await;
+            let _ = window.update(cx, |_, window, _| window.remove_window());
+        })
+        .detach();
+    }
+    #[cfg(not(target_os = "macos"))]
     let _ = window.update(cx, |_, window, _| window.remove_window());
+}
+
+/// Takes `window` off the screen without closing it (`orderOut:`).
+#[cfg(target_os = "macos")]
+fn hide_native(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: GPUI's macOS window hands out its live content `NSView`; this runs on the main
+    // thread inside a window update, while the window exists.
+    let view: &objc2_app_kit::NSView = unsafe { handle.ns_view.cast().as_ref() };
+    if let Some(ns_window) = view.window() {
+        ns_window.orderOut(None);
+    }
 }
 
 /// The top right corner of the usable area of `display` (or the primary display).

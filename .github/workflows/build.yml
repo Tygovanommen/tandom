@@ -49,9 +49,23 @@ jobs:
             name: windows-x64
     runs-on: ${{ matrix.os }}
     steps:
+      # Defender scans every file cargo writes, which is a large part of why Windows builds are slow.
+      - name: Turn off Defender scanning (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # Windows runners bill at 2x and are slow, so the Windows build trades a little of the release
+      # profile's optimisation for time: rust-lld instead of MSVC's link.exe, and parallel codegen
+      # instead of codegen-units = 1 (thin LTO stays on).
+      - name: Faster build settings (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld.exe" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release -p tandom --bin tandom
       # The file names are what the app's updater looks for (crates/core/src/update.rs).

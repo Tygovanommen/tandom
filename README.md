@@ -82,11 +82,12 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   and its remote both have new commits does it ask merge or rebase (the last choice is preselected).
 - **Commit part of a file.** A file's diff from the Commit view has a check box at every change;
   untick one and it stays out of the commit (the file then shows *partly*). Click a change to
-  select it and **Revert change** puts just that one back; double-click a line to edit it in the
-  editor.
+  select it and **Revert change** (or the » between the two sides) puts just that one back.
 - **Commit view** next to *Project* in the left panel: changed files per repo with check boxes,
   message, Amend, Commit and Commit and Push, Rollback. A changed file opens as a side-by-side or
-  unified diff with syntax colours; `F7` / `Shift+F7` step through changes.
+  unified diff with syntax colours; `F7` / `Shift+F7` step through changes. Side by side, your
+  version is an editor: type in it and the changes follow; it is saved a moment after you stop
+  typing (or with `⌘S`).
 - **Git Log.** Right-click in the tree, under *Git*: *Show Git Log* (repo) or *Show Git History*
   (file or folder). It has the commit graph (lanes, merges, branch and tag labels), All branches /
   Current branch, and a filter. A commit shows its changed files as a folder tree; click a file for
@@ -238,7 +239,7 @@ changes.
 ## Not there yet
 
 Code intelligence (go to definition, completion): open the repo in PhpStorm or Zed for that.
-Typing straight into a diff (a double click opens the line in the editor instead). In Vue
+Editing in the unified diff layout (switch to side by side). In Vue
 templates, `{{ }}` interpolations are not highlighted as code. Signed and notarized builds.
 
 ## Development

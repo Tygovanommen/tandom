@@ -6,11 +6,16 @@
 //! scrolling both sides as one) is gpui-kit's `Diff` component; the versions and the change
 //! blocks come from `tandom_core` (`api::git_file_diff`).
 //!
-//! A diff of local changes has a check box in the gutter at each change, as PhpStorm's commit
-//! diff: an unticked change stays out of the next commit (`hunk_choices.rs`). A click on a line
-//! selects its change (F7 steps through them); "Revert change" puts the selected one back as in
-//! HEAD, and a double click on a line opens the file in the editor at that line. The text
-//! itself is edited in the editor: gpui-kit's diff component only shows.
+//! A diff against the file on disk is editable side by side: the file itself is on the right,
+//! in a code editor, and the changes follow the typing (`editable.rs`). The unified layout and
+//! diffs of commits only show, through gpui-kit's diff component.
+//!
+//! A diff of local changes has a check box at each change, as PhpStorm's commit diff: an
+//! unticked change stays out of the next commit (`hunk_choices.rs`). A click on a line selects
+//! its change (F7 steps through them); "Revert change" puts the selected one back as in HEAD,
+//! and in the read-only layout a double click on a line opens the file in the editor there.
+
+mod editable;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -23,7 +28,7 @@ use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, ChangeKind, DiffChange, Version};
+use tandom_core::api::{self, ChangeKind, DiffChange, FileDiff, Version};
 
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
@@ -143,8 +148,10 @@ pub enum DiffViewEvent {
 pub struct DiffView {
     source: DiffSource,
     state: Entity<DiffState>,
-    /// The patch on screen, to skip reloads that changed nothing.
+    /// The patch of the changes shown.
     patch: String,
+    /// The patch the diff component has, to skip parsing one that did not change.
+    parsed: String,
     changes: Vec<DiffChange>,
     added: usize,
     deleted: usize,
@@ -164,6 +171,10 @@ pub struct DiffView {
     current: Option<usize>,
     /// Why "Revert change" did not work.
     revert_error: Option<SharedString>,
+    /// The editors of the editable layout, once the file was read.
+    edit: Option<editable::EditPair>,
+    /// Versions `reload` read, for the editors at the next frame (they need the window).
+    pending: Option<editable::Loaded>,
     /// Redraws the check boxes when the Commit view ticks a file again.
     _choices: Subscription,
 }
@@ -179,6 +190,7 @@ impl DiffView {
             source,
             state,
             patch: String::new(),
+            parsed: String::new(),
             changes: Vec::new(),
             added: 0,
             deleted: 0,
@@ -192,6 +204,8 @@ impl DiffView {
             focus,
             current: None,
             revert_error: None,
+            edit: None,
+            pending: None,
             _choices: cx.observe_global::<hunk_choices::HunkChoices>(|_, cx| cx.notify()),
         };
         this.reload(cx);
@@ -208,6 +222,8 @@ impl DiffView {
             return;
         }
         self.source = source;
+        self.edit = None;
+        self.pending = None;
         self.patch.clear();
         self.changes.clear();
         self.message = None;
@@ -232,51 +248,27 @@ impl DiffView {
         self.spin.start();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    api::git_file_diff_renamed(&source.repo.dir, source.old_path(), &source.path, &source.left, &source.right)
-                })
-                .await;
+            let result = cx.background_spawn(async move { load(&source) }).await;
             this.update(cx, |this, cx| {
                 this.loading = false;
                 this.spin.stop(cx, |this| &mut this.spin);
                 match result {
                     Err(error) => {
-                        this.message = Some(error.message.into());
+                        this.message = Some(error.into());
                         this.patch.clear();
                         this.changes.clear();
                     }
-                    Ok(diff) if diff.patch.is_empty() => {
-                        this.message = Some("No differences: both versions are the same.".into());
-                        this.patch.clear();
-                        this.changes.clear();
-                        this.added = 0;
-                        this.deleted = 0;
+                    // the file is on disk: the editors show it (at the next frame)
+                    Ok((diff, Some(loaded))) => {
+                        this.message = None;
+                        this.pending = Some(loaded);
+                        if !this.edit.as_ref().is_some_and(|pair| pair.is_dirty()) {
+                            this.set_diff(diff, cx);
+                        }
                     }
-                    Ok(diff) => {
-                        if diff.patch != this.patch || this.message.is_some() {
-                            match DiffFile::parse(&diff.patch) {
-                                Ok(files) => {
-                                    let language = api::language_for(&this.source.abs_path());
-                                    let files: Vec<DiffFile> = files.into_iter().map(|f| f.with_language(language)).collect();
-                                    this.file_path = files.first().map(|f| f.path().clone()).unwrap_or_default();
-                                    this.state.update(cx, |state, cx| state.set_files(files, cx));
-                                    this.message = None;
-                                }
-                                Err(error) => this.message = Some(format!("Could not show this diff: {error}").into()),
-                            }
-                            this.patch = diff.patch;
-                        }
-                        this.right_missing = this.patch.contains("\n+++ /dev/null\n");
-                        if this.source.is_local() {
-                            hunk_choices::prune(&this.source.abs_path(), &diff.changes, cx);
-                        }
-                        // the selection stays on a change that is still there
-                        let kept = this.current.and_then(|ix| this.changes.get(ix)).and_then(|old| diff.changes.iter().position(|c| c == old));
-                        this.current = kept;
-                        this.changes = diff.changes;
-                        this.added = diff.added;
-                        this.deleted = diff.deleted;
+                    Ok((diff, None)) => {
+                        this.edit = None;
+                        this.show_diff(diff, cx);
                     }
                 }
                 cx.notify();
@@ -286,8 +278,57 @@ impl DiffView {
         .detach();
     }
 
+    /// Shows a diff that cannot be edited (of a commit, or of a deleted file).
+    fn show_diff(&mut self, diff: FileDiff, cx: &mut Context<Self>) {
+        if diff.patch.is_empty() {
+            self.message = Some("No differences: both versions are the same.".into());
+            self.patch.clear();
+            self.changes.clear();
+            self.added = 0;
+            self.deleted = 0;
+            return;
+        }
+        self.message = None;
+        self.patch = diff.patch;
+        self.show_patch(cx);
+        self.right_missing = self.patch.contains("\n+++ /dev/null\n");
+        if self.source.is_local() {
+            hunk_choices::prune(&self.source.abs_path(), &diff.changes, cx);
+        }
+        // the selection stays on a change that is still there
+        let kept = self.current.and_then(|ix| self.changes.get(ix)).and_then(|old| diff.changes.iter().position(|c| c == old));
+        self.current = kept;
+        self.changes = diff.changes;
+        self.added = diff.added;
+        self.deleted = diff.deleted;
+    }
+
+    /// Hands `patch` to the diff component when it has another one.
+    fn show_patch(&mut self, cx: &mut Context<Self>) {
+        if self.patch == self.parsed {
+            return;
+        }
+        self.parsed = self.patch.clone();
+        if self.patch.is_empty() {
+            self.state.update(cx, |state, cx| state.set_files(Vec::<DiffFile>::new(), cx));
+            return;
+        }
+        match DiffFile::parse(&self.patch) {
+            Ok(files) => {
+                let language = api::language_for(&self.source.abs_path());
+                let files: Vec<DiffFile> = files.into_iter().map(|f| f.with_language(language)).collect();
+                self.file_path = files.first().map(|f| f.path().clone()).unwrap_or_default();
+                self.state.update(cx, |state, cx| state.set_files(files, cx));
+            }
+            Err(error) => self.message = Some(format!("Could not show this diff: {error}").into()),
+        }
+    }
+
     fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         self.mode = mode;
+        if mode == DiffMode::Unified {
+            self.show_patch(cx);
+        }
         self.state.update(cx, |state, cx| state.set_mode(mode, cx));
         cx.notify();
     }
@@ -311,6 +352,10 @@ impl DiffView {
             (Some(ix), true) => (ix + 1) % count,
             (Some(ix), false) => (ix + count - 1) % count,
         };
+        if self.is_editable() {
+            self.reveal_change(ix, window, cx);
+            return;
+        }
         self.select_change(ix, true, cx);
         self.focus.focus(window, cx);
     }
@@ -360,11 +405,18 @@ impl DiffView {
         }
     }
 
-    /// Puts the selected change back as HEAD has it.
-    fn revert_current(&mut self, cx: &mut Context<Self>) {
+    /// Puts the selected change back as HEAD has it (in the editable layout: as the left side
+    /// has it, as an edit).
+    fn revert_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(change) = self.current.and_then(|ix| self.changes.get(ix)).copied() else {
             return;
         };
+        if self.edit.is_some() {
+            if let Some(ix) = self.current {
+                self.revert_in_editor(ix, window, cx);
+            }
+            return;
+        }
         let (dir, path) = (self.source.repo.dir.clone(), self.source.path.clone());
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { api::git_revert_change(&dir, &path, &change) }).await;
@@ -412,7 +464,8 @@ impl DiffView {
 
     /// Whether the changes get check boxes: local changes of a file that is still there.
     fn pick_changes(&self) -> bool {
-        self.source.is_local() && !self.right_missing && !self.changes.is_empty() && self.message.is_none()
+        let dirty = self.edit.as_ref().is_some_and(|pair| pair.is_dirty());
+        self.source.is_local() && !self.right_missing && !self.changes.is_empty() && self.message.is_none() && !dirty
     }
 
     /// A check box at the first line of each change: on the new side, or the old side for
@@ -443,7 +496,8 @@ impl DiffView {
         } else {
             0
         };
-        let summary = if self.loading {
+        let editable = self.is_editable();
+        let summary = if self.loading && self.edit.is_none() {
             "Reading…".to_string()
         } else if self.message.is_some() {
             String::new()
@@ -454,6 +508,7 @@ impl DiffView {
         } else {
             format!("{} · +{} −{}", if count == 1 { "1 change".to_string() } else { format!("{count} changes") }, self.added, self.deleted)
         };
+        let summary = if count == 0 && self.edit.is_some() && self.message.is_none() { "No differences".to_string() } else { summary };
         let local = self.source.is_local();
         let exists_on_disk = self.source.right == Version::WorkTree && !self.right_missing;
         div()
@@ -480,10 +535,12 @@ impl DiffView {
                 tool("diff-unified", assets::ICON_UNIFIED, "Unified viewer", !split, false)
                     .on_click(cx.listener(|this, _, _, cx| this.set_mode(DiffMode::Unified, cx))),
             )
-            .child(
-                tool("diff-fold", assets::ICON_FOLD, "Collapse unchanged fragments", self.folded, false)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fold(cx))),
-            )
+            .when(!editable, |bar| {
+                bar.child(
+                    tool("diff-fold", assets::ICON_FOLD, "Collapse unchanged fragments", self.folded, false)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_fold(cx))),
+                )
+            })
             .child(div().w(px(1.)).h(px(16.)).mx(px(6.)).bg(theme::border_input()))
             .when(local, |bar| {
                 bar.child(tool("diff-rollback", assets::ICON_ROLLBACK, "Rollback…", false, false).on_click(cx.listener(|this, _, _, cx| {
@@ -492,7 +549,7 @@ impl DiffView {
             })
             .when(exists_on_disk, |bar| {
                 bar.child(tool("diff-open", assets::ICON_EXTERNAL, "Open in editor", false, false).on_click(cx.listener(|this, _, _, cx| {
-                    let line = this.current.and_then(|ix| this.changes.get(ix)).map(|c| c.new_start.max(1));
+                    let line = if this.is_editable() { this.caret_line(cx) } else { this.current.and_then(|ix| this.changes.get(ix)).map(|c| c.new_start.max(1)) };
                     cx.emit(DiffViewEvent::OpenFile(this.source.abs_path(), line));
                 })))
             })
@@ -501,18 +558,19 @@ impl DiffView {
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
             .child(div().ml(px(8.)).flex_none().text_color(theme::muted()).child(summary))
-            .when(local && exists_on_disk && self.current.is_some(), |bar| {
+            .when((local || editable) && exists_on_disk && self.current.is_some(), |bar| {
                 bar.child(
                     div().ml(px(8.)).child(
                         ui::button("diff-revert-change", "Revert change", ui::ButtonKind::Secondary, false)
                             .h(px(22.))
                             .px(px(8.))
-                            .tooltip(|window, cx| Tooltip::new("Put the selected change back as in the last commit").build(window, cx))
-                            .on_click(cx.listener(|this, _, _, cx| this.revert_current(cx))),
+                            .tooltip(|window, cx| Tooltip::new("Put the selected change back as on the left").build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.revert_current(window, cx))),
                     ),
                 )
             })
             .when_some(self.revert_error.clone(), |bar, error| bar.child(div().ml(px(8.)).min_w_0().truncate().text_color(theme::red_text()).child(error)))
+            .children(self.render_conflict(cx))
             .child(div().flex_1())
             .child(
                 div()
@@ -545,6 +603,22 @@ impl DiffView {
                 }
             })
     }
+}
+
+/// Both versions of the file: the diff, and when the new side is the file on disk the texts for
+/// the editable layout.
+fn load(source: &DiffSource) -> Result<(FileDiff, Option<editable::Loaded>), String> {
+    let dir = &source.repo.dir;
+    if source.right != Version::WorkTree {
+        return api::git_file_diff_renamed(dir, source.old_path(), &source.path, &source.left, &source.right).map(|diff| (diff, None)).map_err(|e| e.message);
+    }
+    let old = api::git_file_text(dir, source.old_path(), &source.left).map_err(|e| e.message)?;
+    let new = api::git_file_text(dir, &source.path, &Version::WorkTree).map_err(|e| e.message)?;
+    if old.is_none() && new.is_none() {
+        return Err(format!("{} exists in neither version.", source.path));
+    }
+    let diff = api::diff_versions(&source.path, old.as_deref(), new.as_deref());
+    Ok((diff, new.map(|new| editable::Loaded { old, new })))
 }
 
 /// The line on the new side that line `old_line` of the old side became (for a deleted line: the
@@ -614,8 +688,11 @@ fn tool_with(id: &'static str, icon: AnyElement, tip: &'static str, on: bool, di
 }
 
 impl Render for DiffView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match &self.message {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_loaded(window, cx);
+        let no_differences = self.edit.is_some() && self.mode == DiffMode::Unified && self.changes.is_empty();
+        let message = self.message.clone().or_else(|| no_differences.then(|| "No differences: both versions are the same.".into()));
+        let body = match &message {
             Some(message) => div()
                 .flex_1()
                 .flex()
@@ -625,6 +702,7 @@ impl Render for DiffView {
                 .text_color(theme::muted())
                 .child(message.clone())
                 .into_any_element(),
+            None if self.is_editable() => self.render_editable(window, cx),
             None if self.loading => div().flex_1().into_any_element(),
             None => {
                 let view = cx.entity().downgrade();
@@ -672,6 +750,14 @@ impl Render for DiffView {
             .flex()
             .flex_col()
             .bg(theme::panel())
+            .when(self.is_editable(), |view| view.track_focus(&self.focus))
+            .on_action(cx.listener(|this, _: &crate::Save, _, cx| {
+                if this.edit.is_some() {
+                    this.save_edits(false, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "f7" {
                     this.step(!event.keystroke.modifiers.shift, window, cx);

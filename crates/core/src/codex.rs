@@ -278,11 +278,14 @@ impl Parser {
         if rows > 0 {
             let ok = tool_ok(item);
             // a command's output may announce the dev server it started
-            let server_url = match str_field(item, "type") {
-                Some("command_execution") => crate::dev_server::announced_url(str_field(item, "aggregated_output").unwrap_or_default()),
-                _ => None,
+            let output = match str_field(item, "type") {
+                Some("command_execution") => str_field(item, "aggregated_output").unwrap_or_default(),
+                _ => "",
             };
+            let server_url = crate::dev_server::announced_url(output);
             events.extend((0..rows).map(|_| ClaudeEvent::ToolResult { ok, server_url: server_url.clone(), reason: None, id: None }));
+            // web pages the command opened through Tandom's `open`
+            events.extend(crate::browser_shim::opened_urls(output).into_iter().map(ClaudeEvent::OpenUrl));
         }
         events
     }
@@ -661,6 +664,7 @@ impl Session {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::browser_shim::apply(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {

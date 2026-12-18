@@ -454,13 +454,15 @@ fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
     content_blocks(value)
         .iter()
         .filter(|block| str_field(block, "type") == Some("tool_result"))
-        .map(|block| {
+        .flat_map(|block| {
             let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
             let text = tool_result_text(block);
             let server_url = crate::dev_server::announced_url(&text);
             let reason = is_error.then(|| one_line(&text, SUMMARY_CHARS)).filter(|r| !r.is_empty());
             let id = str_field(block, "tool_use_id").filter(|id| !id.is_empty()).map(String::from);
-            ClaudeEvent::ToolResult { ok: !is_error, server_url, reason, id }
+            // web pages the command opened through Tandom's `open`
+            let opened = crate::browser_shim::opened_urls(&text).into_iter().map(ClaudeEvent::OpenUrl);
+            std::iter::once(ClaudeEvent::ToolResult { ok: !is_error, server_url, reason, id }).chain(opened)
         })
         .collect()
 }
@@ -1377,6 +1379,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     for name in env_to_remove(shared.connection) {
         command.env_remove(name);
     }
+    crate::browser_shim::apply(&mut command);
     let mut child = command.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             NOT_FOUND.to_string()

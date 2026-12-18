@@ -946,6 +946,10 @@ pub enum ClaudeEvent {
     ///
     /// [`ToolUse`]: ClaudeEvent::ToolUse
     ToolResult { ok: bool, server_url: Option<String>, reason: Option<String>, id: Option<String> },
+    /// A command asked for a web page through Tandom's own `open` (see [`crate::browser_shim`]):
+    /// show `0` in a browser tab. Comes right after the [`ToolResult`](ClaudeEvent::ToolResult)
+    /// of that command, once per address. macOS only.
+    OpenUrl(String),
     /// The turn ended. A new prompt can be sent. `ok` false: it failed (an `Error` came just
     /// before) or was stopped. `denied_tools`: names of the tools Claude wanted to use in this
     /// turn but was not allowed to (the CLI's `permission_denials`), each once; usually empty.

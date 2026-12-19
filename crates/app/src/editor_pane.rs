@@ -14,6 +14,7 @@ use gpui_kit::component::input::{
     ToggleCodeActions,
 };
 use gpui_kit::component::notification::Notification;
+use crate::toast::{Countdown as _, LONG, SHORT};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -476,7 +477,7 @@ impl EditorPane {
                         cx.emit(EditorEvent::Saved);
                         cx.emit(EditorEvent::Changed);
                     }
-                    Some(Err(message)) => window.push_notification(Notification::error(message), cx),
+                    Some(Err(message)) => window.push_notification(Notification::error(message).closes_after(LONG), cx),
                 }
                 cx.notify();
             })
@@ -1047,7 +1048,7 @@ impl EditorPane {
                 if path.is_file() {
                     self.open(path, None, true, window, cx);
                 } else {
-                    window.push_notification(Notification::warning(format!("{} does not exist.", path.display())), cx);
+                    window.push_notification(Notification::warning(format!("{} does not exist.", path.display())).closes_after(SHORT), cx);
                 }
             }
             // macOS shows web pages in a browser tab; elsewhere the system browser opens them.

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
+use crate::toast::{Countdown as _, LONG, SHORT};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizablePanel, ResizablePanelEvent, ResizableState};
 use gpui_kit::component::{h_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
@@ -772,7 +773,7 @@ impl Shell {
                     )),
                     Err(message) => Notification::error(format!("{name} is gone from disk and its unsaved files could not be saved: {message}")),
                 };
-                window.push_notification(note.autohide(false), cx);
+                window.push_notification(note.closes_after(LONG), cx);
             })
             .ok();
         })
@@ -1812,7 +1813,7 @@ impl Shell {
             .collect();
         if !unsaved.is_empty() {
             let note = format!("{} has files with unsaved changes. Save or close them first.", unsaved.join(", "));
-            window.push_notification(Notification::warning(note), cx);
+            window.push_notification(Notification::warning(note).closes_after(LONG), cx);
             cx.notify();
             return;
         }
@@ -1899,7 +1900,7 @@ impl Shell {
                     return;
                 };
                 this.run_in_terminal(&dir, &dir.clone(), "Log in".to_string(), command.clone(), window, cx);
-                window.push_notification(Notification::info("Log in in the terminal, then open Clone repository again."), cx);
+                window.push_notification(Notification::info("Log in in the terminal, then open Clone repository again.").closes_after(SHORT), cx);
             }
         }));
         let content = dialog.clone();
@@ -1938,7 +1939,7 @@ impl Shell {
                 Ok(Ok(None)) | Err(_) => None,
                 Ok(Err(error)) => {
                     let message = format!("The folder picker could not be opened: {error}");
-                    this.update_in(cx, |_, window, cx| window.push_notification(Notification::error(message), cx)).ok();
+                    this.update_in(cx, |_, window, cx| window.push_notification(Notification::error(message).closes_after(LONG), cx)).ok();
                     None
                 }
             };
@@ -1951,7 +1952,7 @@ impl Shell {
             });
             let Some(ws) = found.await else {
                 let message = format!("{} is not a folder.", dir.display());
-                this.update_in(cx, |_, window, cx| window.push_notification(Notification::error(message), cx)).ok();
+                this.update_in(cx, |_, window, cx| window.push_notification(Notification::error(message).closes_after(LONG), cx)).ok();
                 return;
             };
             this.update_in(cx, |this, window, cx| this.open_loaded_folder(dir, ws, window, cx)).ok();
@@ -1983,7 +1984,7 @@ impl Shell {
         };
         if self.active_view().is_some_and(|view| view.editor.read(cx).has_modified()) {
             window.push_notification(
-                Notification::warning(format!("{} has files with unsaved changes. Save or close them first.", ticket.name)),
+                Notification::warning(format!("{} has files with unsaved changes. Save or close them first.", ticket.name)).closes_after(LONG),
                 cx,
             );
             cx.notify();

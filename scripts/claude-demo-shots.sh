@@ -33,7 +33,7 @@ shot model-resolved
 drive 'move 196 300' "click $input" 'type Now do a long refactor of everything' 'key enter' 'wait 2500' 'type a draft typed while busy' 'key enter' 'wait 300'
 shot running
 drive 'click id:claude-stop' 'wait 1500'
-drive 'click id:claude-new-session' 'type Second draft, not sent' 'click id:claude-new-session' \
+drive 'click id:claude-new-tab' 'type Second draft, not sent' 'click id:claude-new-tab' \
   'type Review every API route in the backend and list the ones without tests' 'key enter' 'wait 3800'
 shot tabs
 drive 'scroll 100 60 400 0' 'wait 300' 'click id:claude-tab-0' 'click id:demo-attach' 'wait 600'
@@ -45,7 +45,7 @@ drive 'click id:claude-model-choice-3' 'wait 300' 'type Use the attached files, 
 shot model-chosen
 drive 'click id:claude-history' 'wait 700'
 shot history
-drive 'key escape' 'click id:claude-new-session' 'type Please deny this' 'key enter' 'wait 2000'
+drive 'key escape' 'click id:claude-new-tab' 'type Please deny this' 'key enter' 'wait 2000'
 shot denied
 drive 'type this gives an error' 'key enter' \
   'wait 800' 'type now crash' 'key enter' 'wait 1500' 'type and fail a tool' 'key enter' 'wait 1500'

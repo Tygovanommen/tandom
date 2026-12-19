@@ -414,8 +414,17 @@ impl ClaudePanel {
                     .justify_center()
                     .text_color(theme::text_soft())
                     .child(Icon::new(IconName::Plus).small())
-                    .tooltip(tip("New session"))
+                    .tooltip(tip("New session in this tab"))
                     .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx))),
+            )
+            .child(
+                ghost("claude-new-tab", theme::tab_height(), false)
+                    .w(theme::tab_height())
+                    .px_0()
+                    .justify_center()
+                    .child(ui::glyph(assets::ICON_SPLIT, theme::icon_size(), theme::text_soft()))
+                    .tooltip(tip("New tab"))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx))),
             )
             .child(history)
     }

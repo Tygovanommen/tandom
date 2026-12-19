@@ -497,11 +497,41 @@ impl ClaudePanel {
         });
     }
 
-    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The plus: a new session in a new tab.
+    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let info = self.new_info();
         let session = self.make_session(info, window, cx);
         self.sessions.push(session);
         self.select(self.sessions.len() - 1, window, cx);
+    }
+
+    /// New session: the tab that is shown starts over, its session closed (asked first while it
+    /// works or has prompts queued). A tab that has not begun is kept as it is.
+    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(self.active) else {
+            self.new_tab(window, cx);
+            return;
+        };
+        let begun = session.info.id.is_some() || session.running || !session.items.is_empty();
+        if !begun && session.queue.is_empty() {
+            self.select(self.active, window, cx);
+            return;
+        }
+        self.request_end(session.key, End::Restart, window, cx);
+    }
+
+    /// Closes the session of `key` and starts a new one in its tab.
+    fn restart(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.sessions.iter().position(|session| session.key == key) else {
+            return;
+        };
+        // (the model button's CLI default comes from the session shown, the one closed here)
+        let info = self.new_info();
+        let fresh = self.make_session(info, window, cx);
+        let closed = std::mem::replace(&mut self.sessions[ix], fresh);
+        // Stopping a process can take a moment: not on the UI thread.
+        cx.background_spawn(async move { drop(closed.claude) }).detach();
+        self.select(ix, window, cx);
     }
 
     fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -532,35 +562,48 @@ impl ClaudePanel {
     }
 
     fn request_close(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_end(key, End::Close, window, cx);
+    }
+
+    /// Ends the session of `key` the way `end` says, after asking when that stops it or drops
+    /// queued prompts.
+    fn request_end(&mut self, key: u64, end: End, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.sessions.iter().find(|session| session.key == key) else {
             return;
         };
         let queued = session.queue.len();
         if !session.running && queued == 0 {
-            self.close(key, window, cx);
+            end.run(self, key, window, cx);
             return;
         }
         let title = tab_title(&session.info);
         let name = session.info.provider.name();
         let prompts = if queued == 1 { "1 queued prompt".to_string() } else { format!("{queued} queued prompts") };
+        let (doing, stop_ok, ok) = match end {
+            End::Close => ("Closing the session", "Stop and close", "Close"),
+            End::Restart => ("Starting a new session", "Stop and start new", "Start new"),
+        };
         let (description, ok) = match (session.running, queued) {
-            (true, 0) => (format!("{name} is still working in \"{title}\". Closing the session stops it."), "Stop and close"),
-            (true, _) => (
-                format!("{name} is still working in \"{title}\". Closing the session stops it and drops the {prompts}."),
-                "Stop and close",
-            ),
-            (false, _) => (format!("\"{title}\" has {prompts} that were not sent. Closing the session drops them."), "Close"),
+            (true, 0) => (format!("{name} is still working in \"{title}\". {doing} stops it."), stop_ok),
+            (true, _) => {
+                (format!("{name} is still working in \"{title}\". {doing} stops it and drops the {prompts}."), stop_ok)
+            }
+            (false, _) => (format!("\"{title}\" has {prompts} that were not sent. {doing} drops them."), ok),
+        };
+        let heading = match end {
+            End::Close => "Close this session?",
+            End::Restart => "Start a new session?",
         };
         let view = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
             let view = view.clone();
             alert
-                .title("Close this session?")
+                .title(heading)
                 .description(description.clone())
                 .ok_text(ok)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
-                    view.update(cx, |this, cx| this.close(key, window, cx)).ok();
+                    view.update(cx, |this, cx| end.run(this, key, window, cx)).ok();
                     true
                 })
         });
@@ -1488,4 +1531,22 @@ fn image_format(media_type: &str) -> Option<ImageFormat> {
 
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// How [`ClaudePanel::request_end`] ends a session.
+#[derive(Clone, Copy)]
+enum End {
+    /// Its tab closes.
+    Close,
+    /// A new session takes its tab.
+    Restart,
+}
+
+impl End {
+    fn run(self, panel: &mut ClaudePanel, key: u64, window: &mut Window, cx: &mut Context<ClaudePanel>) {
+        match self {
+            End::Close => panel.close(key, window, cx),
+            End::Restart => panel.restart(key, window, cx),
+        }
+    }
 }

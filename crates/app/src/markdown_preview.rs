@@ -106,7 +106,9 @@ impl MarkdownDoc {
         // there it would show as a line of code.
         let spaced = format!("{}\n\n&nbsp;\n", text.trim_end());
         let shown = if markdown::fenced_blocks(&spaced).last().map(|b| &b.code) == blocks.last().map(|b| &b.code) { spaced } else { text.to_string() };
-        self.blocks = Arc::new(blocks);
+        // Centered logos and links; this adds characters, so the blocks' offsets come from what is shown.
+        let shown = markdown::fix_aligned_html(&shown);
+        self.blocks = Arc::new(markdown::fenced_blocks(&shown));
         self.state.update(cx, |state, cx| state.set_text(&shown, cx));
     }
 

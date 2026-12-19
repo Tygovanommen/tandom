@@ -12,6 +12,11 @@
 //! Installing replaces the installed app on disk while it runs, which both systems allow: the
 //! running process keeps the old files open. The new version starts with
 //! [`relaunch_after_exit`] once this process has quit.
+//!
+//! Every release file has a signature next to it (`<file>.sig`, Ed25519, made with the
+//! `release_key` tool by `scripts/build-dmg.sh`). [`download`] refuses a file whose signature does
+//! not check out against [`RELEASE_KEY`], so whoever can change a release on GitHub still can not
+//! get their own app installed.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -27,6 +32,10 @@ use crate::env;
 pub const REPO: &str = "Tygovanommen/tandom";
 /// The version of this build (from `Cargo.toml`).
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+/// The public key releases are signed with (Ed25519, base64). The private key stays with whoever
+/// publishes releases; `release_key new` makes a pair.
+pub const RELEASE_KEY: &str = "vU6Sfh1qNkLFKUYqc08mb3ISjeTcML2g6JxJNixuDfQ=";
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -53,6 +62,8 @@ pub struct Asset {
     pub url: String,
     /// In bytes; 0 when GitHub did not say.
     pub size: u64,
+    /// The download of its signature (`<name>.sig`); empty when the release has none.
+    pub signature_url: String,
 }
 
 /// The name of the release file for the system this build is for.
@@ -147,17 +158,21 @@ fn parse_release(json: &str, asset: Option<&str>) -> Result<Release, String> {
         return Err(format!("The latest release has a tag that is not a version: \"{tag}\""));
     }
     let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let assets = value.get("assets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let named = |wanted: &str| assets.iter().find(|item| item.get("name").and_then(Value::as_str) == Some(wanted));
+    let url = |item: &Value| item.get("browser_download_url").and_then(Value::as_str).unwrap_or_default().to_string();
     let asset = asset.and_then(|wanted| {
-        value.get("assets")?.as_array()?.iter().find_map(|item| {
-            let name = item.get("name")?.as_str()?;
-            (name == wanted).then(|| Asset {
-                name: name.to_string(),
-                url: item.get("browser_download_url").and_then(Value::as_str).unwrap_or_default().to_string(),
-                size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
-            })
+        let item = named(wanted)?;
+        Some(Asset {
+            name: wanted.to_string(),
+            url: url(item),
+            size: item.get("size").and_then(Value::as_u64).unwrap_or(0),
+            signature_url: named(&format!("{wanted}.sig")).map(url).unwrap_or_default(),
         })
     });
-    Ok(Release { version, tag, page: text("html_url"), asset })
+    // Opened in the browser by Download: only a GitHub page.
+    let page = Some(text("html_url")).filter(|page| page.starts_with("https://github.com/")).unwrap_or_default();
+    Ok(Release { version, tag, page, asset })
 }
 
 /// Where updates are downloaded and unpacked: `<OS cache dir>/tandom/updates`.
@@ -173,23 +188,57 @@ pub fn download(release: &Release) -> Result<PathBuf, String> {
         .asset
         .as_ref()
         .ok_or_else(|| format!("Tandom {} has no download for this computer.", release.version))?;
+    if asset.signature_url.is_empty() {
+        return Err(format!("Tandom {} has no signature for {}, so it is not installed. Download it by hand from the release page.", release.version, asset.name));
+    }
+    for url in [&asset.url, &asset.signature_url] {
+        if !trusted_url(url) {
+            return Err(format!("Not downloading from {url}: updates only come from GitHub's releases of {REPO}."));
+        }
+    }
     let dir = cache_dir().join(&release.version);
     // A half-finished earlier attempt.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     let file = dir.join(&asset.name);
-    fetch_asset(release, asset, &dir, &file)?;
+    fetch_asset(release, &asset.name, &asset.url, &dir, &file)?;
     let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
     if size == 0 || (asset.size > 0 && size != asset.size) {
         return Err(format!("The download of {} is incomplete ({size} of {} bytes).", asset.name, asset.size));
     }
+    let sig_name = format!("{}.sig", asset.name);
+    let sig_file = dir.join(&sig_name);
+    fetch_asset(release, &sig_name, &asset.signature_url, &dir, &sig_file)?;
+    let data = std::fs::read(&file).map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+    let signature = std::fs::read_to_string(&sig_file).unwrap_or_default();
+    if !verify(&data, &signature, RELEASE_KEY) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("The download of {} is not signed by Tandom's release key, so it is not installed.", asset.name));
+    }
     unpack(&file, &dir)
 }
 
-fn fetch_asset(release: &Release, asset: &Asset, dir: &Path, file: &Path) -> Result<(), String> {
+/// Whether `signature` (base64, as `release_key sign` writes it) is `key`'s signature of `data`.
+pub fn verify(data: &[u8], signature: &str, key: &str) -> bool {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    let (Ok(signature), Ok(key)) = (STANDARD.decode(signature.trim()), STANDARD.decode(key.trim())) else {
+        return false;
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key).verify(data, &signature).is_ok()
+}
+
+/// Release files come from GitHub's downloads of [`REPO`] over https (or from anywhere when
+/// a test points `WS_UPDATE_FEED` at a feed of its own).
+fn trusted_url(url: &str) -> bool {
+    std::env::var("WS_UPDATE_FEED").is_ok_and(|feed| !feed.is_empty())
+        || url.starts_with(&format!("https://github.com/{REPO}/releases/download/"))
+}
+
+fn fetch_asset(release: &Release, name: &str, url: &str, dir: &Path, file: &Path) -> Result<(), String> {
     let mut why = String::new();
     if let Some(curl) = env::find("curl") {
-        let (ok, _, err) = run(&curl, ["-fsSL", "-A", "Tandom-updater", "-o"].map(OsStr::new).into_iter().chain([file.as_os_str(), OsStr::new(&asset.url)]), DOWNLOAD_TIMEOUT);
+        let (ok, _, err) = run(&curl, ["-fsSL", "--proto", "=https,file", "--proto-redir", "=https", "-A", "Tandom-updater", "-o"].map(OsStr::new).into_iter().chain([file.as_os_str(), OsStr::new(url)]), DOWNLOAD_TIMEOUT);
         if ok {
             return Ok(());
         }
@@ -200,7 +249,7 @@ fn fetch_asset(release: &Release, asset: &Asset, dir: &Path, file: &Path) -> Res
         let dir = dir.to_string_lossy();
         let (ok, out, err) = run(
             &gh,
-            ["release", "download", &release.tag, "--repo", REPO, "--pattern", &asset.name, "--dir", &dir, "--clobber"],
+            ["release", "download", &release.tag, "--repo", REPO, "--pattern", name, "--dir", &dir, "--clobber"],
             DOWNLOAD_TIMEOUT,
         );
         if ok {
@@ -208,7 +257,7 @@ fn fetch_asset(release: &Release, asset: &Asset, dir: &Path, file: &Path) -> Res
         }
         why = first_line(if err.trim().is_empty() { &out } else { &err });
     }
-    Err(format!("Could not download {}: {why}", asset.name))
+    Err(format!("Could not download {name}: {why}"))
 }
 
 /// The downloaded file as it is installed: the app out of the disk image on macOS.
@@ -418,15 +467,51 @@ mod tests {
             "html_url": "https://github.com/o/r/releases/tag/v0.2.0",
             "assets": [
                 {"name": "Tandom-macos-x64.dmg", "browser_download_url": "https://x/x64", "size": 10},
-                {"name": "Tandom-macos-arm64.dmg", "browser_download_url": "https://x/arm", "size": 20}
+                {"name": "Tandom-macos-arm64.dmg", "browser_download_url": "https://x/arm", "size": 20},
+                {"name": "Tandom-macos-arm64.dmg.sig", "browser_download_url": "https://x/arm.sig", "size": 89}
             ]
         }"#;
         let release = parse_release(json, Some("Tandom-macos-arm64.dmg")).unwrap();
         assert_eq!(release.version, "0.2.0");
         assert_eq!(release.tag, "v0.2.0");
         assert_eq!(release.page, "https://github.com/o/r/releases/tag/v0.2.0");
-        assert_eq!(release.asset, Some(Asset { name: "Tandom-macos-arm64.dmg".into(), url: "https://x/arm".into(), size: 20 }));
+        assert_eq!(release.asset, Some(Asset { name: "Tandom-macos-arm64.dmg".into(), url: "https://x/arm".into(), size: 20, signature_url: "https://x/arm.sig".into() }));
+        assert_eq!(parse_release(json, Some("Tandom-macos-x64.dmg")).unwrap().asset.unwrap().signature_url, "");
         assert_eq!(parse_release(json, Some("Tandom-linux.tar.gz")).unwrap().asset, None);
         assert!(parse_release(r#"{"tag_name": "nightly"}"#, None).is_err());
+    }
+
+    #[test]
+    fn only_a_signature_by_the_key_passes() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pair = |seed: u8| Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+        let (ours, theirs) = (pair(1), pair(2));
+        let key = STANDARD.encode(ours.public_key().as_ref());
+        let signed = STANDARD.encode(ours.sign(b"app").as_ref());
+        assert!(verify(b"app", &format!("{signed}\n"), &key));
+        assert!(!verify(b"app changed", &signed, &key));
+        assert!(!verify(b"app", &STANDARD.encode(theirs.sign(b"app").as_ref()), &key));
+        assert!(!verify(b"app", "", &key));
+        assert!(!verify(b"app", "not base64!", &key));
+        assert!(!verify(b"app", &signed, ""));
+    }
+
+    #[test]
+    fn the_release_key_is_a_real_key() {
+        use base64::Engine;
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(RELEASE_KEY).map(|k| k.len()), Ok(32));
+    }
+
+    #[test]
+    fn downloads_only_from_the_releases_of_the_repo() {
+        if std::env::var_os("WS_UPDATE_FEED").is_some() {
+            return;
+        }
+        assert!(trusted_url(&format!("https://github.com/{REPO}/releases/download/v1.0.0/Tandom-macos-arm64.dmg")));
+        assert!(!trusted_url("https://evil.test/Tandom-macos-arm64.dmg"));
+        assert!(!trusted_url(&format!("http://github.com/{REPO}/releases/download/v1.0.0/x")));
+        assert!(!trusted_url(&format!("https://github.com/{REPO}.evil.test/releases/download/x")));
     }
 }

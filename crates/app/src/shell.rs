@@ -2041,6 +2041,14 @@ fn slid(panel: ResizablePanel, slide: &PanelSlide, min: Pixels) -> ResizablePane
         .size_range(if slide.hold { slide.full..slide.full } else { min..Pixels::MAX })
 }
 
+/// A ticket's panel, drawn again only when it (or something it reads) changes, or its size does.
+/// Without this every notify anywhere in the window (a toast's countdown, a terminal's output)
+/// rebuilds every panel, the whole Claude conversation included. A panel whose look depends on
+/// something the shell sets must notify itself when that changes (`ClaudePanel::set_wide` does).
+fn cached<V: Render>(view: &Entity<V>) -> impl IntoElement {
+    view.clone().cached(StyleRefinement::default().size_full())
+}
+
 impl Shell {
     fn side_panel(&mut self, side: Side) -> &mut SidePanel {
         match side {
@@ -2139,9 +2147,9 @@ impl Render for Shell {
                     .h_full()
                     .gap(theme::gap())
                     .when(browser_open || reviewing, |row| {
-                        row.child(div().flex_1().min_w(px(360.)).h_full().child(island().child(view.editor.clone())))
+                        row.child(div().flex_1().min_w(px(360.)).h_full().child(island().child(cached(&view.editor))))
                     })
-                    .child(div().flex_1().min_w_0().h_full().child(view.claude.clone()))
+                    .child(div().flex_1().min_w_0().h_full().child(cached(&view.claude)))
                     .into_any_element()
             }
             Some((view, (files, claude, terminal))) => {
@@ -2159,12 +2167,12 @@ impl Render for Shell {
                     .child(
                         slid(resizable_panel().size(px(270.) + half).fixed(), &files, px(180.))
                             .ml(files.margin())
-                            .child(div().relative().size_full().pr(half).child(island().child(view.files.clone())).child(files.measure(false))),
+                            .child(div().relative().size_full().pr(half).child(island().child(cached(&view.files))).child(files.measure(false))),
                     )
                     .child(
                         resizable_panel()
                             .size_range(px(320.)..Pixels::MAX)
-                            .child(div().size_full().pl(half).child(island().child(view.editor.clone()))),
+                            .child(div().size_full().pl(half).child(island().child(cached(&view.editor)))),
                     );
                 // The containers of the splits clip: a sliding panel moves out over their edge.
                 let columns = h_resizable("columns")
@@ -2174,7 +2182,7 @@ impl Render for Shell {
                     .child(
                         slid(resizable_panel().size(px(380.) + half), &claude, px(280.))
                             .mr(claude.margin())
-                            .child(div().relative().size_full().pl(half).child(island().child(view.claude.clone())).child(claude.measure(false))),
+                            .child(div().relative().size_full().pl(half).child(island().child(cached(&view.claude))).child(claude.measure(false))),
                     );
                 let rows = v_resizable("rows")
                     .with_state(&self.rows)
@@ -2193,8 +2201,8 @@ impl Render for Shell {
                                     .size_full()
                                     .pt(half)
                                     .child(island().map(|island| match self.bottom {
-                                        BottomTool::Terminal => island.child(view.terminal.clone()),
-                                        BottomTool::Git => island.child(view.git.clone()),
+                                        BottomTool::Terminal => island.child(cached(&view.terminal)),
+                                        BottomTool::Git => island.child(cached(&view.git)),
                                     }))
                                     .child(terminal.measure(true)),
                             ),

@@ -44,6 +44,9 @@ mod theme;
 #[path = "../ui.rs"]
 #[allow(dead_code)]
 mod ui;
+#[path = "../toast.rs"]
+#[allow(dead_code)]
+mod toast;
 
 use std::path::PathBuf;
 

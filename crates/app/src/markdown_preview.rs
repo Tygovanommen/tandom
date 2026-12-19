@@ -236,7 +236,8 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
             let ix = found.map(|(ix, _)| ix).unwrap_or(0);
             let heading = found.and_then(|(_, b)| b.heading.clone());
             let code = block.code().to_string();
-            let runnable = markdown::is_runnable(&lang);
+            let hidden = markdown::is_runnable(&lang) && markdown::has_hidden_characters(&code);
+            let runnable = markdown::is_runnable(&lang) && !hidden;
             let copy_code = code.clone();
             let action_button = |id: ElementId| {
                 ui::clickable(id)
@@ -301,6 +302,10 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                         button.child(ui::glyph(assets::ICON_COPY, px(12.), theme::muted()))
                     }
                 })
+                // A shell block that holds characters the preview does not show: no Run button.
+                .when(hidden, |row| {
+                    row.child(div().px(px(4.)).text_size(theme::font_tiny()).text_color(theme::orange()).child("Hidden characters, not run"))
+                })
                 .when(runnable, |row| {
                     let actions = run_actions.clone();
                     let file = run_file.clone();
@@ -321,7 +326,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                     )
                 })
         })
-        .on_link_click(move |url, _event, _window, cx| {
+        .on_link_click(move |url, _event, window, cx| {
             let url = url.to_string();
             if url.starts_with('#') {
                 return; // an anchor in the same file: not handled
@@ -331,7 +336,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                 return;
             }
             if url.contains("://") || url.starts_with("mailto:") {
-                cx.open_url(&url);
+                ui::open_external(&url, window, cx);
                 return;
             }
             let path = url.split(['#', '?']).next().unwrap_or("").to_string();

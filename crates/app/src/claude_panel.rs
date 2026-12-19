@@ -466,8 +466,14 @@ impl ClaudePanel {
             mark: None,
             streaming: None,
             context: None,
-            scroll: ScrollHandle::new(),
-            follow: true,
+            list: {
+                // every row is measured once (and again after a reset), so the scrollbar and a
+                // scroll to the top know the whole height; after that only the rows on screen
+                let list = ListState::new(0, ListAlignment::Top, px(600.)).measure_all();
+                list.set_follow_mode(FollowMode::Tail);
+                list
+            },
+            entered: Entered::new(0),
             _input_events: input_events,
         }
     }
@@ -755,7 +761,7 @@ impl ClaudePanel {
                 // anything said since the session was opened stays after the earlier messages
                 earlier.append(&mut session.items);
                 session.items = earlier;
-                session.follow = true;
+                session.rebuild_list();
                 cx.notify();
             })
             .ok();
@@ -842,7 +848,7 @@ impl ClaudePanel {
         let Some(session) = self.session_mut(key) else {
             return;
         };
-        session.follow = true;
+        session.list.set_follow_mode(FollowMode::Tail);
         session.queue.push(Queued { id, text, attachments, input, editing: false, _input_events: input_events });
         cx.notify();
     }
@@ -1001,7 +1007,7 @@ impl ClaudePanel {
         session.servers_opened.clear();
         session.stop_requested = false;
         session.streaming = None;
-        session.follow = true;
+        session.list.set_follow_mode(FollowMode::Tail);
         session.needs_transcript = false;
 
         // A live process whose options still hold: send at once.
@@ -1046,8 +1052,22 @@ impl ClaudePanel {
         let turn = session.turn;
         let (tx, rx) = async_channel::unbounded::<ClaudeEvent>();
         session.events = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = rx.recv().await {
-                let alive = this.update_in(cx, |this, window, cx| this.on_claude_event(key, event, window, cx));
+            // Everything that came in meanwhile is handled in one go (a fast answer sends many
+            // small text events), with at most one notify.
+            while let Ok(first) = rx.recv().await {
+                let mut events = vec![first];
+                while let Ok(event) = rx.try_recv() {
+                    events.push(event);
+                }
+                let alive = this.update_in(cx, |this, window, cx| {
+                    let mut redraw = false;
+                    for event in events {
+                        redraw |= this.on_claude_event(key, event, window, cx);
+                    }
+                    if redraw {
+                        cx.notify();
+                    }
+                });
                 if alive.is_err() {
                     break;
                 }

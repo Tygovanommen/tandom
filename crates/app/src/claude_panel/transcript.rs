@@ -11,6 +11,7 @@ pub(super) fn render_item(
     mono: &SharedString,
     accent: Hsla,
     panel: &WeakEntity<ClaudePanel>,
+    entered: &mut Entered,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -74,7 +75,7 @@ pub(super) fn render_item(
                     menu_panel.update(cx, |this, cx| this.open_chat_menu(event.position, block, window, cx)).ok();
                 })
                 .child(TextView::new(block).selectable(true).stream_fade(!motion::reduced(cx)).on_link_click(
-                    move |url, event, _, cx| {
+                    move |url, event, window, cx| {
                         // as the text view does without a handler: left or middle click, or the keyboard
                         let opens = match event {
                             ClickEvent::Mouse(click) => {
@@ -97,7 +98,7 @@ pub(super) fn render_item(
                             Some((path, line)) => {
                                 panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::OpenFile { path, line })).ok();
                             }
-                            None => cx.open_url(url),
+                            None => crate::ui::open_external(url, window, cx),
                         }
                     },
                 ))
@@ -132,10 +133,10 @@ pub(super) fn render_item(
                 for (row_ix, row) in rows.iter().enumerate() {
                     let lit = if lit_row == Some(row_ix) { theme::hover() } else { motion::clear(theme::hover()) };
                     let lit = motion::ease_colour(&format!("claude-tool-{key}-{ix}-{row_ix}"), "lit", lit, window, cx);
-                    lines.push((row_ix, row, lit));
+                    lines.push((row_ix, row, lit, entered.animate(ix, Some(row_ix))));
                 }
             }
-            let lines = lines.into_iter().map(|(row_ix, row, lit)| {
+            let lines = lines.into_iter().map(|(row_ix, row, lit, animate)| {
                     let failed = row.ok == Some(false);
                     let verb_colour = match row.line.kind {
                         _ if row.pending_permission.is_some() || row.asking || row.declined => theme::amber_text(),
@@ -252,12 +253,11 @@ pub(super) fn render_item(
                                     panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::OpenFile { path, line: None })).ok();
                                 })
                         });
-                    motion::enter(
-                        line,
-                        SharedString::from(format!("claude-tool-in-{key}-{ix}-{row_ix}")),
-                        item_rise(),
-                        cx,
-                    )
+                    if animate {
+                        motion::enter(line, SharedString::from(format!("claude-tool-in-{key}-{ix}-{row_ix}")), item_rise(), cx)
+                    } else {
+                        line.into_any_element()
+                    }
                 });
             let lines: Vec<AnyElement> = lines.collect();
             return v_flex()
@@ -410,9 +410,14 @@ pub(super) fn render_item(
             div().text_size(theme::font_small()).text_color(theme::muted()).child(text.clone()).into_any_element()
         }
     };
-    // Each message fades in once, when it first appears. The rows of a tool list do that
-    // themselves (above), so that a call added to a list comes in on its own.
-    motion::enter(div().w_full().flex().flex_col().child(element), item_id(""), item_rise(), cx)
+    // Each message fades in once, when it first appears (see `Entered`). The rows of
+    // a tool list do that themselves (above), so that a call added to a list comes in on its own.
+    let column = div().w_full().flex().flex_col().child(element);
+    if entered.animate(ix, None) {
+        motion::enter(column, item_id(""), item_rise(), cx)
+    } else {
+        column.into_any_element()
+    }
 }
 
 /// The height of a file row in the Changes card.

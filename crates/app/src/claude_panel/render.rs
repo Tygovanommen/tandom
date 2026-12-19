@@ -582,24 +582,17 @@ impl ClaudePanel {
         cx.notify();
     }
 
-    pub(super) fn render_conversation(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_conversation(&mut self, accent: Hsla, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let Some(session) = self.sessions.get_mut(self.active) else {
             return div().flex_1().into_any_element();
         };
-        if session.follow {
-            session.scroll.scroll_to_bottom();
-        }
         let key = session.key;
         let name = session.info.provider.name();
         if session.items.is_empty() && !session.running {
             return self.render_empty(None, cx);
         }
-        let panel = cx.entity().downgrade();
-        let mut items = Vec::with_capacity(session.items.len());
-        for (ix, item) in session.items.iter().enumerate() {
-            items.push(render_item(key, ix, item, &mono, accent, &panel, window, cx));
-        }
+        session.sync_list();
         let running = session.running.then(|| {
             let label =
                 if session.stop_requested { "Stopping…".to_string() } else { format!("{name} is working…") };
@@ -607,50 +600,62 @@ impl ClaudePanel {
             let took = session.turn_started.map(|at| logic::clock(at.elapsed()));
             let tokens = logic::tokens_line(session.turn_tokens.0, session.turn_tokens.1);
             let stats = [took, tokens].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-            let dots = (0..3).map(|_| motion::pulse_dot(px(5.), accent));
-            h_flex()
-                .gap_2()
-                .text_color(theme::muted())
-                .text_size(theme::font_small())
-                .child(h_flex().gap(px(3.)).children(dots.collect::<Vec<_>>()))
-                .child(label)
-                .when(!stats.is_empty(), |line| line.child(div().text_color(theme::muted()).font_family(mono.clone()).child(stats)))
+            (label, stats)
         });
         let card_rows = Self::agent_card_rows(session);
         let card_room = (!card_rows.is_empty()).then(|| agents::card_height(card_rows.len(), self.agents_folded));
-        let view = cx.entity().downgrade();
-        let scroll = session.scroll.clone();
+        let messages = session.items.len();
+        let list_state = session.list.clone();
+        let panel = cx.entity().downgrade();
+        let row_mono = mono.clone();
+        // Only the rows on screen are built, each when the list lays it out: a long conversation
+        // costs no more to draw than a short one (a streamed answer redraws it many times a second).
+        let rows = list(list_state.clone(), move |ix, window, cx| {
+            // the gaps between the rows and the padding around them, as a column with a gap would
+            let row = div().w_full().flex().flex_col().pl_3().pr(px(16.)).map(|row| if ix == 0 { row.pt_3() } else { row.pt(px(10.)) });
+            if ix == messages {
+                // the end: the running line, then room for the end to scroll out from under the card
+                if running.is_none() && card_room.is_none() {
+                    return div().w_full().pb_3().into_any_element();
+                }
+                let line = running.as_ref().map(|(label, stats)| {
+                    let dots = (0..3).map(|_| motion::pulse_dot(px(5.), accent));
+                    h_flex()
+                        .gap_2()
+                        .text_color(theme::muted())
+                        .text_size(theme::font_small())
+                        .child(h_flex().gap(px(3.)).children(dots.collect::<Vec<_>>()))
+                        .child(label.clone())
+                        .when(!stats.is_empty(), |line| line.child(div().text_color(theme::muted()).font_family(row_mono.clone()).child(stats.clone())))
+                });
+                return row
+                    .pb_3()
+                    .gap(px(10.))
+                    .children(line)
+                    .when_some(card_room, |row, room| row.child(div().flex_none().h(room)))
+                    .into_any_element();
+            }
+            let Some(this) = panel.upgrade() else {
+                return div().into_any_element();
+            };
+            let element = this.update(cx, |this, cx| {
+                let weak = cx.entity().downgrade();
+                let Session { items, entered, .. } = this.session_mut(key)?;
+                Some(render_item(key, ix, items.get(ix)?, &row_mono, accent, &weak, entered, window, cx))
+            });
+            row.children(element).into_any_element()
+        });
         let chat = div()
             .id(("claude-chat", key as usize))
             .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&session.scroll)
             // (a right-click on an answer opens the menu with that answer, and goes no further)
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| this.open_chat_menu(event.position, None, window, cx)),
             )
-            .on_scroll({
-                let scroll = scroll.clone();
-                move |_, _, cx| {
-                    // The element applied the scroll before this listener runs (and re-renders
-                    // the panel for it); only a change of `follow` needs another render.
-                    let at_end = scroll.offset().y <= -scroll.max_offset().y + px(24.);
-                    view.update(cx, |this, cx| {
-                        if let Some(session) = this.session_mut(key).filter(|session| session.follow != at_end) {
-                            session.follow = at_end;
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }
-            })
-            .child(v_flex().p_3().pr(px(16.)).gap(px(10.)).children(items).children(running).when_some(card_room, |list, room| {
-                // the end of the conversation can scroll out from under the card
-                list.child(div().flex_none().h(room))
-            }));
+            .child(rows.size_full());
         let card = self.render_agents_card(key, card_rows, accent, &mono, cx);
-        div().flex_1().min_h_0().relative().child(chat).vertical_scrollbar(&scroll).children(card).into_any_element()
+        div().flex_1().min_h_0().relative().child(chat).vertical_scrollbar(&list_state).children(card).into_any_element()
     }
 
     pub(super) fn render_input(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

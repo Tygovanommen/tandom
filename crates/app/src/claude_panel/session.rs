@@ -230,10 +230,11 @@ pub(super) struct Session {
     pub(super) streaming: Option<Entity<TextViewState>>,
     /// How full the context is; `None` until Claude answered in this window.
     pub(super) context: Option<ContextFill>,
-    pub(super) scroll: ScrollHandle,
-    /// Keep the end of the conversation in view. The wheel turns it off when the user scrolls
-    /// away from the end and on again when they scroll back to it.
-    pub(super) follow: bool,
+    /// The conversation's rows: only those on screen are drawn. It keeps the end in view while
+    /// it is there (`FollowMode::Tail`): scrolling away stops that, scrolling back starts it.
+    pub(super) list: ListState,
+    /// Which messages fade in when they are drawn.
+    pub(super) entered: Entered,
     /// A session that came from the saved state or the history and whose earlier messages were
     /// not looked up yet.
     pub(super) needs_transcript: bool,
@@ -244,13 +245,84 @@ pub(super) struct Session {
     pub(super) _input_events: Subscription,
 }
 
-impl ClaudePanel {
-    pub(super) fn on_claude_event(&mut self, key: u64, event: ClaudeEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let roots = self.roots();
-        let settings = self.settings.clone();
-        let shown = self.sessions.get(self.active).is_some_and(|session| session.key == key);
-        let Some(session) = self.session_mut(key) else {
+/// Which messages fade in: each new one when it is first drawn, and those on screen when the
+/// conversation is shown. One that comes into view later, as the user scrolls back, is just
+/// there (the list draws only the rows on screen, so it would rise in again every time).
+pub(super) struct Entered {
+    /// When each message (row `None`) and each call row of a tool list was first drawn.
+    shown: HashMap<(usize, Option<usize>), Instant>,
+    /// The messages there were when the list was (re)built.
+    before: usize,
+    built: Instant,
+}
+
+impl Entered {
+    pub(super) fn new(before: usize) -> Self {
+        Entered { shown: HashMap::new(), before, built: Instant::now() }
+    }
+
+    /// Whether message `ix` (or call row `row` of its tool list), drawn now, fades in.
+    pub(super) fn animate(&mut self, ix: usize, row: Option<usize>) -> bool {
+        let now = Instant::now();
+        let first = *self.shown.entry((ix, row)).or_insert(now);
+        let fresh = ix >= self.before || first.duration_since(self.built) < ENTER_TIME * 2;
+        // after its fade it looks the same without one
+        fresh && now.duration_since(first) < ENTER_TIME * 2
+    }
+}
+
+impl Session {
+    /// The list again for `items` as they are now (after earlier messages were put before
+    /// them), showing the end.
+    pub(super) fn rebuild_list(&mut self) {
+        self.list.reset(self.items.len() + 1);
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.entered = Entered::new(self.items.len());
+    }
+
+    /// The list has a row per message and one more at the end (the running line, the room for
+    /// the subagents card); called before each drawing. Messages are only added at the end;
+    /// anything else rebuilds it.
+    pub(super) fn sync_list(&mut self) {
+        let (known, rows) = (self.list.item_count(), self.items.len() + 1);
+        if known == rows {
             return;
+        }
+        if known == 0 || known > rows {
+            self.rebuild_list();
+        } else {
+            // the end row and the new messages after the ones it has
+            self.list.splice(known - 1..known, rows - known + 1);
+        }
+    }
+}
+
+impl ClaudePanel {
+    /// Handles one event of session `key`'s CLI. Returns whether the panel must be drawn again:
+    /// not for the frequent events of a session that is not shown (its streamed text, token
+    /// counts, a subagent's progress), which change nothing on screen. The caller notifies.
+    pub(super) fn on_claude_event(&mut self, key: u64, event: ClaudeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Only some events need the folders or the settings: don't copy them for every token.
+        let roots = match &event {
+            ClaudeEvent::ToolUse { .. } | ClaudeEvent::PermissionRequest { .. } | ClaudeEvent::Questions { .. } => self.roots(),
+            _ => Vec::new(),
+        };
+        let settings = match &event {
+            ClaudeEvent::Error(_) | ClaudeEvent::Done { .. } => self.settings.clone(),
+            _ => ClaudeSettings::default(),
+        };
+        let shown = self.sessions.get(self.active).is_some_and(|session| session.key == key);
+        let redraw = shown
+            || !matches!(
+                event,
+                ClaudeEvent::TextDelta(_)
+                    | ClaudeEvent::Usage { .. }
+                    | ClaudeEvent::ContextUsed { .. }
+                    | ClaudeEvent::ContextWindow { .. }
+                    | ClaudeEvent::AgentProgress { .. }
+            );
+        let Some(session) = self.session_mut(key) else {
+            return false;
         };
         let mut sessions_changed = false;
         let mut ended: Option<TurnEnd> = None;
@@ -532,7 +604,7 @@ impl ClaudePanel {
         if await_report {
             self.await_report(key, window, cx);
         }
-        cx.notify();
+        redraw
     }
 
     /// A background task ended and the CLI usually begins a turn of its own to report it, just

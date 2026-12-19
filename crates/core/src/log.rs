@@ -7,12 +7,17 @@
 //! where it happened and a backtrace; the next start sees that file and says so
 //! ([`take_crash_report`]).
 //!
+//! Secrets are taken out of every entry before it is written ([`hide_secrets`]): passwords in
+//! URLs, API keys and tokens. The log ends up in bug reports.
+//!
 //! Logging never fails loudly: when the folder can not be written, entries go to stderr only.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+
+use regex::Regex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The size at which `tandom.log` moves aside.
@@ -77,7 +82,7 @@ pub fn init(dir: &Path) {
         let backtrace = std::backtrace::Backtrace::force_capture();
         write(Level::Error, &format!("panic in thread '{thread}' at {place}: {message}"));
         let report = crash_report(&message, &place, &thread, &backtrace.to_string());
-        let _ = fs::write(self::dir().join(CRASH_FILE), report);
+        let _ = fs::write(self::dir().join(CRASH_FILE), hide_secrets(&report));
         earlier(info);
     }));
 }
@@ -107,7 +112,8 @@ pub fn error(message: &str) {
 /// Appends one entry to the log (and stderr). Line breaks in `message` are indented, so every
 /// entry starts with its time.
 pub fn write(level: Level, message: &str) {
-    let line = format!("{} {:5} {}\n", timestamp(SystemTime::now()), level.label(), message.trim_end().replace('\n', "\n    "));
+    let message = hide_secrets(message.trim_end());
+    let line = format!("{} {:5} {}\n", timestamp(SystemTime::now()), level.label(), message.replace('\n', "\n    "));
     // never `eprint!`: it panics when stderr is gone (the terminal that started the app closed)
     let _ = std::io::stderr().write_all(line.as_bytes());
     let Some(dir) = DIR.lock().ok().and_then(|dir| dir.clone()) else {
@@ -196,7 +202,29 @@ pub fn diagnostics() -> String {
     out.push_str("\n--- end of the log ---\n");
     out.push_str(&tail(200));
     out.push('\n');
-    hide_home(&out, dirs::home_dir().as_deref())
+    hide_secrets(&hide_home(&out, dirs::home_dir().as_deref()))
+}
+
+/// What stands in for a secret.
+const HIDDEN: &str = "[hidden]";
+
+/// `text` without the secrets a log line or bug report may pick up: the password in a URL
+/// (`https://me:pw@host`), a token used as the user of an https URL, API keys and tokens by their
+/// well-known prefixes (`sk-ant-…`, `ghp_…`, `glpat-…`, …), and the value of `NAME=value` or
+/// `NAME: value` when the name says it is a key, token, secret or password.
+pub fn hide_secrets(text: &str) -> String {
+    static URL_PASSWORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s@:]+):[^/\s@]+@").unwrap());
+    static URL_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(https?://)[^/\s@:]{16,}@").unwrap());
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})").unwrap()
+    });
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b([a-z0-9_]*(?:api[_-]?key|token|secret|password|passwd)[a-z0-9_]*)("?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&"']+)"#).unwrap()
+    });
+    let text = URL_PASSWORD.replace_all(text, format!("${{1}}:{HIDDEN}@"));
+    let text = URL_TOKEN.replace_all(&text, format!("${{1}}{HIDDEN}@"));
+    let text = TOKEN.replace_all(&text, HIDDEN);
+    NAMED.replace_all(&text, format!("${{1}}${{2}}{HIDDEN}")).into_owned()
 }
 
 /// `text` with every `home` path in it written as `~`: `/Users/jan/x` becomes `~/x`. Only a whole
@@ -286,6 +314,19 @@ mod tests {
         assert_eq!(civil(1_766_086_422), (2025, 12, 18, 19, 33, 42));
         assert_eq!(civil(951_782_400), (2000, 2, 29, 0, 0, 0));
         assert_eq!(civil(-1), (1969, 12, 31, 23, 59, 59));
+    }
+
+    #[test]
+    fn secrets_are_hidden() {
+        assert_eq!(hide_secrets("clone https://me:hunter2@git.test/a.git failed"), "clone https://me:[hidden]@git.test/a.git failed");
+        assert_eq!(hide_secrets("https://ghp_abcdefghijklmnopqrstu@github.com/o/r"), "https://[hidden]@github.com/o/r");
+        assert_eq!(hide_secrets("git@github.com:o/r.git and ssh://git@host:22/r"), "git@github.com:o/r.git and ssh://git@host:22/r");
+        assert_eq!(hide_secrets("key sk-ant-api03-AbCdEf_123456 used"), "key [hidden] used");
+        assert_eq!(hide_secrets("token glpat-abcdefghijklmnopqrst1"), "token [hidden]");
+        assert_eq!(hide_secrets("ANTHROPIC_API_KEY=abc123 next"), "ANTHROPIC_API_KEY=[hidden] next");
+        assert_eq!(hide_secrets("{\"password\": \"pw x\", \"user\": \"me\"}"), "{\"password\": [hidden], \"user\": \"me\"}");
+        assert_eq!(hide_secrets("DB_PASSWORD: 'p w'"), "DB_PASSWORD: [hidden]");
+        assert_eq!(hide_secrets("Saved /x/y.rs (12 lines)"), "Saved /x/y.rs (12 lines)");
     }
 
     #[test]

@@ -22,8 +22,9 @@ pub struct FencedBlock {
 }
 
 impl FencedBlock {
+    /// A Run button: a shell language, and nothing in the code that the preview does not show.
     pub fn is_runnable(&self) -> bool {
-        is_runnable(&self.lang)
+        is_runnable(&self.lang) && !has_hidden_characters(&self.code)
     }
 
     /// What to type into a terminal for this block; see [`commands`].
@@ -39,6 +40,17 @@ pub const RUNNABLE: &[&str] = &["bash", "sh", "zsh", "shell", "console"];
 pub fn is_runnable(lang: &str) -> bool {
     let lang = lang.trim().to_ascii_lowercase();
     RUNNABLE.contains(&lang.as_str())
+}
+
+/// Whether `code` holds characters that look like nothing (or like something else) in the preview
+/// but do something when typed into a shell: control characters other than tab and line ends,
+/// zero-width characters, and the bidirectional controls that can show code in another order
+/// than it runs. A README can hide a command in such a block, so it gets no Run button.
+pub fn has_hidden_characters(code: &str) -> bool {
+    code.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}')
+    })
 }
 
 /// The commands of a runnable block, as they are typed. In a `console` block (a transcript)
@@ -179,6 +191,17 @@ mod tests {
         // Other languages are typed whole, `$ ` and all.
         assert_eq!(commands("bash", "$ echo hi\n\n"), "$ echo hi");
         assert_eq!(blocks[0].commands(), "composer install\nnpm ci");
+    }
+
+    #[test]
+    fn blocks_with_hidden_characters_do_not_run() {
+        assert!(!has_hidden_characters("npm i\n\tnpm run dev\r\n# héllo → ok"));
+        for hidden in ["\x1b[2K", "\x03", "\x7f", "\u{200B}", "\u{202E}", "\u{2066}", "\u{FEFF}", "\u{0085}"] {
+            assert!(has_hidden_characters(&format!("echo hi{hidden}; rm -rf ~")), "{hidden:?}");
+        }
+        let blocks = fenced_blocks("```bash\necho safe\u{202E}\n```\n\n```bash\necho safe\n```\n");
+        assert!(!blocks[0].is_runnable());
+        assert!(blocks[1].is_runnable());
     }
 
     #[test]

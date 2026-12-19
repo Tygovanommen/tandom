@@ -1,9 +1,11 @@
 //! Running git and reading a checkout's state (ported from the plugin's GitRunner and RepoStatus).
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use wait_timeout::ChildExt;
@@ -43,6 +45,99 @@ impl GitResult {
             None => "git timed out".into(),
         }
     }
+}
+
+/// The git folders of the checkout at `repo` (its root): its own, which holds `HEAD`, the index
+/// and `MERGE_HEAD` and the like, and the shared one with the refs. They are the same folder
+/// except in a linked worktree (`.git/worktrees/<name>` and `.git`). Read from the `.git` entry
+/// without starting git, as the status poll asks every few seconds; a repo laid out otherwise
+/// (`GIT_DIR`, a folder inside the checkout) asks git.
+pub fn git_dirs(repo: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot = repo.join(".git");
+    let own = if dot.is_dir() {
+        Some(dot)
+    } else {
+        std::fs::read_to_string(&dot).ok().and_then(|text| text.trim().strip_prefix("gitdir:").map(|path| repo.join(path.trim())))
+    };
+    if let Some(own) = own.filter(|own| own.is_dir()) {
+        let common = std::fs::read_to_string(own.join("commondir")).map(|path| own.join(path.trim())).unwrap_or_else(|_| own.clone());
+        return Some((own, common));
+    }
+    let result = run(repo, &["rev-parse", "--absolute-git-dir", "--git-common-dir"]);
+    let mut lines = result.stdout.lines().map(str::trim);
+    match (result.ok(), lines.next(), lines.next()) {
+        (true, Some(own), Some(common)) => Some((PathBuf::from(own), repo.join(common))),
+        _ => None,
+    }
+}
+
+/// What the commits on no remote depend on besides HEAD: when any remote branch (loose or
+/// packed, or in a reftable) is added, moved or removed, this changes.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct RemoteRefs {
+    entries: u64,
+    newest: Option<SystemTime>,
+    /// Every time added up, so a ref that was put back to an older time counts too.
+    sum: u128,
+}
+
+impl RemoteRefs {
+    fn of(common: &Path) -> Self {
+        let mut stamp = RemoteRefs::default();
+        stamp.add_tree(&common.join("refs/remotes"));
+        stamp.add(&common.join("packed-refs"));
+        stamp.add_tree(&common.join("reftable"));
+        stamp
+    }
+
+    fn add(&mut self, path: &Path) -> Option<std::fs::Metadata> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if let Ok(time) = meta.modified() {
+            self.entries += 1;
+            self.newest = self.newest.max(Some(time));
+            self.sum = self.sum.wrapping_add(time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        }
+        Some(meta)
+    }
+
+    fn add_tree(&mut self, dir: &Path) {
+        if !self.add(dir).is_some_and(|meta| meta.is_dir()) {
+            return;
+        }
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            self.add_tree(&entry.path());
+        }
+    }
+}
+
+/// The last count of commits on no remote per repo, with what it was counted for (HEAD's
+/// commit and the remote branches).
+type UnpushedCounts = HashMap<PathBuf, (String, RemoteRefs, u32)>;
+static UNPUSHED: Mutex<Option<UnpushedCounts>> = Mutex::new(None);
+
+/// How many commits HEAD (at `oid`) has that are on no remote at all. Counting walks every such
+/// commit (in a repo without a remote, the whole history), so the count is kept until HEAD or
+/// a remote branch moves.
+fn unpushed(dir: &Path, oid: Option<&str>) -> u32 {
+    let key = oid.zip(git_dirs(dir)).map(|(oid, (_, common))| (oid.to_string(), RemoteRefs::of(&common)));
+    if let Some((oid, refs)) = &key {
+        let cache = UNPUSHED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((known_oid, known_refs, count)) = cache.as_ref().and_then(|cache| cache.get(dir)) {
+            if known_oid == oid && known_refs == refs {
+                return *count;
+            }
+        }
+    }
+    let rl = run(dir, &["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    if !rl.ok() {
+        return 0;
+    }
+    let count = rl.out().parse().unwrap_or(0);
+    if let Some((oid, refs)) = key {
+        let mut cache = UNPUSHED.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get_or_insert_with(HashMap::new).insert(dir.to_path_buf(), (oid, refs, count));
+    }
+    count
 }
 
 pub fn git_program() -> std::path::PathBuf {
@@ -182,10 +277,7 @@ impl RepoStatus {
         }
         let mut parsed = Self::parse_z(&st.stdout);
         parsed.in_progress = crate::conflicts::state(dir);
-        let rl = run(dir, &["rev-list", "--count", "HEAD", "--not", "--remotes"]);
-        if rl.ok() {
-            parsed.unpushed = rl.out().parse().unwrap_or(0);
-        }
+        parsed.unpushed = unpushed(dir, parsed.oid.as_deref());
         parsed
     }
 
@@ -302,6 +394,57 @@ pub(crate) fn origin_head(repo: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_poll_reads_git_folders_and_keeps_unpushed_count_until_head_or_a_remote_moves() {
+        use crate::test_support::{commit_all, git, init_repo, write};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        let work = root.join("work");
+        init_repo(&work, "main");
+        write(&work.join("a.txt"), "a\n");
+        commit_all(&work, "one");
+        // no remote yet: every commit counts
+        assert_eq!(RepoStatus::read(&work).unpushed, 1);
+        assert_eq!(git_dirs(&work), Some((work.join(".git"), work.join(".git"))));
+
+        git(&work, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git(&work, &["push", "-q", "-u", "origin", "main"]);
+        // HEAD stayed, a remote branch came: counted again
+        assert_eq!(RepoStatus::read(&work).unpushed, 0);
+        write(&work.join("a.txt"), "b\n");
+        commit_all(&work, "two");
+        assert_eq!(RepoStatus::read(&work).unpushed, 1);
+        assert_eq!(RepoStatus::read(&work).unpushed, 1);
+
+        // a linked worktree: its own folder under .git/worktrees, the refs shared
+        let linked = root.join("linked");
+        git(&work, &["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap(), "origin/main"]);
+        let (own, common) = git_dirs(&linked).unwrap();
+        assert_eq!(std::fs::canonicalize(own).unwrap(), std::fs::canonicalize(work.join(".git/worktrees/linked")).unwrap());
+        assert_eq!(std::fs::canonicalize(common).unwrap(), std::fs::canonicalize(work.join(".git")).unwrap());
+        assert_eq!(RepoStatus::read(&linked).unpushed, 0);
+        // the main checkout pushes: the remote branch moves, HEAD does not
+        git(&work, &["push", "-q"]);
+        assert_eq!(RepoStatus::read(&work).unpushed, 0);
+        // the remote branch goes (packed first, then deleted, as `fetch --prune` does): counted again
+        git(&work, &["pack-refs", "--all"]);
+        assert_eq!(RepoStatus::read(&work).unpushed, 0);
+        git(&work, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert_eq!(RepoStatus::read(&work).unpushed, 2);
+
+        // a merge that stopped on a conflict in the linked worktree shows there only
+        write(&linked.join("a.txt"), "side\n");
+        commit_all(&linked, "side");
+        let merge = run(&linked, &["merge", "-q", "main"]);
+        assert!(!merge.ok());
+        assert_eq!(crate::conflicts::operation(&linked), Some(crate::conflicts::Operation::Merge));
+        assert_eq!(crate::conflicts::operation(&work), None);
+        assert!(RepoStatus::read(&linked).in_progress.is_some());
+    }
 
     #[test]
     fn ignored_reports_ignored_paths_and_their_contents_but_not_tracked_files() {

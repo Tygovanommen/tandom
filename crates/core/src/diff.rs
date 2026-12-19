@@ -51,6 +51,16 @@ fn lines(text: &str) -> Vec<&str> {
 /// file does not exist (a new or a deleted file). Large inputs are given up to a second, after
 /// which the diff is still correct but may be less minimal.
 pub fn diff_versions(path: &str, old: Option<&str>, new: Option<&str>) -> FileDiff {
+    diff(path, old, new, true)
+}
+
+/// [`diff_versions`] without the patch, which holds the whole file: for the side-by-side view,
+/// which compares on every keystroke and draws from the changes alone.
+pub fn diff_changes(path: &str, old: Option<&str>, new: Option<&str>) -> FileDiff {
+    diff(path, old, new, false)
+}
+
+fn diff(path: &str, old: Option<&str>, new: Option<&str>, with_patch: bool) -> FileDiff {
     let old_lines = lines(old.unwrap_or(""));
     let new_lines = lines(new.unwrap_or(""));
     let diff = TextDiff::configure().algorithm(Algorithm::Myers).timeout(Duration::from_secs(1)).diff_slices(&old_lines, &new_lines);
@@ -79,6 +89,9 @@ pub fn diff_versions(path: &str, old: Option<&str>, new: Option<&str>) -> FileDi
     let mut body = String::new();
     for &(o, ol, n, nl, eq) in &ops {
         if eq {
+            if !with_patch {
+                continue;
+            }
             for line in &old_lines[o..o + ol] {
                 body.push(' ');
                 body.push_str(line);
@@ -94,6 +107,9 @@ pub fn diff_versions(path: &str, old: Option<&str>, new: Option<&str>) -> FileDi
         out.changes.push(Change { kind, old_start: o + 1, old_len: ol, new_start: n + 1, new_len: nl });
         out.added += nl;
         out.deleted += ol;
+        if !with_patch {
+            continue;
+        }
         for line in &old_lines[o..o + ol] {
             body.push('-');
             body.push_str(line);
@@ -105,7 +121,7 @@ pub fn diff_versions(path: &str, old: Option<&str>, new: Option<&str>) -> FileDi
             body.push('\n');
         }
     }
-    if out.changes.is_empty() && old.is_some() == new.is_some() {
+    if !with_patch || (out.changes.is_empty() && old.is_some() == new.is_some()) {
         return out;
     }
     let range = |len: usize| if len == 0 { "0,0".to_string() } else { format!("1,{len}") };
@@ -211,6 +227,17 @@ fn merge(base: &str, other: &str, blocks: &[(usize, usize, usize, usize, bool)],
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_without_patch_match_the_full_diff() {
+        let old = "a\nb\nc\nd\n";
+        for (new_side, old_side) in [(Some("a\nB\nc\ne\nf\n"), Some(old)), (Some("x\n"), None), (None, Some(old)), (Some(old), Some(old))] {
+            let full = diff_versions("f.txt", old_side, new_side);
+            let bare = diff_changes("f.txt", old_side, new_side);
+            assert_eq!(bare.patch, "");
+            assert_eq!((bare.changes, bare.added, bare.deleted), (full.changes, full.added, full.deleted));
+        }
+    }
 
     #[test]
     fn reverted_text_keeps_the_files_own_line_endings() {

@@ -117,7 +117,8 @@ blocks the first start of a downloaded copy: right-click Tandom in Applications 
 
 **Updates.** Tandom looks for a newer release at start and every few hours (Settings → Check for
 updates, or *Tandom → Check for Updates…* in the menu bar). A new version shows a notification:
-**Update** downloads it, **Restart** puts it in place and starts it.
+**Update** downloads it, **Restart** puts it in place and starts it. Every release is signed, and the app
+installs only a download whose signature matches the key built into it.
 
 ## Requirements
 

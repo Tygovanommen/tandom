@@ -721,3 +721,27 @@ impl<E: IntoElement> IntoElement for MenuTrigger<E> {
 }
 
 impl<E: Styled + InteractiveElement + IntoElement + 'static> DropdownMenu for MenuTrigger<E> {}
+
+/// Opens a link that is not a web page or e-mail address (see
+/// `tandom_core::weblinks::opens_without_asking`) only after the user says so: a notification
+/// names it, with an Open button. Web and mail links open at once.
+pub fn open_external(url: &str, window: &mut Window, cx: &mut App) {
+    use crate::toast::{Countdown as _, LONG};
+    use gpui_kit::component::button::Button;
+    use gpui_kit::component::notification::Notification;
+    if tandom_core::weblinks::opens_without_asking(url) {
+        cx.open_url(url);
+        return;
+    }
+    struct ExternalLink;
+    let shown: String = if url.chars().count() > 120 { url.chars().take(120).chain(['…']).collect() } else { url.to_string() };
+    let url = url.to_string();
+    let note = Notification::warning(format!("{shown}\n\nThis link opens another app. Open it only if you trust where it came from."))
+        .title("Open with another app?")
+        .id::<ExternalLink>()
+        .action(move |_, _, _| {
+            let url = url.clone();
+            Button::new("open-external").label("Open").cursor_pointer().on_click(move |_, _, cx| cx.open_url(&url))
+        });
+    window.push_notification(note.closes_after(LONG), cx);
+}

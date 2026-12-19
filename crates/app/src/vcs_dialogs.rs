@@ -78,7 +78,7 @@ impl Render for UpdateDialog {
                     })),
             )
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(
-                "Merge and rebase do not start with uncommitted changes, and a conflict is undone: nothing is lost. \
+                "Merge and rebase do not start with uncommitted changes. On a conflict you resolve it or abort, which puts everything back. \
                  The choice is remembered for next time.",
             ))
             .child(

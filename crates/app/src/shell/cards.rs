@@ -43,6 +43,8 @@ pub(super) enum CardAction {
     Commit,
     /// A "Pull with rebase" button, for a repo that could not be fast-forwarded.
     PullRebase(RepoRoot),
+    /// A "Resolve…" button that opens the Conflicts dialog.
+    Conflicts,
 }
 
 #[derive(Debug, Clone)]
@@ -167,14 +169,16 @@ impl Shell {
         }
     }
 
-    /// The button on a card (Pull with rebase).
+    /// The button on a card (Pull with rebase, Resolve…).
     fn card_button(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(action) = self.cards.iter().find(|card| card.id == id).and_then(|card| card.action.clone()) else {
             return;
         };
         self.dismiss_card(id, cx);
-        if let CardAction::PullRebase(repo) = action {
-            self.run_git(super::git_menu::GitOp::PullRebase, vec![repo], window, cx);
+        match action {
+            CardAction::PullRebase(repo) => self.run_git(super::git_menu::GitOp::PullRebase, vec![repo], window, cx),
+            CardAction::Conflicts => self.open_conflicts(window, cx),
+            _ => {}
         }
     }
 
@@ -186,6 +190,7 @@ impl Shell {
             let id = card.id;
             let button = match &card.action {
                 Some(CardAction::PullRebase(_)) => Some("Pull with rebase"),
+                Some(CardAction::Conflicts) => Some("Resolve…"),
                 _ => None,
             };
             let tooltip = (card.wrap && card.body.chars().count() > LONG_BODY).then(|| card.body.clone());

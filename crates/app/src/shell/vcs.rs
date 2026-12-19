@@ -32,6 +32,9 @@ pub(super) struct VcsState {
     tree_state: TreeState,
     _popup_subscription: Option<Subscription>,
     _dialog_subscription: Option<Subscription>,
+    /// The Conflicts dialog while it is open (`shell/conflicts.rs`).
+    pub conflicts: Option<WeakEntity<crate::conflicts_dialog::ConflictsDialog>>,
+    pub _conflicts_subscription: Option<Subscription>,
 }
 
 /// One repo's answer to a git job.
@@ -237,6 +240,9 @@ impl Shell {
                     match result {
                         Ok(message) if multi => done.push(format!("{}: {message}", repo.name)),
                         Ok(message) => done.push(message.clone()),
+                        Err(error) if error.kind == GitErrorKind::Conflict => {
+                            this.conflict_card(&title, repo, error, cx);
+                        }
                         Err(error) => {
                             this.push_card(Some(&ticket_dir), format!("{title} failed · {}", repo.name), &error.message, Tone::Error, None, cx);
                         }
@@ -247,6 +253,7 @@ impl Shell {
                     this.push_card(Some(&ticket_dir), heading, &done.join("  ·  "), Tone::Info, None, cx);
                 }
                 then(this, &results, window, cx);
+                this.conflicts_after_job(&results, window, cx);
                 this.refresh_files_of(&ticket_dir, window, cx);
                 this.refresh_git(window, cx);
                 cx.notify();
@@ -666,6 +673,21 @@ impl Shell {
             let about = self.active.clone();
             let text = format!("{} is a new folder; open its files from the Project view.", file.path);
             self.push_card(about.as_deref(), "Diff", &text, Tone::Info, None, cx);
+            return;
+        }
+        if file.kind == "U" {
+            // a conflict: the merge window when both sides have it, else the Conflicts dialog
+            let mergeable = self
+                .statuses
+                .get(&repo.dir)
+                .and_then(|s| s.in_progress.as_ref())
+                .and_then(|s| s.files.iter().find(|f| f.path == file.path))
+                .is_none_or(|f| f.mergeable());
+            if mergeable {
+                self.open_merge(repo, file.path, window, cx);
+            } else {
+                self.open_conflicts(window, cx);
+            }
             return;
         }
         self.open_diff(DiffSource::local(repo, file.path), window, cx);

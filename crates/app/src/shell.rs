@@ -4,6 +4,7 @@
 
 mod all_workspaces;
 mod cards;
+mod conflicts;
 mod git_menu;
 mod log_view;
 mod rail;
@@ -954,6 +955,7 @@ impl Shell {
             FilesEvent::Commit(request) => self.commit_from_panel(request.clone(), window, cx),
             FilesEvent::Rollback(files) => self.request_rollback(files.clone(), window, cx),
             FilesEvent::RefreshGit => self.refresh_git(window, cx),
+            FilesEvent::Conflicts(action) => self.conflict_action(action.clone(), window, cx),
             FilesEvent::CommitMessageGenerated(result) => self.commit_message_generated(dir, result.clone(), window, cx),
             FilesEvent::Hide => {
                 if !self.state.files_collapsed {

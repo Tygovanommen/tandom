@@ -467,7 +467,7 @@ fn sequencer_in_progress(repo: &Path) -> bool {
 
 fn refuse_busy(repo: &Path, what: &str) -> Result<(), GitError> {
     if sequencer_in_progress(repo) {
-        return Err(GitError::new(GitErrorKind::Invalid, "A cherry-pick or revert is already in progress here. Finish it in a terminal first."));
+        return Err(GitError::new(GitErrorKind::Invalid, "A cherry-pick or revert is already in progress here. Continue or abort it in the Commit view first."));
     }
     gitops::refuse_local_changes(repo, what)
 }
@@ -487,8 +487,9 @@ fn parent_count(repo: &Path, hash: &str) -> usize {
     result.out().split_whitespace().count()
 }
 
-/// Runs a revert or cherry-pick (`command`); on a conflict it is aborted and the checkout is as
-/// it was.
+/// Runs a revert or cherry-pick (`command`); on conflicts it is left in progress to resolve or
+/// abort ([`GitErrorKind::Conflict`]); when it stops for another reason (it would change
+/// nothing) it is aborted and the checkout is as it was.
 fn run_sequencer(repo: &Path, command: &str, hash: &str, doing: &str) -> GitDone {
     match gitops::run_undoable(repo, COMMIT_TIMEOUT, &[command, "--no-edit", hash], command, sequencer_in_progress) {
         Undoable::Done { .. } | Undoable::Failed { moved: true, .. } => Ok(String::new()),
@@ -496,15 +497,13 @@ fn run_sequencer(repo: &Path, command: &str, hash: &str, doing: &str) -> GitDone
             GitErrorKind::Conflict,
             format!("{doing} {} stopped and could not be undone ({message}). Finish it in a terminal: `git {command} --abort`.", short(hash)),
         )),
+        Undoable::Conflicts => Err(GitError::new(GitErrorKind::Conflict, crate::conflicts::stopped_message(repo, &format!("{doing} {}", short(hash))))),
         Undoable::Stopped { undone: Ok(()), output } => {
             let output = output.to_lowercase();
             if output.contains("is now empty") || output.contains("nothing to commit") {
                 return Err(GitError::new(GitErrorKind::Invalid, format!("{doing} {} changes nothing: the branch has these changes already. Nothing was changed.", short(hash))));
             }
-            Err(GitError::new(
-                GitErrorKind::Conflict,
-                format!("{doing} {} ran into conflicts and was undone; your branch is as it was. Do it in a terminal or your IDE to solve the conflicts.", short(hash)),
-            ))
+            Err(GitError::new(GitErrorKind::Other, format!("{doing} {} stopped and was undone; your branch is as it was.", short(hash))))
         }
         Undoable::Failed { result, moved: false } => Err(gitops::failure(&result, command, repo)),
     }
@@ -577,7 +576,7 @@ impl ResetMode {
 pub fn reset(repo: &Path, hash: &str, mode: ResetMode) -> GitDone {
     commit_exists(repo, hash)?;
     if sequencer_in_progress(repo) {
-        return Err(GitError::new(GitErrorKind::Invalid, "A cherry-pick or revert is in progress here. Finish it in a terminal first."));
+        return Err(GitError::new(GitErrorKind::Invalid, "A cherry-pick or revert is in progress here. Continue or abort it in the Commit view first."));
     }
     let what = git::current_branch(repo).unwrap_or_else(|| "HEAD".into());
     let result = git::run(repo, &["reset", "-q", mode.flag(), hash, "--"]);
@@ -616,7 +615,7 @@ pub fn undo_commit(repo: &Path) -> GitDone {
         ));
     }
     if sequencer_in_progress(repo) {
-        return Err(GitError::new(GitErrorKind::Invalid, "A cherry-pick or revert is in progress here. Finish it in a terminal first."));
+        return Err(GitError::new(GitErrorKind::Invalid, "A cherry-pick or revert is in progress here. Continue or abort it in the Commit view first."));
     }
     let subject = subject_of(repo, &hash);
     let result = git::run(repo, &["reset", "-q", "--soft", "HEAD~1", "--"]);
@@ -887,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn conflicts_are_undone_and_local_changes_refused() {
+    fn conflicts_stop_and_local_changes_are_refused() {
         let (_tmp, dir) = repo();
         commit(&dir, "a.txt", "1\n", "first");
         git(&dir, &["switch", "-q", "-c", "side"]);
@@ -896,6 +895,9 @@ mod tests {
         let m = commit(&dir, "a.txt", "main\n", "main");
         let error = cherry_pick(&dir, &s).unwrap_err();
         assert_eq!(error.kind, GitErrorKind::Conflict);
+        assert!(sequencer_in_progress(&dir));
+        assert_eq!(cherry_pick(&dir, &s).unwrap_err().kind, GitErrorKind::Invalid);
+        crate::conflicts::abort(&dir).unwrap();
         assert_eq!(head(&dir).unwrap(), m);
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "main\n");
         assert!(!sequencer_in_progress(&dir));

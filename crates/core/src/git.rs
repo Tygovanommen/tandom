@@ -156,6 +156,8 @@ pub struct RepoStatus {
     /// commits that exist on no remote at all
     pub unpushed: u32,
     pub files: Vec<FileChange>,
+    /// A merge, rebase, cherry-pick or revert that stopped half-way (on conflicts).
+    pub in_progress: Option<crate::conflicts::InProgress>,
     pub error: Option<String>,
 }
 
@@ -179,6 +181,7 @@ impl RepoStatus {
             return Self::error(st.message());
         }
         let mut parsed = Self::parse_z(&st.stdout);
+        parsed.in_progress = crate::conflicts::state(dir);
         let rl = run(dir, &["rev-list", "--count", "HEAD", "--not", "--remotes"]);
         if rl.ok() {
             parsed.unpushed = rl.out().parse().unwrap_or(0);

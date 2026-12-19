@@ -633,6 +633,13 @@ impl EditorPane {
         }
     }
 
+    /// Closes the view tab with `key`, if it is open.
+    pub fn close_view(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.views.iter().position(|v| v.key.as_ref() == key) {
+            self.remove_view(ix, window, cx);
+        }
+    }
+
     /// The view of the open tab with `key`, when it is a `V`.
     pub fn view<V: 'static>(&self, key: &str) -> Option<Entity<V>> {
         self.views.iter().find(|v| v.key.as_ref() == key).and_then(|v| v.view.clone().downcast::<V>().ok())

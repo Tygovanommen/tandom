@@ -1090,7 +1090,11 @@ driver's own `screenshot <file>`, which works on macOS).
 | `git_branch_overview(repo) -> Result<BranchOverview, GitError>` | `current`, `local: Vec<LocalBranch { name, upstream, ahead, behind }>`, `remote` (`origin/x`). |
 | `git_create_branch_from(repo, name, start)` | `git switch -c name start`; a remote start becomes the upstream. |
 | `git_delete_branch(repo, name)` | `git branch -d`; refuses the current branch and unmerged ones (`Invalid`). |
-| `git_merge(repo, branch)`, `git_rebase_onto(repo, branch)` | Refuse with uncommitted tracked changes (`LocalChanges`); a conflict is aborted (`Conflict`), the branch is as before. |
+| `git_merge(repo, branch)`, `git_rebase_onto(repo, branch)` | Refuse with uncommitted tracked changes (`LocalChanges`) or with an operation in progress (`Invalid`); on conflicts they stop and stay in progress (`Conflict`): resolve with the conflict calls below, or `git_abort_operation`. |
+| `git_in_progress(repo) -> Option<InProgress>` | A merge, rebase, cherry-pick or revert in progress: `operation`, `title`, `ours_label`, `theirs_label`, conflicted `files` (`ConflictFile { path, ours, theirs }`, `SideState`). Also in `RepoStatus::in_progress`. |
+| `git_conflict_versions(repo, path)`, `Merge::new(base, ours, theirs)` | The three stages of a conflicted file; `Merge` splits them into chunks (`MergeChunk`) and gives the first result (non-conflicting changes taken). `apply`, `ignore`, `edited`, `take_all`, `aligned_row` keep the chunks in step with the result text. |
+| `git_accept_side(repo, path, MergeSide)`, `git_resolve_file(repo, path, text)` | Resolve a file as one side has it (deleted when that side deleted it), or as merged by hand; both `git add` it. |
+| `git_finish_operation(repo)`, `git_abort_operation(repo)` | Continue once nothing is conflicted (commits the merge, `--continue` with no editor; steps left empty are skipped); a rebase can stop again (`Conflict`). Abort runs `--abort`. |
 | `git_update_fast_forward(repo)` | Update Project's first step: fetch and fast-forward; `CannotFastForward` (nothing changed) when diverged, and only then the UI asks merge or rebase. |
 | `git_update(repo, UpdateMethod)` | Update Project: fetch; behind only → `merge --ff-only` (local changes stay); diverged → merge or rebase with the guards above. `NoUpstream` without upstream. |
 | `GitPrefs { update_method }`, `GitPrefs::load()`, `.save()` | Remembered in `<config>/tandom/git.json`. |

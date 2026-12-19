@@ -8,6 +8,7 @@ pub mod forge;
 pub mod git;
 pub mod gitops;
 pub mod gitlog;
+pub mod pulls;
 pub mod model;
 pub mod notify;
 pub mod claude;

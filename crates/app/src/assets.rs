@@ -51,6 +51,7 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
         "sparkles",
         "pencil",
         "clock",
+        "git-pull-request",
     ]
 );
 
@@ -182,6 +183,7 @@ pub const ICON_PENCIL: &str = "icons/pencil.svg";
 /// The Clone repository dialog: its sources, and private repos.
 pub const ICON_GITHUB: &str = "icons/github.svg";
 pub const ICON_GITLAB: &str = "icons/gitlab.svg";
+pub const ICON_PULL_REQUEST: &str = "icons/git-pull-request.svg";
 pub const ICON_LINK: &str = "icons/link.svg";
 pub const ICON_LOCK: &str = "icons/lock.svg";
 /// Favourite branches (gpui-kit's bundled Lucide stars).

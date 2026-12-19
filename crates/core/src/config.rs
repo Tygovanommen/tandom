@@ -8,7 +8,8 @@
 //!     "backend":  { "baseBranch": "develop", "copy": [".env", "auth.json", "vendor"] },
 //!     "frontend": { "baseBranch": "main",    "copy": [".env", "node_modules"] }
 //!   },
-//!   "tickets": { "LOGIN-42-login-form": { "branch": "feature/LOGIN-42/login-form" } }
+//!   "issueUrl": "https://acme.atlassian.net/browse/{ticket}",
+//!   "tickets": { "LOGIN-42-login-form": { "branch": "feature/LOGIN-42/login-form", "bases": { "backend": "develop" } } }
 //! }
 //! ```
 //! Fields this app doesn't know are kept as they are when saving.
@@ -31,6 +32,10 @@ pub struct WorkspaceConfig {
     pub branch_pattern: String,
     #[serde(default)]
     pub repos: indexmap_like::OrderedMap<RepoConfig>,
+    /// The issue tracker's page of a ticket, with `{ticket}` for its key (`LOGIN-42`), e.g.
+    /// `https://acme.atlassian.net/browse/{ticket}`. Tandom's own; the PhpStorm plugin keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_url: Option<String>,
     #[serde(default, skip_serializing_if = "indexmap_like::OrderedMap::is_empty")]
     pub tickets: indexmap_like::OrderedMap<Map<String, Value>>,
     #[serde(flatten)]
@@ -107,6 +112,25 @@ impl WorkspaceConfig {
     pub fn set_ticket_branch(&mut self, ticket: &str, branch: &str) {
         let entry = self.tickets.entry(ticket.to_string());
         entry.insert("branch".into(), Value::String(branch.to_string()));
+    }
+
+    /// Remembers the branch each repo of ticket folder `ticket` started from, for its pull
+    /// requests and "Update from base branch". `bases` is (repo, branch name).
+    pub fn set_ticket_bases(&mut self, ticket: &str, bases: &[(String, String)]) {
+        if bases.is_empty() {
+            return;
+        }
+        let entry = self.tickets.entry(ticket.to_string());
+        let map: Map<String, Value> = bases.iter().map(|(repo, base)| (repo.clone(), Value::String(base.clone()))).collect();
+        entry.insert("bases".into(), Value::Object(map));
+    }
+
+    /// The branch repo `repo` of ticket folder `ticket` started from: the one saved at creation,
+    /// else the repo's configured base branch. `None` when neither is set.
+    pub fn base_branch(&self, ticket: &str, repo: &str) -> Option<String> {
+        let saved = self.tickets.get(ticket).and_then(|t| t.get("bases")).and_then(|b| b.get(repo)).and_then(Value::as_str);
+        let configured = self.repos.get(repo).and_then(|r| r.base_branch.as_deref());
+        saved.or(configured).map(str::trim).filter(|b| !b.is_empty()).map(String::from)
     }
 
     /// Forgets ticket folder `ticket` (after it was finished). Returns true if it was listed.

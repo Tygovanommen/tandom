@@ -41,6 +41,14 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 - **Tickets as worktrees.** *New ticket* creates a worktree in every repo you tick, on
   `feature/<ticket>`, and copies `.env`, `vendor/` and `node_modules/` from your main checkout.
   *Finish ticket* removes them again and refuses while there is uncommitted work.
+- **From ticket to pull request.** The ticket menu has *Create pull request…* (one title and
+  description for every repo; branches that are not pushed yet are pushed first) and *Update from
+  base branch…* (merge or rebase the branch each repo started from). The title bar shows the
+  ticket's pull requests with their checks and review, and the ticket menu shows them for every
+  ticket, so a merged one is easy to spot before *Finish*. It works through the `gh` and `glab`
+  CLIs, for GitHub and GitLab. Set an issue tracker link in *Edit workspace…*
+  (`https://acme.atlassian.net/browse/{ticket}`) and the ticket menu opens the ticket's page,
+  and new pull requests link to it.
 - **Clone a repository.** Paste any git URL (HTTPS, `git@host:…`, `ssh://user@host:port/…`) or pick
   one of your repos on GitHub or GitLab, including GitHub Enterprise and self-hosted GitLab. The
   account comes from the `gh` or `glab` CLI, so Tandom stores no tokens.
@@ -128,7 +136,7 @@ installs only a download whose signature matches the key built into it.
   - the [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`, or the copy
     inside the ChatGPT app, which Tandom finds by itself), logged in once with `codex login`.
 - Optional: the [`gh`](https://cli.github.com) or [`glab`](https://gitlab.com/gitlab-org/cli) CLI
-  to browse your repositories in the clone dialog.
+  to browse your repositories in the clone dialog, and for pull requests.
 
 ## Build from source
 

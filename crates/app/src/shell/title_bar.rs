@@ -117,7 +117,8 @@ impl Shell {
                             })
                             // A collapsed Files panel comes back from the active workspace's
                             // badge on the rail.
-                            .when_some(self.vcs_branch_label(), |bar, label| bar.child(self.render_vcs_widget(label, cx))),
+                            .when_some(self.vcs_branch_label(), |bar, label| bar.child(self.render_vcs_widget(label, cx)))
+                            .children(self.render_pull_chip(cx)),
                     )
                     // The empty stretch between the two groups: a double
                     // click zooms the window, and on macOS it moves it.
@@ -253,7 +254,7 @@ impl Shell {
     }
 
     /// A menu hanging under its switcher: painted above everything, closed by a click elsewhere.
-    fn menu_surface(&self, width: Pixels, cx: &mut Context<Self>) -> (Div, Div) {
+    pub(super) fn menu_surface(&self, width: Pixels, cx: &mut Context<Self>) -> (Div, Div) {
         let anchor = div().absolute().top(px(30.)).left_0();
         let surface = ui::popup().w(width).on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)));
         (anchor, surface)
@@ -278,6 +279,19 @@ impl Shell {
                     None => theme::border_popover(),
                 }))
                 .child(div().flex_1().min_w_0().truncate().when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(ticket.name.clone()))
+                .when_some(self.ticket_pull_badge(ticket), |row, (label, color)| {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(3.))
+                            .text_size(theme::font_small())
+                            .text_color(if selected { theme::white() } else { color })
+                            .child(ui::glyph(assets::ICON_PULL_REQUEST, px(11.), if selected { theme::white() } else { color }))
+                            .child(label),
+                    )
+                })
                 .child(
                     div()
                         .flex_none()
@@ -297,6 +311,32 @@ impl Shell {
                 .child(format!("Finish {}…", ticket.name))
                 .on_click(cx.listener(|this, _, window, cx| this.open_finish(window, cx)))
         });
+        // The way out of the active ticket: its tracker page, the base's news, a pull request.
+        let ticket_actions = active.clone().filter(|ticket| !ticket.is_main).map(|ticket| {
+            let worktrees = ticket.repos.iter().any(|r| r.kind == tandom_core::api::RepoKind::Worktree);
+            div()
+                .flex()
+                .flex_col()
+                .when_some(self.active_issue(), |col, (key, _)| {
+                    col.child(
+                        ui::menu_row("ticket-issue", false)
+                            .child(format!("Open {key} in the tracker"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_issue(window, cx))),
+                    )
+                })
+                .when(worktrees, |col| {
+                    col.child(
+                        ui::menu_row("ticket-update-from-base", false)
+                            .child("Update from base branch…")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_update_from_base(window, cx))),
+                    )
+                    .child(
+                        ui::menu_row("ticket-create-pull", false)
+                            .child("Create pull request…")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_create_pull(window, cx))),
+                    )
+                })
+        });
         anchor.child(
             deferred(ui::pop_in(
                 "ticket-menu",
@@ -309,6 +349,7 @@ impl Shell {
                             .child("New ticket…")
                             .on_click(cx.listener(|this, _, window, cx| this.open_new_ticket(window, cx))),
                     )
+                    .children(ticket_actions)
                     .children(finish),
             ))
             .with_priority(1),

@@ -33,6 +33,9 @@ pub struct Workspace {
     pub folder: bool,
     /// `main` first, then ticket folders sorted by name.
     pub tickets: Vec<Ticket>,
+    /// The issue tracker's page of a ticket, `{ticket}` standing for its key
+    /// (`issueUrl` in the config); see [`issue_link`].
+    pub issue_url: Option<String>,
 }
 
 /// One folder in a workspace: `main` or a ticket such as `LOGIN-42`.
@@ -93,6 +96,27 @@ pub fn ticket_folder_name(key: &str) -> String {
     key.replace('/', "-")
 }
 
+/// The issue key in a ticket folder's name: `LOGIN-42` for `LOGIN-42` and
+/// `LOGIN-42-login-form`, `123` for `123-fix-menu` and `#123`. `None` when it has none (`main`).
+pub fn issue_key(ticket: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^#?(?:([A-Za-z][A-Za-z0-9_]*-[0-9]+)|([0-9]+))(?:[^A-Za-z0-9]|$)").unwrap());
+    let caps = re.captures(ticket)?;
+    caps.get(1).or(caps.get(2)).map(|m| m.as_str().to_string())
+}
+
+/// The tracker page of ticket folder `ticket`: `pattern` (the workspace's `issueUrl`) with
+/// `{ticket}` replaced by its [`issue_key`], or the key added at the end when the pattern has no
+/// `{ticket}`. `None` for a ticket without a key, or a pattern that is not a web address.
+pub fn issue_link(pattern: &str, ticket: &str) -> Option<String> {
+    let pattern = pattern.trim();
+    if !(pattern.starts_with("https://") || pattern.starts_with("http://")) {
+        return None;
+    }
+    let key = issue_key(ticket)?;
+    Some(if pattern.contains("{ticket}") { pattern.replace("{ticket}", &key) } else { format!("{pattern}{key}") })
+}
+
 /// Why `name` (trimmed by the caller) can not be a new workspace's name, as the dialogs say it:
 /// it is empty, not a valid folder name ([`is_valid_name`]), or one of `taken` (workspace names
 /// and folder names; case does not count, as on macOS).
@@ -122,7 +146,29 @@ pub fn check_repo_name(name: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod name_tests {
-    use super::{check_repo_name, check_workspace_name};
+    use super::{check_repo_name, check_workspace_name, issue_key, issue_link};
+
+    #[test]
+    fn issue_keys_come_from_the_folder_name() {
+        assert_eq!(issue_key("LOGIN-42").as_deref(), Some("LOGIN-42"));
+        assert_eq!(issue_key("LOGIN-42-login-form").as_deref(), Some("LOGIN-42"));
+        assert_eq!(issue_key("ab_c2-7.fix").as_deref(), Some("ab_c2-7"));
+        assert_eq!(issue_key("123-fix-menu").as_deref(), Some("123"));
+        assert_eq!(issue_key("#123").as_deref(), Some("123"));
+        assert_eq!(issue_key("main"), None);
+        assert_eq!(issue_key("login-form"), None);
+        assert_eq!(issue_key("LOGIN-42x"), None);
+    }
+
+    #[test]
+    fn issue_links_fill_in_the_key() {
+        let jira = "https://acme.atlassian.net/browse/{ticket}";
+        assert_eq!(issue_link(jira, "LOGIN-42-form").as_deref(), Some("https://acme.atlassian.net/browse/LOGIN-42"));
+        assert_eq!(issue_link("https://github.com/acme/shop/issues/", "12-fix").as_deref(), Some("https://github.com/acme/shop/issues/12"));
+        assert_eq!(issue_link(jira, "main"), None);
+        assert_eq!(issue_link("javascript:alert(1)//{ticket}", "A-1"), None);
+        assert_eq!(issue_link("", "A-1"), None);
+    }
 
     #[test]
     fn workspace_names_must_be_folder_names_that_are_not_taken() {
@@ -159,9 +205,12 @@ pub fn load_workspace(root: &Path) -> Option<Workspace> {
         return None;
     }
     let folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (name, config_repos) = match WorkspaceConfig::load(&file) {
-        Ok(cfg) => (cfg.name.clone(), cfg.repos.keys().cloned().collect::<Vec<_>>()),
-        Err(_) => (folder.clone(), Vec::new()),
+    let (name, config_repos, issue_url) = match WorkspaceConfig::load(&file) {
+        Ok(cfg) => {
+            let issue_url = cfg.issue_url.clone().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+            (cfg.name.clone(), cfg.repos.keys().cloned().collect::<Vec<_>>(), issue_url)
+        }
+        Err(_) => (folder.clone(), Vec::new(), None),
     };
     let main = root.join(MAIN);
     let single_repo = is_git_dir(&main);
@@ -191,7 +240,7 @@ pub fn load_workspace(root: &Path) -> Option<Workspace> {
             Ticket { name: ticket, dir, is_main, repos }
         })
         .collect();
-    Some(Workspace { name, root: root.to_path_buf(), single_repo, folder: false, tickets })
+    Some(Workspace { name, root: root.to_path_buf(), single_repo, folder: false, tickets, issue_url })
 }
 
 /// A folder opened on its own: its workspace when it has a `.workspace.json`, else a workspace
@@ -206,7 +255,7 @@ pub fn load_folder(dir: &Path) -> Option<Workspace> {
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
     let repo = TicketRepo { name: name.clone(), dir: dir.to_path_buf(), kind: RepoKind::Clone };
     let ticket = Ticket { name: name.clone(), dir: dir.to_path_buf(), is_main: true, repos: vec![repo] };
-    Some(Workspace { name, root: dir.to_path_buf(), single_repo: true, folder: true, tickets: vec![ticket] })
+    Some(Workspace { name, root: dir.to_path_buf(), single_repo: true, folder: true, tickets: vec![ticket], issue_url: None })
 }
 
 fn multi_repos(config_repos: &[String], main: &Path, dir: &Path, is_main: bool) -> Vec<TicketRepo> {

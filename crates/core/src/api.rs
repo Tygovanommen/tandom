@@ -340,6 +340,22 @@ pub fn edit_workspace(
     Ok(EditWorkspaceResult { workspace, notes, warnings: log.warnings })
 }
 
+/// Saves the workspace's issue tracker link (`issueUrl`, see [`issue_link`]); empty removes it.
+/// Errors when it is not a web address, or the config can not be written.
+pub fn set_issue_url(root: &Path, url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if !url.is_empty() && !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("The tracker link must start with https://.".into());
+    }
+    let value = (!url.is_empty()).then(|| url.to_string());
+    crate::config::update(&root.join(crate::config::FILE_NAME), |cfg| {
+        let changed = cfg.issue_url != value;
+        cfg.issue_url = value;
+        changed
+    })
+    .map(|_| ())
+}
+
 /// Where each repo of `ws` comes from, as (name, source) in the order of its main folder: the
 /// URL in `.workspace.json`, else its `origin` remote, else its folder. For the Edit workspace
 /// dialog.
@@ -466,7 +482,15 @@ pub use crate::gitops::{
     update as git_update,
     update_branch as git_update_branch,
     update_fast_forward as git_update_fast_forward,
+    update_from_base as git_update_from_base,
 };
+
+// Pull and merge requests of a ticket's branches, through `gh` and `glab`. See `crate::pulls`.
+pub use crate::pulls::{
+    base_branch as ticket_base_branch, create as create_pull, default_text as default_pull_text, find as find_pull, noun as pull_noun,
+    plan as plan_pull, Checks as PullChecks, NewPull, PrState, PullPlan, PullRequest, Review as PullReview,
+};
+pub use crate::model::{issue_key, issue_link};
 
 // Merge conflicts: what is in progress, its conflicted files, and resolving them. See
 // `crate::conflicts` and `crate::merge3`.

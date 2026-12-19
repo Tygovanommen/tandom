@@ -308,7 +308,7 @@ pub fn host_of(url: &str) -> String {
 }
 
 /// Runs a CLI with `GITLAB_HOST` when given; (success, stdout, stderr).
-fn run_cli(cli: &Path, args: &[&str], gitlab_host: Option<&str>) -> (bool, String, String) {
+pub(crate) fn run_cli(cli: &Path, args: &[&str], gitlab_host: Option<&str>) -> (bool, String, String) {
     let mut cmd = env::command(cli);
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
@@ -347,7 +347,7 @@ fn run_cli(cli: &Path, args: &[&str], gitlab_host: Option<&str>) -> (bool, Strin
     (ok, t_out.join().unwrap_or_default(), t_err.join().unwrap_or_default())
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
 }
 

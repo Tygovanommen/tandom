@@ -43,9 +43,15 @@ pub(super) fn render_item(
             .into_any_element(),
         Item::Assistant(block) => {
             let panel = panel.clone();
+            let (menu_panel, menu_block) = (panel.clone(), block.clone());
             div()
                 .w_full()
                 .min_w_0()
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let block = Some(menu_block.clone());
+                    menu_panel.update(cx, |this, cx| this.open_chat_menu(event.position, block, window, cx)).ok();
+                })
                 .child(TextView::new(block).selectable(true).stream_fade(!motion::reduced(cx)).on_link_click(
                     move |url, event, _, cx| {
                         // as the text view does without a handler: left or middle click, or the keyboard

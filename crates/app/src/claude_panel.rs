@@ -23,6 +23,8 @@ mod questions;
 mod render;
 #[path = "claude_panel/session.rs"]
 mod session;
+#[path = "claude_panel/text_menu.rs"]
+mod text_menu;
 #[path = "claude_panel/tokens.rs"]
 mod tokens;
 #[path = "claude_panel/transcript.rs"]
@@ -64,6 +66,7 @@ use tokens::*;
 use render::*;
 pub(crate) use render::{provider_mark, provider_mark_colour, provider_mark_path};
 use session::*;
+use text_menu::TextMenu;
 use transcript::*;
 
 /// The placeholder of a session's input.
@@ -155,6 +158,8 @@ pub struct ClaudePanel {
     ticking: bool,
     /// The subagents card was folded down to its header.
     agents_folded: bool,
+    /// The right-click menu for text, in the conversation or the input.
+    text_menu: Option<TextMenu>,
 }
 
 impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
@@ -203,6 +208,7 @@ impl ClaudePanel {
             has_git: true,
             ticking: false,
             agents_folded: false,
+            text_menu: None,
             ctx,
         };
         for info in panel.ctx.sessions.clone() {

@@ -73,6 +73,7 @@ impl Render for ClaudePanel {
             .child(conversation)
             .children(input)
             .children(self.render_image_preview(cx))
+            .children(self.render_text_menu(cx))
     }
 }
 
@@ -632,6 +633,11 @@ impl ClaudePanel {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&session.scroll)
+            // (a right-click on an answer opens the menu with that answer, and goes no further)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| this.open_chat_menu(event.position, None, window, cx)),
+            )
             .on_scroll({
                 let scroll = scroll.clone();
                 move |_, _, cx| {
@@ -941,6 +947,7 @@ impl ClaudePanel {
             .tooltip(tip("Attach files or images"))
             .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)));
         let paste_view = cx.entity().downgrade();
+        let (menu_view, menu_input) = (paste_view.clone(), session.input.clone());
 
         let card = v_flex()
             .flex_none()
@@ -980,9 +987,17 @@ impl ClaudePanel {
                     .children(chips),
             )
             .child(
-                Textarea::new(&session.input).appearance(false).bordered(false).on_paste(move |item, _, cx| {
-                    paste_view.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
-                }),
+                Textarea::new(&session.input)
+                    .appearance(false)
+                    .bordered(false)
+                    .on_paste(move |item, _, cx| paste_view.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false))
+                    // Draw the menu ourselves, as the editor's; an empty native menu is not shown.
+                    .context_menu(move |menu, window, cx| {
+                        let at = window.mouse_position();
+                        let input = menu_input.clone();
+                        menu_view.update(cx, |this, cx| this.open_input_menu(input, at, cx)).ok();
+                        menu
+                    }),
             )
             .child(
                 h_flex()

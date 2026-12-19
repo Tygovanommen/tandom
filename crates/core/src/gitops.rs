@@ -2,12 +2,13 @@
 //! of `git.rs` (no credential prompts, timeouts) and only ever adds to a repository:
 //!
 //! - nothing here passes `--force`, resets, cleans, stashes or checks out over local changes;
-//! - `pull` only fast-forwards; rebasing is a separate, explicit call, and a rebase that stops
-//!   on a conflict is aborted so the checkout is as it was;
+//! - `pull` only fast-forwards; rebasing is a separate, explicit call;
 //! - `switch_branch` lets git refuse when local changes are in the way and reports that;
 //! - merging and rebasing (Update Project, "Merge into current", "Rebase onto") refuse to start
-//!   with uncommitted changes, and when they stop on a conflict they are aborted, so the
-//!   checkout is exactly as it was;
+//!   with uncommitted changes. When they stop on conflicts they are left in progress for the
+//!   user to resolve or abort ([`crate::conflicts`]); aborting puts the checkout back exactly as
+//!   it was, as there were no local changes to lose. When they stop for another reason they are
+//!   aborted at once;
 //! - deleting a branch uses `git branch -d` (never `-D`) and never touches the current branch.
 //!
 //! The one exception is [`rollback`], which throws away local changes of the given files on
@@ -39,7 +40,8 @@ pub enum GitErrorKind {
     NoUpstream,
     /// Local changes are in the way (switching branch, pulling with rebase).
     LocalChanges,
-    /// A rebase hit conflicts; it was aborted and the checkout is as before.
+    /// A merge, rebase, cherry-pick or revert stopped on conflicts and is in progress: the UI
+    /// offers to resolve them ([`crate::conflicts`]). Can also mean it could not be undone.
     Conflict,
     /// The remote has commits this branch does not have (a push was rejected).
     Rejected,
@@ -170,27 +172,30 @@ pub fn fetch(repo: &Path) -> GitDone {
 ///
 /// Without `rebase` nothing is ever merged or rewritten: when the branch and its upstream both
 /// have new commits the result is [`GitErrorKind::CannotFastForward`] and nothing changed.
-/// With `rebase`, local commits are replayed on top of the upstream; if that stops on a
-/// conflict the rebase is aborted (`git rebase --abort`, which restores the branch exactly) and
-/// the result is [`GitErrorKind::Conflict`]. git itself refuses to rebase with uncommitted
-/// changes ([`GitErrorKind::LocalChanges`]).
+/// With `rebase`, local commits are replayed on top of the upstream; if that stops on
+/// conflicts the rebase is left in progress to resolve or abort ([`GitErrorKind::Conflict`]).
+/// git itself refuses to rebase with uncommitted changes ([`GitErrorKind::LocalChanges`]).
 pub fn pull(repo: &Path, rebase: bool) -> GitDone {
+    if let Some(operation) = crate::conflicts::operation(repo) {
+        return Err(GitError::new(
+            GitErrorKind::Invalid,
+            format!("A {} is in progress here. Continue or abort it in the Commit view first.", operation.noun()),
+        ));
+    }
     let args: &[&str] = if rebase { &["pull", "--rebase"] } else { &["pull", "--ff-only"] };
     // without --rebase nothing can stop half-way
     let stopped: fn(&Path) -> bool = if rebase { rebase_in_progress } else { |_| false };
     let (before, after) = match run_undoable(repo, FETCH_TIMEOUT, args, "rebase", stopped) {
         Undoable::Done { before, after } if before == after => return Ok("Already up to date.".to_string()),
         Undoable::Done { before, after } => (before.unwrap_or_default(), after.unwrap_or_default()),
+        Undoable::Conflicts => return Err(GitError::new(GitErrorKind::Conflict, crate::conflicts::stopped_message(repo, "The rebase"))),
         Undoable::Stopped { undone: Ok(()), .. } => {
-            return Err(GitError::new(
-                GitErrorKind::Conflict,
-                "The rebase ran into conflicts and was undone; your branch is as it was. Pull and solve the conflicts in a terminal or your IDE.",
-            ));
+            return Err(GitError::new(GitErrorKind::Other, "The rebase stopped and was undone; your branch is as it was."));
         }
         Undoable::Stopped { undone: Err(message), .. } => {
             return Err(GitError::new(
                 GitErrorKind::Conflict,
-                format!("The rebase ran into conflicts and could not be undone ({message}). Finish it in a terminal: `git rebase --continue` or `git rebase --abort`."),
+                format!("The rebase stopped and could not be undone ({message}). Finish it in a terminal: `git rebase --continue` or `git rebase --abort`."),
             ));
         }
         Undoable::Failed { result, .. } => {
@@ -336,6 +341,12 @@ fn refuse_link(repo: &Path, path: &str) -> Result<(), GitError> {
 /// merge is in progress, and when a partly ticked file changed since its diff was read (the
 /// blocks would no longer be the ones the user chose).
 pub fn commit_partial(repo: &Path, paths: &[String], partial: &[PartialFile], message: &str, amend: bool) -> GitDone {
+    if let Some(operation) = crate::conflicts::operation(repo) {
+        return Err(GitError::new(
+            GitErrorKind::Invalid,
+            format!("A {} is in progress here: resolve its conflicts, then use Continue at the top of the Commit view (or Abort).", operation.noun()),
+        ));
+    }
     if partial.is_empty() {
         return if amend { self::amend(repo, paths, message) } else { commit(repo, paths, message) };
     }
@@ -805,14 +816,17 @@ fn merge_in_progress(repo: &Path) -> bool {
 }
 
 pub(crate) fn refuse_local_changes(repo: &Path, what: &str) -> Result<(), GitError> {
+    if let Some(operation) = crate::conflicts::operation(repo) {
+        return Err(GitError::new(
+            GitErrorKind::Invalid,
+            format!("A {} is already in progress here. Continue or abort it in the Commit view first.", operation.noun()),
+        ));
+    }
     if has_tracked_changes(repo) {
         return Err(GitError::new(
             GitErrorKind::LocalChanges,
             format!("You have uncommitted changes. Commit them first, then {what} (nothing was changed)."),
         ));
-    }
-    if merge_in_progress(repo) || rebase_in_progress(repo) {
-        return Err(GitError::new(GitErrorKind::Invalid, "A merge or rebase is already in progress here. Finish it in a terminal first."));
     }
     Ok(())
 }
@@ -822,6 +836,8 @@ pub(crate) fn refuse_local_changes(repo: &Path, what: &str) -> Result<(), GitErr
 pub(crate) enum Undoable {
     /// It worked. HEAD before and after it.
     Done { before: Option<String>, after: Option<String> },
+    /// It stopped on conflicts and is left in progress, for the user to resolve or abort.
+    Conflicts,
     /// It stopped half-way and was aborted: `Ok` when that put everything back, else what git
     /// said. `output` is what the command printed (stderr, then stdout).
     Stopped { undone: Result<(), String>, output: String },
@@ -829,12 +845,16 @@ pub(crate) enum Undoable {
     Failed { result: GitResult, moved: bool },
 }
 
-/// Runs `git <args>`; when it fails and `stopped` says it stopped half-way (a conflict), runs
-/// `git <abort> --abort`, which puts the branch and the work tree back as they were.
+/// Runs `git <args>`; when it fails and `stopped` says it stopped half-way: on conflicts it is
+/// left in progress ([`Undoable::Conflicts`]), else `git <abort> --abort` puts the branch and the
+/// work tree back as they were.
 pub(crate) fn run_undoable(repo: &Path, timeout: Duration, args: &[&str], abort: &str, stopped: fn(&Path) -> bool) -> Undoable {
     let before = git::head(repo);
     let result = git::run_timeout(repo, timeout, args);
     if !result.ok() && stopped(repo) {
+        if !crate::conflicts::conflicted(repo).is_empty() {
+            return Undoable::Conflicts;
+        }
         let output = format!("{}\n{}", result.stderr, result.stdout);
         let aborted = git::run(repo, &[abort, "--abort"]);
         return Undoable::Stopped { undone: if aborted.ok() { Ok(()) } else { Err(aborted.message()) }, output };
@@ -847,32 +867,32 @@ pub(crate) fn run_undoable(repo: &Path, timeout: Duration, args: &[&str], abort:
     }
 }
 
-/// `git merge` of `target` into the current branch, or with `rebase` `git rebase <target>`. On a
-/// conflict it is aborted (safe, as the work tree had no changes) and the result is
-/// [`GitErrorKind::Conflict`].
+/// `git merge` of `target` into the current branch, or with `rebase` `git rebase <target>`. On
+/// conflicts it is left in progress ([`GitErrorKind::Conflict`]); aborting it is safe, as the
+/// work tree had no changes.
 fn run_merge_or_rebase(repo: &Path, rebase: bool, target: &str, shown: &str) -> GitDone {
-    let (command, args, doing, again, done): (&str, &[&str], _, _, _) = if rebase {
-        ("rebase", &["rebase", target], format!("Rebasing onto {shown}"), "Rebase", format!("Rebased onto {shown}."))
+    let (command, args, doing, done): (&str, &[&str], _, _) = if rebase {
+        ("rebase", &["rebase", target], format!("Rebasing onto {shown}"), format!("Rebased onto {shown}."))
     } else {
-        ("merge", &["merge", "--no-edit", target], format!("Merging {shown}"), "Merge", format!("Merged {shown}."))
+        ("merge", &["merge", "--no-edit", target], format!("Merging {shown}"), format!("Merged {shown}."))
     };
     let stopped: fn(&Path) -> bool = if rebase { rebase_in_progress } else { merge_in_progress };
     match run_undoable(repo, COMMIT_TIMEOUT, args, command, stopped) {
         Undoable::Done { before, after } if before == after => Ok("Already up to date.".to_string()),
         Undoable::Done { .. } => Ok(done),
-        Undoable::Stopped { undone: Ok(()), .. } => Err(GitError::new(
-            GitErrorKind::Conflict,
-            format!("{doing} ran into conflicts and was undone; your branch is as it was. {again} and solve the conflicts in a terminal or your IDE."),
-        )),
+        Undoable::Conflicts => Err(GitError::new(GitErrorKind::Conflict, crate::conflicts::stopped_message(repo, &doing))),
+        Undoable::Stopped { undone: Ok(()), output } => {
+            Err(GitError::new(GitErrorKind::Other, format!("{doing} stopped and was undone; your branch is as it was. git said: {}", output.trim())))
+        }
         Undoable::Stopped { undone: Err(message), .. } => Err(GitError::new(
             GitErrorKind::Conflict,
-            format!("{doing} ran into conflicts and could not be undone ({message}). Finish it in a terminal: `git {command} --abort`."),
+            format!("{doing} stopped and could not be undone ({message}). Finish it in a terminal: `git {command} --abort`."),
         )),
         Undoable::Failed { result, .. } => Err(failure(&result, command, repo)),
     }
 }
 
-/// "Merge 'x' into 'current'": refuses with uncommitted changes, aborts on a conflict.
+/// "Merge 'x' into 'current'": refuses with uncommitted changes, stops on conflicts.
 pub fn merge_branch(repo: &Path, branch: &str) -> GitDone {
     existing_ref(repo, branch)?;
     let Some(current) = current_branch(repo) else {
@@ -885,7 +905,7 @@ pub fn merge_branch(repo: &Path, branch: &str) -> GitDone {
     run_merge_or_rebase(repo, false, branch, branch).map(|done| if done.starts_with("Merged") { format!("Merged {branch} into {current}.") } else { done })
 }
 
-/// "Rebase 'current' onto 'x'": refuses with uncommitted changes, aborts on a conflict.
+/// "Rebase 'current' onto 'x'": refuses with uncommitted changes, stops on conflicts.
 pub fn rebase_onto(repo: &Path, branch: &str) -> GitDone {
     existing_ref(repo, branch)?;
     let Some(current) = current_branch(repo) else {
@@ -914,7 +934,7 @@ pub enum UpdateMethod {
 /// - only the remote has new commits: fast-forward (`git merge --ff-only`); uncommitted changes
 ///   stay, and when they are in the way git refuses ([`GitErrorKind::LocalChanges`]);
 /// - both have new commits: merge or rebase as `method` says. That refuses to start with
-///   uncommitted changes, and a conflict is aborted ([`GitErrorKind::Conflict`]).
+///   uncommitted changes, and stops on conflicts ([`GitErrorKind::Conflict`]).
 pub fn update(repo: &Path, method: UpdateMethod) -> GitDone {
     update_with(repo, Some(method))
 }
@@ -1102,7 +1122,7 @@ fn remote_branch(repo: &Path, name: &str) -> Option<(String, String)> {
 /// PhpStorm's "Checkout and Rebase onto Current": checks out `branch` and rebases it onto the
 /// branch that was current (`git rebase <current> <branch>`). A remote branch (`origin/x`) is
 /// taken as local `x`, created to track it when it does not exist. Refuses with uncommitted
-/// changes; a conflict aborts the rebase, which leaves `branch` as it was (and checked out).
+/// changes; on conflicts the rebase stops with `branch` checked out, to resolve or abort.
 pub fn checkout_and_rebase(repo: &Path, branch: &str) -> GitDone {
     let branch = branch.trim();
     existing_ref(repo, branch)?;
@@ -1130,16 +1150,19 @@ pub fn checkout_and_rebase(repo: &Path, branch: &str) -> GitDone {
     let before = git::run(repo, &["rev-parse", &format!("refs/heads/{local}")]).out();
     match run_undoable(repo, COMMIT_TIMEOUT, &["rebase", &current, &local], "rebase", rebase_in_progress) {
         Undoable::Done { .. } => {}
+        Undoable::Conflicts => {
+            return Err(GitError::new(GitErrorKind::Conflict, crate::conflicts::stopped_message(repo, &format!("Rebasing {local} onto {current}"))));
+        }
         Undoable::Stopped { undone: Ok(()), .. } => {
             return Err(GitError::new(
-                GitErrorKind::Conflict,
-                format!("Rebasing {local} onto {current} ran into conflicts and was undone; {local} is as it was and is checked out. Rebase and solve the conflicts in a terminal or your IDE."),
+                GitErrorKind::Other,
+                format!("Rebasing {local} onto {current} stopped and was undone; {local} is as it was and is checked out."),
             ));
         }
         Undoable::Stopped { undone: Err(message), .. } => {
             return Err(GitError::new(
                 GitErrorKind::Conflict,
-                format!("Rebasing {local} onto {current} ran into conflicts and could not be undone ({message}). Finish it in a terminal: `git rebase --abort`."),
+                format!("Rebasing {local} onto {current} stopped and could not be undone ({message}). Finish it in a terminal: `git rebase --abort`."),
             ));
         }
         Undoable::Failed { result, .. } => return Err(failure(&result, "rebase", repo)),
@@ -1637,7 +1660,7 @@ mod tests {
     }
 
     #[test]
-    fn rebase_with_conflict_is_undone() {
+    fn rebase_with_conflict_stops_and_abort_undoes_it() {
         let (_tmp, _origin, work, other) = fixture();
         remote_commit(&other, "a.txt", "theirs\n");
         fs::write(work.join("a.txt"), "mine\n").unwrap();
@@ -1645,6 +1668,11 @@ mod tests {
         let before = head(&work);
         let error = pull(&work, true).unwrap_err();
         assert_eq!(error.kind, GitErrorKind::Conflict, "{}", error.message);
+        assert!(rebase_in_progress(&work));
+        assert_eq!(crate::conflicts::conflicted(&work).len(), 1);
+        // nothing else can start meanwhile
+        assert_eq!(pull(&work, true).unwrap_err().kind, GitErrorKind::Invalid);
+        crate::conflicts::abort(&work).unwrap();
         assert_eq!(head(&work), before);
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "mine\n");
         assert!(!rebase_in_progress(&work));
@@ -1928,7 +1956,7 @@ mod tests {
     }
 
     #[test]
-    fn update_with_conflicts_is_undone_for_both_methods() {
+    fn update_with_conflicts_stops_for_both_methods() {
         for method in [UpdateMethod::Merge, UpdateMethod::Rebase] {
             let (_tmp, _origin, work, other) = fixture();
             remote_commit(&other, "a.txt", "theirs\n");
@@ -1936,6 +1964,9 @@ mod tests {
             let before = head(&work);
             let error = update(&work, method).unwrap_err();
             assert_eq!(error.kind, GitErrorKind::Conflict, "{method:?}: {}", error.message);
+            assert!(rebase_in_progress(&work) || merge_in_progress(&work));
+            assert_eq!(update(&work, method).unwrap_err().kind, GitErrorKind::Invalid);
+            crate::conflicts::abort(&work).unwrap();
             assert_eq!(head(&work), before);
             assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "mine\n");
             assert!(!rebase_in_progress(&work) && !merge_in_progress(&work));
@@ -1981,7 +2012,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_and_rebase_conflicts_are_aborted() {
+    fn merge_and_rebase_conflicts_stop_and_can_be_aborted() {
         let (_tmp, _origin, work, _other) = fixture();
         git(&work, &["switch", "-q", "-c", "topic"]);
         local_commit(&work, "a.txt", "topic\n");
@@ -1990,10 +2021,16 @@ mod tests {
         let before = head(&work);
         let merge = merge_branch(&work, "topic").unwrap_err();
         assert_eq!(merge.kind, GitErrorKind::Conflict, "{}", merge.message);
+        assert!(merge_in_progress(&work));
+        // a commit from the Commit view is refused while it is in progress
+        let message = commit_partial(&work, &["a.txt".to_string()], &[], "x", false).unwrap_err().message;
+        assert!(message.contains("merge is in progress"), "{message}");
+        crate::conflicts::abort(&work).unwrap();
         assert_eq!(head(&work), before);
         assert!(!merge_in_progress(&work));
         let rebase = rebase_onto(&work, "topic").unwrap_err();
         assert_eq!(rebase.kind, GitErrorKind::Conflict, "{}", rebase.message);
+        crate::conflicts::abort(&work).unwrap();
         assert_eq!(head(&work), before);
         assert!(!rebase_in_progress(&work));
         assert_eq!(git(&work, &["status", "--porcelain"]), "");

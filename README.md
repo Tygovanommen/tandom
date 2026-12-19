@@ -94,9 +94,15 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   its diff. A commit's menu has Copy Revision Number, Checkout Revision, New Branch from Here,
   Compare with Local, Cherry-Pick, Revert Commit, Undo Commit, Reset Current Branch to Here and,
   for a file, Get This Revision.
-- **Nothing is ever forced.** Merges and rebases do not start with uncommitted changes and are
-  undone on a conflict, branch delete refuses unmerged branches, and Rollback asks first and names
-  the files it deletes.
+- **Resolve conflicts.** A merge, rebase, cherry-pick or revert that stops on conflicts opens the
+  Conflicts dialog: per file Accept Yours, Accept Theirs or Merge…, which opens a merge tab with
+  your version, the result and theirs side by side. Changes only one side made are in the result
+  already; take a side of a conflict with » or «, leave it out with ✕, or type in the result.
+  Then Commit Merge (or Continue Rebase); Abort puts everything back. The Commit view shows what is
+  in progress until it is done.
+- **Nothing is ever forced.** Merges and rebases do not start with uncommitted changes (so Abort
+  loses nothing), branch delete refuses unmerged branches, and Rollback asks first and names the
+  files it deletes.
 
 </details>
 

@@ -15,6 +15,8 @@ pub mod commit_message;
 pub mod codex;
 pub mod copy;
 pub mod diff;
+pub mod merge3;
+pub mod conflicts;
 pub mod files;
 mod fsutil;
 pub mod log;

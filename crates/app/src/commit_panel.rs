@@ -64,6 +64,8 @@ pub enum CommitPanelEvent {
     Ignore { repo: RepoRoot, path: String },
     /// "Add to Claude" of a file's menu.
     AddToClaude(Vec<PathBuf>),
+    /// The banner of a merge, rebase, cherry-pick or revert in progress: Resolve…, Continue.
+    Conflicts(crate::conflicts_dialog::ConflictAction),
     /// Claude finished writing the commit message (the sparkles button); `Err` says why not.
     /// The shell tells the user when they are not looking at the Commit view.
     MessageGenerated(Result<(), String>),
@@ -698,6 +700,70 @@ impl CommitPanel {
     }
 }
 
+impl CommitPanel {
+    /// A banner per repo with a merge, rebase, cherry-pick or revert in progress: what it is, how
+    /// many files still have conflicts, and the way on (Resolve…, or Continue once they are
+    /// resolved; Abort… asks in the Conflicts dialog).
+    fn render_in_progress(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use crate::conflicts_dialog::{abort_label, continue_label, ConflictAction};
+        let accent = theme::active_accent(cx).color();
+        let multi = self.repos.len() > 1;
+        self.statuses
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, status)| {
+                let state = status.as_ref()?.in_progress.as_ref()?;
+                let repo = self.repos.get(ix)?.clone();
+                let left = state.files.len();
+                let what = match left {
+                    0 => "All conflicts resolved".to_string(),
+                    1 => "1 file with conflicts".to_string(),
+                    n => format!("{n} files with conflicts"),
+                };
+                let title = if multi { format!("{} · {}", repo.name, state.title) } else { state.title.clone() };
+                let emit = |action: ConflictAction| cx.listener(move |_, _, _, cx| cx.emit(CommitPanelEvent::Conflicts(action.clone())));
+                let buttons = div()
+                    .flex()
+                    .gap(px(6.))
+                    .mt(px(4.))
+                    .child(if left > 0 {
+                        ui::button(ui::eid("commit-resolve", ix), "Resolve…", ui::ButtonKind::Primary(accent), false)
+                            .h(px(24.))
+                            .on_click(emit(ConflictAction::Show))
+                    } else {
+                        ui::button(ui::eid("commit-continue", ix), continue_label(state), ui::ButtonKind::Primary(accent), false)
+                            .h(px(24.))
+                            .on_click(emit(ConflictAction::Continue(repo.clone())))
+                    })
+                    .child(
+                        ui::button(ui::eid("commit-abort", ix), format!("{}…", abort_label(state)), ui::ButtonKind::Secondary, false)
+                            .h(px(24.))
+                            .on_click(emit(ConflictAction::Show)),
+                    );
+                Some(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .gap(px(2.))
+                        .mx(px(8.))
+                        .mb(px(6.))
+                        .p(px(8.))
+                        .rounded(theme::radius())
+                        .border_1()
+                        .border_color(if left > 0 { theme::red_text().opacity(0.5) } else { theme::border() })
+                        .bg(theme::raised())
+                        .text_size(theme::font_small())
+                        .child(div().flex().items_center().gap(px(6.)).child(if left > 0 { ui::glyph(assets::ICON_ALERT_TRIANGLE, px(13.), theme::red_text()) } else { ui::glyph(assets::ICON_CHECK, px(13.), theme::green_text()) }).child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title)))
+                        .child(div().text_color(theme::muted()).child(what))
+                        .child(buttons)
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+}
+
 /// Left padding of a repo row, before its chevron.
 const REPO_INSET: f32 = 4.;
 /// The repo row's fold chevron box.
@@ -810,6 +876,7 @@ impl Render for CommitPanel {
                     })),
             );
 
+        let banners = self.render_in_progress(cx);
         let list = if total == 0 {
             div()
                 .flex_1()
@@ -903,6 +970,7 @@ impl Render for CommitPanel {
             .flex()
             .flex_col()
             .child(toolbar)
+            .children(banners)
             .child(list)
             .child(bottom)
             .when_some(self.menu.as_ref(), |panel, menu| panel.child(self.render_menu(menu, cx)))

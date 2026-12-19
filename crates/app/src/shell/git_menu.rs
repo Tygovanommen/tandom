@@ -129,10 +129,15 @@ impl Shell {
             this.update_in(cx, |this, window, cx| {
                 this.git_running = None;
                 let mut done: Vec<String> = Vec::new();
+                let mut stopped = false;
                 for (result, repo) in results {
                     match result {
                         Ok(message) if all => done.push(format!("{}: {message}", repo.name)),
                         Ok(message) => done.push(message),
+                        Err(error) if error.kind == GitErrorKind::Conflict => {
+                            this.conflict_card(op.name(), &repo, &error, cx);
+                            stopped = true;
+                        }
                         Err(error) => {
                             // Only a refused fast-forward has a safe next step to offer.
                             let action = (op == GitOp::Pull && error.kind == GitErrorKind::CannotFastForward)
@@ -145,6 +150,9 @@ impl Shell {
                 if !done.is_empty() {
                     let title = if all { format!("{} all repos", op.name()) } else { format!("{} · {what}", op.name()) };
                     this.push_card(Some(&ticket_dir), title, &done.join("  ·  "), Tone::Info, None, cx);
+                }
+                if stopped {
+                    this.open_conflicts(window, cx);
                 }
                 // Branch heads, ahead/behind and (after a pull) files changed.
                 this.refresh_files_of(&ticket_dir, window, cx);

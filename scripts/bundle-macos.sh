@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Wraps the built binary in an ad-hoc signed Tandom.app (no Apple developer certificate needed).
+# Wraps the built binary in a signed Tandom.app (no Apple developer certificate needed).
+# Signed with the self-signed "Tandom Code Signing" certificate when it is there:
+# ~/.config/tandom/codesign.p12 (+ codesign.p12.password), or TANDOM_CODESIGN_P12 (base64) and
+# TANDOM_CODESIGN_PASSWORD (for CI). macOS then knows every release as the same app, so the user's
+# answers to its permission prompts survive updates. Without it the bundle is signed ad hoc, whose
+# identity is the hash of that one build: every update would ask for all permissions again.
 # Usage: scripts/bundle-macos.sh <binary> <out-dir>
 set -euo pipefail
 bin="$1"; out="$2"
@@ -27,9 +32,36 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# Ad-hoc signature over the whole bundle, Info.plist included: macOS's Notification Center only
-# lets a bundle with a sealed identity send notifications (see crates/app/src/notifications.rs).
+# A signature over the whole bundle, Info.plist included: macOS's Notification Center only lets a
+# bundle with a sealed identity send notifications (see crates/app/src/notifications.rs).
 if command -v codesign >/dev/null; then
-  codesign --force --sign - "$app"
+  tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+  p12="$HOME/.config/tandom/codesign.p12"
+  if [ -n "${TANDOM_CODESIGN_P12:-}" ]; then
+    p12="$tmp/codesign.p12"; printf '%s' "$TANDOM_CODESIGN_P12" | base64 -d > "$p12"
+    p12_password="${TANDOM_CODESIGN_PASSWORD:-}"
+  elif [ -f "$p12" ]; then
+    p12_password="$(cat "$p12.password")"
+  else
+    p12=""
+  fi
+  if [ -n "$p12" ]; then
+    # A keychain of its own for this one signature, so the user's login keychain is not touched.
+    keychain="$tmp/tandom-sign.keychain-db"; keychain_password="$(openssl rand -hex 16)"
+    trap 'security delete-keychain "$keychain" 2>/dev/null; rm -rf "$tmp"' EXIT
+    security create-keychain -p "$keychain_password" "$keychain"
+    security set-keychain-settings "$keychain"
+    security unlock-keychain -p "$keychain_password" "$keychain"
+    security import "$p12" -k "$keychain" -P "$p12_password" -T /usr/bin/codesign >/dev/null
+    security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+    codesign --force --sign "Tandom Code Signing" --keychain "$keychain" "$app"
+    if ! codesign -dr - "$app" 2>&1 | grep -q 'certificate leaf'; then
+      echo "Signing with the Tandom certificate failed." >&2
+      exit 1
+    fi
+  else
+    echo "No Tandom signing certificate ($p12): signing ad hoc; macOS will ask for permissions again after every update." >&2
+    codesign --force --sign - "$app"
+  fi
 fi
 echo "$app"

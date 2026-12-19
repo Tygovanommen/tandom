@@ -1,8 +1,9 @@
 //! Short notification sounds, played with what the operating system already has: no audio
-//! library. [`play`] starts a small program and returns at once.
+//! library. [`play`] returns at once.
 //!
-//! - macOS: `afplay` with a system sound file (`Glass.aiff` when Claude is done, `Funk.aiff`
-//!   when it needs the user).
+//! - macOS: a system sound file (`Glass.aiff` when Claude is done, `Funk.aiff` when it needs the
+//!   user), played by the system sound server (`AudioServicesPlaySystemSound`). Not `afplay` or
+//!   `NSSound`: on macOS 27 both made the system ask whether *Tandom* may use the microphone.
 //! - Linux: `canberra-gtk-play` with a sound-theme id, else `paplay` with a freedesktop sound
 //!   file. Often neither is installed; then nothing is heard.
 //!
@@ -45,8 +46,8 @@ pub struct PlayCommand {
 pub fn command_for(os: Os, sound: Sound) -> Vec<PlayCommand> {
     let command = |program: &'static str, args: &[&'static str]| PlayCommand { program, args: args.to_vec() };
     match (os, sound) {
-        (Os::MacOs, Sound::Done) => vec![command("afplay", &["/System/Library/Sounds/Glass.aiff"])],
-        (Os::MacOs, Sound::Question) => vec![command("afplay", &["/System/Library/Sounds/Funk.aiff"])],
+        // Played by the system sound server instead: see [`system_sound_file`].
+        (Os::MacOs, _) => Vec::new(),
         (Os::Linux, Sound::Done) => vec![
             command("canberra-gtk-play", &["-i", "complete"]),
             command("paplay", &["/usr/share/sounds/freedesktop/stereo/complete.oga"]),
@@ -61,6 +62,10 @@ pub fn command_for(os: Os, sound: Sound) -> Vec<PlayCommand> {
 /// Plays `sound` in the background and returns at once. Never panics; when no player can be
 /// started nothing happens.
 pub fn play(sound: Sound) {
+    if Os::current() == Os::MacOs {
+        play_system_sound(sound);
+        return;
+    }
     let commands = command_for(Os::current(), sound);
     // A thread, so that finding and starting the program (and reaping it) never holds up the UI.
     let _ = std::thread::Builder::new().name("sound".into()).spawn(move || {
@@ -80,16 +85,68 @@ pub fn play(sound: Sound) {
     });
 }
 
+/// The macOS system sound file for `sound`.
+pub fn system_sound_file(sound: Sound) -> &'static str {
+    match sound {
+        Sound::Done => "/System/Library/Sounds/Glass.aiff",
+        Sound::Question => "/System/Library/Sounds/Funk.aiff",
+    }
+}
+
+/// Hands the sound to the system sound server, which plays it in its own process. Anything that
+/// opens audio in ours (`afplay`, `NSSound`) made macOS ask whether Tandom may use the microphone.
+#[cfg(target_os = "macos")]
+fn play_system_sound(sound: Sound) {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    #[link(name = "AudioToolbox", kind = "framework")]
+    extern "C" {
+        fn AudioServicesCreateSystemSoundID(url: *const c_void, out: *mut u32) -> i32;
+        fn AudioServicesPlaySystemSound(id: u32);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(alloc: *const c_void, buf: *const u8, len: isize, is_dir: u8) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+    // One registered id per sound for the life of the app (registering again would leak one each time).
+    static IDS: [OnceLock<Option<u32>>; 2] = [OnceLock::new(), OnceLock::new()];
+    let slot = match sound {
+        Sound::Done => &IDS[0],
+        Sound::Question => &IDS[1],
+    };
+    let id = slot.get_or_init(|| {
+        let path = system_sound_file(sound).as_bytes();
+        // SAFETY: plain C calls; the URL is released after the id is made, the id keeps the file.
+        unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), path.as_ptr(), path.len() as isize, 0);
+            if url.is_null() {
+                return None;
+            }
+            let mut id = 0u32;
+            let status = AudioServicesCreateSystemSoundID(url, &mut id);
+            CFRelease(url);
+            (status == 0).then_some(id)
+        }
+    });
+    if let Some(id) = *id {
+        // SAFETY: `id` came from AudioServicesCreateSystemSoundID; the call returns at once.
+        unsafe { AudioServicesPlaySystemSound(id) }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn play_system_sound(_sound: Sound) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn mac_plays_system_sound_files() {
-        let done = command_for(Os::MacOs, Sound::Done);
-        assert_eq!(done, [PlayCommand { program: "afplay", args: vec!["/System/Library/Sounds/Glass.aiff"] }]);
-        let question = command_for(Os::MacOs, Sound::Question);
-        assert_eq!(question[0].args, ["/System/Library/Sounds/Funk.aiff"]);
+    fn mac_system_sound_files() {
+        assert!(command_for(Os::MacOs, Sound::Done).is_empty(), "no afplay: it made macOS ask for the microphone");
+        assert_eq!(system_sound_file(Sound::Done), "/System/Library/Sounds/Glass.aiff");
+        assert_eq!(system_sound_file(Sound::Question), "/System/Library/Sounds/Funk.aiff");
     }
 
     #[test]

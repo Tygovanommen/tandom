@@ -108,6 +108,8 @@ pub enum EditorEvent {
     Changed,
     /// A file was written to disk.
     Saved,
+    /// "Local History" in a tab's menu: the earlier versions of this file.
+    ShowHistory(PathBuf),
     /// A Run button of a Markdown preview: type `commands` into a new terminal tab named
     /// `title`, started in `cwd`.
     RunInTerminal { cwd: PathBuf, title: String, commands: String },
@@ -140,6 +142,26 @@ pub struct ActiveFile {
     pub modified: bool,
 }
 
+/// The file of a tab with unsaved text was changed by another program: the tab keeps its text
+/// and a bar above it asks what to do.
+struct DiskChange {
+    /// What the file holds now.
+    text: String,
+    /// The two sets of changes are on different lines, so one text can have both.
+    mergeable: bool,
+}
+
+/// An answer to the bar of a [`DiskChange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskAnswer {
+    /// The unsaved text with the changes from disk worked in.
+    Merge,
+    /// The text from disk; the unsaved text is dropped.
+    Load,
+    /// The unsaved text; saving it replaces what is on disk.
+    Keep,
+}
+
 struct OpenFile {
     path: PathBuf,
     name: SharedString,
@@ -152,15 +174,21 @@ struct OpenFile {
     on_disk: String,
     /// The file when `on_disk` was read; `None` until then and after a save (the next refresh reads it).
     stamp: Option<FileStamp>,
+    /// The file was changed on disk while this tab has unsaved text.
+    disk_change: Option<DiskChange>,
     /// The text is still being read from disk.
     loading: bool,
+    /// The text is being written to disk; a second save waits for the next edit.
+    saving: bool,
+    /// Close the tab once the save that is under way is done.
+    close_when_saved: bool,
     /// Why the file could not be read.
     error: Option<SharedString>,
     /// Where to put the cursor once the text is there (0-based line and column).
     jump: Option<(u32, u32)>,
     /// Markdown files: the preview and how the tab is shown.
     markdown: Option<MarkdownDoc>,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 pub struct EditorPane {
@@ -193,6 +221,8 @@ pub struct EditorPane {
     /// Where the Markdown previews put their clicks; made with the first Markdown tab.
     preview_actions: Option<async_channel::Sender<PreviewAction>>,
     _preview_actions: Option<Task<()>>,
+    /// Saves the edited tabs once nothing was typed for [`AUTOSAVE_IDLE`]; every edit starts it over.
+    autosave: Option<Task<()>>,
 }
 
 /// The right-click menu inside an editor: which editor, where, and what it can do then.
@@ -200,6 +230,23 @@ struct TextMenu {
     editor: Entity<EditorState>,
     at: Point<Pixels>,
     can: InputContextMenuCapabilities,
+}
+
+/// Edited tabs are saved once nothing was typed for this long, as in PhpStorm. They are also
+/// saved when the editor loses the keyboard (a click in the terminal or the Claude panel),
+/// when the window is left, when their tab closes, and before git works with the files.
+const AUTOSAVE_IDLE: Duration = Duration::from_secs(15);
+
+/// Who asked for a save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveBy {
+    /// The user (⌘S, a tab that closes): a file that changed on disk meanwhile is asked about.
+    User,
+    /// The user, after being asked: replace what is on disk.
+    Overwrite,
+    /// Autosave: a file that changed on disk meanwhile is left alone, and the tab gets the bar
+    /// of a [`DiskChange`].
+    Auto,
 }
 
 /// How many closed files "Reopen Closed Tab" remembers.
@@ -246,6 +293,7 @@ impl EditorPane {
             md_modes: HashMap::new(),
             preview_actions: None,
             _preview_actions: None,
+            autosave: None,
         }
     }
 
@@ -328,19 +376,34 @@ impl EditorPane {
             EditorState::new(window, cx).language(language).line_number(true).soft_wrap(false).indent_guides(true)
         });
         editor.update(cx, |editor, _| editor.set_scrollbar_renderer(Some(ui::editor_scrollbars())));
-        let subscription = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
+        let subscription = cx.subscribe_in(&editor, window, |this, editor, event: &InputEvent, window, cx| {
             if !matches!(event, InputEvent::Change) {
                 return;
             }
-            if let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == editor) {
-                if tab.markdown.is_some() {
-                    Self::schedule_preview(tab, cx);
-                }
-                if !tab.modified && !tab.loading {
-                    tab.modified = true;
-                    cx.emit(EditorEvent::Changed);
-                    cx.notify();
-                }
+            let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == *editor) else {
+                return;
+            };
+            if tab.markdown.is_some() {
+                Self::schedule_preview(tab, cx);
+            }
+            if tab.loading {
+                return;
+            }
+            if !tab.modified {
+                tab.modified = true;
+                cx.emit(EditorEvent::Changed);
+                cx.notify();
+            }
+            this.autosave = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(AUTOSAVE_IDLE).await;
+                this.update_in(cx, |this, window, cx| this.save_all(window, cx)).ok();
+            }));
+        });
+        // The keyboard went elsewhere (the terminal, Claude, another tab): autosave.
+        let blurred = editor.downgrade();
+        let blur = cx.on_blur(&editor.read(cx).focus_handle(cx), window, move |this, window, cx| {
+            if let Some(ix) = this.tabs.iter().position(|t| t.editor.entity_id() == blurred.entity_id() && t.modified && t.disk_change.is_none()) {
+                this.save(ix, false, SaveBy::Auto, window, cx);
             }
         });
         // Markdown: the mode it had in this session; else Preview (a README is opened to be
@@ -361,11 +424,14 @@ impl EditorPane {
             modified: false,
             on_disk: String::new(),
             stamp: None,
+            disk_change: None,
             loading: true,
+            saving: false,
+            close_when_saved: false,
             error: None,
             jump,
             markdown,
-            _subscription: subscription,
+            _subscriptions: [subscription, blur],
         });
         let ix = self.tabs.len() - 1;
         self.activate(ix, focus, window, cx);
@@ -460,52 +526,91 @@ impl EditorPane {
     /// Writes the active tab to disk.
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Tab::File(ix)) = self.active {
-            self.save(ix, false, false, window, cx);
+            self.save(ix, false, SaveBy::User, window, cx);
+        }
+    }
+
+    /// Autosave: writes every tab with unsaved text to disk. A tab whose file was changed by
+    /// another program is not written; it shows the bar that asks what to do.
+    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.autosave = None;
+        for ix in 0..self.tabs.len() {
+            if self.tabs[ix].modified && self.tabs[ix].disk_change.is_none() {
+                self.save(ix, false, SaveBy::Auto, window, cx);
+            }
+        }
+    }
+
+    /// [`Self::save_all`] that is done when it returns, for just before something reads the
+    /// files (a commit, a merge). Tabs it could not write keep their unsaved mark.
+    pub fn save_all_now(&mut self, cx: &mut Context<Self>) {
+        let mut saved = false;
+        for tab in self.tabs.iter_mut().filter(|t| t.modified && !t.loading && t.error.is_none() && t.disk_change.is_none()) {
+            let text = tab.editor.read(cx).value().to_string();
+            if let Ok(true) = api::save_text(&tab.path, &tab.on_disk, &text, false) {
+                tab.modified = false;
+                tab.on_disk = text;
+                tab.stamp = None;
+                saved = true;
+            }
+        }
+        if saved {
+            cx.emit(EditorEvent::Saved);
+            cx.emit(EditorEvent::Changed);
+            cx.notify();
         }
     }
 
     /// Writes a tab to disk. When another program changed the file since it was read or saved
-    /// here, nothing is written and the user is asked; `overwrite` is their yes.
-    fn save(&mut self, ix: usize, close_after: bool, overwrite: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(ix) else {
+    /// here, nothing is written: the user is asked (or, for an autosave, shown the bar of a
+    /// [`DiskChange`]).
+    fn save(&mut self, ix: usize, close_after: bool, by: SaveBy, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(ix) else {
             return;
         };
         if tab.loading || tab.error.is_some() {
             return;
         }
+        if tab.saving {
+            // What was typed since is saved by the next autosave.
+            tab.close_when_saved |= close_after;
+            return;
+        }
+        tab.saving = true;
+        tab.close_when_saved = close_after;
         let path = tab.path.clone();
         let text = tab.editor.read(cx).value().to_string();
         let expected = tab.on_disk.clone();
         cx.spawn_in(window, async move |this, cx| {
             let write_path = path.clone();
             let written = text.clone();
-            // None: the file was changed on disk and nothing was written.
+            // Ok(false): the file was changed on disk and nothing was written.
             let result = cx
-                .background_spawn(async move {
-                    if !overwrite && api::changed_on_disk(&write_path, &expected) {
-                        return None;
-                    }
-                    Some(api::write_text(&write_path, &text))
-                })
+                .background_spawn(async move { api::save_text(&write_path, &expected, &text, by == SaveBy::Overwrite) })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                let Some(ix) = this.tabs.iter().position(|t| t.path == path) else {
+                    return;
+                };
+                this.tabs[ix].saving = false;
+                let close = std::mem::take(&mut this.tabs[ix].close_when_saved);
                 match result {
-                    None => this.ask_overwrite(&path, close_after, window, cx),
-                    Some(Ok(())) => {
-                        if let Some(ix) = this.tabs.iter().position(|t| t.path == path) {
-                            // Typed while the file was being written: that is not on disk yet.
-                            let still_modified = this.tabs[ix].editor.read(cx).value().as_ref() != written.as_str();
-                            this.tabs[ix].modified = still_modified;
-                            this.tabs[ix].on_disk = written;
-                            this.tabs[ix].stamp = None;
-                            if close_after && !still_modified {
-                                this.remove(ix, window, cx);
-                            }
+                    Ok(false) if by == SaveBy::Auto => this.reload_from_disk(window, cx),
+                    Ok(false) => this.ask_overwrite(&path, close, window, cx),
+                    Ok(true) => {
+                        // Typed while the file was being written: that is not on disk yet.
+                        let still_modified = this.tabs[ix].editor.read(cx).value().as_ref() != written.as_str();
+                        this.tabs[ix].modified = still_modified;
+                        this.tabs[ix].on_disk = written;
+                        this.tabs[ix].stamp = None;
+                        this.tabs[ix].disk_change = None;
+                        if close && !still_modified {
+                            this.remove(ix, window, cx);
                         }
                         cx.emit(EditorEvent::Saved);
                         cx.emit(EditorEvent::Changed);
                     }
-                    Some(Err(message)) => window.push_notification(Notification::error(message).closes_after(LONG), cx),
+                    Err(message) => window.push_notification(Notification::error(message).closes_after(LONG), cx),
                 }
                 cx.notify();
             })
@@ -531,7 +636,7 @@ impl EditorPane {
             .action("save-conflict-overwrite", "Overwrite", ui::ButtonKind::Danger, move |window, cx| {
                 pane.update(cx, |pane, cx| {
                     if let Some(ix) = pane.tabs.iter().position(|t| t.path == path) {
-                        pane.save(ix, close_after, true, window, cx);
+                        pane.save(ix, close_after, SaveBy::Overwrite, window, cx);
                     }
                 });
             })
@@ -546,13 +651,18 @@ impl EditorPane {
         }
     }
 
-    /// Closes a tab; asks first when it has unsaved changes.
+    /// Closes a tab. Unsaved changes are saved first; it asks only when the file was changed
+    /// on disk too, so one of the two texts has to go.
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
         if !tab.modified {
             self.remove(ix, window, cx);
+            return;
+        }
+        if tab.disk_change.is_none() {
+            self.save(ix, true, SaveBy::User, window, cx);
             return;
         }
         let name = tab.name.clone();
@@ -562,7 +672,7 @@ impl EditorPane {
         let find = move |pane: &EditorPane| pane.tabs.iter().position(|t| t.path == path);
         let (discard_pane, save_pane) = (pane.clone(), pane);
         let (discard_find, save_find) = (find.clone(), find);
-        ui::confirm("Unsaved changes", format!("{name} has changes that are not saved."), "close-cancel")
+        ui::confirm("Unsaved changes", format!("{name} has changes that are not saved, and it was changed on disk as well."), "close-cancel")
             .width(px(420.))
             .action("close-discard", "Discard changes", ui::ButtonKind::Danger, move |window, cx| {
                 discard_pane.update(cx, |pane, cx| {
@@ -571,10 +681,10 @@ impl EditorPane {
                     }
                 });
             })
-            .action("close-save", "Save and close", ui::ButtonKind::Primary(accent), move |window, cx| {
+            .action("close-save", "Overwrite and close", ui::ButtonKind::Primary(accent), move |window, cx| {
                 save_pane.update(cx, |pane, cx| {
                     if let Some(ix) = save_find(pane) {
-                        pane.save(ix, true, false, window, cx);
+                        pane.save(ix, true, SaveBy::Overwrite, window, cx);
                     }
                 });
             })
@@ -779,6 +889,14 @@ impl EditorPane {
             }
         }
         self.remove_tabs(&clean, anchor_id, window, cx);
+        // Unsaved text is saved and the tab closes; only a file that changed on disk too is asked about.
+        modified.retain(|path| match self.tabs.iter().position(|t| t.path == *path) {
+            Some(ix) if self.tabs[ix].disk_change.is_none() => {
+                self.save(ix, true, SaveBy::User, window, cx);
+                false
+            }
+            _ => true,
+        });
         match modified.as_slice() {
             [] => {}
             [path] => {
@@ -832,7 +950,7 @@ impl EditorPane {
         let accent = theme::active_accent(cx).color();
         let (discard_pane, save_pane) = (pane.clone(), pane);
         let save_paths = paths.clone();
-        let text = format!("{} files have changes that are not saved: {}.", names.len(), names.join(", "));
+        let text = format!("{} files have changes that are not saved, and were changed on disk as well: {}.", names.len(), names.join(", "));
         ui::confirm("Unsaved changes", text, "close-many-cancel")
             .width(px(440.))
             .cancel_label("Keep open")
@@ -842,11 +960,11 @@ impl EditorPane {
                     pane.remove_tabs(&ids, None, window, cx);
                 });
             })
-            .action("close-many-save", "Save all and close", ui::ButtonKind::Primary(accent), move |window, cx| {
+            .action("close-many-save", "Overwrite all and close", ui::ButtonKind::Primary(accent), move |window, cx| {
                 save_pane.update(cx, |pane, cx| {
                     for path in &save_paths {
                         if let Some(ix) = pane.tabs.iter().position(|t| t.path == *path) {
-                            pane.save(ix, true, false, window, cx);
+                            pane.save(ix, true, SaveBy::Overwrite, window, cx);
                         }
                     }
                 });
@@ -956,14 +1074,15 @@ impl EditorPane {
         self.views.iter().any(|v| v.key.starts_with("browser-"))
     }
 
-    /// Reads the open files that have no unsaved edits again and shows the new text when it
-    /// changed on disk (after Claude edited files, or another program did).
+    /// Reads the open files again that changed on disk (after Claude edited files, or another
+    /// program did). A tab without unsaved edits shows the new text; a tab with unsaved edits
+    /// keeps its text and gets a bar that asks what to do (see [`DiskChange`]).
     /// Only files whose modification time or length changed since they were read are read.
-    pub fn reload_unmodified(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let clean: Vec<(PathBuf, Option<FileStamp>)> = self
             .tabs
             .iter()
-            .filter(|t| !t.modified && !t.loading && t.error.is_none())
+            .filter(|t| !t.loading && t.error.is_none())
             .map(|t| (t.path.clone(), t.stamp))
             .collect();
         if clean.is_empty() {
@@ -985,15 +1104,34 @@ impl EditorPane {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                // Changes other programs made, for the local history: (file, text before, text now).
+                let mut outside: Vec<(PathBuf, String, String)> = Vec::new();
                 for (text, stamp, path) in read {
                     let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) else {
                         continue;
                     };
-                    // Edited while the file was being read: the user's text wins.
+                    tab.stamp = stamp;
+                    // Not a save of this tab that is still under way, or just done.
+                    if !tab.saving && text != tab.on_disk {
+                        outside.push((path.clone(), tab.on_disk.clone(), text.clone()));
+                    }
                     if tab.modified {
+                        // The user's text stays; they decide what happens with the other.
+                        let mine = tab.editor.read(cx).value();
+                        if text == tab.on_disk {
+                            // Touched, or put back as it was.
+                            tab.disk_change = None;
+                        } else if mine.as_ref() == text.as_str() {
+                            tab.on_disk = text;
+                            tab.modified = false;
+                            tab.disk_change = None;
+                            cx.emit(EditorEvent::Changed);
+                        } else if tab.disk_change.as_ref().is_none_or(|change| change.text != text) {
+                            let mergeable = api::merge_unsaved(&tab.on_disk, &mine, &text).is_some();
+                            tab.disk_change = Some(DiskChange { text, mergeable });
+                        }
                         continue;
                     }
-                    tab.stamp = stamp;
                     if tab.editor.read(cx).value().as_ref() == text.as_str() {
                         // Touched, or saved here: the text is what the tab shows.
                         tab.on_disk = text;
@@ -1018,11 +1156,100 @@ impl EditorPane {
                         tab.modified = false;
                     }
                 }
+                if !outside.is_empty() {
+                    cx.background_spawn(async move {
+                        for (path, before, now) in outside {
+                            api::history_record(&path, Some(&before), &now, api::HistoryOrigin::External);
+                        }
+                    })
+                    .detach();
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Carries out the answer to the bar of a tab whose file changed on disk under unsaved text.
+    fn answer_disk_change(&mut self, path: &Path, answer: DiskAnswer, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.path == path) else {
+            return;
+        };
+        let Some(change) = tab.disk_change.take() else {
+            return;
+        };
+        let shown = match answer {
+            DiskAnswer::Keep => None,
+            DiskAnswer::Load => {
+                // The unsaved text goes: it can be found again in the local history.
+                let (path, mine) = (tab.path.clone(), tab.editor.read(cx).value().to_string());
+                cx.background_spawn(async move { api::history_record(&path, None, &mine, api::HistoryOrigin::Dropped) }).detach();
+                Some(change.text.clone())
+            }
+            // Worked out again: the user may have typed since the bar came up.
+            DiskAnswer::Merge => match api::merge_unsaved(&tab.on_disk, &tab.editor.read(cx).value(), &change.text) {
+                Some(merged) => Some(merged),
+                None => {
+                    let text = format!("{} was changed on the same lines here and on disk, so the two can not be merged.", tab.name);
+                    tab.disk_change = Some(DiskChange { mergeable: false, ..change });
+                    window.push_notification(Notification::warning(text).closes_after(LONG), cx);
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        if let Some(text) = shown {
+            tab.modified = text != change.text;
+            // The cursor stays on its line when the editor is on screen.
+            let position = tab.markdown.as_ref().is_none_or(|doc| doc.mode.shows_editor()).then(|| tab.editor.read(cx).cursor_position());
+            let loading = std::mem::replace(&mut tab.loading, true); // set_value must not count as an edit
+            if let Some(doc) = tab.markdown.as_mut() {
+                doc.set_text(&text, cx);
+            }
+            tab.editor.update(cx, |editor, cx| {
+                editor.set_value(text, window, cx);
+                if let Some(position) = position {
+                    editor.set_cursor_position(position, window, cx);
+                }
+            });
+            tab.loading = loading;
+        }
+        // From here the text on disk is what this tab is compared with, so saving does not ask again.
+        tab.on_disk = change.text;
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
+    /// The bar above a tab whose file was changed on disk while the tab has unsaved text.
+    fn render_disk_bar(&self, tab: &OpenFile, change: &DiskChange, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = theme::active_accent(cx).color();
+        let answer = |id: &'static str, label: &'static str, kind: ui::ButtonKind, answer: DiskAnswer| {
+            let (pane, path) = (cx.weak_entity(), tab.path.clone());
+            ui::button(id, label, kind, false).on_click(move |_, window, cx| {
+                pane.update(cx, |this, cx| this.answer_disk_change(&path, answer, window, cx)).ok();
+            })
+        };
+        let text = if change.mergeable {
+            "Changed on disk while this tab has unsaved changes."
+        } else {
+            "Changed on disk, on lines with unsaved changes here."
+        };
+        div()
+            .id("disk-change-bar")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(theme::border())
+            .bg(theme::raised())
+            .child(div().flex_1().min_w_0().text_color(theme::amber_text()).child(text))
+            .when(change.mergeable, |bar| bar.child(answer("disk-change-merge", "Merge both", ui::ButtonKind::Primary(accent), DiskAnswer::Merge)))
+            .child(answer("disk-change-load", "Load from disk", ui::ButtonKind::Danger, DiskAnswer::Load))
+            .child(answer("disk-change-keep", "Keep mine", ui::ButtonKind::Secondary, DiskAnswer::Keep))
     }
 
     // ----- Markdown ------------------------------------------------------------------------
@@ -1481,6 +1708,15 @@ impl EditorPane {
                 menu.child(ui::menu_separator())
                     .child(copy("tab-menu-copy-path", "Copy Path", absolute, cx))
                     .child(copy("tab-menu-copy-rel", "Copy Path From Repository Root", file.rel.clone(), cx))
+                    .child(ui::menu_separator())
+                    .child({
+                        let path = file.path.clone();
+                        row("tab-menu-local-history", "Local History", None, true).on_click(cx.listener(move |this, _, _, cx| {
+                            this.tab_menu = None;
+                            cx.emit(EditorEvent::ShowHistory(path.clone()));
+                            cx.notify();
+                        }))
+                    })
             })
             .child(ui::menu_separator())
             .when(cfg!(target_os = "macos"), |menu| {
@@ -1668,7 +1904,7 @@ impl Render for EditorPane {
                                 .text_size(mono_size),
                         )
                     };
-                    match (&tab.markdown, &self.preview_actions) {
+                    let content = match (&tab.markdown, &self.preview_actions) {
                         (Some(doc), Some(actions)) => {
                             let preview = div()
                                 .id("md-preview")
@@ -1698,6 +1934,17 @@ impl Render for EditorPane {
                                 .into_any_element()
                         }
                         _ => editor().into_any_element(),
+                    };
+                    match &tab.disk_change {
+                        Some(change) => div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_disk_bar(tab, change, cx))
+                            .child(content)
+                            .into_any_element(),
+                        None => content,
                     }
                 }
             },

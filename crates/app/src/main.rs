@@ -23,6 +23,7 @@ mod files_panel;
 mod finish_dialog;
 mod git_log;
 mod git_panel;
+mod history_view;
 mod hunk_choices;
 mod image_view;
 mod markdown_preview;

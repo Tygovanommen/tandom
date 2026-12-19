@@ -57,6 +57,13 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   See [Git in detail](#git-in-detail) below.
 - **Search.** Double `Shift` (or `Cmd/Ctrl+Shift+O`) finds files by name and text across all repos
   of the ticket. In the file tree, just start typing a name to jump to it.
+- **Autosave and local history.** Files save themselves, as in PhpStorm: 15 seconds after you
+  stop typing, when you click into the terminal or the Claude panel, when you leave the window or
+  close the tab, and before a commit or another git action. Every save is kept for a week:
+  right-click a file or its tab and choose *Local History* to compare an earlier version with the
+  file as it is now, and *Revert to this version*. Changes another program makes to an open file
+  (Claude, git) are kept there too. When a file changes on disk while you have unsaved text in
+  it, a bar offers *Merge both*, *Load from disk* or *Keep mine*.
 - **Terminal.** A real terminal along the bottom of the window: your login shell, colours, `vim`,
   `htop`, `npm run dev`, Ctrl+C. Opening it starts one tab per repo, already in that repo's folder
   and named after it, so you never have to `cd`; `+` opens another shell in the repo of the tab
@@ -232,12 +239,6 @@ changes.
   first.
 - **The app is unsigned.** A build you make yourself opens normally. A downloaded build is stopped
   by Gatekeeper until signing is set up (see [Download](#download)).
-
-## Not there yet
-
-Code intelligence (go to definition, completion): open the repo in PhpStorm or Zed for that.
-Editing in the unified diff layout (switch to side by side). In Vue
-templates, `{{ }}` interpolations are not highlighted as code. Signed and notarized builds.
 
 ## Development
 

@@ -247,7 +247,7 @@ fn hide_home(text: &str, home: Option<&Path>) -> String {
 }
 
 /// `2026-12-18 19:33:42` in local time (the offset comes from libc on Unix), else UTC with a `Z`.
-fn timestamp(time: SystemTime) -> String {
+pub(crate) fn timestamp(time: SystemTime) -> String {
     let secs = time.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (offset, suffix) = match local_offset(secs) {
         Some(offset) => (offset, ""),

@@ -70,6 +70,14 @@ pub struct Agents {
     /// The CLI reported a subagent as a task: from then on the runs are the truth, not the tool
     /// rows. Background commands do not count: they never had a tool row to stand in for them.
     pub reported: bool,
+    /// How many tasks the CLI last said run in the background, of any kind (also ones that have
+    /// no run here, such as monitors).
+    pub background: usize,
+    /// Turns the CLI began and has not ended yet: the user's, and the ones it runs on its own
+    /// to report a background task that ended (which can begin before the user's has ended).
+    pub open_turns: u32,
+    /// A background task ended and the CLI has not begun the turn that reports it yet.
+    pub report_owed: bool,
 }
 
 impl Agents {
@@ -155,10 +163,45 @@ impl Agents {
         for run in self.runs.iter_mut().filter(|run| run.ended.is_none()) {
             run.ended = Some((AgentOutcome::Stopped, now));
         }
+        self.background = 0;
+        self.open_turns = 0;
+        self.report_owed = false;
     }
 
     pub fn running(&self) -> impl Iterator<Item = &AgentRun> {
         self.runs.iter().filter(|run| run.ended.is_none())
+    }
+
+    /// The CLI began a turn; it reports what ended in the background so far.
+    pub fn turn_began(&mut self) {
+        self.open_turns += 1;
+        self.report_owed = false;
+    }
+
+    /// One of the CLI's turns ended.
+    pub fn turn_done(&mut self) {
+        self.open_turns = self.open_turns.saturating_sub(1);
+    }
+
+    /// The CLI's count of background tasks changed. One that left ended: the CLI will begin a
+    /// turn of its own to report it.
+    pub fn background_tasks(&mut self, count: usize) {
+        if count < self.background {
+            self.report_owed = true;
+        }
+        self.background = count;
+    }
+
+    /// Claude is not done with the session yet: a subagent or command runs on, a turn is under
+    /// way, or one is still to come for a background task that ended. The sound waits.
+    pub fn busy(&self) -> bool {
+        self.running().next().is_some() || self.background > 0 || self.open_turns > 0 || self.report_owed
+    }
+
+    /// Only a report is owed and nothing else runs: if no turn begins after a short wait, the
+    /// CLI reported it inside a turn of its own and the session is done.
+    pub fn only_report_owed(&self) -> bool {
+        self.report_owed && self.running().next().is_none() && self.background == 0 && self.open_turns == 0
     }
 
     /// Forgets the runs that ended more than [`LINGER`] ago. Whether any went.
@@ -409,6 +452,49 @@ mod tests {
         assert!(agents.runs[1].ended.is_none());
         agents.process_gone();
         assert_eq!(agents.runs[1].ended.map(|(o, _)| o), Some(AgentOutcome::Stopped));
+    }
+
+    #[test]
+    fn busy_until_the_cli_reported_every_background_task() {
+        // a background subagent ended while the user's turn ran: the CLI ends that turn, then
+        // begins one of its own to report it
+        let mut agents = Agents::default();
+        agents.turn_began();
+        agents.background_tasks(1);
+        agents.started("bg".into(), "b".into(), None, true, None);
+        agents.ended("bg", AgentOutcome::Completed);
+        agents.background_tasks(0);
+        agents.turn_done();
+        assert!(agents.busy());
+        assert!(agents.only_report_owed());
+        agents.turn_began();
+        assert!(agents.busy());
+        assert!(!agents.only_report_owed());
+        agents.turn_done();
+        assert!(!agents.busy());
+
+        // the report's turn can begin before the user's has ended
+        let mut agents = Agents::default();
+        agents.turn_began();
+        agents.background_tasks(2);
+        agents.background_tasks(1);
+        agents.turn_began();
+        agents.turn_done();
+        assert!(agents.busy());
+        agents.turn_done();
+        // the other task still runs
+        assert!(agents.busy());
+        agents.background_tasks(0);
+        agents.turn_began();
+        agents.turn_done();
+        assert!(!agents.busy());
+
+        // a task the CLI counts but that has no run here (a monitor) keeps it busy too
+        let mut agents = Agents::default();
+        agents.background_tasks(1);
+        assert!(agents.busy());
+        agents.process_gone();
+        assert!(!agents.busy());
     }
 
     #[test]

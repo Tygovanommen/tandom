@@ -248,6 +248,15 @@ pub enum ClaudeEvent {
     /// A subagent or background command finished (`system`/`task_notification`). Also sent for
     /// other tasks: ignore a `task_id` no `AgentStarted` or `CommandStarted` named.
     AgentEnded { task_id: String, outcome: AgentOutcome },
+    /// The CLI began a turn (its `system`/`init` line, printed at the start of every turn): one
+    /// the user sent, or one it runs on its own to report a background task that ended. Its
+    /// [`Done`](ClaudeEvent::Done) follows. Only sent by Claude Code.
+    TurnBegan,
+    /// How many tasks of the session run in the background now: subagents, shell commands,
+    /// monitors and the rest (`system`/`background_tasks_changed`, sent whenever that list
+    /// changes). When one ends, the CLI runs a turn of its own to report it. Only sent by
+    /// Claude Code.
+    BackgroundTasks(usize),
 }
 
 /// How a subagent or background command ended.

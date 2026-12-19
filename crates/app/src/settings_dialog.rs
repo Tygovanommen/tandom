@@ -7,8 +7,9 @@
 //! The pages: Appearance (font size, reduced motion), Workspaces (the projects folder),
 //! Notifications (cards, system notifications, sounds), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: sign-in and what a new session
-//! starts with; dev servers; and, as a subsection, the instructions sent along with every
-//! session's prompt) and Updates. Every change is applied and saved at once by the shell
+//! starts with; dev servers) with its subpages indented below it: Instructions (sent along with
+//! every session's prompt, and the commit-message prompt) and Integrations (MCP servers,
+//! skills); and About. Every change is applied and saved at once by the shell
 //! (`SettingsEvent`), so there is nothing to confirm: Escape or the cross closes the dialog.
 
 use std::path::PathBuf;
@@ -50,20 +51,32 @@ enum Page {
     Appearance,
     Workspaces,
     Notifications,
+    /// AI agents: which agent new sessions use, a card per agent, and dev servers. Its
+    /// subpages follow it.
     Agents,
+    Instructions,
     Integrations,
     Updates,
 }
 
 impl Page {
-    const ALL: [Page; 6] = [
+    const ALL: [Page; 7] = [
         Page::Appearance,
         Page::Workspaces,
         Page::Notifications,
         Page::Agents,
+        Page::Instructions,
         Page::Integrations,
         Page::Updates,
     ];
+
+    /// The page it sits under in the sidebar, indented below it.
+    fn parent(self) -> Option<Page> {
+        match self {
+            Page::Instructions | Page::Integrations => Some(Page::Agents),
+            _ => None,
+        }
+    }
 
     fn title(self) -> &'static str {
         match self {
@@ -71,20 +84,22 @@ impl Page {
             Page::Workspaces => "Workspaces",
             Page::Notifications => "Notifications",
             Page::Agents => "AI agents",
+            Page::Instructions => "Instructions",
             Page::Integrations => "Integrations",
             Page::Updates => "About",
         }
     }
 
     /// The line under the page's title.
-    fn intro(self) -> &'static str {
+    fn intro(self) -> SharedString {
         match self {
-            Page::Appearance => "How Tandom looks and moves.",
-            Page::Workspaces => "Where Tandom finds your workspaces.",
-            Page::Notifications => "How you hear that a ticket is done or waiting for you.",
-            Page::Agents => "The coding agents that work in your tickets: how each signs in, what a new session starts with, and what every session is told on top of what you type.",
-            Page::Integrations => "MCP servers every session can use, and skills Claude can call on.",
-            Page::Updates => "Your version, updates, and what to send when something goes wrong.",
+            Page::Appearance => "How Tandom looks and moves.".into(),
+            Page::Workspaces => "Where Tandom finds your workspaces.".into(),
+            Page::Notifications => "How you hear that a ticket is done or waiting for you.".into(),
+            Page::Agents => "The coding agents that work in your tickets: which one a new session talks to, how each signs in, and what a new session of it starts with.".into(),
+            Page::Instructions => "What every session is told on top of what you type, and what \"Generate commit message\" asks for.".into(),
+            Page::Integrations => "MCP servers every session can use, and skills Claude can call on.".into(),
+            Page::Updates => "Your version, updates, and what to send when something goes wrong.".into(),
         }
     }
 
@@ -94,6 +109,7 @@ impl Page {
             Page::Workspaces => assets::ICON_FOLDER,
             Page::Notifications => "icons/bell.svg",
             Page::Agents => assets::ICON_SPARKLES,
+            Page::Instructions => "icons/pencil.svg",
             Page::Integrations => assets::ICON_LINK,
             Page::Updates => "icons/info.svg",
         }
@@ -106,6 +122,7 @@ impl Page {
             Page::Workspaces => "settings-page-workspaces",
             Page::Notifications => "settings-page-notifications",
             Page::Agents => "settings-page-agents",
+            Page::Instructions => "settings-page-instructions",
             Page::Integrations => "settings-page-integrations",
             Page::Updates => "settings-page-updates",
         }
@@ -127,20 +144,23 @@ impl Page {
             Page::Agents => &[
                 "Agent",
                 "AI",
+                "New sessions",
+                "Start with",
+                "Provider",
                 "Sign in with",
                 "API key",
                 "login",
+                "ChatGPT",
                 "Model",
                 "Effort",
                 "Permissions",
                 "Sandbox",
-                "New sessions",
-                "Start with",
-                "Provider",
                 "Dev servers",
                 "browser",
-                "ChatGPT",
+            ],
+            Page::Instructions => &[
                 "General instructions",
+                "Every session",
                 "Project instructions",
                 "This workspace",
                 "Commit message",
@@ -699,10 +719,13 @@ impl SettingsDialog {
             vec![div().px(px(8.)).py(px(6.)).text_size(theme::font_small()).text_color(theme::muted()).child("No setting matches that.").into_any_element()]
         } else {
             pages
-                .into_iter()
-                .map(|page| {
+                .iter()
+                .map(|&page| {
                     let selected = page == self.page;
+                    // a subpage lines its icon up with its parent's title, while the parent is listed
+                    let nested = page.parent().is_some_and(|parent| pages.contains(&parent));
                     ui::menu_row(page.id(), selected)
+                        .when(nested, |row| row.pl(px(30.)))
                         .child(ui::glyph(page.icon(), px(14.), if selected { theme::white() } else { theme::text_soft() }))
                         .child(div().truncate().child(marked(page.title(), &self.query, accent)))
                         .on_click(cx.listener(move |this, _, _, cx| this.select(page, cx)))
@@ -775,6 +798,7 @@ impl SettingsDialog {
             Page::Workspaces => self.render_workspaces(cx),
             Page::Notifications => self.render_notifications(cx),
             Page::Agents => self.render_agents(cx),
+            Page::Instructions => self.render_instructions(cx),
             Page::Integrations => self.render_integrations(cx),
             Page::Updates => self.render_updates(cx),
         };
@@ -989,9 +1013,8 @@ impl SettingsDialog {
     }
 
     /// The AI agents page: which agent new sessions use, a card per agent (its mark, how it
-    /// signs in, what a new session starts with), dev servers, and, as a subsection, the
-    /// instructions sent along with every session's prompt. Every agent in [`Provider::ALL`]
-    /// gets its card.
+    /// signs in, what a new session starts with) and dev servers. Every agent in
+    /// [`Provider::ALL`] gets its card; the instructions and the integrations are subpages.
     fn render_agents(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let accent = theme::active_accent(cx).color();
         let view = cx.entity();
@@ -1052,7 +1075,6 @@ impl SettingsDialog {
                 cx,
             )],
         ));
-        cards.extend(self.render_instructions(cx));
         cards
     }
 
@@ -1512,7 +1534,8 @@ mod tests {
         assert_eq!(found("sound"), vec![Page::Notifications]);
         assert_eq!(found("projects"), vec![Page::Workspaces]);
         assert_eq!(found("model"), vec![Page::Agents]);
-        assert_eq!(found("commit message"), vec![Page::Agents]);
+        assert_eq!(found("openai"), vec![Page::Agents]);
+        assert_eq!(found("commit message"), vec![Page::Instructions]);
         assert_eq!(found("skill"), vec![Page::Integrations]);
         assert_eq!(found("version"), vec![Page::Updates]);
         assert!(found("nothing like this").is_empty());

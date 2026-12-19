@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::base::input::InputContextMenuCapabilities;
@@ -61,6 +62,33 @@ pub enum TabIcon {
     Glyph(&'static str),
     /// The file-type icon for this file name.
     File(SharedString),
+    /// A picture the view supplies (a web page's favicon), read on every render; the glyph
+    /// while it has none or it cannot be drawn.
+    Image(TabImage, &'static str),
+}
+
+/// Reads a [`TabIcon::Image`]'s picture from its view.
+pub type TabImage = Rc<dyn Fn(&App) -> Option<Arc<Image>>>;
+
+impl TabIcon {
+    fn render(&self, cx: &App) -> AnyElement {
+        match self {
+            TabIcon::Glyph(path) => ui::glyph(path, theme::icon_size(), theme::muted()).into_any_element(),
+            TabIcon::File(name) => ui::file_icon(file_icons::for_file(name)).into_any_element(),
+            TabIcon::Image(image, fallback) => match image(cx) {
+                Some(image) => {
+                    let fallback = *fallback;
+                    img(image)
+                        .size(theme::icon_size())
+                        .flex_none()
+                        .object_fit(ObjectFit::Contain)
+                        .with_fallback(move || ui::glyph(fallback, theme::icon_size(), theme::muted()).into_any_element())
+                        .into_any_element()
+                }
+                None => ui::glyph(fallback, theme::icon_size(), theme::muted()).into_any_element(),
+            },
+        }
+    }
 }
 
 /// A tab that shows something other than a file editor: the in-app browser, a Markdown
@@ -881,7 +909,9 @@ impl EditorPane {
         .detach();
         let focus = browser.read(cx).focus_handle(cx);
         let title = |browser: &BrowserPanel, _: &App| browser.tab_title();
-        self.open_view_focused(key, TabIcon::Glyph(assets::ICON_GLOBE), browser, title, Some(focus), take_focus, window, cx);
+        let favicon = browser.clone();
+        let icon = TabIcon::Image(Rc::new(move |cx| favicon.read(cx).favicon()), assets::ICON_GLOBE);
+        self.open_view_focused(key, icon, browser, title, Some(focus), take_focus, window, cx);
     }
 
     /// Shows `path` in a browser tab keyed by the path, so opening it again shows that tab.
@@ -1158,10 +1188,7 @@ impl EditorPane {
                 }
                 Tab::View(ix) => {
                     let view = &self.views[ix];
-                    let icon = match &view.icon {
-                        TabIcon::Glyph(path) => ui::glyph(path, theme::icon_size(), theme::muted()).into_any_element(),
-                        TabIcon::File(name) => ui::file_icon(file_icons::for_file(name)).into_any_element(),
-                    };
+                    let icon = view.icon.render(cx);
                     (
                         ElementId::Name(format!("editor-tab-{}", view.key).into()),
                         ElementId::Name(format!("close-tab-{}", view.key).into()),
@@ -1575,10 +1602,7 @@ impl EditorPane {
                 }
                 Tab::View(ix) => {
                     let view = &self.views[ix];
-                    let icon = match &view.icon {
-                        TabIcon::Glyph(path) => ui::glyph(path, theme::icon_size(), theme::muted()).into_any_element(),
-                        TabIcon::File(name) => ui::file_icon(file_icons::for_file(name)).into_any_element(),
-                    };
+                    let icon = view.icon.render(cx);
                     (icon, (view.title)(cx), SharedString::default())
                 }
             };

@@ -118,21 +118,15 @@ fn read_git_file(repo: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(git_path(repo, name)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// What is in progress in `repo`, if anything: one git call (and file checks).
+/// What is in progress in `repo`, if anything: file checks in its own git folder (these files
+/// are kept per worktree), without starting git, as the status poll asks every few seconds.
 pub fn operation(repo: &Path) -> Option<Operation> {
+    let (own, _) = git::git_dirs(repo)?;
     let names = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
-    let mut args = vec!["rev-parse"];
-    for name in names {
-        args.extend(["--git-path", name]);
-    }
-    let result = git::run(repo, &args);
-    if !result.ok() {
-        return None;
-    }
-    let found: Vec<bool> = result.stdout.lines().map(|line| repo.join(line.trim()).exists()).collect();
-    let at = |ix: usize| found.get(ix).copied().unwrap_or(false);
+    let found = names.map(|name| own.join(name).exists());
+    let at = |ix: usize| found[ix];
     // `git am` uses rebase-apply too, with an `applying` file
-    let am = at(1) && git_path(repo, "rebase-apply/applying").exists();
+    let am = at(1) && own.join("rebase-apply/applying").exists();
     if at(0) || (at(1) && !am) {
         Some(Operation::Rebase)
     } else if at(2) {

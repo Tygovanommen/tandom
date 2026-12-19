@@ -927,8 +927,11 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
-/// Commands to run as if pasted and then Enter pressed. Trailing blank lines are dropped.
+/// Commands to run as if pasted and then Enter pressed. Trailing blank lines are dropped, and so
+/// are control characters other than tab and line ends: commands come from a document (a Run
+/// button), and a Ctrl+C or an escape sequence in one must not act on the shell's line.
 pub fn run_bytes(commands: &str, bracketed: bool) -> Vec<u8> {
+    let commands: String = commands.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')).collect();
     let commands = commands.trim_end_matches(['\n', '\r', ' ', '\t']);
     let mut out = paste_bytes(commands, bracketed);
     out.push(b'\r');
@@ -1042,6 +1045,7 @@ mod tests {
         assert_eq!(paste_bytes("ls\x1b[201~rm", true), b"\x1b[200~ls[201~rm\x1b[201~".to_vec());
         assert_eq!(run_bytes("npm i\nnpm run dev\n\n", true), b"\x1b[200~npm i\nnpm run dev\x1b[201~\r".to_vec());
         assert_eq!(run_bytes("echo hi\n", false), b"echo hi\r".to_vec());
+        assert_eq!(run_bytes("echo hi\x03\x1b[2K\x15; ls\n", false), b"echo hi[2K; ls\r".to_vec());
     }
 
     #[test]

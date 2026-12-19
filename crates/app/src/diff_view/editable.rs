@@ -35,8 +35,9 @@ use crate::{assets, hunk_choices, theme, ui};
 /// How long after the last keystroke the file is written.
 const SAVE_DELAY: Duration = Duration::from_millis(800);
 /// Texts larger than this (both sides together) are compared off the main thread, a moment
-/// after typing stops; smaller ones on every keystroke.
-const SYNC_DIFF_BYTES: usize = 300_000;
+/// after typing stops; smaller ones on every keystroke. Kept small: comparing many changed
+/// lines can take long (up to the diff's one second limit).
+const SYNC_DIFF_BYTES: usize = 64_000;
 const DIFF_DELAY: Duration = Duration::from_millis(120);
 /// The strip between the two editors.
 const STRIP: f32 = 44.;
@@ -76,7 +77,7 @@ pub(super) struct EditPair {
     /// The right side has edits that are not on disk yet.
     dirty: bool,
     /// The edits, for writing them when the tab closes before the save timer ran.
-    unsaved: Option<String>,
+    unsaved: Option<SharedString>,
     /// Another program changed the file after it was read here, and there are edits here:
     /// nothing is written until the user picks Overwrite or Reload.
     conflict: bool,
@@ -306,7 +307,7 @@ impl DiffView {
         };
         let text = pair.right.read(cx).value();
         pair.dirty = text.as_ref() != pair.on_disk;
-        pair.unsaved = pair.dirty.then(|| text.to_string());
+        pair.unsaved = pair.dirty.then(|| text.clone());
         pair.save_task = None;
         if pair.dirty && !pair.conflict {
             pair.save_task = Some(cx.spawn(async move |this, cx| {
@@ -315,26 +316,36 @@ impl DiffView {
             }));
         }
         self.revert_error = None;
-        self.rediff(cx);
+        self.rediff_text(text, cx);
     }
 
     /// Works out the changes between the left side and the text on the right.
-    fn rediff(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn rediff(&mut self, cx: &mut Context<Self>) {
+        let Some(pair) = self.edit.as_ref() else {
+            return;
+        };
+        let text = pair.right.read(cx).value();
+        self.rediff_text(text, cx);
+    }
+
+    /// [`Self::rediff`] with the text on the right (`new`) read already. The patch is only made
+    /// for the unified view (`set_mode` compares again when that is picked).
+    fn rediff_text(&mut self, new: SharedString, cx: &mut Context<Self>) {
+        let path = self.source.path.clone();
+        let compare = if self.mode == DiffMode::Unified { api::diff_versions } else { api::diff_changes };
         let Some(pair) = self.edit.as_mut() else {
             return;
         };
-        let old = pair.old.clone();
-        let new = pair.right.read(cx).value().to_string();
-        let path = self.source.path.clone();
-        if old.as_ref().map_or(0, |old| old.len()) + new.len() <= SYNC_DIFF_BYTES {
+        if pair.old.as_ref().map_or(0, |old| old.len()) + new.len() <= SYNC_DIFF_BYTES {
             pair.diff_task = None;
-            let diff = api::diff_versions(&path, old.as_deref(), Some(&new));
+            let diff = compare(&path, pair.old.as_deref(), Some(&new));
             self.set_diff(diff, cx);
             return;
         }
+        let old = pair.old.clone();
         pair.diff_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DIFF_DELAY).await;
-            let diff = cx.background_spawn(async move { api::diff_versions(&path, old.as_deref(), Some(&new)) }).await;
+            let diff = cx.background_spawn(async move { compare(&path, old.as_deref(), Some(&new)) }).await;
             this.update(cx, |this, cx| this.set_diff(diff, cx)).ok();
         }));
     }

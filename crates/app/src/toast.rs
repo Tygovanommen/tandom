@@ -89,7 +89,8 @@ fn start(clock: Rc<RefCell<Clock>>, window: &mut Window, cx: &mut Context<Notifi
             let running = note.update_in(cx, |note, window, cx| {
                 let now = Instant::now();
                 let mut clock = clock.borrow_mut();
-                clock.paused = clock.is_hovered(window, cx);
+                let hovered = clock.is_hovered(window, cx);
+                let was_paused = std::mem::replace(&mut clock.paused, hovered);
                 if !clock.paused {
                     clock.left = clock.left.saturating_sub(now - last);
                 }
@@ -98,7 +99,10 @@ fn start(clock: Rc<RefCell<Clock>>, window: &mut Window, cx: &mut Context<Notifi
                     note.dismiss(window, cx);
                     return false;
                 }
-                cx.notify();
+                // a paused bar stands still: draw it again only when it turns grey
+                if !clock.paused || !was_paused {
+                    cx.notify();
+                }
                 true
             });
             if !matches!(running, Ok(true)) {

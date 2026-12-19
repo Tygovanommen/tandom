@@ -429,7 +429,7 @@ impl crate::ops::Log for ProgressLog<'_> {
 // ---------------------------------------------------------------------------------------------
 
 pub use crate::commit_message::RepoChanges as CommitChanges;
-pub use crate::diff::{diff_versions, Change as DiffChange, ChangeKind, FileDiff};
+pub use crate::diff::{diff_changes, diff_versions, Change as DiffChange, ChangeKind, FileDiff};
 pub use crate::gitops::{
     BranchList, BranchOverview, GitError, GitErrorKind, GitPrefs, LocalBranch, Outgoing, PartialFile, UpdateMethod, Version,
 };

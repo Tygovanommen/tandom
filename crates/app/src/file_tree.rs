@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use tandom_core::api::{self, FileChange, RepoStatus};
 
@@ -58,6 +59,68 @@ pub fn load_dir(dir: &Path) -> Vec<Node> {
     nodes
 }
 
+/// What a folder's rows were read from, cheap to check again (no listing, no git): the times of
+/// the folder, of the folders joined into its rows, and of the ignore files that apply. A
+/// folder only gets or loses entries when its own time changes, so a refresh skips a folder
+/// whose stamp is the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirStamp(Vec<Option<SystemTime>>);
+
+impl DirStamp {
+    /// The stamp of `dir` as read into `nodes`. Blocking: call it on the background executor.
+    pub fn of(dir: &Path, nodes: &[Node]) -> Self {
+        let time = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+        let mut times = vec![time(dir)];
+        // the folders of each row, "a" and "b" of "a / b": what they hold decides the chain,
+        // their ignore files whether it is dimmed
+        for node in nodes.iter().filter(|node| node.is_dir) {
+            let mut at = node.path.as_path();
+            while at != dir && at.starts_with(dir) {
+                times.push(time(at));
+                times.push(time(&at.join(".gitignore")));
+                let Some(up) = at.parent() else { break };
+                at = up;
+            }
+        }
+        // the ignore files from here up to the repo's root
+        let mut at = Some(dir);
+        while let Some(folder) = at {
+            times.push(time(&folder.join(".gitignore")));
+            if folder.join(".git").exists() {
+                times.push(time(&folder.join(".git/info/exclude")));
+                break;
+            }
+            at = folder.parent();
+        }
+        DirStamp(times)
+    }
+
+    /// Something in it changed after `since` (less a margin for file systems that keep times
+    /// coarsely): what was read with it may already be out of date.
+    fn changed_after(&self, since: SystemTime) -> bool {
+        let since = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
+        self.0.iter().flatten().any(|time| *time >= since)
+    }
+}
+
+/// What a folder was last read as: its stamp and its rows.
+pub type Known = (DirStamp, Vec<Node>);
+
+/// Reads `dir` again for a refresh, unless it is as `known` (its stamp and rows) says. `None`:
+/// unchanged. The stamp is left out (so the next refresh reads again) when the folder changed
+/// while it was read.
+pub fn reload_dir(dir: &Path, known: Option<(&DirStamp, &[Node])>) -> Option<(Vec<Node>, Option<DirStamp>)> {
+    if let Some((stamp, nodes)) = known {
+        if DirStamp::of(dir, nodes) == *stamp {
+            return None;
+        }
+    }
+    let started = SystemTime::now();
+    let nodes = load_dir(dir);
+    let stamp = Some(DirStamp::of(dir, &nodes)).filter(|stamp| !stamp.changed_after(started));
+    Some((nodes, stamp))
+}
+
 /// A repo of the ticket: one root of the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRoot {
@@ -90,6 +153,8 @@ pub struct TreeModel {
     roots: Vec<RepoRoot>,
     expanded: HashSet<PathBuf>,
     children: HashMap<PathBuf, Vec<Node>>,
+    /// What each loaded folder was read from; missing: read it again on the next refresh.
+    stamps: HashMap<PathBuf, DirStamp>,
 }
 
 impl TreeModel {
@@ -97,7 +162,7 @@ impl TreeModel {
     pub fn new(roots: Vec<RepoRoot>, expanded: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut open: HashSet<PathBuf> = expanded.into_iter().collect();
         open.extend(roots.iter().map(|r| r.dir.clone()));
-        TreeModel { roots, expanded: open, children: HashMap::new() }
+        TreeModel { roots, expanded: open, children: HashMap::new(), stamps: HashMap::new() }
     }
 
     pub fn roots(&self) -> &[RepoRoot] {
@@ -162,12 +227,21 @@ impl TreeModel {
     }
 
     /// Whether the folder's contents differ from what it had.
-    pub fn set_children(&mut self, dir: PathBuf, nodes: Vec<Node>) -> bool {
+    pub fn set_children(&mut self, dir: PathBuf, nodes: Vec<Node>, stamp: Option<DirStamp>) -> bool {
+        match stamp {
+            Some(stamp) => self.stamps.insert(dir.clone(), stamp),
+            None => self.stamps.remove(&dir),
+        };
         if self.children.get(&dir) == Some(&nodes) {
             return false;
         }
         self.children.insert(dir, nodes);
         true
+    }
+
+    /// What `dir` was last read as, for [`reload_dir`].
+    pub fn known(&self, dir: &Path) -> Option<Known> {
+        Some((self.stamps.get(dir)?.clone(), self.children.get(dir)?.clone()))
     }
 
     /// Open folders that are on screen but whose contents were not read yet.
@@ -349,7 +423,7 @@ impl Changes {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_dir, Change, Changes, Node, RepoRoot, RowKind, Selection, TreeModel};
+    use super::{load_dir, reload_dir, Change, Changes, DirStamp, Node, RepoRoot, RowKind, Selection, TreeModel};
     use std::fs;
     use std::path::{Path, PathBuf};
     use tandom_core::api::{FileChange, RepoStatus};
@@ -364,8 +438,8 @@ mod tests {
             RepoRoot { name: "frontend".into(), dir: "/t/frontend".into() },
         ];
         let mut tree = TreeModel::new(roots, []);
-        tree.set_children("/t/backend".into(), vec![node("/t/backend/app", "app", true), node("/t/backend/a.php", "a.php", false)]);
-        tree.set_children("/t/frontend".into(), vec![node("/t/frontend/nuxt.config.ts", "nuxt.config.ts", false)]);
+        tree.set_children("/t/backend".into(), vec![node("/t/backend/app", "app", true), node("/t/backend/a.php", "a.php", false)], None);
+        tree.set_children("/t/frontend".into(), vec![node("/t/frontend/nuxt.config.ts", "nuxt.config.ts", false)], None);
         tree
     }
 
@@ -379,7 +453,7 @@ mod tests {
 
         tree.toggle(Path::new("/t/backend/app"));
         assert_eq!(tree.missing(), [PathBuf::from("/t/backend/app")]);
-        tree.set_children("/t/backend/app".into(), vec![node("/t/backend/app/User.php", "User.php", false)]);
+        tree.set_children("/t/backend/app".into(), vec![node("/t/backend/app/User.php", "User.php", false)], None);
         assert_eq!(labels(&tree), ["backend", "  app", "    User.php", "  a.php", "frontend", "  nuxt.config.ts"]);
         assert!(tree.rows()[1].expanded);
         assert_eq!(tree.expanded_dirs(), [PathBuf::from("/t/backend/app")]);
@@ -395,7 +469,7 @@ mod tests {
     fn selection_click_cmd_and_shift() {
         let mut tree = model();
         tree.toggle(Path::new("/t/backend/app"));
-        tree.set_children("/t/backend/app".into(), vec![node("/t/backend/app/User.php", "User.php", false)]);
+        tree.set_children("/t/backend/app".into(), vec![node("/t/backend/app/User.php", "User.php", false)], None);
         // backend, app, User.php, a.php, frontend, nuxt.config.ts
         let rows = tree.rows();
         let p = |s: &str| PathBuf::from(s);
@@ -458,6 +532,36 @@ mod tests {
         assert_eq!(labels, ["app / Http / Controllers", "empty", "routes", "composer.json"]);
         assert_eq!(nodes[0].path, tmp.join("app/Http/Controllers"));
         assert!(nodes[1].is_dir);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reload_skips_a_folder_until_it_or_a_joined_folder_or_an_ignore_file_changes() {
+        let tmp = std::env::temp_dir().join(format!("ws-tree-reload-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("a/b")).unwrap();
+        fs::write(tmp.join("a/b/x.txt"), "").unwrap();
+        fs::write(tmp.join("f.txt"), "").unwrap();
+        let (nodes, stamp) = reload_dir(&tmp, None).unwrap();
+        let labels = |nodes: &[Node]| nodes.iter().map(|n| n.label.clone()).collect::<Vec<_>>();
+        assert_eq!(labels(&nodes), ["a / b", "f.txt"]);
+        // read just now: not trusted yet, so this reads again
+        assert!(stamp.is_none());
+        let stamp = DirStamp::of(&tmp, &nodes);
+        assert!(reload_dir(&tmp, Some((&stamp, &nodes))).is_none());
+        // a file's text changes nothing in the tree
+        fs::write(tmp.join("f.txt"), "more").unwrap();
+        assert!(reload_dir(&tmp, Some((&stamp, &nodes))).is_none());
+        // a second entry in "a" breaks the chain: "a" changed, not the folder itself
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::write(tmp.join("a/y.txt"), "").unwrap();
+        let (nodes2, _) = reload_dir(&tmp, Some((&stamp, &nodes))).unwrap();
+        assert_eq!(labels(&nodes2), ["a", "f.txt"]);
+        // an ignore file that comes or changes reads again
+        let stamp2 = DirStamp::of(&tmp, &nodes2);
+        assert!(reload_dir(&tmp, Some((&stamp2, &nodes2))).is_none());
+        fs::write(tmp.join(".gitignore"), "f.txt\n").unwrap();
+        assert!(reload_dir(&tmp, Some((&stamp2, &nodes2))).is_some());
         let _ = fs::remove_dir_all(&tmp);
     }
 

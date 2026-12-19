@@ -7106,6 +7106,7 @@ dependencies = [
  "ignore",
  "imagesize",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "similar",

@@ -293,9 +293,28 @@ fn link_end(line: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// Whether a link may go to the system without asking: web pages and e-mail. Anything else
+/// (`file:`, `vscode:`, an app's own scheme) starts some other app, which a link in a README or in
+/// Claude's answer should not do with one click.
+pub fn opens_without_asking(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"].iter().any(|scheme| lower.starts_with(scheme))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_and_mail_links_open_without_asking() {
+        assert!(opens_without_asking("https://example.com"));
+        assert!(opens_without_asking("HTTP://localhost:3000"));
+        assert!(opens_without_asking("mailto:a@b.test"));
+        assert!(!opens_without_asking("file:///Applications/Calculator.app"));
+        assert!(!opens_without_asking("vscode://file/etc/passwd"));
+        assert!(!opens_without_asking("x-apple.systempreferences:"));
+        assert!(!opens_without_asking("javascript:alert(1)"));
+    }
 
     fn urls(text: &str) -> Vec<String> {
         find(text).into_iter().map(|link| link.url).collect()

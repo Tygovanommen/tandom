@@ -45,13 +45,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The file name is what the app's updater looks for (crates/core/src/update.rs).
-      - name: Build and disk image
+      # The secret is the release key in base64: base64 < ~/.config/tandom/release-signing.pk8
+      - name: Build, disk image and signature
+        env:
+          TANDOM_SIGNING_KEY: ${{ secrets.TANDOM_SIGNING_KEY }}
         run: scripts/build-dmg.sh
       - uses: actions/upload-artifact@v4
         with:
           name: Tandom-macos-arm64
           if-no-files-found: error
-          path: dist/*.dmg
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sig
 
   # A v* tag (scripts/release.sh) publishes the builds as a GitHub release, which is where the
   # app's "Check for updates" looks.

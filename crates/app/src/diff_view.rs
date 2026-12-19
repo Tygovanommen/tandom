@@ -342,8 +342,12 @@ impl DiffView {
     }
 
     fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
-        self.mode = mode;
+        let was = std::mem::replace(&mut self.mode, mode);
         if mode == DiffMode::Unified {
+            if self.edit.is_some() && was != mode {
+                // the side-by-side view compares without making the patch
+                self.rediff(cx);
+            }
             self.show_patch(cx);
         }
         self.state.update(cx, |state, cx| state.set_mode(mode, cx));

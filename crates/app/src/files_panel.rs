@@ -252,25 +252,41 @@ impl FilesPanel {
 
     /// Reads the open folders that were not read yet, in the background.
     fn load_missing(&mut self, cx: &mut Context<Self>) {
-        let dirs: Vec<PathBuf> = self.tree.missing().into_iter().filter(|d| !self.loading.contains(d)).collect();
+        let dirs: Vec<_> = self.tree.missing().into_iter().filter(|d| !self.loading.contains(d)).map(|dir| (dir, None)).collect();
         self.load(dirs, cx);
     }
 
-    /// Reads every open folder again (after Claude or another program changed files).
+    /// Reads every open folder again (after Claude or another program changed files); one that
+    /// was not changed since it was read is skipped (`file_tree::reload_dir`).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let dirs: Vec<PathBuf> = self.tree.loaded().into_iter().filter(|d| !self.loading.contains(d)).collect();
+        let dirs: Vec<_> = self
+            .tree
+            .loaded()
+            .into_iter()
+            .filter(|d| !self.loading.contains(d))
+            .map(|dir| {
+                let known = self.tree.known(&dir);
+                (dir, known)
+            })
+            .collect();
         self.load(dirs, cx);
     }
 
-    fn load(&mut self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+    /// Reads `dirs`, each with what it was read as before (if anything).
+    fn load(&mut self, dirs: Vec<(PathBuf, Option<file_tree::Known>)>, cx: &mut Context<Self>) {
         if dirs.is_empty() {
             return;
         }
-        self.loading.extend(dirs.iter().cloned());
+        self.loading.extend(dirs.iter().map(|(dir, _)| dir.clone()));
         cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_spawn(async move {
-                    dirs.into_iter().map(|dir| (file_tree::load_dir(&dir), dir)).collect::<Vec<_>>()
+                    dirs.into_iter()
+                        .map(|(dir, known)| {
+                            let read = file_tree::reload_dir(&dir, known.as_ref().map(|(stamp, nodes)| (stamp, nodes.as_slice())));
+                            (read, dir)
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -281,9 +297,11 @@ impl FilesPanel {
                     _ => None,
                 };
                 let mut changed = false;
-                for (nodes, dir) in loaded {
+                for (read, dir) in loaded {
                     this.loading.retain(|d| *d != dir);
-                    changed |= this.tree.set_children(dir, nodes);
+                    if let Some((nodes, stamp)) = read {
+                        changed |= this.tree.set_children(dir, nodes, stamp);
+                    }
                 }
                 // A refresh that found every folder as it was leaves the rows, the scroll position
                 // and a folder that is sliding open alone.

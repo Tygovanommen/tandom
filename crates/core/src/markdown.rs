@@ -134,6 +134,60 @@ pub fn fenced_blocks(text: &str) -> Vec<FencedBlock> {
     blocks
 }
 
+/// `text` with the HTML of aligned blocks (`<p align="center">`) changed so that the preview's
+/// library shows it right. Only tags after an `align` in the same HTML block (blocks end at a
+/// blank line), outside fenced code:
+///
+/// - `<img …>` becomes `<span><img …>` + a zero-width space + `</span>`. The library lays a
+///   paragraph that is only an image out as a plain box, which ignores the alignment, so README
+///   logos sat on the left. With a character of text next to it the image goes through the
+///   inline flow, which lines up by the alignment. The span keeps the two together: at block
+///   level the library splits an `<img>` into a paragraph of its own.
+/// - `<a …>` gets `<sup>` + a zero-width space + `</sup>` before it. Centered plain text finds
+///   the link under the mouse as if the line started at the left edge, so hovering "Download"
+///   hit "MIT license". A superscript sends the paragraph through the inline flow too, whose
+///   pieces are each laid out from their own left edge.
+pub fn fix_aligned_html(text: &str) -> String {
+    let fences = fenced_blocks(text);
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut copied = 0;
+    let mut from = 0;
+    while let Some(found) = lower[from..].find('<') {
+        let at = from + found;
+        from = at + 1;
+        let name: String = lower[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        if name != "img" && name != "a" {
+            continue;
+        }
+        if fences.iter().any(|b| b.start <= at && at < b.end) {
+            continue;
+        }
+        let block_start = ["\n\n", "\n\r\n"].iter().filter_map(|blank| lower[..at].rfind(blank).map(|ix| ix + blank.len())).max().unwrap_or(0);
+        if !lower[block_start..at].contains("align=") {
+            continue;
+        }
+        let Some(close) = lower[at..].find('>') else { break };
+        let end = at + close + 1;
+        if lower[at..end].contains("\n\n") {
+            continue;
+        }
+        out.push_str(&text[copied..at]);
+        if name == "img" {
+            out.push_str("<span>");
+            out.push_str(&text[at..end]);
+            out.push_str("\u{200B}</span>");
+        } else {
+            out.push_str("<sup>\u{200B}</sup>");
+            out.push_str(&text[at..end]);
+        }
+        copied = end;
+        from = end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 fn join_code(lines: &[String]) -> String {
     let mut code = lines.join("\n");
     if !lines.is_empty() {
@@ -212,6 +266,21 @@ mod tests {
         for lang in ["", "php", "js", "text", "shellsession", "powershell", "fish"] {
             assert!(!is_runnable(lang), "{lang}");
         }
+    }
+
+    #[test]
+    fn aligned_html_takes_the_inline_flow() {
+        let logo = "<p align=\"center\">\n  <img src=\"logo.svg\" width=\"96\">\n</p>\n";
+        assert_eq!(fix_aligned_html(logo), logo.replace("<img", "<span><img").replace("96\">", "96\">\u{200B}</span>"));
+        // No align, an align in an earlier block, or an image's own align: left alone.
+        for text in ["<p>\n<img src=\"a.png\">\n</p>\n", "<p align=\"center\">x</p>\n\n<img src=\"a.png\">\n", "<img src=\"a.png\" align=\"left\">\n"] {
+            assert_eq!(fix_aligned_html(text), text);
+        }
+        let links = "<p align=\"center\">\n  <a href=\"x\">Download</a> · <abbr>A</abbr>\n</p>\n";
+        assert_eq!(fix_aligned_html(links), links.replace("<a href", "<sup>\u{200B}</sup><a href"));
+        // Inside fenced code it is source, not an image.
+        let fenced = "```html\n<div align=\"center\"><img src=\"a.png\"></div>\n```\n";
+        assert_eq!(fix_aligned_html(fenced), fenced);
     }
 
     #[test]

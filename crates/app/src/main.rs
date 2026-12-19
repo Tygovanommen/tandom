@@ -34,6 +34,7 @@ mod shell;
 mod terminal_panel;
 mod terminal_view;
 mod theme;
+mod toast;
 mod ui;
 mod ui_state;
 mod updater;

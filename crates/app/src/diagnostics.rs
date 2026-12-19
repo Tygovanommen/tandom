@@ -3,6 +3,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
+use crate::toast::{Countdown as _, LONG, SHORT};
 use gpui_kit::*;
 use tandom_core::log;
 
@@ -26,8 +27,8 @@ pub fn report_last_crash(cx: &mut App) {
             )
             .title("Tandom quit unexpectedly last time")
             .id::<CrashNote>()
-            .autohide(false)
-            .action(|_, _, _| Button::new("crash-copy-report").primary().label("Copy report").on_click(|_, _, cx| copy(cx)));
+            .action(|_, _, _| Button::new("crash-copy-report").primary().label("Copy report").cursor_pointer().on_click(|_, _, cx| copy(cx)))
+            .closes_after(LONG);
             crate::updater::notify(note, cx);
         });
     })
@@ -41,7 +42,7 @@ pub fn copy(cx: &mut App) {
         let text = text.await;
         cx.update(|cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            crate::updater::notify(Notification::success("Diagnostics copied. Paste them into the issue.").id::<CrashNote>(), cx);
+            crate::updater::notify(Notification::success("Diagnostics copied. Paste them into the issue.").id::<CrashNote>().closes_after(SHORT), cx);
         });
     })
     .detach();

@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
+use crate::toast::{Countdown as _, LONG, SHORT};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use tandom_core::update::{self, Release};
@@ -102,13 +103,13 @@ fn check(manual: bool, cx: &mut App) {
     }
     if updater.busy {
         if manual {
-            notify(Notification::info("Tandom is already checking for or downloading an update.").id::<UpdateNote>(), cx);
+            notify(Notification::info("Tandom is already checking for or downloading an update.").id::<UpdateNote>().closes_after(SHORT), cx);
         }
         return;
     }
     cx.global_mut::<Updater>().busy = true;
     if manual {
-        notify(Notification::info("Checking for updates…").id::<UpdateNote>(), cx);
+        notify(Notification::info("Checking for updates…").id::<UpdateNote>().closes_after(SHORT), cx);
     }
     let checked = cx.background_spawn(async { update::check() });
     cx.spawn(async move |cx| {
@@ -125,10 +126,10 @@ fn check(manual: bool, cx: &mut App) {
                     }
                 }
                 Ok(None) if manual => notify(
-                    Notification::success(format!("Tandom {} is the latest version.", update::CURRENT)).id::<UpdateNote>(),
+                    Notification::success(format!("Tandom {} is the latest version.", update::CURRENT)).id::<UpdateNote>().closes_after(SHORT),
                     cx,
                 ),
-                Err(error) if manual => notify(Notification::error(error).title("Could not check for updates").id::<UpdateNote>(), cx),
+                Err(error) if manual => notify(Notification::error(error).title("Could not check for updates").id::<UpdateNote>().closes_after(LONG), cx),
                 Err(error) => tandom_core::log::warn(&format!("update check: {error}")),
                 Ok(None) => {}
             }
@@ -145,12 +146,12 @@ fn notify_available(release: Release, cx: &mut App) {
         Notification::info(format!("You have {}. Update downloads it; you choose when to restart.", update::CURRENT))
             .action(move |_, _, _| {
                 let release = release.clone();
-                Button::new("update-install").primary().label("Update").on_click(move |_, _, cx| download(release.clone(), cx))
+                Button::new("update-install").primary().label("Update").cursor_pointer().on_click(move |_, _, cx| download(release.clone(), cx))
             })
     } else {
         Notification::info(format!("You have {}. Download opens the release page.", update::CURRENT)).action(download_button(release.page))
     };
-    notify(note.title(title).id::<UpdateNote>(), cx);
+    notify(note.title(title).id::<UpdateNote>().closes_after(LONG), cx);
 }
 
 fn download(release: Release, cx: &mut App) {
@@ -159,7 +160,7 @@ fn download(release: Release, cx: &mut App) {
         return;
     }
     updater.busy = true;
-    notify(Notification::info(format!("Downloading Tandom {}…", release.version)).id::<UpdateNote>(), cx);
+    notify(Notification::info(format!("Downloading Tandom {}…", release.version)).id::<UpdateNote>().closes_after(LONG), cx);
     let downloaded = cx.background_spawn({
         let release = release.clone();
         async move { update::download(&release) }
@@ -190,7 +191,8 @@ fn notify_ready(release: &Release, warning: Option<String>, cx: &mut App) {
     let note = note
         .title(title)
         .id::<UpdateNote>()
-        .action(|_, _, _| Button::new("update-restart").primary().label("Restart").on_click(|_, _, cx| restart(cx)));
+        .action(|_, _, _| Button::new("update-restart").primary().label("Restart").cursor_pointer().on_click(|_, _, cx| restart(cx)))
+        .closes_after(LONG);
     notify(note, cx);
 }
 
@@ -226,14 +228,14 @@ fn restart(cx: &mut App) {
 fn failed(title: &str, error: String, page: String, cx: &mut App) {
     let note = Notification::error(error).title(title.to_string()).id::<UpdateNote>();
     let note = if page.is_empty() { note } else { note.action(download_button(page)) };
-    notify(note, cx);
+    notify(note.closes_after(LONG), cx);
 }
 
 /// A button that opens the release's page.
 fn download_button(page: String) -> impl Fn(&mut Notification, &mut Window, &mut Context<Notification>) -> Button + 'static {
     move |_, _, _| {
         let page = page.clone();
-        Button::new("update-download").primary().label("Download").on_click(move |_, _, cx| cx.open_url(&page))
+        Button::new("update-download").primary().label("Download").cursor_pointer().on_click(move |_, _, cx| cx.open_url(&page))
     }
 }
 

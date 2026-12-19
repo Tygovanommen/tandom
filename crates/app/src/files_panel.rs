@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::notification::Notification;
+use crate::toast::{Countdown as _, LONG};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -676,7 +677,7 @@ impl FilesPanel {
                 let first = result.as_ref().ok().and_then(|made| made.first().cloned());
                 this.show_new(first.as_deref(), cx);
                 if let Err(message) = result {
-                    window.push_notification(Notification::error(message), cx);
+                    window.push_notification(Notification::error(message).closes_after(LONG), cx);
                 }
             })
             .ok();
@@ -710,7 +711,7 @@ impl FilesPanel {
                 this.show_new(None, cx);
                 cx.emit(FilesEvent::RefreshGit);
                 if let Err(error) = result {
-                    window.push_notification(Notification::error(error.message), cx);
+                    window.push_notification(Notification::error(error.message).closes_after(LONG), cx);
                 }
             })
             .ok();
@@ -738,7 +739,7 @@ impl FilesPanel {
             this.update_in(cx, |this, window, cx| {
                 this.show_new(None, cx);
                 for message in errors {
-                    window.push_notification(Notification::error(message), cx);
+                    window.push_notification(Notification::error(message).closes_after(LONG), cx);
                 }
             })
             .ok();

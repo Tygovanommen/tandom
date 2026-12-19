@@ -228,9 +228,16 @@ pub fn create_ticket_logged(
     fs::create_dir(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     let mut failures = Vec::new();
     let mut created = 0;
+    // The branch each repo started from, when it was picked: its pull request goes there.
+    let mut bases: Vec<(String, String)> = Vec::new();
     for c in chosen {
         match add_worktree_in(&ctx, &folder, &c.repo, branch, c.base_branch.as_deref(), log) {
-            Ok(()) => created += 1,
+            Ok(()) => {
+                created += 1;
+                if let Some(base) = c.base_branch.as_deref().and_then(base_name) {
+                    bases.push((c.repo.clone(), base));
+                }
+            }
             Err(e) => {
                 let line = format!("{}: {e}", c.repo);
                 log.warn(&line);
@@ -245,6 +252,7 @@ pub fn create_ticket_logged(
     }
     if let Err(e) = config::update(&ctx.config_file(), |cfg| {
         cfg.set_ticket_branch(&folder, branch);
+        cfg.set_ticket_bases(&folder, &bases);
         true
     }) {
         log.warn(&format!("Could not save the branch in {FILE_NAME}: {e}"));
@@ -403,6 +411,17 @@ fn is_safe_copy_entry(entry: &str) -> bool {
         && !path.is_absolute()
         && !entry.starts_with(['/', '\\'])
         && path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// The branch name of a picked base: `develop` for `develop`, `refs/heads/develop` and
+/// `refs/remotes/origin/develop`.
+fn base_name(base: &str) -> Option<String> {
+    let base = base.trim();
+    let name = match base.strip_prefix("refs/remotes/") {
+        Some(rest) => rest.split_once('/').map(|(_, name)| name)?,
+        None => base.strip_prefix("refs/heads/").unwrap_or(base),
+    };
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 fn configured_base(ctx: &Ctx, repo: &str, main_repo: &Path) -> String {
@@ -984,7 +1003,7 @@ mod tests {
 }
 "#,
         );
-        let ws = Workspace { name: "acme".into(), root: root.clone(), single_repo: false, folder: false, tickets: Vec::new() };
+        let ws = Workspace { name: "acme".into(), root: root.clone(), single_repo: false, folder: false, tickets: Vec::new(), issue_url: None };
         Fx { _tmp: tmp, parent, root, ws }
     }
 
@@ -997,7 +1016,7 @@ mod tests {
         let remote = bare_repo(&base, "remote-solo", "main");
         clone(&remote, &root.join("main"));
         write(&root.join(FILE_NAME), r#"{"name":"solo","repos":{"solo":{"baseBranch":"main"}}}"#);
-        let ws = Workspace { name: "solo".into(), root: root.clone(), single_repo: true, folder: false, tickets: Vec::new() };
+        let ws = Workspace { name: "solo".into(), root: root.clone(), single_repo: true, folder: false, tickets: Vec::new(), issue_url: None };
         Fx { _tmp: tmp, parent, root, ws }
     }
 
@@ -1146,6 +1165,13 @@ mod tests {
         assert_eq!(head(&t), origin, "plain name without a local branch: origin's (fetched)");
         let t = create_ticket(&fx.ws, "D-1", "feature/D-1", &[pick("backend")]).unwrap();
         assert_eq!(head(&t), local, "no pick: the configured base, local first");
+        // the picked base is remembered by name, for pull requests; no pick saves nothing
+        assert_eq!(fx.config()["tickets"]["R-1"]["bases"]["backend"], "develop");
+        assert_eq!(fx.config()["tickets"]["P-2"]["bases"]["backend"], "release/1.0");
+        assert!(fx.config()["tickets"]["D-1"].get("bases").is_none());
+        let cfg = WorkspaceConfig::load(&fx.root.join(FILE_NAME)).unwrap();
+        assert_eq!(cfg.base_branch("P-2", "backend").as_deref(), Some("release/1.0"));
+        assert_eq!(cfg.base_branch("D-1", "backend").as_deref(), Some("develop"));
 
         for missing in ["refs/heads/nope", "refs/remotes/origin/nope", "refs/remotes/upstream/develop", "refs/remotes/origin", "-x"] {
             let err = create_ticket(&fx.ws, "X-1", "feature/X-1", &[pick_from("backend", missing)]).unwrap_err();

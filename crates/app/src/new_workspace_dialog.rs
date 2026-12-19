@@ -35,6 +35,9 @@ enum Mode {
         ws: Workspace,
         /// The repos it has, in the order of its main folder.
         existing: Vec<ExistingRow>,
+        /// The issue tracker link (`issueUrl`), and what it was when the dialog opened.
+        issue: Entity<InputState>,
+        issue_was: String,
     },
 }
 
@@ -120,7 +123,16 @@ impl NewWorkspaceDialog {
             .collect();
         let ws_name = ws.name.clone();
         let read = ws.clone();
-        let mut this = Self::with_mode(Mode::Edit { ws, existing }, window, cx);
+        let issue_was = ws.issue_url.clone().unwrap_or_default();
+        let issue = cx.new(|cx| InputState::new(window, cx).placeholder("https://acme.atlassian.net/browse/{ticket}"));
+        issue.update(cx, |input, cx| input.set_value(issue_was.clone(), window, cx));
+        let issue_changed = cx.subscribe_in(&issue, window, |this: &mut Self, _, event: &InputEvent, _, cx| {
+            if let InputEvent::Change = event {
+                this.edited(cx);
+            }
+        });
+        let mut this = Self::with_mode(Mode::Edit { ws, existing, issue, issue_was }, window, cx);
+        this._subscriptions.push(issue_changed);
         this.name.update(cx, |input, cx| input.set_value(ws_name, window, cx));
         this.name_touched = true;
         // URLs come from the config or git: off the UI thread.
@@ -177,7 +189,7 @@ impl NewWorkspaceDialog {
 
     fn editing(&self) -> Option<(&Workspace, &[ExistingRow])> {
         match &self.mode {
-            Mode::Edit { ws, existing } => Some((ws, existing)),
+            Mode::Edit { ws, existing, .. } => Some((ws, existing)),
             Mode::Create { .. } => None,
         }
     }
@@ -321,6 +333,15 @@ impl NewWorkspaceDialog {
             .collect()
     }
 
+    /// The new issue tracker link, when it was changed (empty: removed).
+    fn issue_change(&self, cx: &App) -> Option<String> {
+        let Mode::Edit { issue, issue_was, .. } = &self.mode else {
+            return None;
+        };
+        let now = issue.read(cx).value().trim().to_string();
+        (now != issue_was.trim()).then_some(now)
+    }
+
     /// The edited workspace's repos marked for removal.
     fn removing(&self) -> Vec<String> {
         self.editing()
@@ -352,8 +373,14 @@ impl NewWorkspaceDialog {
                     return Some("Add a repo: a git URL to clone, or a folder with a clone.".into());
                 }
             }
-            Mode::Edit { ws, existing } => {
-                if filled.is_empty() && removing.is_empty() {
+            Mode::Edit { ws, existing, .. } => {
+                let issue = self.issue_change(cx);
+                if let Some(url) = issue.as_deref().filter(|u| !u.is_empty()) {
+                    if !(url.starts_with("https://") || url.starts_with("http://")) {
+                        return Some("The tracker link must start with https://.".into());
+                    }
+                }
+                if filled.is_empty() && removing.is_empty() && issue.is_none() {
                     return Some("".into());
                 }
                 if self.converting(cx) {
@@ -415,6 +442,7 @@ impl NewWorkspaceDialog {
             })
             .collect();
         let removing = self.removing();
+        let issue = self.issue_change(cx);
         let job = match &self.mode {
             Mode::Create { projects_dir, .. } => Err(projects_dir.clone()),
             Mode::Edit { ws, .. } => Ok(ws.clone()),
@@ -448,8 +476,16 @@ impl NewWorkspaceDialog {
                             api::create_workspace_with_progress(&projects_dir, &name, &repos, &mut progress)
                                 .map(|done| (NewWorkspaceEvent::Created(done.workspace), Vec::new(), done.warnings))
                         }
-                        Ok(ws) => api::edit_workspace(&ws, &removing, &repos, &mut progress)
-                            .map(|done| (NewWorkspaceEvent::Edited, done.notes, done.warnings)),
+                        Ok(ws) => {
+                            if let Some(url) = &issue {
+                                api::set_issue_url(&ws.root, url)?;
+                            }
+                            if removing.is_empty() && repos.is_empty() {
+                                return Ok((NewWorkspaceEvent::Edited, Vec::new(), Vec::new()));
+                            }
+                            api::edit_workspace(&ws, &removing, &repos, &mut progress)
+                                .map(|done| (NewWorkspaceEvent::Edited, done.notes, done.warnings))
+                        }
                     }
                 })
                 .await;
@@ -473,6 +509,13 @@ impl NewWorkspaceDialog {
             .ok();
         })
         .detach();
+    }
+
+    fn issue_input(&self) -> Option<Entity<InputState>> {
+        match &self.mode {
+            Mode::Edit { issue, .. } => Some(issue.clone()),
+            Mode::Create { .. } => None,
+        }
     }
 
     /// The note under a repo row, indented to start under the source field.
@@ -729,6 +772,20 @@ impl Render for NewWorkspaceDialog {
                     )
                     .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(hint)),
             )
+            .when_some(self.issue_input(), |col, issue| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(ui::field_label("Issue tracker"))
+                        .child(Input::new(&issue).id("edit-ws-issue").disabled(busy))
+                        .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(
+                            "A ticket's page: {ticket} becomes the key at the start of its name (LOGIN-42). \
+                             The ticket menu then opens it, and new pull requests link to it.",
+                        )),
+                )
+            })
             .child(match (&self.phase, &problem) {
                 (Phase::Creating(step), _) => div()
                     .id("new-ws-progress")

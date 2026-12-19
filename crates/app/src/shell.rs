@@ -7,6 +7,7 @@ mod cards;
 mod conflicts;
 mod git_menu;
 mod log_view;
+mod pulls;
 mod rail;
 pub(crate) use rail::small_badge;
 mod status_bar;
@@ -113,6 +114,8 @@ enum Menu {
     Background,
     /// The Git branches popup under the title bar's branch widget.
     Branches,
+    /// The pull requests of the active ticket, under their chip in the title bar.
+    Pulls,
 }
 
 /// A subagent still running, for the status bar's background tasks dropdown.
@@ -240,6 +243,8 @@ pub struct Shell {
     agentic_review: bool,
     /// The git workflow: branches popup and its dialogs (`shell/vcs.rs`).
     vcs: vcs::VcsState,
+    /// The pull requests of the branches checked out (`shell/pulls.rs`).
+    pulls: pulls::PullsState,
     /// What is installed, for the welcome screen (`shell/welcome.rs`); `None` until checked.
     setup: Option<tandom_core::setup::SetupCheck>,
     _subscriptions: Vec<Subscription>,
@@ -337,6 +342,7 @@ impl Shell {
             title_drag: false,
             agentic_review: false,
             vcs: vcs::VcsState::default(),
+            pulls: pulls::PullsState::default(),
             setup: None,
             _subscriptions: subscriptions,
             _poll: poll,
@@ -835,6 +841,7 @@ impl Shell {
                     dirs.into_iter().map(|dir| (api::repo_status(&dir), dir)).collect::<Vec<_>>()
                 })
                 .await;
+            let read_dirs: Vec<PathBuf> = read.iter().map(|(_, dir)| dir.clone()).collect();
             this.update_in(cx, |this, window, cx| {
                 let active_dirs: Vec<PathBuf> =
                     this.active_ticket().map(Self::repo_roots).unwrap_or_default().into_iter().map(|r| r.dir).collect();
@@ -870,6 +877,8 @@ impl Shell {
                 if changed {
                     cx.notify();
                 }
+                // Their pull requests, now that the branches are known (not too often).
+                this.refresh_pulls(read_dirs, false, cx);
             })
             .ok();
         })

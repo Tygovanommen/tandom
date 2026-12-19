@@ -134,12 +134,12 @@ pub(crate) fn failure(result: &GitResult, command: &str, repo: &Path) -> GitErro
     GitError::new(kind, message)
 }
 
-fn upstream(repo: &Path) -> Option<String> {
+pub(crate) fn upstream(repo: &Path) -> Option<String> {
     let result = git::run(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
     Some(result.out()).filter(|name| result.ok() && !name.is_empty())
 }
 
-fn count(repo: &Path, range: &str) -> Option<u32> {
+pub(crate) fn count(repo: &Path, range: &str) -> Option<u32> {
     let result = git::run(repo, &["rev-list", "--count", range]);
     result.ok().then(|| result.out().parse().ok()).flatten()
 }
@@ -1293,6 +1293,36 @@ pub fn pull_into_current(repo: &Path, branch: &str, rebase: bool) -> GitDone {
     }
 }
 
+/// A ticket's "Update from base branch": brings the current branch up to date with `base` (the
+/// branch the ticket started from, e.g. `develop`). With an `origin` that has `base`, fetches it
+/// and merges `origin/<base>` (or rebases onto it); otherwise uses the local `base`. The guards of
+/// [`merge_branch`] and [`rebase_onto`] apply: refuses with uncommitted changes, stops on
+/// conflicts.
+pub fn update_from_base(repo: &Path, base: &str, rebase: bool) -> GitDone {
+    let base = base.trim();
+    if base.is_empty() || base.starts_with('-') {
+        return Err(GitError::new(GitErrorKind::Invalid, "This repo has no base branch."));
+    }
+    refuse_local_changes(repo, if rebase { "rebase" } else { "merge" })?;
+    let mut target = base.to_string();
+    if git::remotes(repo).iter().any(|r| r == "origin") {
+        let refspec = format!("refs/heads/{base}:refs/remotes/origin/{base}");
+        let fetched = git::run_timeout(repo, FETCH_TIMEOUT, &["fetch", "origin", &refspec]);
+        let missing = fetched.message().contains("couldn't find remote ref");
+        if !fetched.ok() && !missing {
+            return Err(failure(&fetched, "fetch", repo));
+        }
+        if !missing && git::ref_exists(repo, &format!("refs/remotes/origin/{base}")) {
+            target = format!("origin/{base}");
+        }
+    }
+    if rebase {
+        rebase_onto(repo, &target)
+    } else {
+        merge_branch(repo, &target)
+    }
+}
+
 /// PhpStorm's "Checkout Tag or Revision…": a local branch is switched to; anything else (a tag,
 /// a commit hash, `origin/x`) is checked out as a detached HEAD (`git switch --detach`). When
 /// local changes are in the way git refuses and nothing changes.
@@ -1979,6 +2009,30 @@ mod tests {
         let (_tmp, _origin, work, _other) = fixture();
         git(&work, &["switch", "-q", "-c", "feature/x"]);
         assert_eq!(update(&work, UpdateMethod::Merge).unwrap_err().kind, GitErrorKind::NoUpstream);
+    }
+
+    #[test]
+    fn update_from_base_takes_the_remote_base_branch() {
+        let (_tmp, _origin, work, other) = fixture();
+        git(&work, &["switch", "-q", "-c", "feature/x"]);
+        local_commit(&work, "x.txt", "x\n");
+        // main moved on in the remote only; the local main is behind
+        remote_commit(&other, "c.txt", "c\n");
+        fs::write(work.join("a.txt"), "dirty\n").unwrap();
+        assert_eq!(update_from_base(&work, "main", false).unwrap_err().kind, GitErrorKind::LocalChanges);
+        git(&work, &["checkout", "-q", "--", "a.txt"]);
+        assert_eq!(update_from_base(&work, "main", false).unwrap(), "Merged origin/main into feature/x.");
+        assert!(work.join("c.txt").exists());
+        assert_eq!(update_from_base(&work, "main", false).unwrap(), "Already up to date.");
+
+        remote_commit(&other, "d.txt", "d\n");
+        assert_eq!(update_from_base(&work, "main", true).unwrap(), "Rebased feature/x onto origin/main.");
+        assert!(work.join("d.txt").exists());
+        // a base the remote does not have is taken locally
+        git(&work, &["branch", "local-only", "HEAD~1"]);
+        assert_eq!(update_from_base(&work, "local-only", false).unwrap(), "Already up to date.");
+        assert_eq!(update_from_base(&work, "nope", false).unwrap_err().kind, GitErrorKind::Invalid);
+        assert_eq!(update_from_base(&work, "", false).unwrap_err().kind, GitErrorKind::Invalid);
     }
 
     #[test]

@@ -466,6 +466,7 @@ pub fn create_workspace_logged(
             name: name.to_string(),
             branch_pattern: DEFAULT_BRANCH_PATTERN.to_string(),
             repos: Default::default(),
+            issue_url: None,
             tickets: Default::default(),
             extra: Default::default(),
         };

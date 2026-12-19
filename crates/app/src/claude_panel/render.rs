@@ -933,17 +933,36 @@ impl ClaudePanel {
             .on_click(cx.listener(move |this, _, _, cx| this.stop(key, cx)))
             .into_any_element()
         } else {
+            // One button for both states, so it eases between them: dim and inert with nothing
+            // to send, the accent once there is text or a file.
             let send = h_flex()
                 .id("claude-send")
-                .h(control_size())
-                .px_3()
+                .size(control_size())
+                .flex_none()
+                .justify_center()
                 .rounded(px(5.))
-                .cursor_pointer()
-                .text_color(theme::on_accent())
-                .font_weight(FontWeight::SEMIBOLD);
+                .when(has_draft, |send| send.cursor_pointer());
             let lit = |by: f32| Hsla { l: (accent.l + by).clamp(0., 1.), ..accent };
-            ui::fade_on(send, "claude-send", accent, lit(0.06)).pressed(lit(-0.05))
-                .child("Send")
+            let (rest, hover, pressed) = if has_draft {
+                (accent, lit(0.06), lit(-0.05))
+            } else {
+                (hex(CONTROL_BG), hex(CONTROL_BG), hex(CONTROL_BG))
+            };
+            let fg = motion::ease_colour("claude-send", "fg", if has_draft { theme::on_accent() } else { theme::muted() }, window, cx);
+            // on hover the arrow lifts a little, as if about to go
+            let up = has_draft && self.send_hover;
+            let lift = motion::ease_length("claude-send", "lift", px(if up { 2. } else { 0. }), window, cx);
+            let hover_view = cx.entity().downgrade();
+            ui::fade_on(send, "claude-send", rest, hover).pressed(pressed)
+                .on_hover_change(move |hovered, _, cx| {
+                    let _ = hover_view.update(cx, |this, cx| {
+                        this.send_hover = hovered;
+                        cx.notify();
+                    });
+                })
+                .text_color(fg)
+                .child(div().relative().top(-lift).child(Icon::new(IconName::ArrowUp).small()))
+                .when(has_draft, |send| send.tooltip(tip("Send (Enter)")))
                 .on_click(cx.listener(move |this, _, window, cx| this.send(key, window, cx)))
                 .into_any_element()
         };

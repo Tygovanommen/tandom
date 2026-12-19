@@ -137,6 +137,8 @@ pub struct ClaudePanel {
     /// The provider dropdown is open.
     provider_open: bool,
     permission_open: bool,
+    /// The mouse is over the Send button (its arrow lifts a little).
+    send_hover: bool,
     /// The popover with the context and the usage limits.
     usage_open: bool,
     /// The picture of a tool row that was clicked, shown over the panel until closed.
@@ -198,6 +200,7 @@ impl ClaudePanel {
             model_open: false,
             provider_open: false,
             permission_open: false,
+            send_hover: false,
             usage_open: false,
             opened: 0,
             notice: None,
@@ -428,8 +431,11 @@ impl ClaudePanel {
                 .submit_on_enter(true)
         });
         let input_events = cx.subscribe_in(&input, window, move |this, _input, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.send(key, window, cx);
+            match event {
+                InputEvent::PressEnter { shift: false, .. } => this.send(key, window, cx),
+                // the Send button lights up once there is text
+                InputEvent::Change => cx.notify(),
+                _ => {}
             }
         });
         Session {

@@ -44,17 +44,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build --release -p tandom --bin tandom
       # The file name is what the app's updater looks for (crates/core/src/update.rs).
-      - name: Disk image
-        run: |
-          scripts/bundle-macos.sh target/release/tandom build-app
-          mkdir dmg
-          ditto build-app/Tandom.app dmg/Tandom.app
-          ln -s /Applications dmg/Applications
-          mkdir dist
-          hdiutil create -volname Tandom -srcfolder dmg -fs HFS+ -format UDZO dist/Tandom-macos-arm64.dmg
+      - name: Build and disk image
+        run: scripts/build-dmg.sh
       - uses: actions/upload-artifact@v4
         with:
           name: Tandom-macos-arm64

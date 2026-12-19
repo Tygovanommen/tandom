@@ -249,10 +249,7 @@ named exactly `Tandom-macos-arm64.dmg`:
 
 ```bash
 git archive v1.0.0 | tar -x -C /tmp/rel && cd /tmp/rel
-cargo build --release -p tandom --bin tandom
-scripts/bundle-macos.sh target/release/tandom build-app
-mkdir dmg dist && ditto build-app/Tandom.app dmg/Tandom.app && ln -s /Applications dmg/Applications
-hdiutil create -volname Tandom -srcfolder dmg -fs HFS+ -format UDZO dist/Tandom-macos-arm64.dmg
+scripts/build-dmg.sh       # builds dist/Tandom-macos-arm64.dmg, without your home folder in the app
 gh release create v1.0.0 dist/Tandom-macos-arm64.dmg --title "Tandom 1.0.0" --generate-notes
 ```
 

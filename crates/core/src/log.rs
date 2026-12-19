@@ -166,8 +166,9 @@ fn os_version() -> Option<String> {
 }
 
 /// *blocking* (runs `git --version` and finds the agent CLIs). What a bug report needs: the
-/// version, the system, which tools were found, and the end of the log. Nothing private beyond
-/// what the log holds (paths of the user's projects).
+/// version, the system, which tools were found, and the end of the log. It ends up in a public
+/// issue, so the home folder is shown as `~` (it holds the user name); the paths of the user's
+/// projects below it stay, and the first line asks to check them before posting.
 pub fn diagnostics() -> String {
     let tool = |name: &str| match crate::env::find(name) {
         Some(path) => path.display().to_string(),
@@ -180,7 +181,7 @@ pub fn diagnostics() -> String {
         .unwrap_or_else(|| "not found".into());
     let last_crash = fs::read_to_string(dir().join("crash-last.txt")).ok();
     let mut out = format!(
-        "Tandom {}\nSystem: {}\nGit: {git_version}\nClaude CLI: {}\nCodex CLI: {}\nLog: {}\n",
+        "(Check this for project or client names you do not want public before you post it.)\n\nTandom {}\nSystem: {}\nGit: {git_version}\nClaude CLI: {}\nCodex CLI: {}\nLog: {}\n",
         crate::update::CURRENT,
         platform(),
         tool("claude"),
@@ -195,6 +196,25 @@ pub fn diagnostics() -> String {
     out.push_str("\n--- end of the log ---\n");
     out.push_str(&tail(200));
     out.push('\n');
+    hide_home(&out, dirs::home_dir().as_deref())
+}
+
+/// `text` with every `home` path in it written as `~`: `/Users/jan/x` becomes `~/x`. Only a whole
+/// folder name counts, so `/Users/jane` stays when `home` is `/Users/jan`.
+fn hide_home(text: &str, home: Option<&Path>) -> String {
+    let Some(home) = home.and_then(Path::to_str).map(|home| home.trim_end_matches('/')).filter(|home| !home.is_empty()) else {
+        return text.to_string();
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(home) {
+        let after = &rest[at + home.len()..];
+        let whole = !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { "~" } else { home });
+        rest = after;
+    }
+    out.push_str(rest);
     out
 }
 
@@ -266,6 +286,16 @@ mod tests {
         assert_eq!(civil(1_766_086_422), (2025, 12, 18, 19, 33, 42));
         assert_eq!(civil(951_782_400), (2000, 2, 29, 0, 0, 0));
         assert_eq!(civil(-1), (1969, 12, 31, 23, 59, 59));
+    }
+
+    #[test]
+    fn the_home_folder_is_hidden() {
+        let home = Some(Path::new("/Users/jan"));
+        assert_eq!(hide_home("Log: /Users/jan/Library/x.log\nin /Users/jan", home), "Log: ~/Library/x.log\nin ~");
+        assert_eq!(hide_home("/Users/jane/x and /Users/jan.old", home), "/Users/jane/x and /Users/jan.old");
+        assert_eq!(hide_home("/Users/jan/a", Some(Path::new("/Users/jan/"))), "~/a");
+        assert_eq!(hide_home("/x", Some(Path::new("/"))), "/x");
+        assert_eq!(hide_home("/x", None), "/x");
     }
 
     #[test]

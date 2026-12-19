@@ -419,9 +419,11 @@ fn parse_assistant(value: &Value, parent: Option<String>) -> Vec<ClaudeEvent> {
             }
             Some("tool_use") => {
                 let name = str_field(block, "name").unwrap_or_default().to_string();
-                let summary = tool_summary(&name, block.get("input").unwrap_or(&Value::Null));
+                let input = block.get("input").unwrap_or(&Value::Null);
+                let summary = tool_summary(&name, input);
+                let lines = tool_line_counts(&name, input);
                 let id = str_field(block, "id").filter(|id| !id.is_empty()).map(String::from);
-                events.push(ClaudeEvent::ToolUse { name, summary, id, parent: parent.clone() });
+                events.push(ClaudeEvent::ToolUse { name, summary, id, parent: parent.clone(), lines });
             }
             _ => {}
         }
@@ -630,6 +632,35 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
         return text.trim().to_string();
     }
     one_line(text, SUMMARY_CHARS)
+}
+
+/// The lines an `Edit`, `MultiEdit` or `Write` call adds and removes, from its input: the old and
+/// new text of each edit compared line by line (the lines both keep are not counted), every line
+/// of a `Write` as added. `None` for other tools and for an input without the text.
+pub(crate) fn tool_line_counts(name: &str, input: &Value) -> Option<(u32, u32)> {
+    fn diff(old: &str, new: &str) -> (u32, u32) {
+        // both end in a newline, so that a last line the edit keeps is not counted as changed
+        let (old, new) = (format!("{old}\n"), format!("{new}\n"));
+        let mut counts = (0, 0);
+        for change in similar::TextDiff::from_lines(&old, &new).iter_all_changes() {
+            match change.tag() {
+                similar::ChangeTag::Insert => counts.0 += 1,
+                similar::ChangeTag::Delete => counts.1 += 1,
+                similar::ChangeTag::Equal => {}
+            }
+        }
+        counts
+    }
+    let edit = |edit: &Value| Some(diff(str_field(edit, "old_string")?, str_field(edit, "new_string")?));
+    match name {
+        "Edit" => edit(input),
+        "MultiEdit" => {
+            let edits = input.get("edits").and_then(Value::as_array)?;
+            edits.iter().filter_map(edit).reduce(|a, b| (a.0 + b.0, a.1 + b.1))
+        }
+        "Write" => Some((str_field(input, "content")?.lines().count() as u32, 0)),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1560,7 +1591,22 @@ mod tests {
     }
 
     fn tool(name: &str, summary: &str) -> Vec<ClaudeEvent> {
-        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: Some("toolu_01".into()), parent: None }]
+        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: Some("toolu_01".into()), parent: None, lines: None }]
+    }
+
+    fn edited(name: &str, summary: &str, lines: (u32, u32)) -> Vec<ClaudeEvent> {
+        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: Some("toolu_01".into()), parent: None, lines: Some(lines) }]
+    }
+
+    #[test]
+    fn edit_line_counts() {
+        let counts = |name: &str, input: &str| tool_line_counts(name, &serde_json::from_str(input).unwrap());
+        // lines both sides keep are not counted
+        assert_eq!(counts("Edit", r#"{"old_string":"a\nb\nc","new_string":"a\nB\nc\nd"}"#), Some((2, 1)));
+        assert_eq!(counts("MultiEdit", r#"{"edits":[{"old_string":"a","new_string":"b"},{"old_string":"x\ny","new_string":"x"}]}"#), Some((1, 2)));
+        assert_eq!(counts("Write", r#"{"content":"one\ntwo\n"}"#), Some((2, 0)));
+        assert_eq!(counts("Edit", r#"{"old_string":"a"}"#), None);
+        assert_eq!(counts("Bash", r#"{"command":"ls"}"#), None);
     }
 
     fn result(ok: bool, reason: Option<&str>, id: &str) -> ClaudeEvent {
@@ -1668,8 +1714,8 @@ mod tests {
             parse_line(&assistant(&content, "null")),
             vec![
                 ClaudeEvent::Text("I'll check.".into()),
-                ClaudeEvent::ToolUse { name: "Read".into(), summary: "/p/acme/main/backend/composer.json".into(), id: Some("toolu_01".into()), parent: None },
-                ClaudeEvent::ToolUse { name: "Bash".into(), summary: "git status".into(), id: Some("toolu_02".into()), parent: None },
+                ClaudeEvent::ToolUse { name: "Read".into(), summary: "/p/acme/main/backend/composer.json".into(), id: Some("toolu_01".into()), parent: None, lines: None },
+                ClaudeEvent::ToolUse { name: "Bash".into(), summary: "git status".into(), id: Some("toolu_02".into()), parent: None, lines: None },
             ]
         );
     }
@@ -1687,9 +1733,9 @@ mod tests {
         assert_eq!(tool_use("Read", r#"{"file_path":"/p/a.php","limit":50}"#), tool("Read", "/p/a.php"));
         assert_eq!(
             tool_use("Edit", r#"{"file_path":"/p/b.vue","old_string":"a","new_string":"b"}"#),
-            tool("Edit", "/p/b.vue")
+            edited("Edit", "/p/b.vue", (1, 1))
         );
-        assert_eq!(tool_use("Write", r#"{"file_path":"/p/c.md","content":"x"}"#), tool("Write", "/p/c.md"));
+        assert_eq!(tool_use("Write", r#"{"file_path":"/p/c.md","content":"x"}"#), edited("Write", "/p/c.md", (1, 0)));
         assert_eq!(tool_use("NotebookEdit", r#"{"notebook_path":"/p/n.ipynb"}"#), tool("NotebookEdit", "/p/n.ipynb"));
         assert_eq!(tool_use("Bash", r#"{"command":"php artisan test"}"#), tool("Bash", "php artisan test"));
         assert_eq!(tool_use("Grep", r#"{"pattern":"fn \\w+\\(","path":"src"}"#), tool("Grep", r"fn \w+\("));
@@ -1742,7 +1788,7 @@ mod tests {
     fn a_long_file_path_is_not_cut() {
         let path = format!("/Users/t/projects/acme/LOGIN-42/backend/{}/LoginController.php", "app/Http/Controllers".repeat(3));
         assert!(path.chars().count() > SUMMARY_CHARS);
-        assert_eq!(tool_use("Edit", &format!(r#"{{"file_path":"{path}","old_string":"a","new_string":"b"}}"#)), tool("Edit", &path));
+        assert_eq!(tool_use("Edit", &format!(r#"{{"file_path":"{path}","old_string":"a","new_string":"b"}}"#)), edited("Edit", &path, (1, 1)));
     }
 
     #[test]
@@ -1824,7 +1870,7 @@ mod tests {
         // a subagent's call names the call that started it
         assert_eq!(
             parse_line(&tools),
-            vec![ClaudeEvent::ToolUse { name: "Grep".into(), summary: "login".into(), id: Some("t".into()), parent: Some("toolu_parent".into()) }]
+            vec![ClaudeEvent::ToolUse { name: "Grep".into(), summary: "login".into(), id: Some("t".into()), parent: Some("toolu_parent".into()), lines: None }]
         );
 
         let streamed = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sub"}},"session_id":"s1","parent_tool_use_id":"toolu_parent"}"#;
@@ -2676,7 +2722,7 @@ done
                 ClaudeEvent::TextDelta("Let me look ".into()),
                 ClaudeEvent::TextDelta("at the code.".into()),
                 ClaudeEvent::Text("Let me look at the code.".into()),
-                ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into(), id: Some("t1".into()), parent: None },
+                ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into(), id: Some("t1".into()), parent: None, lines: None },
                 ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: Some("t1".into()) },
                 ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123), denied_tools: Vec::new() },
             ]

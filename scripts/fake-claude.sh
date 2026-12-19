@@ -249,11 +249,11 @@ while IFS= read -r line; do
       delta "**backend**, then the page in "
       delta "**frontend**."
       text "I'll add the controller and route in **backend**, then the page in **frontend**."
-      tool t1 Edit "{\"file_path\":\"$PWD/backend/app/Http/Controllers/LoginController.php\"}"
+      tool t1 Edit "{\"file_path\":\"$PWD/backend/app/Http/Controllers/LoginController.php\",\"old_string\":\"class A\\n{\\n}\",\"new_string\":\"class A\\n{\\n    public function login() {}\\n    public function logout() {}\\n}\"}"
       tool_result t1
-      tool t2 Edit "{\"file_path\":\"$PWD/backend/routes/api.php\"}"
+      tool t2 Edit "{\"file_path\":\"$PWD/backend/routes/api.php\",\"old_string\":\"Route::get('/a');\",\"new_string\":\"Route::post('/login');\"}"
       tool_result t2
-      tool t3 Write "{\"file_path\":\"$PWD/frontend/pages/login.vue\"}"
+      tool t3 Write "{\"file_path\":\"$PWD/frontend/pages/login.vue\",\"content\":\"<template>\\n  <form />\\n</template>\\n\"}"
       tool_result t3
       usage "${FAKE_CLAUDE_CONTEXT:-184000}"
       delta "Done (model: $model). The endpoint is "

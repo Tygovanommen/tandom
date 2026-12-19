@@ -169,10 +169,12 @@ pub enum ClaudeEvent {
     /// Claude calls a tool. `summary` is one line, e.g. the file path or the command; empty for
     /// tools without a rule. `id` is the call's own id, which its [`ToolResult`] names; `parent`
     /// the id of the `Agent`/`Task` call whose subagent made it, `None` for the main
-    /// conversation's own calls. Both `None` for Codex.
+    /// conversation's own calls. Both `None` for Codex. `lines`: for a call that edits or
+    /// writes a file, the lines it adds and removes, read from its input (a `Write` counts every
+    /// line it writes as added); `None` for other tools and for Codex.
     ///
     /// [`ToolResult`]: ClaudeEvent::ToolResult
-    ToolUse { name: String, summary: String, id: Option<String>, parent: Option<String> },
+    ToolUse { name: String, summary: String, id: Option<String>, parent: Option<String>, lines: Option<(u32, u32)> },
     /// Claude asked whether it may use a tool and is waiting for an answer (the CLI's
     /// `can_use_tool` control request; see the "Permissions" section of the `claude` module
     /// docs). Answer with [`ClaudeSession::respond_permission`]. `summary` is built the same way

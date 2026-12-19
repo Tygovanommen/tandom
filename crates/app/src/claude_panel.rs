@@ -74,6 +74,12 @@ fn input_placeholder(provider: Provider) -> String {
     format!("Ask {}. Paste or drop files and images here", provider.name())
 }
 
+/// How often a dev server Claude named is tried before its tab opens, how long apart, and how
+/// long each try waits for a connection: up to about 5 s for a server still starting.
+const SERVER_PROBES: u32 = 10;
+const SERVER_PROBE_EVERY: Duration = Duration::from_millis(500);
+const SERVER_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// The paperclip of the Attach button. Drawn as an image, so that the panel needs no entry in
 /// the shell's icon assets; the stroke colour is `TEXT_SOFT`.
 const PAPERCLIP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 16 16" fill="none" stroke="#b4b8bf" stroke-width="1.4" stroke-linecap="round"><path d="M13 7.5l-5 5a3 3 0 01-4.2-4.2l5.5-5.5a2 2 0 012.8 2.8L6.7 11a1 1 0 01-1.4-1.4l4.5-4.5"/></svg>"##;
@@ -1285,7 +1291,10 @@ impl ClaudePanel {
     }
 
     /// Asks the shell to show the dev server at `url` in a browser tab, once per turn and server,
-    /// when the settings allow it.
+    /// when the settings allow it, and only once something answers at that address: what looked
+    /// like a server announcing itself may be a file Claude printed (a README, the docs of
+    /// `dev_server` itself), and a tab for it would stay empty. A server still starting gets a
+    /// few seconds.
     fn open_server(&mut self, key: u64, url: String, cx: &mut Context<Self>) {
         if !self.settings.open_dev_servers {
             return;
@@ -1297,7 +1306,29 @@ impl ClaudePanel {
             return;
         }
         session.servers_opened.push(url.clone());
-        cx.emit(ClaudePanelEvent::OpenServer(url));
+        cx.spawn(async move |this, cx| {
+            let mut up = false;
+            for attempt in 0..SERVER_PROBES {
+                if attempt > 0 {
+                    cx.background_executor().timer(SERVER_PROBE_EVERY).await;
+                }
+                let probe = url.clone();
+                up = cx.background_spawn(async move { dev_server::answers(&probe, SERVER_PROBE_TIMEOUT) }).await;
+                if up {
+                    break;
+                }
+            }
+            this.update(cx, |this, cx| {
+                if up {
+                    cx.emit(ClaudePanelEvent::OpenServer(url));
+                } else if let Some(session) = this.session_mut(key) {
+                    // a real announcement later in the turn may still open it
+                    session.servers_opened.retain(|opened| !dev_server::same_server(opened, &url));
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A choice in the provider or model dropdown for session `key`: a model or effort of the

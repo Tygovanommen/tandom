@@ -949,10 +949,13 @@ impl Render for CloneDialog {
         };
         let problem = self.problem(cx);
 
+        // Dialogs draw in the root overlay, outside the shell, so they don't inherit its text size.
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
+            .text_size(theme::font_size())
+            .line_height(px(18.))
             // Up and Down move through the repo list while the search box has focus.
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 if matches!(this.source, Source::Hosted(_)) && this.search.read(cx).focus_handle(cx).is_focused(window) {

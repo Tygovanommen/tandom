@@ -100,8 +100,14 @@ impl MarkdownDoc {
 
     /// Shows `text` in the preview.
     pub fn set_text(&mut self, text: &str, cx: &mut App) {
-        self.blocks = Arc::new(markdown::fenced_blocks(text));
-        self.state.update(cx, |state, cx| state.set_text(text, cx));
+        let blocks = markdown::fenced_blocks(text);
+        // The view scrolls its own list, which has no padding to give, so an empty paragraph
+        // keeps the last block off the bottom edge. Not when the text ends in an unclosed fence:
+        // there it would show as a line of code.
+        let spaced = format!("{}\n\n&nbsp;\n", text.trim_end());
+        let shown = if markdown::fenced_blocks(&spaced).last().map(|b| &b.code) == blocks.last().map(|b| &b.code) { spaced } else { text.to_string() };
+        self.blocks = Arc::new(blocks);
+        self.state.update(cx, |state, cx| state.set_text(&shown, cx));
     }
 
     /// The blocks with a Run button.

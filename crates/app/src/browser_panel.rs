@@ -18,6 +18,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -98,6 +99,38 @@ const HOVER_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Run once a page has loaded: the address of its icon for the tab. The best `<link rel=icon>`
+/// (an SVG, else the smallest bitmap of at least 32px, the tab's 16pt at 2x), an Apple touch
+/// icon only when there is nothing else, and `/favicon.ico` of the site when the page names none.
+const FAVICON_SCRIPT: &str = r#"
+(function () {
+    var best = null, bestScore = -1;
+    var links = document.querySelectorAll('link[rel][href]');
+    for (var i = 0; i < links.length; i++) {
+        var link = links[i];
+        var rel = ' ' + link.rel.toLowerCase() + ' ';
+        var touch = rel.indexOf('apple-touch-icon') >= 0;
+        if (rel.indexOf(' icon ') < 0 && !touch) continue;
+        if (link.media && !window.matchMedia(link.media).matches) continue;
+        var sizes = (link.getAttribute('sizes') || '').toLowerCase();
+        var score;
+        if (sizes === 'any' || /svg/.test(link.type || '') || /\.svg([?#]|$)/i.test(link.href)) {
+            score = 1000;
+        } else {
+            var size = 0, found = sizes.match(/\d+/g) || [];
+            for (var j = 0; j < found.length; j++) size = Math.max(size, parseInt(found[j], 10));
+            score = size === 0 ? 600 : size >= 32 ? 900 - Math.min(size, 800) / 10 : 500 + size;
+        }
+        if (touch) score -= 400;
+        if (score > bestScore) { best = link.href; bestScore = score; }
+    }
+    if (best) return best;
+    return /^https?:$/.test(location.protocol) ? location.origin + '/favicon.ico' : null;
+})()
+"#;
+/// A favicon larger than this is not one; it is not read further.
+const MAX_FAVICON_BYTES: usize = 1 << 20;
+
 /// What a browser tab asks of the editor pane that holds it.
 pub enum BrowserEvent {
     /// Open another browser tab, optionally with this URL.
@@ -130,6 +163,8 @@ enum NativeEvent {
     /// A link is hovered (`Some(href)`), or the pointer left the page (`None`).
     Hover(Option<String>),
     FindResult { found: bool },
+    /// The address of the loaded page's icon, if it has one ([`FAVICON_SCRIPT`]).
+    Favicon(Option<String>),
     DownloadStarted { id: usize, filename: String, path: PathBuf },
     DownloadFinished { id: usize },
     DownloadFailed { id: usize, message: String },
@@ -152,6 +187,14 @@ pub struct BrowserPanel {
     page_title: Option<String>,
     /// The host of the page, for the tab while there is no title.
     host: Option<String>,
+    /// The page's icon, for the tab; the globe while there is none (or it is still loading).
+    favicon: Option<Arc<Image>>,
+    /// Where [`Self::favicon`] comes from, so another page of the site with the same icon
+    /// does not fetch it again.
+    favicon_url: Option<String>,
+    /// The host the icon belongs to: going to another site drops it at once.
+    favicon_host: Option<String>,
+    _favicon_fetch: Option<Task<()>>,
     native: NativeView,
     address: Entity<InputState>,
     /// The webview is mounted (shown in place of the empty state) once a URL has been requested.
@@ -287,6 +330,10 @@ impl BrowserPanel {
             focus: cx.focus_handle(),
             page_title: None,
             host: None,
+            favicon: None,
+            favicon_url: None,
+            favicon_host: None,
+            _favicon_fetch: None,
             native,
             address,
             loaded: false,
@@ -316,6 +363,11 @@ impl BrowserPanel {
     /// What the tab shows: the page title, else the host, else "Browser".
     pub fn tab_title(&self) -> SharedString {
         self.page_title.clone().or_else(|| self.host.clone()).unwrap_or_else(|| "Browser".into()).into()
+    }
+
+    /// The page's icon for the tab; `None` shows the globe.
+    pub fn favicon(&self) -> Option<Arc<Image>> {
+        self.favicon.clone()
     }
 
     /// The address of the page shown, else the one typed; `None` before anything was opened.
@@ -525,6 +577,9 @@ impl BrowserPanel {
         }
         let host = url.as_ref().and_then(|url| url.host()).map(|h| h.to_string());
         if self.host != host {
+            if self.favicon_host != host {
+                self.clear_favicon();
+            }
             self.host = host;
             changed = true;
         }
@@ -568,7 +623,12 @@ impl BrowserPanel {
 
     fn handle_native_event(&mut self, event: NativeEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            NativeEvent::NavigationStarted | NativeEvent::NavigationFinished => self.error = None,
+            NativeEvent::NavigationStarted => self.error = None,
+            NativeEvent::NavigationFinished => {
+                self.error = None;
+                self.look_for_favicon();
+            }
+            NativeEvent::Favicon(href) => self.load_favicon(href, cx),
             NativeEvent::NavigationFailed(message) => self.error = Some(message),
             NativeEvent::Hover(href) => self.hovered_link = href,
             NativeEvent::FindResult { found } => self.find_no_match = !found,
@@ -594,6 +654,54 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    /// Asks the page which icon it has; the answer comes back as [`NativeEvent::Favicon`].
+    fn look_for_favicon(&self) {
+        let sender = self.sender.clone();
+        let completion = RcBlock::new(move |result: *mut AnyObject, _error: *mut NSError| {
+            // SAFETY: WebKit hands a valid object, or nil, for the duration of this call.
+            let href = unsafe { result.as_ref() }
+                .and_then(|result| result.downcast_ref::<NSString>())
+                .map(|href| href.to_string())
+                .filter(|href| !href.is_empty());
+            sender.unbounded_send(NativeEvent::Favicon(href)).ok();
+        });
+        // SAFETY: `webview` is a live, uniquely-owned `WKWebView`; the block outlives the call
+        // (WebKit retains it until it has run).
+        unsafe { self.webview.evaluateJavaScript_completionHandler(&NSString::from_str(FAVICON_SCRIPT), Some(&completion)) };
+    }
+
+    /// Fetches the icon at `href` off the main thread and shows it in the tab. The icon of the
+    /// previous page stays up until the new one is in (most pages of a site share it).
+    fn load_favicon(&mut self, href: Option<String>, cx: &mut Context<Self>) {
+        // SAFETY: see `navigate`.
+        self.favicon_host = unsafe { self.webview.URL() }.and_then(|url| url.host()).map(|h| h.to_string());
+        if href == self.favicon_url {
+            return;
+        }
+        self.favicon_url = href.clone();
+        let Some(href) = href else {
+            self.favicon = None;
+            self._favicon_fetch = None;
+            return;
+        };
+        let fetch = cx.background_executor().spawn(async move { fetch_favicon(&href) });
+        self._favicon_fetch = Some(cx.spawn(async move |this, cx| {
+            let favicon = fetch.await;
+            this.update(cx, |this, cx| {
+                this.favicon = favicon;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn clear_favicon(&mut self) {
+        self.favicon = None;
+        self.favicon_url = None;
+        self.favicon_host = None;
+        self._favicon_fetch = None;
+    }
+
     fn dismiss_download(&mut self, id: usize, cx: &mut Context<Self>) {
         self.downloads.retain(|d| d.id != id);
         cx.notify();
@@ -606,6 +714,43 @@ impl Focusable for BrowserPanel {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
     }
+}
+
+/// Reads the icon at `href` (http, https, file or data URL). `None` when it cannot be read or
+/// is not an image (a server's 404 page for a missing `/favicon.ico`). Blocks: run it off the
+/// main thread.
+fn fetch_favicon(href: &str) -> Option<Arc<Image>> {
+    let url = NSURL::URLWithString(&NSString::from_str(href))?;
+    let data = NSData::dataWithContentsOfURL(&url)?;
+    if data.length() > MAX_FAVICON_BYTES {
+        return None;
+    }
+    let bytes = data.to_vec();
+    let format = sniff_image_format(&bytes)?;
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+/// The image format of `bytes` by their first bytes, as a server's content type for an icon
+/// is often wrong or missing.
+fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    let format = match bytes {
+        [0x89, b'P', b'N', b'G', ..] => ImageFormat::Png,
+        [0xFF, 0xD8, 0xFF, ..] => ImageFormat::Jpeg,
+        [b'G', b'I', b'F', b'8', ..] => ImageFormat::Gif,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => ImageFormat::Webp,
+        [0, 0, 1, 0, ..] => ImageFormat::Ico,
+        [b'B', b'M', ..] => ImageFormat::Bmp,
+        _ => {
+            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+            let head = head.trim_start_matches('\u{feff}').trim_start();
+            if (head.starts_with("<svg") || head.starts_with("<?xml") || head.starts_with("<!--")) && head.contains("<svg") {
+                ImageFormat::Svg
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(format)
 }
 
 /// A destination in the user's Downloads folder for `filename`, de-duplicated like Finder

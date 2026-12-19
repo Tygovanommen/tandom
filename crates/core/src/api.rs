@@ -54,7 +54,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub use crate::files::{FileEntry, ImageInfo, HIDDEN_NAMES, IMAGE_EXTENSIONS, MAX_TEXT_BYTES};
+pub use crate::files::{FileEntry, ImageInfo, HIDDEN_NAMES, IMAGE_EXTENSIONS, MAX_IMAGE_DIFF_BYTES, MAX_TEXT_BYTES};
 pub use crate::git::{FileChange, RepoStatus};
 pub use crate::model::{RepoKind, Ticket, TicketRepo, Workspace};
 pub use crate::ops::{FinishResult, Problem, ProblemKind, RepoChoice};
@@ -119,6 +119,17 @@ pub fn is_image(path: &Path) -> bool {
     crate::files::is_image(path)
 }
 
+/// The bytes of `path` (relative to `repo`) in `version`, for a picture: no text checks.
+/// `Ok(None)` when it does not exist there. Files over `max_bytes` are an error.
+pub fn git_file_bytes(repo: &Path, path: &str, version: &Version, max_bytes: u64) -> Result<Option<Vec<u8>>, GitError> {
+    crate::gitops::file_bytes(repo, path, version, max_bytes)
+}
+
+/// Size and pixel dimensions of image data held in memory (a `git` version of a file).
+pub fn image_info_from_bytes(bytes: &[u8]) -> ImageInfo {
+    crate::files::image_info_from_bytes(bytes)
+}
+
 /// Size on disk and pixel dimensions of an image file. Errors (as a message for the user) when
 /// the file can not be read.
 pub fn image_info(path: &Path) -> Result<ImageInfo, String> {
@@ -143,6 +154,65 @@ pub fn changed_on_disk(path: &Path, expected: &str) -> bool {
 /// `label` is the ticket's name, `files` the original path and text of each tab. Returns the folder.
 pub fn save_recovered(label: &str, files: &[(PathBuf, String)]) -> Result<PathBuf, String> {
     crate::files::save_recovered_in(&AppState::file().with_file_name("recovered"), label, files)
+}
+
+// Local history: earlier texts of edited files, kept under `<OS config dir>/tandom/local-history/`.
+// See `crate::local_history`.
+pub use crate::local_history::{Origin as HistoryOrigin, Revision as HistoryRevision};
+
+fn history_dir() -> PathBuf {
+    AppState::file().with_file_name("local-history")
+}
+
+/// Keeps `after` in the local history of `path`, and `before` (the text it had until now) when
+/// the history does not end with it. Never fails; see [`crate::local_history::record_in`].
+pub fn history_record(path: &Path, before: Option<&str>, after: &str, origin: HistoryOrigin) {
+    crate::local_history::record_in(&history_dir(), path, before, after, origin, crate::local_history::now_ms());
+}
+
+/// The local history of `path`, newest first.
+pub fn history_revisions(path: &Path) -> Vec<HistoryRevision> {
+    crate::local_history::revisions_in(&history_dir(), path)
+}
+
+/// Puts the text of `revision` back in `path`. What the file holds now is kept in the history
+/// first, so a revert can itself be reverted.
+pub fn history_revert(path: &Path, revision: &HistoryRevision) -> Result<(), String> {
+    let text = revision.text()?;
+    let before = read_text(path).ok();
+    write_text(path, &text)?;
+    history_record(path, before.as_deref(), &text, HistoryOrigin::Reverted);
+    Ok(())
+}
+
+/// Now, in milliseconds since 1970 (the unit of a revision's time).
+pub fn history_now() -> u64 {
+    crate::local_history::now_ms()
+}
+
+/// A moment (milliseconds since 1970) as `2026-12-18 19:33:42` in local time.
+pub fn local_time(time_ms: u64) -> String {
+    crate::log::timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_millis(time_ms))
+}
+
+/// Removes local history older than a week. For the start of the app.
+pub fn history_prune() {
+    crate::local_history::prune_in(&history_dir(), crate::local_history::now_ms());
+}
+
+/// Writes an editor tab's text to its file and keeps it in the local history. `expected` is the
+/// text the tab last read or wrote: `Ok(false)` when the file no longer holds it (another program
+/// changed it) and `overwrite` is not set; nothing is written then.
+pub fn save_text(path: &Path, expected: &str, text: &str, overwrite: bool) -> Result<bool, String> {
+    let changed = changed_on_disk(path, expected);
+    if changed && !overwrite {
+        return Ok(false);
+    }
+    // What an overwrite replaces is not `expected`: keep what is really there.
+    let before = if changed { read_text(path).ok() } else { Some(expected.to_string()) };
+    write_text(path, text)?;
+    history_record(path, before.as_deref(), text, HistoryOrigin::Saved);
+    Ok(true)
 }
 
 /// Makes an empty file `name` in `dir` and returns its path. `name` may hold folders
@@ -499,6 +569,12 @@ pub use crate::conflicts::{
     state as git_in_progress, versions as git_conflict_versions, ConflictFile, InProgress, Operation, SideState, Versions as ConflictVersions,
 };
 pub use crate::merge3::{Chunk as MergeChunk, ChunkKind as MergeChunkKind, Merge, Side as MergeSide, Taken as MergeTaken};
+
+/// An editor tab's unsaved text and the changes another program made to its file, in one text;
+/// `None` when both changed the same lines. `base` is the text the tab last read or wrote.
+pub fn merge_unsaved(base: &str, unsaved: &str, on_disk: &str) -> Option<String> {
+    crate::merge3::merge_clean(base, unsaved, on_disk)
+}
 
 /// What a push of local branch `branch` would send (the Push dialog of a branch's "Push…").
 pub fn git_outgoing_of(repo_dir: &Path, branch: &str) -> Result<Outgoing, GitError> {

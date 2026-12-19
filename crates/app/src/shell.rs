@@ -259,6 +259,12 @@ impl Shell {
             // The terminal's height is remembered when the user drags it.
             cx.subscribe(&rows, |this, rows, _: &ResizablePanelEvent, cx| this.terminal_resized(&rows, cx)),
             cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    // Autosave on leaving the app, as PhpStorm does.
+                    for view in this.views.values() {
+                        view.editor.update(cx, |editor, cx| editor.save_all(window, cx));
+                    }
+                }
                 if window.is_window_active() {
                     this.claude_session_seen(window, cx);
                     // Back in Tandom: the desktop notification has done its job.
@@ -287,11 +293,18 @@ impl Shell {
                 _ => {}
             }),
         ];
+        // Local history older than a week goes.
+        cx.background_spawn(async { api::history_prune() }).detach();
         let poll = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(GIT_POLL).await;
             let alive = this.update_in(cx, |this, window, cx| {
                 if window.is_window_active() && this.loaded {
                     this.refresh_git(window, cx);
+                    // A file that already had changes and got more keeps its git status, so the
+                    // open files are looked at here too (only their time and length, mostly).
+                    if let Some(view) = this.active.as_ref().and_then(|dir| this.views.get(dir)) {
+                        view.editor.update(cx, |editor, cx| editor.reload_from_disk(window, cx));
+                    }
                 }
                 // Keeps the background tasks dropdown's elapsed times ticking.
                 if !this.background_tasks(cx).is_empty() {
@@ -600,6 +613,7 @@ impl Shell {
     /// Rail > Close: asks first when closing would lose something.
     fn request_close_workspace(&mut self, ws_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.save_open_files(cx);
         cx.notify();
         let Some(ws) = self.workspaces.get(ws_ix) else {
             return;
@@ -911,7 +925,7 @@ impl Shell {
             return;
         };
         view.files.update(cx, |files, cx| files.refresh(cx));
-        view.editor.update(cx, |editor, cx| editor.reload_unmodified(window, cx));
+        view.editor.update(cx, |editor, cx| editor.reload_from_disk(window, cx));
         self.reload_diffs(dir, cx);
         self.reload_git_logs(dir, cx);
     }
@@ -932,7 +946,7 @@ impl Shell {
             return;
         };
         view.files.update(cx, |files, cx| files.refresh(cx));
-        view.editor.update(cx, |editor, cx| editor.reload_unmodified(window, cx));
+        view.editor.update(cx, |editor, cx| editor.reload_from_disk(window, cx));
         let editor = view.editor.clone();
         let diffs: Vec<Entity<DiffView>> = editor.read(cx).view_keys().iter().filter_map(|key| editor.read(cx).view::<DiffView>(key)).collect();
         for diff in diffs {
@@ -947,6 +961,7 @@ impl Shell {
                 });
             }
         }
+        self.reload_histories(dir, cx);
     }
 
     // ----- events from the panels ----------------------------------------------------------
@@ -980,6 +995,7 @@ impl Shell {
                 }
             }
             FilesEvent::ShowGitLog(target) => self.open_git_log(target.clone(), window, cx),
+            FilesEvent::ShowLocalHistory(path) => self.open_local_history(path.clone(), window, cx),
         }
     }
 
@@ -997,6 +1013,7 @@ impl Shell {
                 self.refresh_git(window, cx);
                 self.reload_diffs(dir, cx);
             }
+            EditorEvent::ShowHistory(path) => self.open_local_history(path.clone(), window, cx),
             EditorEvent::RunInTerminal { cwd, title, commands } => {
                 self.run_in_repo_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
             }
@@ -1394,6 +1411,7 @@ impl Shell {
         if self.projects_dir == dir {
             return;
         }
+        self.save_open_files(cx);
         let unsaved = self.unsaved_files(cx);
         if !unsaved.is_empty() {
             let text = format!(
@@ -1494,6 +1512,15 @@ impl Shell {
         !self.unsaved_files(cx).is_empty()
     }
 
+    /// Autosave for just before something reads or moves the files (a commit, a merge, Finish):
+    /// writes the unsaved editor tabs of every ticket. What is still unsaved afterwards could not
+    /// be written (the file was changed on disk as well).
+    pub(super) fn save_open_files(&mut self, cx: &mut Context<Self>) {
+        for view in self.views.values() {
+            view.editor.update(cx, |editor, cx| editor.save_all_now(cx));
+        }
+    }
+
     fn unsaved_files(&self, cx: &App) -> Vec<String> {
         let mut names: Vec<String> = self
             .views
@@ -1515,6 +1542,7 @@ impl Shell {
     /// True when the window may close now. With unsaved files it may not: a dialog asks, and
     /// its "Discard and quit" quits.
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_open_files(cx);
         let unsaved = self.unsaved_files(cx);
         if unsaved.is_empty() {
             return true;
@@ -1811,6 +1839,7 @@ impl Shell {
     /// repo would take their folder away.
     pub(super) fn open_edit_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.save_open_files(cx);
         self.rail_hover = None;
         let Some((_, ws)) = self.active_workspace().filter(|(_, ws)| !ws.folder) else {
             return;
@@ -1990,6 +2019,7 @@ impl Shell {
 
     fn open_finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.save_open_files(cx);
         let Some(ticket) = self.active_ticket().filter(|ticket| !ticket.is_main).cloned() else {
             return;
         };

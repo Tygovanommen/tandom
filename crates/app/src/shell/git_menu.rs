@@ -106,6 +106,7 @@ impl Shell {
     /// reports the result in a card. Only one action runs at a time.
     pub(super) fn run_git(&mut self, op: GitOp, repos: Vec<RepoRoot>, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.save_open_files(cx);
         if repos.is_empty() {
             return;
         }

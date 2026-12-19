@@ -106,6 +106,14 @@ pub struct Merge {
     pub chunks: Vec<Chunk>,
 }
 
+/// Both sets of changes to `base` in one text, or `None` when they clash (both changed the same
+/// lines, differently). For an editor tab with unsaved text (`ours`) whose file was changed on
+/// disk (`theirs`) since it was read (`base`).
+pub fn merge_clean(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let (merge, result) = Merge::new(base, ours, theirs);
+    (merge.unresolved() == 0).then_some(result)
+}
+
 /// The lines of a text, each with its line ending (the last one may have none).
 pub fn lines_of(text: &str) -> Vec<&str> {
     text.split_inclusive('\n').collect()
@@ -430,6 +438,16 @@ mod tests {
         assert_eq!(merge.chunks[2].ours, 5..6);
         assert_eq!(merge.chunks[2].theirs, 6..7);
         assert_eq!(merge.chunks[2].result, 6..7);
+    }
+
+    #[test]
+    fn merge_clean_keeps_both_changes_or_refuses_a_clash() {
+        // typed on line b here, a block removed further down on disk
+        assert_eq!(merge_clean(BASE, "a\nB\nc\nd\ne\nf\ng\n", "a\nb\nc\nd\ng\n").as_deref(), Some("a\nB\nc\nd\ng\n"));
+        // nothing typed that the disk does not have: the disk text
+        assert_eq!(merge_clean(BASE, BASE, "a\ng\n").as_deref(), Some("a\ng\n"));
+        // both changed line b, differently
+        assert_eq!(merge_clean(BASE, "a\nB1\nc\nd\ne\nf\ng\n", "a\nB2\nc\nd\ne\nf\ng\n"), None);
     }
 
     #[test]

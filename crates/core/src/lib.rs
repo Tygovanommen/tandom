@@ -23,6 +23,7 @@ mod fsutil;
 pub mod log;
 pub mod history;
 pub mod links;
+pub mod local_history;
 pub mod dev_server;
 pub mod browser_shim;
 pub mod weblinks;

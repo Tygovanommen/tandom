@@ -19,6 +19,7 @@ use crate::branch_popup::{BranchPopup, BranchPopupEvent, TreeState, VcsAction};
 use crate::commit_panel::CommitRequest;
 use crate::diff_view::{DiffSource, DiffView, DiffViewEvent};
 use crate::editor_pane::TabIcon;
+use crate::history_view::{HistoryView, HistoryViewEvent};
 use crate::file_tree::RepoRoot;
 use crate::vcs_dialogs::{CompareDialog, CompareEvent, PushDialog, PushEvent, UpdateDialog, UpdateEvent};
 use crate::{assets, theme, ui};
@@ -220,6 +221,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         self.menu = None;
+        self.save_open_files(cx);
         let Some(ticket_dir) = self.active.clone() else {
             return false;
         };
@@ -382,6 +384,7 @@ impl Shell {
     /// Cmd+K: the Commit view of the left panel, with the cursor in the message.
     pub(super) fn show_commit_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.save_open_files(cx);
         // The Commit view lives in the left panel, which agentic mode does not show.
         self.leave_agentic_mode(window, cx);
         if self.state.files_collapsed {
@@ -456,7 +459,8 @@ impl Shell {
         let Some(ticket_dir) = self.active.clone() else {
             return;
         };
-        // The commit takes what is on disk: say so when editor tabs of these repos are not saved.
+        self.save_open_files(cx);
+        // The commit takes what is on disk: say so when editor tabs of these repos could not be saved.
         let unsaved = self
             .active_view()
             .map(|view| {
@@ -595,6 +599,7 @@ impl Shell {
     /// Opens (or shows) the diff tab of `source` in the active ticket's editor.
     pub(super) fn open_diff(&mut self, source: DiffSource, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.save_open_files(cx);
         let Some(editor) = self.active_view().map(|view| view.editor.clone()) else {
             return;
         };
@@ -702,6 +707,64 @@ impl Shell {
         for diff in diffs {
             diff.update(cx, |diff, cx| diff.reload(cx));
         }
+        self.reload_histories(dir, cx);
+    }
+
+    /// Reads the Local History tabs of a ticket again (a save or another program made a version).
+    pub(super) fn reload_histories(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let Some(editor) = self.views.get(dir).map(|view| view.editor.clone()) else {
+            return;
+        };
+        let histories: Vec<Entity<HistoryView>> = editor.read(cx).view_keys().iter().filter_map(|key| editor.read(cx).view::<HistoryView>(key)).collect();
+        for history in histories {
+            history.update(cx, |history, cx| history.reload(cx));
+        }
+    }
+
+    /// "Local History" of a file (the tree's and a tab's menu): its earlier versions in a tab,
+    /// each compared with the file as it is now.
+    pub(super) fn open_local_history(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.save_open_files(cx);
+        let Some(view) = self.active_view() else {
+            return;
+        };
+        let editor = view.editor.clone();
+        let key = HistoryView::key(&path);
+        if let Some(existing) = editor.read(cx).view::<HistoryView>(&key) {
+            existing.update(cx, |history, cx| history.reload(cx));
+            editor.update(cx, |editor, cx| editor.activate_view(&key, window, cx));
+            cx.notify();
+            return;
+        }
+        // The repo the file is in; a file outside every repo is shown from its own folder.
+        let repo = Self::repo_roots(&view.ticket)
+            .into_iter()
+            .filter(|root| path.starts_with(&root.dir))
+            .max_by_key(|root| root.dir.as_os_str().len())
+            .unwrap_or_else(|| RepoRoot { name: String::new(), dir: path.parent().map(Path::to_path_buf).unwrap_or_default() });
+        let Ok(rel) = path.strip_prefix(&repo.dir).map(|rel| rel.to_string_lossy().replace('\\', "/")) else {
+            return;
+        };
+        let history = cx.new(|cx| HistoryView::new(path.clone(), repo, rel, cx));
+        cx.subscribe_in(&history, window, move |this, _, event: &HistoryViewEvent, window, cx| {
+            let HistoryViewEvent::Revert(revision) = event;
+            // What is typed in a tab of this file is saved first, so the history has it.
+            this.save_open_files(cx);
+            if let Err(message) = api::history_revert(&path, revision) {
+                if let Some(dir) = this.active.clone() {
+                    this.push_card(Some(&dir), "Revert failed", &message, Tone::Error, None, cx);
+                }
+            }
+            this.refresh_git(window, cx);
+            this.refresh_active_files(window, cx);
+        })
+        .detach();
+        let focus = history.read(cx).focus_handle();
+        editor.update(cx, |editor, cx| {
+            editor.open_view(key, TabIcon::Glyph(assets::ICON_HISTORY), history, |history, _| history.title(), Some(focus), window, cx)
+        });
+        cx.notify();
     }
 
     // ----- branches ------------------------------------------------------------------------------

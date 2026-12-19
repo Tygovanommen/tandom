@@ -58,6 +58,8 @@ pub enum FilesEvent {
     AddToClaude(Vec<PathBuf>),
     /// "Show Git History" / "Show Git Log" in the tree's menu: open the log tab.
     ShowGitLog(LogTarget),
+    /// "Local History" in the tree's menu: the earlier versions of this file.
+    ShowLocalHistory(PathBuf),
 }
 
 /// Where the speed search looks from the selected row.
@@ -1505,6 +1507,16 @@ impl FilesPanel {
                 .child(paste_row)
                 .child(ui::menu_separator())
                 .child(add_to_claude)
+                .when(!many && path.is_file(), |menu| {
+                    let path = path.clone();
+                    menu.child(ui::menu_item(
+                        "tree-local-history",
+                        "Local History",
+                        String::new(),
+                        cx,
+                        Box::new(move |_, _, cx| cx.emit(FilesEvent::ShowLocalHistory(path.clone()))),
+                    ))
+                })
                 .when(!git_rows.is_empty(), |menu| menu.child(ui::menu_separator()).children(git_rows))
                 .when_some(delete, |menu, delete| menu.child(ui::menu_separator()).child(delete)),
         )

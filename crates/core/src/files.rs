@@ -20,6 +20,15 @@ pub const MAX_TEXT_BYTES: u64 = 5 * 1024 * 1024;
 /// File extensions (lower case) shown as a picture instead of as text.
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg"];
 
+/// Files larger than this (both sides together) are not shown side by side as pictures.
+pub const MAX_IMAGE_DIFF_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Size and pixel dimensions of image data held in memory (a `git` version of a file).
+pub fn image_info_from_bytes(bytes: &[u8]) -> ImageInfo {
+    let dimensions = imagesize::blob_size(bytes).ok().map(|size| (size.width, size.height)).filter(|&(w, h)| w > 0 && h > 0);
+    ImageInfo { dimensions, bytes: bytes.len() as u64 }
+}
+
 /// What the image viewer shows under a picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageInfo {

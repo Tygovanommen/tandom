@@ -1359,6 +1359,9 @@ pub enum Version {
     /// `HEAD`, a branch name, `origin/main`.
     Rev(String),
     WorkTree,
+    /// A text kept in a file outside the repository (a revision of the local history), and
+    /// what a diff calls it.
+    Snapshot { file: PathBuf, label: String },
 }
 
 /// A path inside the repository that can not leave it: relative, no `..`, not empty.
@@ -1401,9 +1404,10 @@ fn text_of(bytes: Vec<u8>, path: &str) -> Result<String, GitError> {
     String::from_utf8(bytes).map_err(|_| GitError::new(GitErrorKind::Invalid, format!("{path} is not UTF-8 text.")))
 }
 
-/// The text of `path` (relative to `repo`) in `version`; `Ok(None)` when it does not exist
-/// there (a new or deleted file). Binary and very large files are an error.
-pub fn file_text(repo: &Path, path: &str, version: &Version) -> Result<Option<String>, GitError> {
+/// The bytes of `path` (relative to `repo`) in `version`; `Ok(None)` when it does not exist
+/// there (a new or deleted file). Folders, bad paths and files over `max_bytes` are an error,
+/// worded with `too_large` for the last. No check on the content: see [`file_text`].
+fn read_version(repo: &Path, path: &str, version: &Version, max_bytes: u64, too_large: &str) -> Result<Option<Vec<u8>>, GitError> {
     if !inside(path) {
         return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is not a path inside the repository.")));
     }
@@ -1414,13 +1418,13 @@ pub fn file_text(repo: &Path, path: &str, version: &Version) -> Result<Option<St
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(GitError::new(GitErrorKind::Other, format!("Could not read {path}: {e}"))),
                 Ok(meta) if meta.is_dir() => return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is a folder."))),
-                Ok(meta) if meta.len() > MAX_DIFF_BYTES => {
-                    return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is too large to compare here.")))
+                Ok(meta) if meta.len() > max_bytes => {
+                    return Err(GitError::new(GitErrorKind::Invalid, format!("{path} {too_large}")))
                 }
                 Ok(_) => {}
             }
             let bytes = std::fs::read(&full).map_err(|e| GitError::new(GitErrorKind::Other, format!("Could not read {path}: {e}")))?;
-            text_of(bytes, path).map(Some)
+            Ok(Some(bytes))
         }
         Version::Rev(rev) => {
             if rev.is_empty() || rev.starts_with('-') {
@@ -1432,8 +1436,8 @@ pub fn file_text(repo: &Path, path: &str, version: &Version) -> Result<Option<St
                 // Not in that commit (or no commit yet).
                 return Ok(None);
             }
-            if size.out().parse::<u64>().unwrap_or(0) > MAX_DIFF_BYTES {
-                return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is too large to compare here.")));
+            if size.out().parse::<u64>().unwrap_or(0) > max_bytes {
+                return Err(GitError::new(GitErrorKind::Invalid, format!("{path} {too_large}")));
             }
             let mut cmd = crate::env::command(git::git_program());
             cmd.current_dir(repo).args(["cat-file", "blob", &object]).env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
@@ -1441,9 +1445,30 @@ pub fn file_text(repo: &Path, path: &str, version: &Version) -> Result<Option<St
             if !output.status.success() {
                 return Err(GitError::new(GitErrorKind::Other, String::from_utf8_lossy(&output.stderr).trim().to_string()));
             }
-            text_of(output.stdout, path).map(Some)
+            Ok(Some(output.stdout))
         }
+        Version::Snapshot { file, .. } => match std::fs::read(file) {
+            Ok(bytes) if bytes.len() as u64 > max_bytes => Err(GitError::new(GitErrorKind::Invalid, format!("{path} {too_large}"))),
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(GitError::new(GitErrorKind::Other, format!("Could not read this version of {path}: {e}"))),
+        },
     }
+}
+
+/// The text of `path` (relative to `repo`) in `version`; `Ok(None)` when it does not exist
+/// there (a new or deleted file). Binary and very large files are an error.
+pub fn file_text(repo: &Path, path: &str, version: &Version) -> Result<Option<String>, GitError> {
+    match read_version(repo, path, version, MAX_DIFF_BYTES, "is too large to compare here.")? {
+        Some(bytes) => text_of(bytes, path).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The bytes of `path` (relative to `repo`) in `version`, for a picture: no text checks.
+/// `Ok(None)` when it does not exist there. Files over `max_bytes` are an error.
+pub fn file_bytes(repo: &Path, path: &str, version: &Version, max_bytes: u64) -> Result<Option<Vec<u8>>, GitError> {
+    read_version(repo, path, version, max_bytes, "is too large to show here.")
 }
 
 /// Reads `path` in both versions and compares them (left = old, right = new). A file that is in

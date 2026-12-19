@@ -72,6 +72,7 @@ impl DiffSource {
     pub fn key(&self) -> String {
         let abs = self.abs_path();
         match (&self.left, &self.right) {
+            (Version::Snapshot { file, .. }, _) | (_, Version::Snapshot { file, .. }) => format!("snapshot:{}:{}", file.display(), abs.display()),
             (Version::Rev(rev), Version::WorkTree) if rev == "HEAD" => format!("diff:{}", abs.display()),
             (Version::Rev(rev), Version::WorkTree) => format!("compare:{rev}:{}", abs.display()),
             (Version::Rev(rev), Version::Rev(right)) => format!("compare:{rev}:{right}:{}", abs.display()),
@@ -100,6 +101,7 @@ impl DiffSource {
                 _ => short_rev(rev),
             },
             Version::WorkTree => "Your version".to_string(),
+            Version::Snapshot { label, .. } => label.clone(),
         }
     }
 

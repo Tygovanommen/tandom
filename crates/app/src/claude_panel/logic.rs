@@ -55,6 +55,9 @@ pub struct ToolLine {
     pub is_file: bool,
     /// The file's full path, when the tool named an absolute one.
     pub path: Option<PathBuf>,
+    /// The lines the call adds and removes, when it edits or writes a file (see
+    /// `ClaudeEvent::ToolUse`); `None` for the rest.
+    pub lines: Option<(u32, u32)>,
 }
 
 impl ToolLine {
@@ -97,6 +100,9 @@ pub struct ChangedFile {
     /// The repo's label; empty outside the repos.
     pub repo: String,
     pub change: Change,
+    /// The lines the turn's calls added to it and removed from it, all of them together.
+    pub added: u32,
+    pub removed: u32,
 }
 
 /// The files the calls in `lines` changed, each once, in the order they were first changed. Pass
@@ -114,6 +120,7 @@ pub fn changed_files<'a>(lines: impl IntoIterator<Item = &'a ToolLine>) -> Vec<C
             (ToolKind::Create, _) => Change::New,
             (ToolKind::Other, _) => continue,
         };
+        let (added, removed) = line.lines.unwrap_or_default();
         match files.iter_mut().find(|file| &file.path == path) {
             Some(file) => {
                 file.change = match (file.change, change) {
@@ -121,11 +128,18 @@ pub fn changed_files<'a>(lines: impl IntoIterator<Item = &'a ToolLine>) -> Vec<C
                     (Change::Deleted, Change::New | Change::Modified) => Change::Modified,
                     (_, later) => later,
                 };
+                file.added += added;
+                file.removed += removed;
             }
-            None => files.push(ChangedFile { path: path.clone(), detail: line.detail.clone(), repo: line.repo.clone(), change }),
+            None => files.push(ChangedFile { path: path.clone(), detail: line.detail.clone(), repo: line.repo.clone(), change, added, removed }),
         }
     }
     files
+}
+
+/// The lines all of `files` gained and lost: the Changes card's "+12 −3".
+pub fn line_totals(files: &[ChangedFile]) -> (u32, u32) {
+    files.iter().fold((0, 0), |(added, removed), file| (added + file.added, removed + file.removed))
 }
 
 /// The title of the Changes card: "3 files changed in 2 repos".
@@ -209,7 +223,7 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
     let (detail, repo) =
         if has_path { relative_to_roots(summary, roots) } else { (summary.to_string(), String::new()) };
     let path = Some(PathBuf::from(summary.trim())).filter(|path| has_path && path.is_absolute());
-    ToolLine { kind, verb: verb.to_string(), detail, repo, is_file: has_path && !summary.trim().is_empty(), path }
+    ToolLine { kind, verb: verb.to_string(), detail, repo, is_file: has_path && !summary.trim().is_empty(), path, lines: None }
 }
 
 /// `path` relative to the longest root that contains it, with that root's label.
@@ -682,17 +696,18 @@ mod tests {
         CODEX_DEFAULT_MODEL_HINT, DEFAULT_MODEL_HINT,
     };
     use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
-    use super::{changed_files, changes_title, repo_list, Change};
+    use super::{changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
 
     #[test]
     fn a_turn_lists_each_changed_file_once() {
         let roots = vec![(PathBuf::from("/t/backend"), "backend".to_string()), (PathBuf::from("/t/frontend"), "frontend".to_string())];
+        let counted = |name: &str, path: &str, lines: (u32, u32)| ToolLine { lines: Some(lines), ..tool_line(name, path, &roots) };
         let lines = [
             tool_line("Read", "/t/backend/routes/api.php", &roots),
-            tool_line("Edit", "/t/backend/app/Login.php", &roots),
-            tool_line("Write", "/t/frontend/pages/login.vue", &roots),
-            tool_line("Edit", "/t/frontend/pages/login.vue", &roots),
-            tool_line("Edit", "/t/backend/app/Login.php", &roots),
+            counted("Edit", "/t/backend/app/Login.php", (2, 1)),
+            counted("Write", "/t/frontend/pages/login.vue", (10, 0)),
+            counted("Edit", "/t/frontend/pages/login.vue", (1, 1)),
+            counted("Edit", "/t/backend/app/Login.php", (3, 0)),
             tool_line("Bash", "php artisan test", &roots),
             tool_line("Delete", "/t/backend/old.php", &roots),
         ];
@@ -706,6 +721,9 @@ mod tests {
                 ("old.php", "backend", Change::Deleted),
             ]
         );
+        let counts: Vec<(u32, u32)> = files.iter().map(|f| (f.added, f.removed)).collect();
+        assert_eq!(counts, vec![(5, 1), (11, 1), (0, 0)]);
+        assert_eq!(line_totals(&files), (16, 2));
         assert_eq!(changes_title(&files), "3 files changed in 2 repos");
         assert_eq!(changes_title(&files[..1]), "1 file changed");
         // deleted and written again: it was there before, so it is modified

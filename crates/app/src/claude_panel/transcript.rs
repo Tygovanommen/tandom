@@ -284,6 +284,7 @@ pub(super) fn render_item(
                     .child(ui::file_icon(file_icons::for_file(&name)))
                     .child(div().flex_none().max_w(relative(0.6)).truncate().text_color(colour).child(name))
                     .child(div().flex_1().min_w_0().truncate().text_size(theme::font_tiny()).text_color(theme::muted()).child(dir))
+                    .child(line_counts(file.added, file.removed).text_size(theme::font_tiny()))
                     .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(side))
                     .tooltip(tip(format!("Show the changes of {}", file.detail)))
                     .on_click(move |_, _, cx| {
@@ -292,24 +293,6 @@ pub(super) fn render_item(
                     })
                     .test_support()
             });
-            let commit_panel = panel.clone();
-            let lit = Hsla { l: (accent.l + 0.06).clamp(0., 1.), ..accent };
-            let commit = h_flex()
-                .id(SharedString::from(format!("claude-changes-commit-{key}-{ix}")))
-                .flex_none()
-                .h(control_size())
-                .px(px(10.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .bg(accent)
-                .hover(|button| button.bg(lit))
-                .text_color(theme::on_accent())
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Commit…")
-                .on_click(move |_, _, cx| {
-                    commit_panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::ShowCommit)).ok();
-                })
-                .test_support();
             v_flex()
                 .border_1()
                 .border_color(theme::border())
@@ -318,13 +301,16 @@ pub(super) fn render_item(
                     h_flex()
                         .h(px(34.))
                         .pl(px(10.))
-                        .pr(px(5.))
+                        .pr(px(10.))
                         .gap_2()
                         .border_b_1()
                         .border_color(theme::border())
                         .child(ui::glyph(assets::ICON_CHECK, px(14.), theme::green_text()))
                         .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(logic::changes_title(files)))
-                        .child(commit),
+                        .child({
+                            let (added, removed) = logic::line_totals(files);
+                            line_counts(added, removed).font_weight(FontWeight::SEMIBOLD)
+                        }),
                 )
                 .child(v_flex().p(px(4.)).text_size(theme::font_small()).children(rows))
                 .into_any_element()
@@ -371,6 +357,16 @@ pub(super) fn render_item(
     // Each message fades in once, when it first appears. The rows of a tool list do that
     // themselves (above), so that a call added to a list comes in on its own.
     motion::enter(div().w_full().flex().flex_col().child(element), item_id(""), item_rise(), cx)
+}
+
+/// "+12 −3": the lines a file (or the whole turn) gained in green and lost in red, as the
+/// Commit view counts them. A count of nothing is left out; with both nothing, it is empty.
+fn line_counts(added: u32, removed: u32) -> Div {
+    h_flex()
+        .flex_none()
+        .gap(px(5.))
+        .when(added > 0, |counts| counts.child(div().text_color(theme::green_text()).child(format!("+{added}"))))
+        .when(removed > 0, |counts| counts.child(div().text_color(theme::red_text()).child(format!("\u{2212}{removed}"))))
 }
 
 /// The header of a run of tool calls: a chevron, what runs now (or how many calls ran and how

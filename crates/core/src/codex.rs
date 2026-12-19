@@ -297,7 +297,7 @@ impl Parser {
 
 /// The tool rows an item gives when it starts; none for items that are not tool calls.
 fn tool_uses(item: &Value) -> Vec<ClaudeEvent> {
-    let tool = |name: &str, summary: String| ClaudeEvent::ToolUse { name: name.to_string(), summary, id: None, parent: None };
+    let tool = |name: &str, summary: String| ClaudeEvent::ToolUse { name: name.to_string(), summary, id: None, parent: None, lines: None };
     match str_field(item, "type") {
         Some("command_execution") => vec![tool("Bash", one_line(&shell_command(str_field(item, "command").unwrap_or_default()), SUMMARY_CHARS))],
         Some("file_change") => item
@@ -1232,7 +1232,7 @@ mod tests {
     }
 
     fn tool(name: &str, summary: &str) -> ClaudeEvent {
-        ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: None, parent: None }
+        ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: None, parent: None, lines: None }
     }
 
     #[test]

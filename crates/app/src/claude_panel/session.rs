@@ -297,14 +297,14 @@ impl ClaudePanel {
                     }
                 }
             }
-            ClaudeEvent::ToolUse { name, summary, id, parent } => {
+            ClaudeEvent::ToolUse { name, summary, id, parent, lines } => {
                 session.streaming = None;
                 session.used_tools = true;
                 if name == "Bash" && dev_server::starts_server(&summary) {
                     session.server_command = true;
                 }
                 let shows_output = dev_server::shows_command_output(&name, &summary);
-                let line = logic::tool_line(&name, &summary, &roots);
+                let line = logic::ToolLine { lines, ..logic::tool_line(&name, &summary, &roots) };
                 let row = ToolRow {
                     name,
                     line,

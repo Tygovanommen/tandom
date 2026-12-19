@@ -73,6 +73,24 @@ impl ToolLine {
     }
 }
 
+/// Writes an attached picture that only lives in memory (pasted) to a file the viewer can read:
+/// `<temp>/tandom-attachments/<hash>-<name>`, the same file for the same picture. Blocks (disk).
+pub fn attachment_file(media_type: &str, data: &[u8], name: &str) -> Result<PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    let extension = media_type.rsplit('/').next().unwrap_or("png");
+    let stem: String = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+        .chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+    let dir = std::env::temp_dir().join("tandom-attachments");
+    let path = dir.join(format!("{:016x}-{}.{extension}", hasher.finish(), if stem.is_empty() { "image" } else { &stem }));
+    if path.is_file() {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, data)).map_err(|e| format!("Could not show the picture: {e}"))?;
+    Ok(path)
+}
+
 /// How a turn left a file, in the Changes card under its answer (the Commit view's words).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -696,7 +714,7 @@ mod tests {
         CODEX_DEFAULT_MODEL_HINT, DEFAULT_MODEL_HINT,
     };
     use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
-    use super::{changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
+    use super::{attachment_file, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
 
     #[test]
     fn a_turn_lists_each_changed_file_once() {
@@ -1076,5 +1094,15 @@ mod tests {
         assert_eq!(link_file("https://example.com", &roots), None);
         assert_eq!(link_file("mailto:a@b.c", &roots), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pasted_picture_gets_one_file() {
+        let data = b"\x89PNG not really".to_vec();
+        let first = attachment_file("image/png", &data, "pasted 1.png").unwrap();
+        assert_eq!(attachment_file("image/png", &data, "pasted 1.png").unwrap(), first);
+        assert_eq!(std::fs::read(&first).unwrap(), data);
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with("-pasted-1.png"), "{name}");
     }
 }

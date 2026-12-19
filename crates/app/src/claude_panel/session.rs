@@ -8,7 +8,8 @@ use super::*;
 pub(super) enum Item {
     User {
         text: SharedString,
-        attachments: Vec<SharedString>,
+        /// What was attached, as in the input: a click shows a picture or opens a file.
+        attachments: Vec<Pending>,
     },
     /// A text block of the answer, rendered as Markdown. The entity is updated while it streams.
     Assistant(Entity<TextViewState>),
@@ -20,7 +21,8 @@ pub(super) enum Item {
     /// The end of a turn: how long it took and the tokens it cost.
     Summary { took: Duration, input: u64, output: u64 },
     /// The files a turn changed, under its answer: each opens its diff, Commit… the Commit view.
-    Changes(Vec<logic::ChangedFile>),
+    /// Folded to its header ("3 files changed +12 −3") until clicked open (`open`).
+    Changes { files: Vec<logic::ChangedFile>, open: bool },
 }
 
 /// A run of tool calls with no text in between. Two or more fold behind one header line that
@@ -643,7 +645,7 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
             .flatten(),
     );
     if !changed.is_empty() {
-        session.items.push(Item::Changes(changed));
+        session.items.push(Item::Changes { files: changed, open: false });
     }
     session.items.push(Item::Summary { took, input, output });
     session.mark = match () {

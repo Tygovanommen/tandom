@@ -35,8 +35,29 @@ pub(super) fn render_item(
                         .text_size(theme::font_small())
                         .text_color(theme::text_soft())
                         .font_family(mono.clone())
-                        .children(attachments.iter().map(|name| {
-                            h_flex().gap(px(5.)).child(ui::file_icon(file_icons::for_file(name))).child(name.clone())
+                        .children(attachments.iter().enumerate().map(|(n, pending)| {
+                            // a picture shows small; a click opens it (or the file in the editor)
+                            let picture = match &pending.thumbnail {
+                                Some(image) => img(image.clone()).size(px(32.)).rounded(px(4.)).object_fit(ObjectFit::Cover).flex_none().into_any_element(),
+                                None => ui::file_icon(file_icons::for_file(&pending.name)).into_any_element(),
+                            };
+                            let (panel, attachment, is_dir) = (panel.clone(), pending.attachment.clone(), pending.is_dir);
+                            let what = if pending.thumbnail.is_some() { "Show" } else { "Open" };
+                            h_flex()
+                                .id(SharedString::from(format!("claude-sent-attachment-{key}-{ix}-{n}")))
+                                .gap(px(5.))
+                                .px(px(3.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .when(!is_dir, |chip| chip.cursor_pointer().hover(|chip| chip.bg(theme::hover())))
+                                .tooltip(tip(format!("{what} {}", pending.name)))
+                                .child(picture)
+                                .child(pending.name.clone())
+                                .on_click(move |_, window, cx| {
+                                    let attachment = attachment.clone();
+                                    panel.update(cx, |this, cx| this.open_attachment(attachment, is_dir, window, cx)).ok();
+                                })
+                                .test_support()
                         })),
                 )
             })
@@ -259,7 +280,7 @@ pub(super) fn render_item(
                 )
                 .into_any_element();
         }
-        Item::Changes(files) => {
+        Item::Changes { files, open } => {
             // The Commit view's rows: the name coloured by how it changed, its folder small and
             // muted, the repo and the change on the right. A click shows the file's diff.
             let rows = files.iter().enumerate().map(|(row_ix, file)| {
@@ -281,7 +302,7 @@ pub(super) fn render_item(
                 let panel = panel.clone();
                 h_flex()
                     .id(SharedString::from(format!("claude-change-{key}-{ix}-{row_ix}")))
-                    .h(px(26.))
+                    .h(px(CHANGE_ROW))
                     .px(px(6.))
                     .gap(px(6.))
                     .rounded(px(5.))
@@ -299,26 +320,55 @@ pub(super) fn render_item(
                     })
                     .test_support()
             });
+            // Folded to its header until clicked open; the list slides open and shut.
+            let open = *open;
+            let fold_key = format!("claude-changes-{key}-{ix}");
+            let turn = motion::ease_fold(&fold_key, "chevron", if open { 1f32 } else { 0. }, window, cx);
+            let full = CHANGE_ROW * files.len() as f32 + 8.;
+            let height = motion::ease_fold(&fold_key, "height", px(if open { full } else { 0. }), window, cx);
+            let toggle = panel.clone();
             v_flex()
                 .border_1()
                 .border_color(theme::border())
                 .rounded(px(6.))
+                .overflow_hidden()
                 .child(
                     h_flex()
+                        .id(SharedString::from(format!("claude-changes-{key}-{ix}")))
                         .h(px(34.))
                         .pl(px(10.))
                         .pr(px(10.))
                         .gap_2()
-                        .border_b_1()
-                        .border_color(theme::border())
+                        .cursor_pointer()
+                        .hover(|row| row.bg(theme::hover()))
+                        .when(open || height > px(0.5), |header| header.border_b_1().border_color(theme::border()))
+                        .child(
+                            Icon::new(IconName::ChevronRight)
+                                .xsmall()
+                                .rotate(radians(turn * std::f32::consts::FRAC_PI_2))
+                                .flex_none()
+                                .text_color(theme::muted()),
+                        )
                         .child(ui::glyph(assets::ICON_CHECK, px(14.), theme::green_text()))
                         .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(logic::changes_title(files)))
                         .child({
                             let (added, removed) = logic::line_totals(files);
                             line_counts(added, removed).font_weight(FontWeight::SEMIBOLD)
-                        }),
+                        })
+                        .tooltip(tip("Show or hide the changed files"))
+                        .on_click(move |_, _, cx| {
+                            toggle.update(cx, |this, cx| this.toggle_changes(key, ix, cx)).ok();
+                        })
+                        .test_support(),
                 )
-                .child(v_flex().p(px(4.)).text_size(theme::font_small()).children(rows))
+                .when(open || height > px(0.5), |card| {
+                    card.child(
+                        div()
+                            .h(height)
+                            .overflow_hidden()
+                            .child(v_flex().p(px(4.)).text_size(theme::font_small()).children(rows)),
+                    )
+                })
                 .into_any_element()
         }
         Item::Summary { took, input, output } => {
@@ -364,6 +414,9 @@ pub(super) fn render_item(
     // themselves (above), so that a call added to a list comes in on its own.
     motion::enter(div().w_full().flex().flex_col().child(element), item_id(""), item_rise(), cx)
 }
+
+/// The height of a file row in the Changes card.
+const CHANGE_ROW: f32 = 26.;
 
 /// "+12 −3": the lines a file (or the whole turn) gained in green and lost in red, as the
 /// Commit view counts them. A count of nothing is left out; with both nothing, it is empty.

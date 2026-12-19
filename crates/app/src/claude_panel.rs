@@ -134,7 +134,6 @@ pub struct ClaudePanel {
     /// The popover with the context and the usage limits.
     usage_open: bool,
     /// The picture of a tool row that was clicked, shown over the panel until closed.
-    image_preview: Option<Entity<ImageView>>,
     /// Counts popovers opened, so that each plays its enter animation.
     opened: u64,
     /// A line above the input: why something was not attached.
@@ -194,7 +193,6 @@ impl ClaudePanel {
             provider_open: false,
             permission_open: false,
             usage_open: false,
-            image_preview: None,
             opened: 0,
             notice: None,
             pasted_images: 0,
@@ -638,58 +636,54 @@ impl ClaudePanel {
         self.select(next.min(self.sessions.len() - 1), window, cx);
     }
 
-    /// Shows the picture of a clicked tool row over the panel, in the same viewer as a picture's
-    /// tab, with the keys going to it.
+    /// Shows a picture (of a clicked tool row or attachment) in a dialog over the window, in the
+    /// same viewer as a picture's tab: zoom, move, open in the system's app. Escape, the close
+    /// button or a click beside it closes it.
     fn show_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| ImageView::new(path, window, cx).compact());
+        let name: SharedString =
+            path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()).into();
+        self.show_image_named(path, name, window, cx);
+    }
+
+    /// [`Self::show_image`] with another title (a pasted picture's name, not its temporary file's).
+    fn show_image_named(&mut self, path: PathBuf, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| ImageView::new(path.clone(), window, cx));
         view.read(cx).focus_handle().focus(window, cx);
-        self.image_preview = Some(view);
-        self.opened += 1;
-        cx.notify();
+        let viewport = window.viewport_size();
+        let width = (viewport.width * 0.8).min(px(1200.)).max(px(320.));
+        let height = (viewport.height * 0.72).max(px(240.));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(name.clone())
+                .w(width)
+                .overlay_closable(true)
+                .child(div().id("claude-image-preview").test_support().h(height).min_h_0().child(view.clone()))
+        });
     }
 
-    fn close_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.image_preview.take().is_some() {
-            if let Some(session) = self.sessions.get(self.active) {
-                session.input.update(cx, |input, cx| input.focus(window, cx));
+    /// A click on an attachment (in the input or in a sent prompt): a picture shows in the
+    /// viewer, any other file opens in the editor.
+    pub(super) fn open_attachment(&mut self, attachment: api::Attachment, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match attachment {
+            api::Attachment::File(path) if !is_dir => cx.emit(ClaudePanelEvent::OpenFile { path, line: None }),
+            api::Attachment::File(_) => {}
+            api::Attachment::Image { media_type, data, name } => {
+                // a pasted picture lives only in memory: the viewer reads it from a file
+                let title: SharedString = name.clone().into();
+                cx.spawn_in(window, async move |this, cx| {
+                    let written = cx.background_spawn(async move { logic::attachment_file(&media_type, &data, &name) }).await;
+                    this.update_in(cx, |this, window, cx| match written {
+                        Ok(path) => this.show_image_named(path, title, window, cx),
+                        Err(error) => {
+                            this.notice = Some(error.into());
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
             }
-            cx.notify();
         }
-    }
-
-    /// The picture a tool row was clicked for, over the panel: its name and close above the
-    /// viewer (zoom, move, open in the system's app). Escape closes it too.
-    fn render_image_preview(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let view = self.image_preview.clone()?;
-        let path = view.read(cx).path().to_path_buf();
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-        let header = h_flex()
-            .flex_none()
-            .gap_1()
-            .px(px(10.))
-            .pt(px(6.))
-            .child(div().flex_1().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).child(name))
-            .child(
-                ghost("claude-image-close", control_size(), false)
-                    .child(Icon::new(IconName::Close).small())
-                    .tooltip(tip("Close (Esc)"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_image(window, cx);
-                    })),
-            );
-        let surface = v_flex()
-            .id("claude-image-preview")
-            .test_support()
-            .absolute()
-            .inset_0()
-            .gap(px(4.))
-            .bg(theme::panel())
-            // The conversation underneath gets no clicks while this is shown.
-            .occlude()
-            .child(header)
-            .child(div().flex_1().min_h_0().child(view));
-        Some(ui::fade_in(SharedString::from(format!("claude-image-in-{}", self.opened)), div().absolute().inset_0().child(surface)))
     }
 
     /// Shows what was said earlier in a restored session, when Claude Code's history has it.
@@ -985,7 +979,7 @@ impl ClaudePanel {
             titled = true;
         }
         session.turn_first_item = session.items.len();
-        session.items.push(Item::User { text: text.clone().into(), attachments: names });
+        session.items.push(Item::User { text: text.clone().into(), attachments: pending.clone() });
         session.running = true;
         session.turn += 1;
         session.turn_started = Some(Instant::now());
@@ -1417,6 +1411,14 @@ impl ClaudePanel {
     fn toggle_tool_group(&mut self, key: u64, ix: usize, cx: &mut Context<Self>) {
         if let Some(Item::Tools(group)) = self.session_mut(key).and_then(|session| session.items.get_mut(ix)) {
             group.open = Some(!group.is_open());
+            cx.notify();
+        }
+    }
+
+    /// Folds the Changes card under an answer open or closed.
+    fn toggle_changes(&mut self, key: u64, ix: usize, cx: &mut Context<Self>) {
+        if let Some(Item::Changes { open, .. }) = self.session_mut(key).and_then(|session| session.items.get_mut(ix)) {
+            *open = !*open;
             cx.notify();
         }
     }

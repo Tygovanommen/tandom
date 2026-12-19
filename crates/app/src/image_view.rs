@@ -1,5 +1,5 @@
 //! A picture opened from the file tree or Go to File, shown in a tab of its own instead of an
-//! editor (and over the Claude panel, for a picture a tool row shows): fitted into its area, or
+//! editor (and in a dialog for a picture the Claude panel shows: a tool row, an attachment): fitted into its area, or
 //! at a zoom. A bar on top has the zoom controls, the size and format of the picture and a button
 //! to open it in the system's own app.
 //!
@@ -44,8 +44,6 @@ pub struct ImageView {
     area: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where the pointer was at the last step of a drag that moves the picture.
     drag: Option<Point<Pixels>>,
-    /// In a narrow place (the Claude panel): "Open in Default App" is only its icon.
-    compact: bool,
     focus: FocusHandle,
     _load: Task<()>,
 }
@@ -68,21 +66,9 @@ impl ImageView {
             center: Point::default(),
             area: Rc::default(),
             drag: None,
-            compact: false,
             focus: cx.focus_handle(),
             _load: load,
         }
-    }
-
-    /// For a narrow place: the bar keeps the picture's size and format, and the button that opens
-    /// it in the system's app shows only its icon.
-    pub fn compact(mut self) -> Self {
-        self.compact = true;
-        self
-    }
-
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -320,7 +306,7 @@ impl ImageView {
                     .items_center()
                     .gap(px(5.))
                     .h(px(22.))
-                    .px(px(if self.compact { 5. } else { 8. }))
+                    .px(px(8.))
                     .ml(px(6.))
                     .rounded(theme::radius_row())
                     .cursor_pointer()
@@ -328,13 +314,7 @@ impl ImageView {
                     .text_color(theme::text_soft())
                     .hover(|s| s.bg(theme::raised()))
                     .child(ui::glyph(assets::ICON_EXTERNAL, px(12.), theme::text_soft()))
-                    .map(|b| {
-                        if self.compact {
-                            b.tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Open in Default App").build(window, cx))
-                        } else {
-                            b.child("Open in Default App")
-                        }
-                    })
+                    .child("Open in Default App")
                     .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
             )
     }

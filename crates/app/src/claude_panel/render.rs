@@ -60,19 +60,11 @@ impl Render for ClaudePanel {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
-            // Escape closes a shown picture before the input or anything else sees it.
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.image_preview.is_some() && event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close_image(window, cx);
-                }
-            }))
             .relative()
             .child(self.render_header(window, cx))
             .child(self.render_tabs(accent, window, cx))
             .child(conversation)
             .children(input)
-            .children(self.render_image_preview(cx))
             .children(self.render_text_menu(cx))
     }
 }
@@ -693,6 +685,18 @@ impl ClaudePanel {
             let remove = on_raised(remove, &format!("claude-chip-remove-{key}-{ix}"))
                 .child(Icon::new(IconName::Close).xsmall())
                 .on_click(cx.listener(move |this, _, _, cx| this.remove_attachment(key, ix, cx)));
+            let (attachment, is_dir) = (pending.attachment.clone(), pending.is_dir);
+            let what = if pending.thumbnail.is_some() { "Show" } else { "Open" };
+            // a click on the picture or name shows it (or opens the file); the ✕ removes it
+            let open = h_flex()
+                .id(("claude-chip-open", ix))
+                .min_w_0()
+                .gap(px(6.))
+                .when(!is_dir, |open| open.cursor_pointer())
+                .tooltip(tip(format!("{what} {}", pending.name)))
+                .child(picture)
+                .child(div().min_w_0().truncate().child(pending.name.clone()))
+                .on_click(cx.listener(move |this, _, window, cx| this.open_attachment(attachment.clone(), is_dir, window, cx)));
             let chip = h_flex()
                 .h(control_size())
                 .max_w(px(220.))
@@ -701,8 +705,7 @@ impl ClaudePanel {
                 .gap(px(6.))
                 .rounded(px(5.))
                 .bg(theme::raised())
-                .child(picture)
-                .child(div().min_w_0().truncate().child(pending.name.clone()))
+                .child(open)
                 .child(remove);
             // keyed by name: removing one chip does not replay the others
             chips.push(motion::enter(
@@ -1110,26 +1113,33 @@ impl ClaudePanel {
                     .children(files)
                     .tooltip(tip("Click to edit"))
                     .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(key, id, window, cx)));
-                let edit = text_button(format!("claude-queued-edit-{id}"), "Edit")
+                // small icon buttons, the colour easing in on hover
+                let icon_button = |name: String| {
+                    let button = h_flex()
+                        .id(SharedString::from(name.clone()))
+                        .flex_none()
+                        .size(px(20.))
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_color(theme::muted())
+                        .hover(|style| style.text_color(theme::text()));
+                    on_raised(button, &name)
+                };
+                let edit = icon_button(format!("claude-queued-edit-{id}"))
+                    .child(ui::glyph(assets::ICON_PENCIL, px(12.), theme::muted()))
+                    .tooltip(tip("Edit"))
                     .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(key, id, window, cx)));
                 let now_tip = if session.running {
-                    format!("Stop {name} and send this now")
+                    format!("Send now (stops {name} first)")
                 } else {
-                    "Send this now".to_string()
+                    "Send now".to_string()
                 };
-                let now = text_button(format!("claude-queued-now-{id}"), "Send now")
+                let now = icon_button(format!("claude-queued-now-{id}"))
+                    .child(ui::glyph(assets::ICON_ARROW_UP, px(12.), theme::muted()))
                     .tooltip(tip(now_tip))
                     .on_click(cx.listener(move |this, _, window, cx| this.send_queued_now(key, id, window, cx)));
-                let remove = h_flex()
-                    .id(SharedString::from(format!("claude-queued-remove-{id}")))
-                    .flex_none()
-                    .size(px(20.))
-                    .justify_center()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .text_color(theme::muted())
-                    .hover(|style| style.text_color(theme::text()));
-                let remove = on_raised(remove, &format!("claude-queued-remove-{id}"))
+                let remove = icon_button(format!("claude-queued-remove-{id}"))
                     .child(Icon::new(IconName::Close).xsmall())
                     .tooltip(tip("Remove from the queue"))
                     .on_click(cx.listener(move |this, _, window, cx| this.remove_queued(key, id, window, cx)));
@@ -1143,7 +1153,7 @@ impl ClaudePanel {
                     .rounded(px(6.))
                     .bg(theme::raised())
                     .child(text)
-                    .child(h_flex().flex_none().gap(px(2.)).text_size(theme::font_small()).child(edit).child(now).child(remove))
+                    .child(h_flex().flex_none().gap(px(2.)).child(edit).child(now).child(remove))
             };
             rows.push(motion::enter(row, SharedString::from(format!("claude-queued-{key}-{id}")), item_rise(), cx));
         }

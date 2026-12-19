@@ -302,15 +302,22 @@ fn parse_system(value: &Value) -> Vec<ClaudeEvent> {
     match str_field(value, "subtype") {
         Some("init") => {}
         Some("task_started" | "task_progress" | "task_notification") => return parse_task(value),
+        Some("background_tasks_changed") => {
+            return match value.get("tasks").and_then(Value::as_array) {
+                Some(tasks) => vec![ClaudeEvent::BackgroundTasks(tasks.len())],
+                None => Vec::new(),
+            };
+        }
         _ => return Vec::new(),
     }
+    // init starts every turn
     match str_field(value, "session_id") {
         Some(id) if !id.is_empty() => {
             // `model` is the full id of the model the session runs on (see the module docs).
             let model = str_field(value, "model").map(str::trim).filter(|m| !m.is_empty()).map(String::from);
-            vec![ClaudeEvent::SessionStarted { session_id: id.to_string(), model }]
+            vec![ClaudeEvent::SessionStarted { session_id: id.to_string(), model }, ClaudeEvent::TurnBegan]
         }
-        _ => Vec::new(),
+        _ => vec![ClaudeEvent::TurnBegan],
     }
 }
 
@@ -1626,7 +1633,7 @@ mod tests {
             vec![ClaudeEvent::SessionStarted {
                 session_id: "0b1f3c1e-8f5a-4c59-9d0e-2f6a7c1d9e11".into(),
                 model: Some("claude-sonnet-4-5".into())
-            }]
+            }, ClaudeEvent::TurnBegan]
         );
         // no model, an empty one or one that is not a string: the id is still reported
         for line in [
@@ -1634,16 +1641,21 @@ mod tests {
             r#"{"type":"system","subtype":"init","session_id":"s1","model":" "}"#,
             r#"{"type":"system","subtype":"init","session_id":"s1","model":{"id":"x"}}"#,
         ] {
-            assert_eq!(parse_line(line), vec![ClaudeEvent::SessionStarted { session_id: "s1".into(), model: None }], "{line}");
+            assert_eq!(parse_line(line), vec![ClaudeEvent::SessionStarted { session_id: "s1".into(), model: None }, ClaudeEvent::TurnBegan], "{line}");
+        }
+        // without a usable id it still starts a turn
+        for line in [
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"system","subtype":"init","session_id":""}"#,
+            r#"{"type":"system","subtype":"init","session_id":42}"#,
+        ] {
+            assert_eq!(parse_line(line), vec![ClaudeEvent::TurnBegan], "{line}");
         }
     }
 
     #[test]
     fn other_system_lines_give_nothing() {
         for line in [
-            r#"{"type":"system","subtype":"init"}"#,
-            r#"{"type":"system","subtype":"init","session_id":""}"#,
-            r#"{"type":"system","subtype":"init","session_id":42}"#,
             r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1000,"error_status":529,"error":"overloaded","uuid":"u","session_id":"s1"}"#,
             r#"{"type":"system","subtype":"status","status":"requesting","session_id":"s1"}"#,
             r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","session_id":"s1"}"#,
@@ -1917,7 +1929,11 @@ mod tests {
         assert_eq!(parse_line(shell), vec![]);
         // and lines the panel has no use for give nothing
         assert_eq!(parse_line(r#"{"type":"system","subtype":"task_updated","task_id":"a","patch":{"status":"completed"}}"#), vec![]);
-        assert_eq!(parse_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#), vec![]);
+        assert_eq!(parse_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#), vec![ClaudeEvent::BackgroundTasks(0)]);
+        assert_eq!(
+            parse_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","task_type":"local_agent"},{"task_id":"b1","task_type":"local_bash"}]}"#),
+            vec![ClaudeEvent::BackgroundTasks(2)]
+        );
         assert_eq!(parse_line(r#"{"type":"system","subtype":"task_started","task_type":"local_agent"}"#), vec![]);
     }
 
@@ -2166,7 +2182,7 @@ mod tests {
     #[test]
     fn surrounding_whitespace_is_ignored() {
         let line = format!("  {INIT}\r\n");
-        assert!(matches!(parse_line(&line)[..], [ClaudeEvent::SessionStarted { .. }]));
+        assert!(matches!(parse_line(&line)[..], [ClaudeEvent::SessionStarted { .. }, ClaudeEvent::TurnBegan]));
     }
 
     // -- command line and stdin lines ----------------------------------------------------------
@@ -2717,8 +2733,10 @@ done
             ClaudeEvent::SessionStarted { session_id: session_id.into(), model: Some("claude-fake-1".into()) }
         }
 
+        /// What follows the session id of a turn (each turn starts with an init).
         fn answer_without_init() -> Vec<ClaudeEvent> {
             vec![
+                ClaudeEvent::TurnBegan,
                 ClaudeEvent::TextDelta("Let me look ".into()),
                 ClaudeEvent::TextDelta("at the code.".into()),
                 ClaudeEvent::Text("Let me look at the code.".into()),
@@ -2939,7 +2957,7 @@ done
             fake.session.send("deaf", &[]).unwrap();
             assert_eq!(
                 fake.until(|e| matches!(e, ClaudeEvent::TextDelta(_))),
-                vec![started("fake-1"), ClaudeEvent::TextDelta("working ".into())]
+                vec![started("fake-1"), ClaudeEvent::TurnBegan, ClaudeEvent::TextDelta("working ".into())]
             );
             let first_pid = fake.pid();
 
@@ -2975,7 +2993,7 @@ done
             let fake = Fake::start(None, &[], INTERRUPT_GRACE);
             fake.session.send("permcheck", &[]).unwrap();
             let request = fake.until(|e| matches!(e, ClaudeEvent::PermissionRequest { .. }));
-            let ClaudeEvent::PermissionRequest { request_id, tool_name, input, .. } = &request[2] else {
+            let ClaudeEvent::PermissionRequest { request_id, tool_name, input, .. } = &request[3] else {
                 panic!("expected a PermissionRequest, got {request:?}");
             };
             assert_eq!(request_id, "perm-1");
@@ -3002,7 +3020,7 @@ done
             let fake = Fake::start(None, &[], INTERRUPT_GRACE);
             fake.session.send("permcheck", &[]).unwrap();
             let request = fake.until(|e| matches!(e, ClaudeEvent::PermissionRequest { .. }));
-            let ClaudeEvent::PermissionRequest { request_id, input, .. } = &request[2] else {
+            let ClaudeEvent::PermissionRequest { request_id, input, .. } = &request[3] else {
                 panic!("expected a PermissionRequest, got {request:?}");
             };
 
@@ -3031,6 +3049,7 @@ done
                 events,
                 vec![
                     started("fake-1"),
+                    ClaudeEvent::TurnBegan,
                     ClaudeEvent::Error("boom: something broke".into())
                 ]
             );

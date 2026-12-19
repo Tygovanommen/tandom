@@ -252,6 +252,8 @@ impl ClaudePanel {
         };
         let mut sessions_changed = false;
         let mut ended: Option<TurnEnd> = None;
+        // only a report of a background task is owed: see if its turn comes
+        let mut await_report = false;
         // A dev server Claude started, to open in a browser tab.
         let mut server: Option<String> = None;
         // Web pages a command opened through Tandom's `open`, for browser tabs.
@@ -440,6 +442,7 @@ impl ClaudePanel {
             ClaudeEvent::Done { ok, denied_tools, .. } => {
                 session.streaming = None;
                 session.agents.turn_ended(ok);
+                session.agents.turn_done();
                 if session.running {
                     ended = Some(end_turn(session, &settings, ok, &denied_tools));
                 } else {
@@ -447,6 +450,7 @@ impl ClaudePanel {
                     finish_open_tools(session);
                     ended = end_quiet(session, ok);
                 }
+                await_report = session.quiet_since.is_some() && session.agents.only_report_owed();
             }
             ClaudeEvent::Usage { message_id, input, output } => {
                 // a later line of the same message counts instead of the earlier one
@@ -481,6 +485,8 @@ impl ClaudePanel {
             ClaudeEvent::CommandStarted { task_id, description } => {
                 session.agents.command_started(task_id, description);
             }
+            ClaudeEvent::TurnBegan => session.agents.turn_began(),
+            ClaudeEvent::BackgroundTasks(count) => session.agents.background_tasks(count),
             ClaudeEvent::AgentProgress { task_id, activity, tool_uses, tokens } => {
                 session.agents.progress(&task_id, activity, tool_uses, tokens);
             }
@@ -521,9 +527,40 @@ impl ClaudePanel {
             self.emit_turn_end(end, cx);
             self.send_from_queue(key, window, cx);
         }
+        if await_report {
+            self.await_report(key, window, cx);
+        }
         cx.notify();
     }
+
+    /// A background task ended and the CLI usually begins a turn of its own to report it, just
+    /// after (or even before) the user's turn ended. When none has begun after [`REPORT_WAIT`],
+    /// the report went into a turn that already ended: the session is done.
+    fn await_report(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(REPORT_WAIT).await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(session) = this.session_mut(key) else {
+                    return;
+                };
+                if session.running || session.quiet_since.is_none() || !session.agents.only_report_owed() {
+                    return;
+                }
+                session.agents.report_owed = false;
+                if let Some(end) = end_quiet(session, true) {
+                    this.emit_turn_end(end, cx);
+                    this.send_from_queue(key, window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
 }
+
+/// How long to wait for the turn the CLI runs to report a background task that ended.
+const REPORT_WAIT: Duration = Duration::from_secs(3);
 
 /// What the shell is told when a turn ends.
 pub(super) struct TurnEnd {
@@ -588,8 +625,9 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
     }
     let started = session.turn_started.take();
     let took = started.map(|at| at.elapsed()).unwrap_or_default();
-    // background subagents and commands of this turn that run on (the foreground ones ended)
-    let tasks_running = !stopped && session.agents.running().next().is_some();
+    // background subagents and commands that run on (the foreground ones ended), or a turn the
+    // CLI runs, or will run, on its own to report one that ended
+    let tasks_running = !stopped && session.agents.busy();
     session.quiet_since = if tasks_running { started.or_else(|| Some(Instant::now())) } else { None };
     let (input, output) = std::mem::take(&mut session.turn_tokens);
     session.message_tokens.clear();
@@ -635,7 +673,7 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
 /// the user's last turn ended with background tasks running and none runs any more, the whole
 /// session is done now: tell the shell, as for a turn that ended.
 pub(super) fn end_quiet(session: &mut Session, ok: bool) -> Option<TurnEnd> {
-    if session.agents.running().next().is_some() {
+    if session.agents.busy() {
         return None;
     }
     let since = session.quiet_since.take()?;

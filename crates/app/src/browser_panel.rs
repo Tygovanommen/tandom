@@ -273,9 +273,9 @@ impl BrowserPanel {
 
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Open a URL, e.g. localhost:3000"));
         let find_query = cx.new(|cx| InputState::new(window, cx).placeholder("Find on page"));
-        let mut subscriptions = vec![cx.subscribe_in(&address, window, |this, _, event: &InputEvent, window, cx| {
+        let mut subscriptions = vec![cx.subscribe_in(&address, window, |this, _, event: &InputEvent, _window, cx| {
             if let InputEvent::PressEnter { .. } = event {
-                this.navigate(window, cx);
+                this.navigate(cx);
             }
         })];
         subscriptions.push(cx.subscribe_in(&find_query, window, |this, _, event: &InputEvent, _window, cx| {
@@ -387,7 +387,7 @@ impl BrowserPanel {
     /// Puts `url` in the address bar and loads it.
     pub fn open_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.address.update(cx, |input, cx| input.set_value(url.to_string(), window, cx));
-        self.navigate(window, cx);
+        self.navigate(cx);
     }
 
     /// Shows a local file (a PDF opened from the files panel): WebKit renders it with its own
@@ -399,7 +399,7 @@ impl BrowserPanel {
         self.open_url(&url.to_string(), window, cx);
     }
 
-    fn navigate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn navigate(&mut self, cx: &mut Context<Self>) {
         let typed = self.address.read(cx).value().trim().to_string();
         if typed.is_empty() {
             return;
@@ -458,7 +458,14 @@ impl BrowserPanel {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         // SAFETY: see `navigate`.
-        unsafe { self.webview.reload() };
+        if unsafe { self.webview.URL() }.is_none() {
+            // the first page never showed (nothing was listening): there is nothing to reload,
+            // so ask for the address again
+            self.navigate(cx);
+        } else {
+            // SAFETY: see `navigate`.
+            unsafe { self.webview.reload() };
+        }
         // Turns at once, before the next look at the webview says it is loading.
         self.spin.start();
         self.spin.stop(cx, |this| &mut this.spin);
@@ -604,9 +611,10 @@ impl BrowserPanel {
             self.can_go_forward = can_go_forward;
             changed = true;
         }
-        if !self.address.read(cx).focus_handle(cx).is_focused(window) {
-            // SAFETY: see `navigate`.
-            let text = url.and_then(|url| url.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
+        // No URL yet: the first page is still on its way, or failed before it showed (nothing
+        // listening there). The address asked for stays in the bar, so it can be read and retried.
+        let text = url.and_then(|url| url.absoluteString()).map(|s| s.to_string()).filter(|s| !s.is_empty());
+        if let Some(text) = text.filter(|_| !self.address.read(cx).focus_handle(cx).is_focused(window)) {
             if self.address.read(cx).value().as_ref() != text {
                 self.address.update(cx, |input, cx| input.set_value(text, window, cx));
                 changed = true;

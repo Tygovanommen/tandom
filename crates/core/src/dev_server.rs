@@ -99,6 +99,22 @@ pub fn same_server(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether something accepts connections at the host and port of `url`. An address that only
+/// looks like an announcement (a source file or README with `Local: http://localhost:5173`
+/// printed by Claude) has nothing behind it, and a tab for it would stay empty. Blocks for up to
+/// `timeout` per address the host resolves to: call it off the UI thread.
+pub fn answers(url: &str, timeout: std::time::Duration) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Some((host, port)) = origin(url) else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    addrs.into_iter().any(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok())
+}
+
 /// `(host, port)` of an address, with the loopback names as `localhost` and the scheme's
 /// default port filled in.
 fn origin(url: &str) -> Option<(String, u16)> {
@@ -338,5 +354,16 @@ mod tests {
         assert!(!same_server("http://localhost:5173", "http://localhost:3000"));
         assert!(!same_server("http://a.test", "https://a.test"));
         assert!(!same_server("", "http://localhost"));
+    }
+
+    #[test]
+    fn answers_only_when_something_listens() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let timeout = std::time::Duration::from_millis(300);
+        assert!(answers(&format!("http://127.0.0.1:{port}/"), timeout));
+        drop(listener);
+        assert!(!answers(&format!("http://127.0.0.1:{port}/"), timeout));
+        assert!(!answers("not an address", timeout));
     }
 }

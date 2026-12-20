@@ -58,7 +58,7 @@ use tandom_core::api::{
 use tandom_core::{dev_server, weblinks};
 
 use crate::theme::px;
-use crate::claude_contract::{AgentTask, ClaudePanelEvent, PanelContext};
+use crate::claude_contract::{AgentTask, Capture, ClaudePanelEvent, PanelContext};
 use crate::image_view::ImageView;
 use crate::{assets, file_icons, theme, ui};
 use logic::{ToolKind, ToolLine, NEW_SESSION_TITLE};
@@ -406,6 +406,58 @@ impl ClaudePanel {
                 for (name, result) in loaded {
                     match result {
                         Ok((attachment, is_dir)) => this.add_attachment(key, name, attachment, is_dir),
+                        Err(message) => errors.push(message),
+                    }
+                }
+                if !errors.is_empty() {
+                    this.notice = Some(errors.join("  ").into());
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Adds what another part of the app captured ("Add to Claude" in a browser tab or the
+    /// terminal) to the input of the session that is shown, and puts the cursor there: nothing is
+    /// sent, so the user can add more and say what to do with it.
+    pub fn attach_captures(&mut self, captures: Vec<Capture>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(self.active) else {
+            return;
+        };
+        let key = session.key;
+        self.history_open = false;
+        self.notice = None;
+        session.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // Text becomes a file the agent reads: disk work.
+            let loaded = cx
+                .background_spawn(async move {
+                    captures
+                        .into_iter()
+                        .map(|capture| match capture {
+                            Capture::Image { name, media_type, data } => {
+                                Ok((name.clone(), api::Attachment::Image { media_type, data, name }))
+                            }
+                            Capture::Text { name, text } => {
+                                logic::text_attachment_file(&name, &text).map(|path| (name, api::Attachment::File(path)))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let mut errors = Vec::new();
+                for result in loaded {
+                    match result {
+                        Ok((name, attachment)) => {
+                            // the same page or terminal captured again: both stay, told apart
+                            let taken = this.session_mut(key).map(|session| session.attachments.as_slice()).unwrap_or_default();
+                            let name = logic::unique_attachment_name(&name, taken.iter().map(|pending| pending.name.as_ref()));
+                            this.add_attachment(key, name.into(), attachment, false);
+                        }
                         Err(message) => errors.push(message),
                     }
                 }
@@ -800,7 +852,9 @@ impl ClaudePanel {
             model: info.model.clone(),
             effort: info.effort.clone(),
             resume: info.id.clone(),
-            add_dirs: self.ctx.add_dirs.clone(),
+            // and where captured text is written ("Add to Claude" in the browser and the
+            // terminal), so that reading it needs no permission
+            add_dirs: self.ctx.add_dirs.iter().cloned().chain([logic::attachments_dir()]).collect(),
             permission_mode: Some(self.mode_of(info).to_string()),
             connection: self.settings.connection,
             program: match info.provider {

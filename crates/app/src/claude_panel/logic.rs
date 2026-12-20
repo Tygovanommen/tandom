@@ -82,13 +82,54 @@ pub fn attachment_file(media_type: &str, data: &[u8], name: &str) -> Result<Path
     let extension = media_type.rsplit('/').next().unwrap_or("png");
     let stem: String = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
         .chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-    let dir = std::env::temp_dir().join("tandom-attachments");
+    let dir = attachments_dir();
     let path = dir.join(format!("{:016x}-{}.{extension}", hasher.finish(), if stem.is_empty() { "image" } else { &stem }));
     if path.is_file() {
         return Ok(path);
     }
-    std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, data)).map_err(|e| format!("Could not show the picture: {e}"))?;
+    std::fs::write(&path, data).map_err(|e| format!("Could not show the picture: {e}"))?;
     Ok(path)
+}
+
+/// Where attachments that only live in memory are written (pasted pictures, to show them; what
+/// the browser and the terminal captured, for the agent to read): `<temp>/tandom-attachments`.
+/// Every session may read it without asking (`--add-dir`), so it is made when it is not there.
+pub fn attachments_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("tandom-attachments");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Writes captured text (terminal output, a page's console) to a file the agent can read:
+/// `<temp>/tandom-attachments/<hash>/<name>`, the same file for the same text. The hash is a
+/// folder, so that the file (and its tab, when the user opens it) has a name that reads.
+/// Blocks (disk).
+pub fn text_attachment_file(name: &str, text: &str) -> Result<PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }).collect();
+    let dir = attachments_dir().join(format!("{:016x}", hasher.finish()));
+    let path = dir.join(if safe.is_empty() { "text.txt" } else { &safe });
+    if path.is_file() {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)).map_err(|e| format!("{name} could not be attached: {e}"))?;
+    Ok(path)
+}
+
+/// `name`, or with " (2)", " (3)", ... before its extension when an attachment in the input is
+/// called that already (the same page or terminal captured again, after something changed).
+pub fn unique_attachment_name<'a>(name: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
+    let free = |candidate: &str| !taken.clone().any(|taken| taken == candidate);
+    if free(name) {
+        return name.to_string();
+    }
+    let (stem, extension) = match name.rfind('.').filter(|dot| *dot > 0) {
+        Some(dot) => name.split_at(dot),
+        None => (name, ""),
+    };
+    (2..).map(|n| format!("{stem} ({n}){extension}")).find(|candidate| free(candidate)).unwrap_or_else(|| name.to_string())
 }
 
 /// How a turn left a file, in the Changes card under its answer (the Commit view's words).
@@ -714,7 +755,7 @@ mod tests {
         CODEX_DEFAULT_MODEL_HINT, DEFAULT_MODEL_HINT,
     };
     use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
-    use super::{attachment_file, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
+    use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
 
     #[test]
     fn a_turn_lists_each_changed_file_once() {
@@ -1094,6 +1135,25 @@ mod tests {
         assert_eq!(link_file("https://example.com", &roots), None);
         assert_eq!(link_file("mailto:a@b.c", &roots), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captured_text_gets_one_file() {
+        let first = text_attachment_file("Terminal back end.log", "$ npm test\nfailed\n").unwrap();
+        assert_eq!(text_attachment_file("Terminal back end.log", "$ npm test\nfailed\n").unwrap(), first);
+        assert_ne!(text_attachment_file("Terminal back end.log", "other").unwrap(), first);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "$ npm test\nfailed\n");
+        assert_eq!(first.file_name().unwrap(), "Terminal-back-end.log");
+        assert_eq!(first.parent().and_then(Path::parent), Some(attachments_dir().as_path()));
+    }
+
+    #[test]
+    fn a_second_capture_of_the_same_thing_gets_a_number() {
+        let taken = ["localhost:5173.png", "localhost:5173 page.md", "localhost:5173 (2).png", "Makefile"];
+        assert_eq!(unique_attachment_name("Terminal backend.log", taken.iter().copied()), "Terminal backend.log");
+        assert_eq!(unique_attachment_name("localhost:5173 page.md", taken.iter().copied()), "localhost:5173 page (2).md");
+        assert_eq!(unique_attachment_name("localhost:5173.png", taken.iter().copied()), "localhost:5173 (3).png");
+        assert_eq!(unique_attachment_name("Makefile", taken.iter().copied()), "Makefile (2)");
     }
 
     #[test]

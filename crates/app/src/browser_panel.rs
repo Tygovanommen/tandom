@@ -37,18 +37,20 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_core_foundation::CGRect;
+use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
 use objc2_foundation::{
-    NSData, NSDate, NSError, NSObject, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSSet, NSString,
-    NSURLRequest, NSURLResponse, NSURL,
+    NSData, NSDate, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSSet,
+    NSString, NSURLRequest, NSURLResponse, NSURL,
 };
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKFindConfiguration, WKFindResult, WKNavigation, WKNavigationAction,
     WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKScriptMessage,
-    WKScriptMessageHandler, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKScriptMessageHandler, WKSnapshotConfiguration, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
     WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
     WKWebsiteDataTypeOfflineWebApplicationCache,
 };
 
+use crate::claude_contract::Capture;
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
@@ -99,6 +101,112 @@ const HOVER_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Delegated to every page before its own scripts run: keeps what the page logs and which
+/// requests fail, for "Add to Claude" ([`PAGE_STATE_SCRIPT`] reads it). The page's own console
+/// keeps working: every call goes on to the original. The last [`MAX_LOG`] entries are kept, a
+/// repeated one is counted instead of listed again, and a long one is cut.
+const CONSOLE_SCRIPT: &str = r#"
+(function () {
+    if (window.__tandomLog) return;
+    var log = [], dropped = 0, MAX = MAX_LOG, MAX_TEXT = 2000;
+    Object.defineProperty(window, '__tandomLog', { value: function () { return { entries: log, dropped: dropped }; } });
+    function show(value) {
+        try {
+            if (typeof value === 'string') return value;
+            if (value instanceof Error) return value.name + ': ' + value.message + (value.stack ? '\n' + value.stack : '');
+            if (value instanceof Element) return '<' + value.tagName.toLowerCase() + (value.id ? '#' + value.id : '') + '>';
+            if (value !== null && typeof value === 'object') return JSON.stringify(value);
+            return String(value);
+        } catch (e) {
+            return String(value);
+        }
+    }
+    function add(kind, text) {
+        text = String(text);
+        if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT) + '…';
+        var last = log[log.length - 1];
+        if (last && last.kind === kind && last.text === text) { last.count += 1; return; }
+        log.push({ kind: kind, text: text, count: 1, at: new Date().toTimeString().slice(0, 8) });
+        if (log.length > MAX) { log.shift(); dropped += 1; }
+    }
+    ['debug', 'log', 'info', 'warn', 'error'].forEach(function (level) {
+        var original = console[level];
+        console[level] = function () {
+            try { add(level, Array.prototype.map.call(arguments, show).join(' ')); } catch (e) {}
+            return original.apply(console, arguments);
+        };
+    });
+    window.addEventListener('error', function (event) {
+        var target = event.target;
+        if (target && target !== window && target.tagName) {
+            add('network', 'Could not load <' + target.tagName.toLowerCase() + '> ' + (target.src || target.href || ''));
+            return;
+        }
+        var where = event.filename ? ' (' + event.filename + ':' + event.lineno + ':' + event.colno + ')' : '';
+        var stack = event.error && event.error.stack ? '\n' + event.error.stack : '';
+        add('error', 'Uncaught ' + event.message + where + stack);
+    }, true);
+    window.addEventListener('unhandledrejection', function (event) {
+        add('error', 'Unhandled promise rejection: ' + show(event.reason));
+    });
+    var fetch0 = window.fetch;
+    if (fetch0) {
+        window.fetch = function (input, init) {
+            var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+            var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+            return fetch0.apply(this, arguments).then(function (response) {
+                if (!response.ok) add('network', method + ' ' + url + ' → ' + response.status + ' ' + response.statusText);
+                return response;
+            }, function (error) {
+                add('network', method + ' ' + url + ' failed: ' + (error && error.message ? error.message : error));
+                throw error;
+            });
+        };
+    }
+    var open0 = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+        this.addEventListener('loadend', function () {
+            if (this.status === 0) add('network', String(method).toUpperCase() + ' ' + url + ' failed');
+            else if (this.status >= 400) add('network', String(method).toUpperCase() + ' ' + url + ' → ' + this.status + ' ' + this.statusText);
+        });
+        return open0.apply(this, arguments);
+    };
+})();
+"#;
+/// How many console entries of a page are kept ([`CONSOLE_SCRIPT`]).
+const MAX_LOG: usize = 200;
+
+/// Run for "Add to Claude": what the page is and what [`CONSOLE_SCRIPT`] kept, as JSON
+/// ([`PageState`]).
+const PAGE_STATE_SCRIPT: &str = r#"
+(function () {
+    var kept = window.__tandomLog ? window.__tandomLog() : null;
+    return JSON.stringify({
+        url: location.href,
+        title: document.title,
+        width: window.innerWidth,
+        height: window.innerHeight,
+        scrolled: Math.round(window.scrollY),
+        pageHeight: document.documentElement ? document.documentElement.scrollHeight : 0,
+        selection: String(window.getSelection() || '').slice(0, 5000),
+        console: kept !== null,
+        entries: kept ? kept.entries : [],
+        dropped: kept ? kept.dropped : 0
+    });
+})()
+"#;
+/// The screenshot for "Add to Claude" is at most this wide, in pixels: sharp enough to read,
+/// and no more than a model looks at anyway.
+const SNAPSHOT_MAX_WIDTH: f64 = 1600.;
+/// "Add to Claude" on a page that is still loading waits this long for it at most, then this
+/// much more for it to draw.
+const CAPTURE_WAIT: Duration = Duration::from_secs(10);
+const CAPTURE_SETTLE: Duration = Duration::from_millis(600);
+/// A blank screenshot (the page had not drawn yet) is taken once more after this.
+const CAPTURE_RETRY: Duration = Duration::from_millis(1200);
+/// A screenshot larger than this as a PNG is sent as a JPEG (an image may be 5 MB).
+const SNAPSHOT_MAX_BYTES: usize = 4 << 20;
+
 /// Run once a page has loaded: the address of its icon for the tab. The best `<link rel=icon>`
 /// (an SVG, else the smallest bitmap of at least 32px, the tab's 16pt at 2x), an Apple touch
 /// icon only when there is nothing else, and `/favicon.ico` of the site when the page names none.
@@ -135,6 +243,9 @@ const MAX_FAVICON_BYTES: usize = 1 << 20;
 pub enum BrowserEvent {
     /// Open another browser tab, optionally with this URL.
     NewTab(Option<String>),
+    /// "Add to Claude" in the toolbar: attach these (a screenshot of the page, and a report
+    /// with its address, console and failed requests) to the Claude input.
+    AddToClaude(Vec<Capture>),
 }
 
 /// One finished or running download, most recent first; see [`BrowserPanel::downloads`].
@@ -169,6 +280,12 @@ enum NativeEvent {
     DownloadFinished { id: usize },
     DownloadFailed { id: usize, message: String },
     CacheCleared,
+    /// What [`PAGE_STATE_SCRIPT`] returned, for "Add to Claude"; `None` when the page ran no
+    /// script (nothing loaded, a PDF).
+    PageState(Option<String>),
+    /// The screenshot for "Add to Claude", as a media type and the file's bytes; `None` when
+    /// none could be taken.
+    Snapshot(Option<(&'static str, Vec<u8>)>),
 }
 
 pub struct BrowserPanel {
@@ -219,6 +336,10 @@ pub struct BrowserPanel {
     clearing_cache: bool,
     /// The "More" dropdown is open (its button stays highlighted).
     menu_open: bool,
+    /// "Add to Claude" is reading the page: its report is here until the screenshot is in.
+    capturing: Option<PageReport>,
+    /// The first screenshot of this capture was blank and another one was asked for.
+    snapshot_retried: bool,
     find_open: bool,
     find_query: Entity<InputState>,
     /// The last search (forward or backward) found nothing.
@@ -258,6 +379,13 @@ impl BrowserPanel {
                 true,
             );
             controller.addUserScript(&script);
+            let console = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(&CONSOLE_SCRIPT.replace("MAX_LOG", &MAX_LOG.to_string())),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                true,
+            );
+            controller.addUserScript(&console);
             let webview = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), CGRect::default(), &configuration);
             webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             webview
@@ -349,6 +477,8 @@ impl BrowserPanel {
             cache_notice: None,
             clearing_cache: false,
             menu_open: false,
+            capturing: None,
+            snapshot_retried: false,
             find_open: false,
             find_query,
             find_no_match: false,
@@ -658,8 +788,120 @@ impl BrowserPanel {
                 self.clearing_cache = false;
                 self.cache_notice = Some(("Cache cleared".into(), Instant::now()));
             }
+            NativeEvent::PageState(state) => {
+                if self.capturing.is_some() {
+                    self.capturing = Some(self.page_report(state.as_deref(), cx));
+                    self.take_snapshot();
+                }
+            }
+            NativeEvent::Snapshot(picture) => {
+                // One flat colour (a PNG of it is tiny): most likely the page had not drawn
+                // yet. Look once more a moment later; a page that really is blank stays so.
+                let blank = picture.as_ref().is_some_and(|(_, data)| is_flat_png(data));
+                if blank && self.capturing.is_some() && !self.snapshot_retried {
+                    self.snapshot_retried = true;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(CAPTURE_RETRY).await;
+                        this.update(cx, |this, _| this.take_snapshot()).ok();
+                    })
+                    .detach();
+                    return;
+                }
+                if let Some(report) = self.capturing.take() {
+                    let mut captures = Vec::new();
+                    if let Some((media_type, data)) = picture {
+                        let extension = media_type.rsplit('/').next().unwrap_or("png");
+                        captures.push(Capture::Image { name: format!("{}.{extension}", report.name), media_type: media_type.to_string(), data });
+                    }
+                    captures.push(Capture::Text { name: format!("{} page.md", report.name), text: report.text });
+                    cx.emit(BrowserEvent::AddToClaude(captures));
+                }
+            }
         }
         cx.notify();
+    }
+
+    /// "Add to Claude": reads the page (its address, console and failed requests), takes a
+    /// screenshot of what is in view and hands both to the Claude input ([`BrowserEvent`]).
+    /// The answers come back as [`NativeEvent::PageState`], then [`NativeEvent::Snapshot`].
+    fn add_to_claude(&mut self, cx: &mut Context<Self>) {
+        if !self.loaded || self.capturing.is_some() {
+            return;
+        }
+        self.capturing = Some(PageReport::default());
+        self.snapshot_retried = false;
+        cx.notify();
+        // SAFETY: see `navigate`.
+        if !unsafe { self.webview.isLoading() } {
+            self.read_page();
+            return;
+        }
+        // Still loading: a picture taken now would be of an empty page. Wait until it is in
+        // (not forever: a page that keeps loading is captured as it is), and a moment more for
+        // it to draw.
+        cx.spawn(async move |this, cx| {
+            for _ in 0..(CAPTURE_WAIT.as_millis() / POLL.as_millis()) {
+                cx.background_executor().timer(POLL).await;
+                // SAFETY: see `navigate`.
+                if !this.update(cx, |this, _| unsafe { this.webview.isLoading() }).unwrap_or(false) {
+                    break;
+                }
+            }
+            cx.background_executor().timer(CAPTURE_SETTLE).await;
+            this.update(cx, |this, _| this.read_page()).ok();
+        })
+        .detach();
+    }
+
+    /// Asks the page what it is and what it logged ([`PAGE_STATE_SCRIPT`]).
+    fn read_page(&self) {
+        let sender = self.sender.clone();
+        let completion = RcBlock::new(move |result: *mut AnyObject, _error: *mut NSError| {
+            // SAFETY: WebKit hands a valid object, or nil, for the duration of this call.
+            let state = unsafe { result.as_ref() }.and_then(|result| result.downcast_ref::<NSString>()).map(|state| state.to_string());
+            sender.unbounded_send(NativeEvent::PageState(state)).ok();
+        });
+        // SAFETY: see `look_for_favicon`.
+        unsafe { self.webview.evaluateJavaScript_completionHandler(&NSString::from_str(PAGE_STATE_SCRIPT), Some(&completion)) };
+    }
+
+    /// The report of the page for "Add to Claude", from what [`PAGE_STATE_SCRIPT`] said; the
+    /// address and title come from the webview when the page ran no script.
+    fn page_report(&self, state: Option<&str>, cx: &App) -> PageReport {
+        let mut state = state.and_then(PageState::from_json).unwrap_or_default();
+        if state.url.is_empty() {
+            state.url = self.url(cx).unwrap_or_default();
+        }
+        if state.title.is_empty() {
+            state.title = self.page_title.clone().unwrap_or_default();
+        }
+        page_report(&state, self.error.as_deref())
+    }
+
+    /// Takes a picture of the part of the page that is in view, at most [`SNAPSHOT_MAX_WIDTH`]
+    /// pixels wide; it arrives as [`NativeEvent::Snapshot`].
+    fn take_snapshot(&self) {
+        let sender = self.sender.clone();
+        let completion = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
+            // SAFETY: WebKit hands a valid image, or nil, for the duration of this call.
+            let picture = unsafe { image.as_ref() }.and_then(encode_snapshot);
+            sender.unbounded_send(NativeEvent::Snapshot(picture)).ok();
+        });
+        let mtm = MainThreadMarker::new().expect("the UI runs on the main thread");
+        // SAFETY: `webview` is a live, uniquely-owned `WKWebView` in a window; the configuration
+        // is fresh; the block outlives the call (WebKit retains it until it has run).
+        #[allow(unused_unsafe)]
+        unsafe {
+            let configuration = WKSnapshotConfiguration::new(mtm);
+            // The picture has the window's pixel density: a width in points that gives at most
+            // the pixels wanted.
+            let scale = self.webview.window().map(|window| window.backingScaleFactor()).unwrap_or(2.);
+            let width = self.webview.bounds().size.width;
+            if width * scale > SNAPSHOT_MAX_WIDTH {
+                configuration.setSnapshotWidth(Some(&NSNumber::new_f64(SNAPSHOT_MAX_WIDTH / scale)));
+            }
+            self.webview.takeSnapshotWithConfiguration_completionHandler(Some(&configuration), &completion);
+        }
     }
 
     /// Asks the page which icon it has; the answer comes back as [`NativeEvent::Favicon`].
@@ -722,6 +964,166 @@ impl Focusable for BrowserPanel {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
     }
+}
+
+/// A screenshot as a file to attach: a PNG, or a JPEG when the PNG is over
+/// [`SNAPSHOT_MAX_BYTES`] (a photo-heavy page). `None` when it could not be made.
+fn encode_snapshot(image: &NSImage) -> Option<(&'static str, Vec<u8>)> {
+    let bitmap = NSBitmapImageRep::imageRepWithData(&*image.TIFFRepresentation()?)?;
+    let properties = NSDictionary::new();
+    // SAFETY: an empty properties dictionary is valid for every file type.
+    let png = unsafe { bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties) }?;
+    if png.length() <= SNAPSHOT_MAX_BYTES {
+        return Some(("image/png", png.to_vec()));
+    }
+    // SAFETY: as above.
+    let jpeg = unsafe { bitmap.representationUsingType_properties(NSBitmapImageFileType::JPEG, &properties) }?;
+    (jpeg.length() <= SNAPSHOT_MAX_BYTES).then(|| ("image/jpeg", jpeg.to_vec()))
+}
+
+/// Whether a PNG is (nearly) one flat colour, told from how small it is for its size: such a
+/// picture packs to a thousandth of its pixels, a page with anything on it to far more.
+fn is_flat_png(data: &[u8]) -> bool {
+    // width and height follow the signature and the IHDR chunk's length and name
+    let (Some(width), Some(height)) = (data.get(16..20), data.get(20..24)) else {
+        return false;
+    };
+    let pixels = u64::from(u32::from_be_bytes([width[0], width[1], width[2], width[3]]))
+        * u64::from(u32::from_be_bytes([height[0], height[1], height[2], height[3]]));
+    pixels > 0 && (data.len() as u64) * 150 < pixels
+}
+
+/// What [`PAGE_STATE_SCRIPT`] says about the page.
+#[derive(Debug, Default)]
+struct PageState {
+    url: String,
+    title: String,
+    width: f64,
+    height: f64,
+    scrolled: f64,
+    page_height: f64,
+    selection: String,
+    /// The page ran [`CONSOLE_SCRIPT`], so `entries` is all it logged.
+    console: bool,
+    entries: Vec<LogEntry>,
+    /// Older entries that fell out of the last [`MAX_LOG`].
+    dropped: u64,
+}
+
+/// One line of a page's console, or a request of it that failed.
+#[derive(Debug, Default)]
+struct LogEntry {
+    /// `debug`, `log`, `info`, `warn`, `error` or `network`.
+    kind: String,
+    text: String,
+    /// How often in a row.
+    count: u64,
+    /// The time of day, `HH:MM:SS`.
+    at: String,
+}
+
+impl PageState {
+    /// Reads the JSON of [`PAGE_STATE_SCRIPT`]; what is missing or of another type is left empty.
+    fn from_json(json: &str) -> Option<PageState> {
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        let text = |of: &serde_json::Value, key: &str| of.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let number = |key: &str| value.get(key).and_then(|v| v.as_f64()).unwrap_or_default();
+        let entries = value.get("entries").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or_default();
+        Some(PageState {
+            url: text(&value, "url"),
+            title: text(&value, "title"),
+            width: number("width"),
+            height: number("height"),
+            scrolled: number("scrolled"),
+            page_height: number("pageHeight"),
+            selection: text(&value, "selection"),
+            console: value.get("console").and_then(|v| v.as_bool()).unwrap_or_default(),
+            entries: entries
+                .iter()
+                .map(|entry| LogEntry {
+                    kind: text(entry, "kind"),
+                    text: text(entry, "text"),
+                    count: entry.get("count").and_then(|v| v.as_u64()).unwrap_or(1),
+                    at: text(entry, "at"),
+                })
+                .collect(),
+            dropped: value.get("dropped").and_then(|v| v.as_u64()).unwrap_or_default(),
+        })
+    }
+}
+
+/// What "Add to Claude" says about a page.
+#[derive(Debug, Default, PartialEq)]
+struct PageReport {
+    /// What its attachments are called: the site ("localhost:5173"), or the file.
+    name: String,
+    /// Markdown: the address, title and size of the page, its console and failed requests, and
+    /// the text selected on it.
+    text: String,
+}
+
+/// The report of a page: see [`PageReport`]. `load_error` is the failure the browser shows
+/// over the page, if any.
+fn page_report(state: &PageState, load_error: Option<&str>) -> PageReport {
+    use std::fmt::Write as _;
+    let mut text = String::from("# Page in Tandom's browser\n\nWhat the user is looking at. A screenshot of the part in view comes with it.\n\n");
+    let _ = writeln!(text, "- URL: {}", if state.url.is_empty() { "(none)" } else { &state.url });
+    if !state.title.trim().is_empty() {
+        let _ = writeln!(text, "- Title: {}", state.title.trim());
+    }
+    if state.width > 0. && state.height > 0. {
+        let _ = write!(text, "- In view: {} × {} px", state.width.round(), state.height.round());
+        if state.page_height > state.height + 1. {
+            let _ = write!(text, ", scrolled to {} of a page {} px high", state.scrolled.round(), state.page_height.round());
+        }
+        text.push('\n');
+    }
+    if let Some(error) = load_error {
+        let _ = writeln!(text, "- The page failed to load: {error}");
+    }
+    text.push_str("\n## Console and failed requests\n\n");
+    if !state.console {
+        text.push_str("The page's console could not be read.\n");
+    } else if state.entries.is_empty() {
+        text.push_str("Nothing was logged and no request failed since the page loaded.\n");
+    } else {
+        let count = state.entries.len();
+        let _ = write!(text, "{count} {} since the page loaded, oldest first", if count == 1 { "entry" } else { "entries" });
+        if state.dropped > 0 {
+            let _ = write!(text, " ({} older ones are not kept)", state.dropped);
+        }
+        text.push_str(".\n\n```text\n");
+        for entry in &state.entries {
+            let times = if entry.count > 1 { format!("  (×{})", entry.count) } else { String::new() };
+            // a fence in the text must not end the block
+            let line = entry.text.replace("```", "'''");
+            let _ = writeln!(text, "{} {:<7} {}{times}", entry.at, entry.kind, line.trim_end());
+        }
+        text.push_str("```\n");
+    }
+    let selection = state.selection.trim();
+    if !selection.is_empty() {
+        text.push_str("\n## Selected on the page\n\n");
+        for line in selection.lines() {
+            let _ = writeln!(text, "> {line}");
+        }
+    }
+    PageReport { name: page_name(&state.url), text }
+}
+
+/// What a page's attachments are called: the host with its port ("localhost:5173"), the name
+/// of a local file, else "page".
+fn page_name(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let path_start = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let name = if scheme == "file" {
+        let path = rest.split(['?', '#']).next().unwrap_or_default();
+        path.trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+    } else {
+        // without `user:password@`
+        rest[..path_start].rsplit('@').next().unwrap_or_default()
+    };
+    if name.is_empty() { "page".to_string() } else { name.to_string() }
 }
 
 /// Reads the icon at `href` (http, https, file or data URL). `None` when it cannot be read or
@@ -1062,6 +1464,12 @@ impl Render for BrowserPanel {
             .children(self.cache_notice.as_ref().map(|(text, _)| {
                 div().flex_none().text_size(small_size()).text_color(theme::muted()).child(text.clone())
             }))
+            .child({
+                let ready = self.loaded && self.capturing.is_none();
+                nav("browser-add-to-claude", assets::ICON_ADD_TO_CLAUDE, ready)
+                    .tooltip(|window, cx| Tooltip::new("Add to Claude: a screenshot, the console and failed requests").build(window, cx))
+                    .when(ready, |b| b.on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))))
+            })
             .child(more_menu);
 
         let progress_bar = self.is_loading.then(|| {
@@ -1233,5 +1641,67 @@ impl Render for BrowserPanel {
                     .children(hover_status)
                     .children(downloads),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_flat_png, page_name, page_report, PageState};
+
+    #[test]
+    fn a_blank_screenshot_is_told_by_its_size() {
+        // the header of a 905 x 662 PNG, then as many bytes as the file has
+        let png = |bytes: usize| {
+            let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            data.extend(905u32.to_be_bytes());
+            data.extend(662u32.to_be_bytes());
+            data.resize(bytes, 0);
+            data
+        };
+        assert!(is_flat_png(&png(3_000)));
+        assert!(!is_flat_png(&png(35_000)));
+        assert!(!is_flat_png(b"short"));
+    }
+
+    #[test]
+    fn a_page_is_named_after_its_site() {
+        assert_eq!(page_name("http://localhost:5173/products?page=2"), "localhost:5173");
+        assert_eq!(page_name("https://user:secret@shop.test/#top"), "shop.test");
+        assert_eq!(page_name("https://shop.test"), "shop.test");
+        assert_eq!(page_name("file:///Users/me/site/index.html#a"), "index.html");
+        assert_eq!(page_name(""), "page");
+        assert_eq!(page_name("about:blank"), "about:blank");
+    }
+
+    #[test]
+    fn the_report_lists_the_console_and_failed_requests() {
+        let json = r#"{"url":"http://localhost:5173/cart","title":" Cart ","width":1280,"height":800,"scrolled":400,"pageHeight":2400,
+            "selection":"Total: 0\nCheckout","console":true,"dropped":3,"entries":[
+            {"kind":"warn","text":"slow","count":1,"at":"12:00:01"},
+            {"kind":"network","text":"GET /api/cart → 500 Internal Server Error","count":2,"at":"12:00:02"},
+            {"kind":"error","text":"Uncaught TypeError: x is undefined\n```","count":1,"at":"12:00:03"}]}"#;
+        let state = PageState::from_json(json).unwrap();
+        let report = page_report(&state, None);
+        assert_eq!(report.name, "localhost:5173");
+        let expected = "# Page in Tandom's browser\n\nWhat the user is looking at. A screenshot of the part in view comes with it.\n\n\
+            - URL: http://localhost:5173/cart\n- Title: Cart\n- In view: 1280 × 800 px, scrolled to 400 of a page 2400 px high\n\n\
+            ## Console and failed requests\n\n3 entries since the page loaded, oldest first (3 older ones are not kept).\n\n\
+            ```text\n12:00:01 warn    slow\n12:00:02 network GET /api/cart → 500 Internal Server Error  (×2)\n\
+            12:00:03 error   Uncaught TypeError: x is undefined\n\'\'\'\n```\n\n\
+            ## Selected on the page\n\n> Total: 0\n> Checkout\n";
+        assert_eq!(report.text, expected);
+    }
+
+    #[test]
+    fn the_report_of_a_quiet_or_unread_page() {
+        let quiet = PageState { url: "https://shop.test/".into(), console: true, ..PageState::default() };
+        let text = page_report(&quiet, None).text;
+        assert!(text.contains("- URL: https://shop.test/\n\n## Console"), "{text}");
+        assert!(text.ends_with("Nothing was logged and no request failed since the page loaded.\n"), "{text}");
+        // nothing loaded: the failure the browser shows, and no console
+        let failed = page_report(&PageState::default(), Some("Could not connect to the server."));
+        assert_eq!(failed.name, "page");
+        assert!(failed.text.contains("- URL: (none)\n- The page failed to load: Could not connect to the server.\n"), "{}", failed.text);
+        assert!(failed.text.ends_with("The page's console could not be read.\n"), "{}", failed.text);
     }
 }

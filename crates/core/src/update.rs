@@ -401,7 +401,7 @@ fn remove_any(path: &Path) {
 }
 
 /// Runs `program` and waits at most `timeout`: (succeeded, stdout, stderr).
-fn run<I, S>(program: &Path, args: I, timeout: Duration) -> (bool, String, String)
+pub(crate) fn run<I, S>(program: &Path, args: I, timeout: Duration) -> (bool, String, String)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
@@ -438,7 +438,7 @@ where
     (ok, out, err)
 }
 
-fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().to_string()
 }
 

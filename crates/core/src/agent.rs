@@ -257,6 +257,16 @@ pub enum ClaudeEvent {
     /// changes). When one ends, the CLI runs a turn of its own to report it. Only sent by
     /// Claude Code.
     BackgroundTasks(usize),
+    /// What can be typed after a `/` in a prompt of this session, without the `/`: the skills
+    /// and commands the CLI loaded (its own, the user's, the project's, those of plugins), from
+    /// the `slash_commands` of its `system`/`init` line, without the ones it says only work in a
+    /// terminal (`terminal_slash_commands`). Sent with every `init` that has the list, so again
+    /// at each turn. Only sent by Claude Code.
+    Commands(Vec<String>),
+    /// The agent changed its own task list (see [`crate::todos`]): apply the step to the
+    /// conversation's [`TodoList`](crate::todos::TodoList). Only for the main conversation, not
+    /// for the lists subagents keep.
+    Todo(crate::todos::TodoStep),
 }
 
 /// How a subagent or background command ended.

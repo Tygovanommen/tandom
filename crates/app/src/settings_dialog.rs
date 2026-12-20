@@ -6,8 +6,8 @@
 //!
 //! The pages: Appearance (font size, reduced motion), Workspaces (the projects folder),
 //! Notifications (cards, system notifications, sounds), AI agents (which agent new sessions
-//! use, and per agent in `Provider::ALL` a card with its mark: sign-in and what a new session
-//! starts with; dev servers) with its subpages indented below it: Instructions (sent along with
+//! use, and per agent in `Provider::ALL` a card with its mark: its CLI's version with an Update
+//! button, sign-in and what a new session starts with; dev servers) with its subpages indented below it: Instructions (sent along with
 //! every session's prompt, and the commit-message prompt) and Integrations (MCP servers,
 //! skills); and About. Every change is applied and saved at once by the shell
 //! (`SettingsEvent`), so there is nothing to confirm: Escape or the cross closes the dialog.
@@ -38,6 +38,9 @@ pub enum SettingsEvent {
     /// The open workspace's instructions changed: save them (keyed by `root`) and pass them to
     /// every open panel of that workspace.
     ProjectInstructions { root: PathBuf, text: String },
+    /// Update was clicked for an agent's CLI: type `command` into a terminal. `version` is the
+    /// one installed now, to tell when the update is done.
+    UpdateCli { provider: Provider, command: String, version: String },
 }
 
 /// The dialog's size; it shrinks with a small window.
@@ -142,6 +145,9 @@ impl Page {
             ],
             // the agents' own names are found as well, see `matches`
             Page::Agents => &[
+                "Version",
+                "Update",
+                "CLI",
                 "Agent",
                 "AI",
                 "New sessions",
@@ -187,6 +193,16 @@ impl Page {
 /// The page that was open last, so the dialog opens there again.
 struct LastPage(Page);
 
+/// What is known about an agent's CLI, for its "Version" row.
+struct CliStatus {
+    provider: Provider,
+    /// `None` while it is looked for.
+    installed: Option<api::InstalledCli>,
+    /// The latest release, or why it could not be looked up; `None` while that is asked, and
+    /// for a CLI that is not asked about (not installed, or it updates with another app).
+    latest: Option<Result<String, String>>,
+}
+
 impl Global for LastPage {}
 
 pub struct SettingsDialog {
@@ -206,6 +222,8 @@ pub struct SettingsDialog {
     /// Every agent's models (Codex's as its CLI lists them for the account), read when the
     /// dialog opens.
     agent_models: Vec<(Provider, Vec<ModelChoice>)>,
+    /// Each agent's CLI: its version here and the latest one, looked up when the dialog opens.
+    clis: Vec<CliStatus>,
     /// The open workspace, if any: its root and name. `None` when no ticket is open (a plain
     /// folder's "workspace" still counts: it just has no project instructions worth a field of
     /// its own, since finishing or reopening it keeps nothing).
@@ -363,6 +381,7 @@ impl SettingsDialog {
                 .into_iter()
                 .map(|p| (p, api::models_for(p)))
                 .collect(),
+            clis: Provider::ALL.into_iter().map(|provider| CliStatus { provider, installed: None, latest: None }).collect(),
             workspace: workspace.map(|(root, name, _)| (root, name)),
             general_instructions,
             project_instructions,
@@ -378,7 +397,116 @@ impl SettingsDialog {
             this.add_mcp_row(server, window, cx);
         }
         this.reload_skills(window, cx);
+        this.check_clis(cx);
         this
+    }
+
+    /// Looks up each agent's CLI off the UI thread: first the copy on this computer (it answers
+    /// at once), then the latest release, which is one request per CLI that can be updated from
+    /// here. A copy that comes with another app is not asked about: it updates with that app.
+    fn check_clis(&mut self, cx: &mut Context<Self>) {
+        for provider in Provider::ALL {
+            cx.spawn(async move |this, cx| {
+                let installed = cx.background_spawn(async move { api::installed_cli(provider) }).await;
+                let ask = installed.version.is_some() && !matches!(installed.update, api::UpdateWay::WithApp(_));
+                this.update(cx, |this, cx| {
+                    if let Some(cli) = this.clis.iter_mut().find(|cli| cli.provider == provider) {
+                        cli.installed = Some(installed);
+                    }
+                    cx.notify();
+                })
+                .ok();
+                if !ask {
+                    return;
+                }
+                let latest = cx.background_spawn(async move { api::latest_cli(provider) }).await;
+                this.update(cx, |this, cx| {
+                    if let Some(cli) = this.clis.iter_mut().find(|cli| cli.provider == provider) {
+                        cli.latest = Some(latest);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// The "Version" row of an agent's card: the version and where the CLI is on the left, and
+    /// on the right whether it is the latest, with an Update button when the way to update this
+    /// copy is known.
+    fn cli_row(&self, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
+        let name = provider.cli_name();
+        let quiet = |text: SharedString| hint(text, theme::muted()).flex_none().into_any_element();
+        let Some(cli) = self.clis.iter().find(|cli| cli.provider == provider).and_then(|cli| cli.installed.as_ref().map(|found| (found, &cli.latest)))
+        else {
+            return self.cli_row_with("Looking for it on this computer…".into(), quiet("".into()), cx);
+        };
+        let (found, latest) = cli;
+        let Some(program) = &found.program else {
+            return self.cli_row_with(format!("{name} is not installed.").into(), quiet("".into()), cx);
+        };
+        // the home folder as `~`: shorter, and the path is only there to tell two copies apart
+        let place = dirs::home_dir()
+            .and_then(|home| program.strip_prefix(home).ok().map(|rest| format!("~/{}", rest.display())))
+            .unwrap_or_else(|| program.display().to_string());
+        let Some(version) = &found.version else {
+            return self.cli_row_with(format!("It did not say its version. {place}").into(), quiet("".into()), cx);
+        };
+        let about: SharedString = format!("{version} · {place}").into();
+        let state = match (&found.update, latest) {
+            (api::UpdateWay::WithApp(app), _) => quiet(format!("Updates with the {app} app").into()),
+            (_, None) => quiet("Checking…".into()),
+            (_, Some(Err(why))) => {
+                let why: SharedString = why.clone().into();
+                div()
+                    .id(SharedString::from(format!("settings-{}-version-unknown", provider.name().to_ascii_lowercase())))
+                    .flex_none()
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx))
+                    .child(hint("Could not check for a newer one", theme::muted()))
+                    .into_any_element()
+            }
+            (_, Some(Ok(latest))) if !api::cli_update_available(version, latest) => quiet("Up to date".into()),
+            (api::UpdateWay::Command(command), Some(Ok(latest))) => {
+                let (command, version) = (command.clone(), version.clone());
+                let tip: SharedString = format!("Types \"{command}\" into a terminal tab").into();
+                ui::button(
+                    SharedString::from(format!("settings-{}-update", provider.name().to_ascii_lowercase())),
+                    format!("Update to {latest}"),
+                    ui::ButtonKind::Secondary,
+                    false,
+                )
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SettingsEvent::UpdateCli { provider, command: command.clone(), version: version.clone() })
+                }))
+                .into_any_element()
+            }
+            (_, Some(Ok(latest))) => quiet(format!("{latest} is out. Update it the way you installed it").into()),
+        };
+        self.cli_row_with(about, state, cx)
+    }
+
+    fn cli_row_with(&self, about: SharedString, state: AnyElement, cx: &App) -> AnyElement {
+        let accent = theme::active_accent(cx).color();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .px(px(14.))
+            .py(px(10.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(marked("Version", &self.query, accent))
+                    .child(hint(about, theme::muted()).truncate()),
+            )
+            .child(state)
+            .into_any_element()
     }
 
     /// The shell found the workspaces of a new projects folder.
@@ -1188,7 +1316,7 @@ impl SettingsDialog {
         };
         let permission_note = (!hint_text.is_empty()).then(|| hint(hint_text, colour));
 
-        let mut rows = Vec::new();
+        let mut rows = vec![self.cli_row(provider, cx)];
         if provider == Provider::Claude {
             rows.push(self.claude_sign_in(cx));
         }
@@ -1537,7 +1665,7 @@ mod tests {
         assert_eq!(found("openai"), vec![Page::Agents]);
         assert_eq!(found("commit message"), vec![Page::Instructions]);
         assert_eq!(found("skill"), vec![Page::Integrations]);
-        assert_eq!(found("version"), vec![Page::Updates]);
+        assert_eq!(found("version"), vec![Page::Agents, Page::Updates]);
         assert!(found("nothing like this").is_empty());
     }
 }

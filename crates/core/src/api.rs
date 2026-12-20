@@ -323,7 +323,8 @@ pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool) -> Resul
 
 pub use crate::workspace_ops::{expand_tilde, NewRepo, RepoSource, SuggestedNames};
 pub use crate::model::{check_repo_name, check_workspace_name};
-pub use crate::skills::{claude_skills_dir, delete_skill, list_skills, write_new_skill, SkillEntry};
+pub use crate::todos::{is_todo_tool, Todo, TodoList, TodoStatus, TodoStep};
+pub use crate::skills::{claude_skills_dir, delete_skill, is_command_name, list_skills, slash_commands, write_new_skill, SkillEntry, SlashCommand};
 
 /// A workspace that was created (or got repos added), and what went wrong on the way.
 #[derive(Debug, Clone, PartialEq)]
@@ -609,6 +610,7 @@ pub fn notify_native(title: &str, body: &str) {
 // Claude and Codex
 // ---------------------------------------------------------------------------------------------
 
+pub use crate::cli::{installed as installed_cli, latest as latest_cli, update_available as cli_update_available, InstalledCli, UpdateWay};
 pub use crate::agent::{
     claude_efforts, claude_models, claude_permission_modes, codex_permission_modes, efforts_for, is_full_access, models_for,
     permission_modes_for, api_key_in_env, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions, ClaudeSession, EffortChoice,

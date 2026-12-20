@@ -176,10 +176,9 @@ fn os_version() -> Option<String> {
 /// issue, so the home folder is shown as `~` (it holds the user name); the paths of the user's
 /// projects below it stay, and the first line asks to check them before posting.
 pub fn diagnostics() -> String {
-    let tool = |name: &str| match crate::env::find(name) {
-        Some(path) => path.display().to_string(),
-        None => "not found".to_string(),
-    };
+    // where each agent's CLI is and its version: the panel reads what it prints, and that
+    // changes between versions
+    let cli = |provider| crate::cli::describe(&crate::cli::installed(provider));
     let git_version = crate::env::find("git")
         .and_then(|git| crate::env::command(git).arg("--version").output().ok())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -190,8 +189,8 @@ pub fn diagnostics() -> String {
         "(Check this for project or client names you do not want public before you post it.)\n\nTandom {}\nSystem: {}\nGit: {git_version}\nClaude CLI: {}\nCodex CLI: {}\nLog: {}\n",
         crate::update::CURRENT,
         platform(),
-        tool("claude"),
-        crate::codex::find_program().map_or_else(|| "not found".to_string(), |p| p.display().to_string()),
+        cli(crate::agent::Provider::Claude),
+        cli(crate::agent::Provider::Codex),
         file().display(),
     );
     if let Some(crash) = last_crash {

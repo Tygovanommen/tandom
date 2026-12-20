@@ -13,6 +13,8 @@
 
 #[path = "claude_panel/agents.rs"]
 mod agents;
+#[path = "claude_panel/complete.rs"]
+mod complete;
 #[path = "claude_panel/logic.rs"]
 pub(crate) mod logic;
 #[path = "claude_panel/motion.rs"]
@@ -25,6 +27,8 @@ mod render;
 mod session;
 #[path = "claude_panel/text_menu.rs"]
 mod text_menu;
+#[path = "claude_panel/todos.rs"]
+mod todos;
 #[path = "claude_panel/tokens.rs"]
 mod tokens;
 #[path = "claude_panel/transcript.rs"]
@@ -61,6 +65,7 @@ use crate::theme::px;
 use crate::claude_contract::{AgentTask, Capture, ClaudePanelEvent, PanelContext};
 use crate::image_view::ImageView;
 use crate::{assets, file_icons, theme, ui};
+use complete::CompletionKey;
 use logic::{ToolKind, ToolLine, NEW_SESSION_TITLE};
 use tokens::*;
 use render::*;
@@ -167,6 +172,16 @@ pub struct ClaudePanel {
     agents_folded: bool,
     /// The right-click menu for text, in the conversation or the input.
     text_menu: Option<TextMenu>,
+    /// The popup above the input that completes an `@` file or a `/` command.
+    completion: Option<complete::Completion>,
+    /// Escape closed that popup for the word that starts at this offset of this session's
+    /// input: it stays closed until another word is started.
+    completion_closed: Option<(u64, usize)>,
+    /// What a prompt can start with after a `/`, as a CLI of this ticket last listed it; `None`
+    /// until one has.
+    commands_reported: Option<Vec<String>>,
+    /// The skills and commands on disk, read when the popup opens.
+    commands_found: Vec<api::SlashCommand>,
 }
 
 impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
@@ -216,6 +231,10 @@ impl ClaudePanel {
             ticking: false,
             agents_folded: false,
             text_menu: None,
+            completion: None,
+            completion_closed: None,
+            commands_reported: None,
+            commands_found: Vec::new(),
             ctx,
         };
         for info in panel.ctx.sessions.clone() {
@@ -230,6 +249,7 @@ impl ClaudePanel {
         panel.active = panel.ctx.active_session.filter(|ix| *ix < panel.sessions.len()).unwrap_or(0);
         panel.load_transcript_of_active(cx);
         panel.refresh_models(cx);
+        panel.read_commands(cx);
         panel
     }
 
@@ -486,7 +506,10 @@ impl ClaudePanel {
             match event {
                 InputEvent::PressEnter { shift: false, .. } => this.send(key, window, cx),
                 // the Send button lights up once there is text
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.update_completion(key, window, cx);
+                    cx.notify();
+                }
                 _ => {}
             }
         });
@@ -494,6 +517,8 @@ impl ClaudePanel {
             key,
             needs_transcript: info.id.is_some(),
             agents: agents::Agents::default(),
+            todos: api::TodoList::default(),
+            todos_folded: false,
             asking: None,
             info,
             items: Vec::new(),
@@ -1050,6 +1075,10 @@ impl ClaudePanel {
             session.info.title = logic::title_from_prompt(&text, names.first().map(|name| name.as_ref()));
             titled = true;
         }
+        // a task list on which everything was done has had its say
+        if session.todos.all_done() {
+            session.todos.clear();
+        }
         session.turn_first_item = session.items.len();
         session.items.push(Item::User { text: text.clone().into(), attachments: pending.clone() });
         session.running = true;
@@ -1348,6 +1377,18 @@ impl ClaudePanel {
     }
 
     // -- settings ------------------------------------------------------------------------------
+
+    /// The CLI of `provider` was updated: its sessions that have a process run the old program,
+    /// so they start the new one (and resume) before their next turn. Returns whether there was
+    /// such a session.
+    pub fn cli_updated(&mut self, provider: Provider) -> bool {
+        let mut any = false;
+        for session in self.sessions.iter_mut().filter(|session| session.info.provider == provider && session.claude.is_some()) {
+            session.stale = true;
+            any = true;
+        }
+        any
+    }
 
     fn apply_settings(&mut self, settings: ClaudeSettings) {
         let reconnect = settings.connection != self.settings.connection;

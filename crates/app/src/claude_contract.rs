@@ -11,6 +11,9 @@
 //! - `pub fn set_project_instructions(&mut self, text: String, cx: &mut Context<Self>)` (the
 //!   shell calls it on every open panel of a workspace when that workspace's instructions change
 //!   in the Settings dialog)
+//! - `pub fn cli_updated(&mut self, provider: Provider) -> bool` (the shell calls it on every
+//!   open panel once an update of that agent's CLI is done; its sessions then start the new
+//!   program before their next turn)
 //! - `pub fn is_running(&self) -> bool` (a turn is in progress; the shell may show it on the tab)
 //! - `pub fn running_agent_tasks(&self) -> Vec<AgentTask>` (subagents and background commands
 //!   in progress, for the shell's background tasks list)

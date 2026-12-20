@@ -72,11 +72,27 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   at the top right). Code blocks tagged `bash`, `sh`, `zsh`, `shell` or `console` get a **Run**
   button that types them into the terminal of the repo the file is in (a new tab for that repo when
   its shell is busy), so README install steps are one click.
+- **Run scripts from `package.json` and `composer.json`.** Such a file opens with a row of its
+  scripts above the editor: click one and `npm run dev` (or pnpm, yarn or bun, going by
+  `packageManager` or the lock file) or `composer run-script test` is typed into that repo's
+  terminal. Hover a script to see what it runs. Composer's own events (`post-update-cmd`) are
+  left out.
 - **Claude panel, with Claude or Codex.** Runs the [Claude Code CLI](https://code.claude.com) or
   OpenAI's [Codex CLI](https://github.com/openai/codex) you already have. Several sessions per
   ticket, history, model, effort and permission pickers per session, file and image attachments,
   a queue for prompts sent while it works (edit them in place, or send one now), and settings for
-  the default provider, login or API key, and sounds.
+  the default provider, login or API key, and sounds. On a bigger job the task list Claude keeps
+  for itself shows as a card above the input: what is done, what runs now and what is left.
+- **`@` a file, `/` a skill.** Type `@` and a part of a file's name in the Claude input to pick
+  a file of the ticket; its path goes into the prompt. A prompt that starts with `/` lists your
+  skills and commands (your own, the repo's, those of plugins) with what they do. Up and Down
+  choose, `Enter` or `Tab` picks, `Esc` closes the list. The `/` list is for Claude Code; Codex
+  has no such commands.
+- **Keep the CLIs current.** *Settings → AI agents* shows the version of each CLI and where it
+  is, and whether a newer one is out. **Update** types the CLI's own update command
+  (`claude update`, or npm's or Homebrew's for Codex) into a terminal tab, so you see what it
+  does; sessions that are open use the new version from their next prompt. A Codex that came
+  with the ChatGPT app updates with that app. *Copy diagnostics* includes both versions.
 - **Show Claude what you see.** *Add to Claude* in a browser tab attaches a screenshot of the
   page and a report with its address, console messages and failed requests; in the terminal it
   attaches the selected text, or the last 300 lines of output. Both only fill the input, so you
@@ -225,6 +241,7 @@ changes.
 | `Cmd+C` / `Cmd+V` in the terminal | Copy the selection / paste (`Ctrl+Shift+C` / `Ctrl+Shift+V` on Linux) |
 | `Cmd+T` / `Cmd+W` in the terminal | New / close terminal tab (`Ctrl+Shift+T` / `Ctrl+Shift+W` on Linux) |
 | `Enter` / `Shift+Enter` | Send to Claude / new line |
+| `@` / `/` in the Claude input | Pick a file / a skill or command |
 | `Cmd/Ctrl+K` | Commit view (changed files, message) |
 | `Cmd/Ctrl+Shift+K` | Push… (what goes where, per repo) |
 | `Cmd/Ctrl+T` | Update Project… (fetch, then merge or rebase) |

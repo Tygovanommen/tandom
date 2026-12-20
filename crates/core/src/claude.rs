@@ -89,6 +89,18 @@
 //! [`Session::send`] starts a new process with `--resume <last session id>`. SIGINT is the other
 //! documented way to end a turn; it is not used because it needs a libc call.
 //!
+//! # Slash commands
+//!
+//! A prompt that starts with `/name` runs that skill or command, also on stream-json input.
+//! Checked on 2026-12-20 with a real, logged-in CLI (v2.1.332): a project skill
+//! (`.claude/skills/<name>/SKILL.md`) sent as the text `/<name>` was run, and the built-in
+//! commands that were tried (`/context`, `/usage`, `/compact`, `/config`, `/model`, `/mcp`,
+//! `/clear`) answered at once, without a model call. The `init` line lists the names in
+//! `slash_commands` (skills, custom commands, those of plugins as `plugin:name`, built-ins),
+//! the skills among them again in `skills`, and in `terminal_slash_commands` the ones that need
+//! a terminal (`doctor`, `color`, `focus`, `reload-plugins`). It has no descriptions.
+//! [`ClaudeEvent::Commands`] passes the first list on without the last.
+//!
 //! # Model
 //!
 //! `--model <name>` is passed when a model is chosen; without it the CLI uses the user's default.
@@ -311,14 +323,27 @@ fn parse_system(value: &Value) -> Vec<ClaudeEvent> {
         _ => return Vec::new(),
     }
     // init starts every turn
-    match str_field(value, "session_id") {
-        Some(id) if !id.is_empty() => {
-            // `model` is the full id of the model the session runs on (see the module docs).
-            let model = str_field(value, "model").map(str::trim).filter(|m| !m.is_empty()).map(String::from);
-            vec![ClaudeEvent::SessionStarted { session_id: id.to_string(), model }, ClaudeEvent::TurnBegan]
-        }
-        _ => vec![ClaudeEvent::TurnBegan],
+    let mut events = Vec::with_capacity(3);
+    if let Some(id) = str_field(value, "session_id").filter(|id| !id.is_empty()) {
+        // `model` is the full id of the model the session runs on (see the module docs).
+        let model = str_field(value, "model").map(str::trim).filter(|m| !m.is_empty()).map(String::from);
+        events.push(ClaudeEvent::SessionStarted { session_id: id.to_string(), model });
     }
+    events.extend(init_commands(value).map(ClaudeEvent::Commands));
+    events.push(ClaudeEvent::TurnBegan);
+    events
+}
+
+/// The `slash_commands` of an `init` line without its `terminal_slash_commands`: what a prompt
+/// may start with after a `/` (see "Slash commands" in the module docs). `None` when the line
+/// has no such list.
+fn init_commands(init: &Value) -> Option<Vec<String>> {
+    let names = |field: &str| {
+        init.get(field).and_then(Value::as_array).map(|list| list.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+    };
+    let terminal_only = names("terminal_slash_commands").unwrap_or_default();
+    let all = names("slash_commands")?;
+    Some(all.into_iter().filter(|name| !name.is_empty() && !terminal_only.contains(name)).map(String::from).collect())
 }
 
 /// The CLI's task lines, as v2.1.332 prints them (checked on 2026-12-18 with a run that started
@@ -430,7 +455,10 @@ fn parse_assistant(value: &Value, parent: Option<String>) -> Vec<ClaudeEvent> {
                 let summary = tool_summary(&name, input);
                 let lines = tool_line_counts(&name, input);
                 let id = str_field(block, "id").filter(|id| !id.is_empty()).map(String::from);
+                // its own task list (a subagent's is not shown)
+                let todo = if from_subagent { None } else { crate::todos::claude_tool_use(&name, id.as_deref(), input) };
                 events.push(ClaudeEvent::ToolUse { name, summary, id, parent: parent.clone(), lines });
+                events.extend(todo.map(ClaudeEvent::Todo));
             }
             _ => {}
         }
@@ -508,6 +536,7 @@ fn parse_rate_limits(value: &Value) -> Vec<ClaudeEvent> {
 }
 
 fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
+    let from_subagent = parent_tool_use_id(value).is_some();
     content_blocks(value)
         .iter()
         .filter(|block| str_field(block, "type") == Some("tool_result"))
@@ -519,7 +548,12 @@ fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
             let id = str_field(block, "tool_use_id").filter(|id| !id.is_empty()).map(String::from);
             // web pages the command opened through Tandom's `open`
             let opened = crate::browser_shim::opened_urls(&text).into_iter().map(ClaudeEvent::OpenUrl);
-            std::iter::once(ClaudeEvent::ToolResult { ok: !is_error, server_url, reason, id }).chain(opened)
+            // a task of its own list got its id (a subagent's list is not shown)
+            let todo = (!is_error && !from_subagent)
+                .then(|| crate::todos::claude_tool_result(value, id.as_deref().unwrap_or_default(), &text))
+                .flatten()
+                .map(ClaudeEvent::Todo);
+            std::iter::once(ClaudeEvent::ToolResult { ok: !is_error, server_url, reason, id }).chain(opened).chain(todo)
         })
         .collect()
 }
@@ -1474,6 +1508,8 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     for name in env_to_remove(shared.connection) {
         command.env_remove(name);
     }
+    // without it the CLI offers the current models no task list in a `-p` run
+    command.env(crate::todos::ENABLE_ENV, "1");
     crate::browser_shim::apply(&mut command);
     let mut child = command.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -1633,8 +1669,15 @@ mod tests {
             vec![ClaudeEvent::SessionStarted {
                 session_id: "0b1f3c1e-8f5a-4c59-9d0e-2f6a7c1d9e11".into(),
                 model: Some("claude-sonnet-4-5".into())
-            }, ClaudeEvent::TurnBegan]
+            }, ClaudeEvent::Commands(vec!["review".into()]), ClaudeEvent::TurnBegan]
         );
+        // the commands that need a terminal are left out; a line without the list says nothing
+        let line = r#"{"type":"system","subtype":"init","slash_commands":["deploy","focus","clock:clock","",7],"terminal_slash_commands":["focus"]}"#;
+        assert_eq!(
+            parse_line(line),
+            vec![ClaudeEvent::Commands(vec!["deploy".into(), "clock:clock".into()]), ClaudeEvent::TurnBegan]
+        );
+        assert_eq!(parse_line(r#"{"type":"system","subtype":"init","slash_commands":"all"}"#), vec![ClaudeEvent::TurnBegan]);
         // no model, an empty one or one that is not a string: the id is still reported
         for line in [
             r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
@@ -1801,6 +1844,37 @@ mod tests {
         let path = format!("/Users/t/projects/acme/LOGIN-42/backend/{}/LoginController.php", "app/Http/Controllers".repeat(3));
         assert!(path.chars().count() > SUMMARY_CHARS);
         assert_eq!(tool_use("Edit", &format!(r#"{{"file_path":"{path}","old_string":"a","new_string":"b"}}"#)), edited("Edit", &path, (1, 1)));
+    }
+
+    // The lines of a real CLI (v2.1.332, 2026-12-20), shortened.
+    #[test]
+    fn task_list_calls_give_todo_steps() {
+        use crate::todos::{TodoStatus, TodoStep};
+        let create = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_013","name":"TaskCreate","input":{"subject":"Alpha step","description":"Alpha step","activeForm":"Running Alpha step"},"caller":{"type":"direct"}}]},"parent_tool_use_id":null}"#;
+        let events = parse_line(create);
+        assert!(matches!(&events[0], ClaudeEvent::ToolUse { name, .. } if name == "TaskCreate"));
+        assert_eq!(events[1], ClaudeEvent::Todo(TodoStep::Create { call: "toolu_013".into(), text: "Alpha step".into(), active: Some("Running Alpha step".into()) }));
+
+        let created = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_013","type":"tool_result","content":"Task #1 created successfully: Alpha step"}]},"parent_tool_use_id":null,"tool_use_result":{"task":{"id":"1","subject":"Alpha step","description":"Alpha step"}}}"#;
+        assert_eq!(
+            parse_line(created),
+            vec![
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: Some("toolu_013".into()) },
+                ClaudeEvent::Todo(TodoStep::Created { call: "toolu_013".into(), id: "1".into(), text: Some("Alpha step".into()) }),
+            ]
+        );
+
+        let update = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01L","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]},"parent_tool_use_id":null}"#;
+        let step = TodoStep::Update { id: "1".into(), status: Some(TodoStatus::InProgress), text: None, active: None, deleted: false };
+        assert_eq!(parse_line(update).get(1), Some(&ClaudeEvent::Todo(step)));
+        // its result says nothing new
+        let updated = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01L","type":"tool_result","content":"Updated task #1 status"}]},"parent_tool_use_id":null,"tool_use_result":{"success":true,"taskId":"1","updatedFields":["status"],"statusChange":{"from":"pending","to":"in_progress"}}}"#;
+        assert_eq!(parse_line(updated).len(), 1);
+        // the list of a subagent is its own
+        let theirs = create.replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"toolu_parent""#);
+        assert!(!parse_line(&theirs).iter().any(|event| matches!(event, ClaudeEvent::Todo(_))));
+        let theirs = created.replace(r#""parent_tool_use_id":null"#, r#""parent_tool_use_id":"toolu_parent""#);
+        assert!(!parse_line(&theirs).iter().any(|event| matches!(event, ClaudeEvent::Todo(_))));
     }
 
     #[test]
@@ -2182,7 +2256,7 @@ mod tests {
     #[test]
     fn surrounding_whitespace_is_ignored() {
         let line = format!("  {INIT}\r\n");
-        assert!(matches!(parse_line(&line)[..], [ClaudeEvent::SessionStarted { .. }, ClaudeEvent::TurnBegan]));
+        assert!(matches!(parse_line(&line)[..], [ClaudeEvent::SessionStarted { .. }, ClaudeEvent::Commands(_), ClaudeEvent::TurnBegan]));
     }
 
     // -- command line and stdin lines ----------------------------------------------------------

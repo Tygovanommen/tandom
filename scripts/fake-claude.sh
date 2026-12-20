@@ -23,6 +23,10 @@
 #   ...links...   an answer naming addresses with and without a scheme, in code and in a fence
 #   ...subcalls... one subagent that makes a dozen calls of its own (lines with its
 #                 parent_tool_use_id), FAKE_CLAUDE_SUBCALL_SECONDS (default 0.6) apart
+#   ...tasks...   a task list of three (TaskCreate, TaskUpdate, as the real CLI v2.1.332 prints
+#                 them) that it works through, FAKE_CLAUDE_TASK_SECONDS (default 1.5) a task;
+#                 the last one is still to do when the turn ends. For the task card. (Its case
+#                 comes before ...ask..., which the word contains)
 #   anything else text, three tool calls, text, result
 #
 # Everything it was started with is logged in $FAKE_CLAUDE_LOG (default /tmp/fake-claude):
@@ -118,6 +122,28 @@ while IFS= read -r line; do
       delta "I was not allowed to run that command."
       text "I was not allowed to run that command."
       echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.004,"permission_denials":[{"tool_name":"Bash","tool_use_id":"t1","tool_input":{}}]}' ;;
+    *tasks*)
+      init
+      delta "I will do this in three steps."
+      text "I will do this in three steps."
+      n=0
+      for subject in "Read the login controller" "Add the rate limiter" "Run the tests"; do
+        n=$((n + 1))
+        tool "tc$n" TaskCreate "{\"subject\":\"$subject\",\"description\":\"$subject\",\"activeForm\":\"Working: $subject\"}"
+        printf '{"type":"user","message":{"role":"user","content":[{"tool_use_id":"tc%s","type":"tool_result","content":"Task #%s created successfully: %s"}]},"parent_tool_use_id":null,"tool_use_result":{"task":{"id":"%s","subject":"%s"}}}\n' "$n" "$n" "$subject" "$n" "$subject"
+      done
+      for n in 1 2; do
+        tool "tu$n" TaskUpdate "{\"taskId\":\"$n\",\"status\":\"in_progress\"}"
+        tool_result "tu$n"
+        tool "tr$n" Read "{\"file_path\":\"$PWD/backend/composer.json\"}"
+        sleep "${FAKE_CLAUDE_TASK_SECONDS:-1.5}"
+        tool_result "tr$n"
+        tool "td$n" TaskUpdate "{\"taskId\":\"$n\",\"status\":\"completed\"}"
+        tool_result "td$n"
+      done
+      delta "Two steps are done; the tests are next."
+      text "Two steps are done; the tests are next."
+      ok ;;
     *question*)
       init
       delta "Before I commit, two questions."

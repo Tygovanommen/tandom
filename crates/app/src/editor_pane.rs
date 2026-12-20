@@ -27,6 +27,7 @@ use crate::file_tree::RepoRoot;
 use crate::browser_panel::{BrowserEvent, BrowserPanel};
 use crate::image_view::ImageView;
 use crate::markdown_preview::{self, MarkdownDoc, MdMode, PreviewAction, PREVIEW_DELAY};
+use crate::scripts_bar::{self, ManifestScripts};
 use crate::{assets, file_icons, theme, ui};
 
 /// Which tab is shown: an open file, or a view tab (browser, preview, diff), which come after
@@ -191,6 +192,8 @@ struct OpenFile {
     jump: Option<(u32, u32)>,
     /// Markdown files: the preview and how the tab is shown.
     markdown: Option<MarkdownDoc>,
+    /// `package.json` and `composer.json`: the scripts, for the row of Run buttons.
+    scripts: Option<ManifestScripts>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -389,6 +392,10 @@ impl EditorPane {
             if tab.markdown.is_some() {
                 Self::schedule_preview(tab, cx);
             }
+            if let Some(scripts) = tab.scripts.as_mut() {
+                scripts.set_text(editor.read(cx).value().as_ref());
+                cx.notify();
+            }
             if tab.loading {
                 return;
             }
@@ -434,6 +441,7 @@ impl EditorPane {
             error: None,
             jump,
             markdown,
+            scripts: ManifestScripts::of(&path),
             _subscriptions: [subscription, blur],
         });
         let ix = self.tabs.len() - 1;
@@ -457,6 +465,9 @@ impl EditorPane {
                         tab.stamp = stamp;
                         if let Some(doc) = tab.markdown.as_mut() {
                             doc.set_text(&text, cx);
+                        }
+                        if let Some(scripts) = tab.scripts.as_mut() {
+                            scripts.set_text(&text);
                         }
                         tab.editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
                         if let Some(jump) = tab.jump.take() {
@@ -1150,6 +1161,9 @@ impl EditorPane {
                     if let Some(doc) = tab.markdown.as_mut() {
                         doc.set_text(&text, cx);
                     }
+                    if let Some(scripts) = tab.scripts.as_mut() {
+                        scripts.set_text(&text);
+                    }
                     editor.update(cx, |editor, cx| {
                         editor.set_value(text, window, cx);
                         if focused {
@@ -1211,6 +1225,9 @@ impl EditorPane {
             let loading = std::mem::replace(&mut tab.loading, true); // set_value must not count as an edit
             if let Some(doc) = tab.markdown.as_mut() {
                 doc.set_text(&text, cx);
+            }
+            if let Some(scripts) = tab.scripts.as_mut() {
+                scripts.set_text(&text);
             }
             tab.editor.update(cx, |editor, cx| {
                 editor.set_value(text, window, cx);
@@ -1359,6 +1376,18 @@ impl EditorPane {
         let cwd = tab.path.parent().map(Path::to_path_buf).unwrap_or_default();
         let title = markdown_preview::run_title(&tab.path, Some("all"));
         cx.emit(EditorEvent::RunInTerminal { cwd, title, commands });
+    }
+
+    /// Runs script `script` of the manifest in tab `ix` in the terminal of its repo.
+    fn run_script(&mut self, ix: usize, script: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let Some(commands) = tab.scripts.as_ref().and_then(|scripts| scripts.command(script)) else {
+            return;
+        };
+        let cwd = tab.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        cx.emit(EditorEvent::RunInTerminal { cwd, title: commands.clone(), commands });
     }
 
     /// The row above a Markdown tab: Run all, and the Editor / Split / Preview switch.
@@ -1938,7 +1967,16 @@ impl Render for EditorPane {
                                 )
                                 .into_any_element()
                         }
-                        _ => editor().into_any_element(),
+                        _ => match tab.scripts.as_ref().filter(|scripts| !scripts.is_empty()) {
+                            Some(scripts) => {
+                                let pane = cx.entity().downgrade();
+                                let bar = scripts_bar::bar(scripts, move |script, _, cx| {
+                                    pane.update(cx, |this, cx| this.run_script(ix, script, cx)).ok();
+                                });
+                                div().flex_1().min_h_0().flex().flex_col().child(bar).child(editor()).into_any_element()
+                            }
+                            None => editor().into_any_element(),
+                        },
                     };
                     match &tab.disk_change {
                         Some(change) => div()

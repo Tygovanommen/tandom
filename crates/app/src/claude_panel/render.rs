@@ -908,6 +908,7 @@ impl ClaudePanel {
         let usage = self.render_usage(session, roomy, narrow, cx);
 
         let queue = self.render_queue(session, accent, cx);
+        let todos = self.render_todos(session, accent, cx);
         // while a turn runs, Enter (or this) puts the prompt in the queue
         let has_draft =
             !session.input.read(cx).value().trim().is_empty() || !session.attachments.is_empty();
@@ -976,10 +977,42 @@ impl ClaudePanel {
         let paste_view = cx.entity().downgrade();
         let (menu_view, menu_input) = (paste_view.clone(), session.input.clone());
 
+        let completion = self.render_completion(key, cx);
+        // The popup of `@` files and `/` commands sees the input's keys first; a key it has no
+        // use for goes on to the input.
+        let to_popup = |pressed: CompletionKey| {
+            move |this: &mut ClaudePanel, window: &mut Window, cx: &mut Context<ClaudePanel>| {
+                if this.completion_key(pressed, window, cx) {
+                    cx.stop_propagation();
+                }
+            }
+        };
+        let (down, enter, tab, escape) =
+            (to_popup(CompletionKey::Down), to_popup(CompletionKey::Enter), to_popup(CompletionKey::Tab), to_popup(CompletionKey::Escape));
+
         let card = v_flex()
             .flex_none()
+            .relative()
+            .children(completion)
+            .capture_action(cx.listener(move |this, _: &input::MoveDown, window, cx| down(this, window, cx)))
+            .capture_action(cx.listener(move |this, action: &input::Enter, window, cx| {
+                if !action.shift && !action.secondary {
+                    enter(this, window, cx)
+                }
+            }))
+            .capture_action(cx.listener(move |this, _: &input::IndentInline, window, cx| tab(this, window, cx)))
+            .capture_action(cx.listener(move |this, _: &input::Escape, window, cx| escape(this, window, cx)))
+            // The cursor leaves the word: draw again, so that the popup goes.
+            .capture_action(cx.listener(|this, _: &input::MoveLeft, _, cx| this.completion_moved(cx)))
+            .capture_action(cx.listener(|this, _: &input::MoveRight, _, cx| this.completion_moved(cx)))
+            .capture_action(cx.listener(|this, _: &input::MoveHome, _, cx| this.completion_moved(cx)))
+            .capture_action(cx.listener(|this, _: &input::MoveEnd, _, cx| this.completion_moved(cx)))
             // Up in an empty input edits the last queued prompt, as in the CLI
             .capture_action(cx.listener(move |this, _: &input::MoveUp, window, cx| {
+                if this.completion_key(CompletionKey::Up, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let Some(session) = this.session_mut(key) else {
                     return;
                 };
@@ -1057,9 +1090,9 @@ impl ClaudePanel {
         } else {
             card.into_any_element()
         };
-        match (queue, questions) {
-            (None, None) => card,
-            (queue, questions) => v_flex().flex_none().children(queue).children(questions).child(card).into_any_element(),
+        match (todos, queue, questions) {
+            (None, None, None) => card,
+            (todos, queue, questions) => v_flex().flex_none().children(todos).children(queue).children(questions).child(card).into_any_element(),
         }
     }
 

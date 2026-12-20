@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tandom_core::api::{ClaudeSettings, ModelChoice, Provider, Sound};
+use tandom_core::api::{is_command_name, ClaudeSettings, ModelChoice, Provider, SlashCommand, Sound};
 
 /// The tab title of a session nothing was sent in yet.
 pub const NEW_SESSION_TITLE: &str = "New session";
@@ -741,6 +741,101 @@ pub fn resets_in(now_unix: u64, at_unix: u64) -> String {
     }
 }
 
+/// What the popup above the input completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKind {
+    /// A file of the ticket, after an `@`.
+    File,
+    /// A skill or command, after a `/` that starts the prompt.
+    Command,
+}
+
+/// The word at the cursor that the popup completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trigger {
+    pub kind: CompletionKind,
+    /// Where its `@` or `/` is in the text, as a byte offset.
+    pub start: usize,
+    /// What was typed after it, up to the cursor.
+    pub query: String,
+}
+
+/// What is being completed in `text` with the cursor at byte `cursor`: the word that ends at the
+/// cursor, when it starts with an `@` (a file; the `@` must start a word, so an e-mail address
+/// is none) or is a `/` word at the very start of the prompt (a command; only when `commands`,
+/// and not a path like `/usr/bin`). `None` when the cursor is not at such a word.
+pub fn completion_trigger(text: &str, cursor: usize, commands: bool) -> Option<Trigger> {
+    let before = text.get(..cursor)?;
+    let start = before.rfind(char::is_whitespace).map_or(0, |at| at + before[at..].chars().next().map_or(1, char::len_utf8));
+    let word = &before[start..];
+    if let Some(query) = word.strip_prefix('@') {
+        return (!query.starts_with('"')).then(|| Trigger { kind: CompletionKind::File, start, query: query.to_string() });
+    }
+    let query = word.strip_prefix('/').filter(|query| commands && start == 0 && !query.contains('/'))?;
+    Some(Trigger { kind: CompletionKind::Command, start, query: query.to_string() })
+}
+
+/// `file` as a prompt names it: relative to the ticket folder (the agent's working directory)
+/// with `/` separators, or in full when it is somewhere else (a main clone attached to the
+/// ticket).
+pub fn mention_path(file: &Path, ticket_dir: &Path) -> String {
+    match file.strip_prefix(ticket_dir) {
+        Ok(rel) => rel.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
+        Err(_) => file.to_string_lossy().into_owned(),
+    }
+}
+
+/// What picking a file puts in the prompt: `@path` and a space to type on after; in quotes
+/// when the path has a space, as the CLI writes it.
+pub fn mention_text(path: &str) -> String {
+    if path.contains(char::is_whitespace) {
+        format!("@\"{path}\" ")
+    } else {
+        format!("@{path} ")
+    }
+}
+
+/// Commands that are not offered: the panel has its own control for what they do (a new
+/// session, the model and effort pickers), and the CLI would change it behind the panel's back.
+const HIDDEN_COMMANDS: &[&str] = &["clear", "model", "effort"];
+
+/// The commands to offer for what was typed after the `/`. `reported` are the names the CLI
+/// last listed (in its order: the project's and the user's own first, its built-ins last),
+/// `found` what is on disk, which knows the descriptions and what was added since. With an
+/// empty `query` all of them; else those whose name starts with it, then those with a part
+/// (after a `:` or `-`) that does, then those that contain it.
+pub fn matching_commands(found: &[SlashCommand], reported: Option<&[String]>, query: &str) -> Vec<SlashCommand> {
+    let mut all: Vec<SlashCommand> = Vec::new();
+    for name in reported.unwrap_or_default() {
+        let description = found.iter().find(|c| &c.name == name).map(|c| c.description.clone()).unwrap_or_default();
+        all.push(SlashCommand { name: name.clone(), description });
+    }
+    for command in found {
+        if !all.iter().any(|known| known.name == command.name) {
+            all.push(command.clone());
+        }
+    }
+    let query = query.to_lowercase();
+    let rank = |name: &str| {
+        let name = name.to_lowercase();
+        if name.starts_with(&query) {
+            Some(0)
+        } else if name.split([':', '-', '_']).any(|part| part.starts_with(&query)) {
+            Some(1)
+        } else {
+            name.contains(&query).then_some(2)
+        }
+    };
+    let mut ranked: Vec<(u8, SlashCommand)> = all
+        .into_iter()
+        .filter(|c| is_command_name(&c.name) && !c.name.starts_with("__") && !HIDDEN_COMMANDS.contains(&c.name.as_str()))
+        .filter_map(|c| rank(&c.name).map(|rank| (rank, c)))
+        .collect();
+    // a stable sort: within a rank the order above stays
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, c)| c).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -756,6 +851,67 @@ mod tests {
     };
     use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
+    use super::{completion_trigger, matching_commands, mention_path, mention_text, CompletionKind, Trigger};
+    use tandom_core::api::SlashCommand;
+
+    #[test]
+    fn an_at_word_or_a_leading_slash_word_at_the_cursor_is_completed() {
+        let file = |start, query: &str| Some(Trigger { kind: CompletionKind::File, start, query: query.into() });
+        let command = |query: &str| Some(Trigger { kind: CompletionKind::Command, start: 0, query: query.into() });
+        assert_eq!(completion_trigger("@", 1, true), file(0, ""));
+        assert_eq!(completion_trigger("look at @src/Us", 15, true), file(8, "src/Us"));
+        // only up to the cursor, and the word must end there
+        assert_eq!(completion_trigger("look at @src/Us and more", 12, true), file(8, "src"));
+        assert_eq!(completion_trigger("look at @src/Us and", 19, true), None);
+        assert_eq!(completion_trigger("line one\n@ré", 13, true), file(9, "ré"));
+        // an address is not a file, nor is a path already in quotes
+        assert_eq!(completion_trigger("mail tygo@example.com", 21, true), None);
+        assert_eq!(completion_trigger("@\"my fi", 4, true), None);
+
+        assert_eq!(completion_trigger("/", 1, true), command(""));
+        assert_eq!(completion_trigger("/code-rev", 9, true), command("code-rev"));
+        assert_eq!(completion_trigger("/clock:cl", 9, true), command("clock:cl"));
+        // not for Codex, not past the name, not in the middle of a prompt, not a path
+        assert_eq!(completion_trigger("/code-rev", 9, false), None);
+        assert_eq!(completion_trigger("/review the api", 15, true), None);
+        assert_eq!(completion_trigger("run /review", 11, true), None);
+        assert_eq!(completion_trigger(" /review", 8, true), None);
+        assert_eq!(completion_trigger("/usr/bin", 8, true), None);
+        // a cursor that is not on a character boundary, or past the end
+        assert_eq!(completion_trigger("@ré", 3, true), None);
+        assert_eq!(completion_trigger("@a", 9, true), None);
+        assert_eq!(completion_trigger("", 0, true), None);
+    }
+
+    #[test]
+    fn a_picked_file_is_named_from_the_ticket_folder() {
+        let ticket = Path::new("/p/acme/LOGIN-42");
+        assert_eq!(mention_path(Path::new("/p/acme/LOGIN-42/backend/app/User.php"), ticket), "backend/app/User.php");
+        assert_eq!(mention_path(Path::new("/p/acme/main/backend/app/User.php"), ticket), "/p/acme/main/backend/app/User.php");
+        assert_eq!(mention_text("backend/app/User.php"), "@backend/app/User.php ");
+        assert_eq!(mention_text("docs/My notes.md"), "@\"docs/My notes.md\" ");
+    }
+
+    #[test]
+    fn commands_are_the_reported_ones_then_the_rest_on_disk_best_match_first() {
+        let on_disk = |name: &str, description: &str| SlashCommand { name: name.into(), description: description.into() };
+        let found = [on_disk("deploy", "Ship it"), on_disk("review-api", "Check the routes"), on_disk("two words", "")];
+        let names = |list: Vec<SlashCommand>| list.into_iter().map(|c| c.name).collect::<Vec<_>>();
+        // before the CLI said anything: what is on disk
+        assert_eq!(names(matching_commands(&found, None, "")), ["deploy", "review-api"]);
+
+        let reported: Vec<String> =
+            ["review-api", "clock:clock", "code-review", "clear", "model", "compact", "__remote"].map(String::from).to_vec();
+        let all = matching_commands(&found, Some(&reported), "");
+        assert_eq!(all[0], on_disk("review-api", "Check the routes"));
+        // no `/clear`, `/model` or internal names; `deploy` was added after the CLI started
+        assert_eq!(names(all), ["review-api", "clock:clock", "code-review", "compact", "deploy"]);
+        // a name that starts with it, then a part that does, then one that contains it
+        assert_eq!(names(matching_commands(&found, Some(&reported), "c")), ["clock:clock", "code-review", "compact"]);
+        assert_eq!(names(matching_commands(&found, Some(&reported), "RE")), ["review-api", "code-review"]);
+        assert_eq!(names(matching_commands(&found, Some(&reported), "pi")), ["review-api"]);
+        assert!(matching_commands(&found, Some(&reported), "zzz").is_empty());
+    }
 
     #[test]
     fn a_turn_lists_each_changed_file_once() {

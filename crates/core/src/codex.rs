@@ -212,6 +212,8 @@ impl Parser {
                 Some(item) => self.item_started(item),
                 None => Vec::new(),
             },
+            // only the plan is updated in place (`todo_list`, see `crate::todos`)
+            Some("item.updated") => value.get("item").and_then(crate::todos::codex_item).map(ClaudeEvent::Todo).into_iter().collect(),
             Some("item.completed") => match value.get("item") {
                 Some(item) => self.item_completed(item),
                 None => Vec::new(),
@@ -251,6 +253,9 @@ impl Parser {
     }
 
     fn item_started(&mut self, item: &Value) -> Vec<ClaudeEvent> {
+        if let Some(step) = crate::todos::codex_item(item) {
+            return vec![ClaudeEvent::Todo(step)];
+        }
         let uses = tool_uses(item);
         if uses.is_empty() {
             return Vec::new();
@@ -266,6 +271,9 @@ impl Parser {
                 Some(text) => vec![ClaudeEvent::Text(text.to_string())],
                 None => Vec::new(),
             };
+        }
+        if let Some(step) = crate::todos::codex_item(item) {
+            return vec![ClaudeEvent::Todo(step)];
         }
         let id = str_field(item, "id").unwrap_or_default();
         let mut events = Vec::new();
@@ -1233,6 +1241,22 @@ mod tests {
 
     fn tool(name: &str, summary: &str) -> ClaudeEvent {
         ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: None, parent: None, lines: None }
+    }
+
+    // The published shape of the item; no run printed one (see `crate::todos`).
+    #[test]
+    fn a_todo_list_item_gives_the_whole_list() {
+        use crate::todos::{Todo, TodoStatus, TodoStep};
+        let todo = |text: &str, status| Todo { id: None, text: text.into(), active: None, status };
+        let mut parser = Parser::default();
+        let started = r#"{"type":"item.started","item":{"id":"item_1","type":"todo_list","items":[{"text":"Alpha step","completed":false},{"text":"Beta step","completed":false}]}}"#;
+        assert_eq!(parser.line(started), vec![ClaudeEvent::Todo(TodoStep::Replace(vec![todo("Alpha step", TodoStatus::Pending), todo("Beta step", TodoStatus::Pending)]))]);
+        let done = vec![ClaudeEvent::Todo(TodoStep::Replace(vec![todo("Alpha step", TodoStatus::Completed), todo("Beta step", TodoStatus::Pending)]))];
+        let updated = r#"{"type":"item.updated","item":{"id":"item_1","type":"todo_list","items":[{"text":"Alpha step","completed":true},{"text":"Beta step","completed":false}]}}"#;
+        assert_eq!(parser.line(updated), done);
+        // no tool row was opened for it, so its end gives no result either
+        assert_eq!(parser.line(&updated.replace("item.updated", "item.completed")), done);
+        assert_eq!(parser.line(r#"{"type":"item.updated","item":{"id":"c","type":"command_execution","command":"ls"}}"#), Vec::new());
     }
 
     #[test]

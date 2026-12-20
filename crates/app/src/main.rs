@@ -32,6 +32,7 @@ mod new_ticket_dialog;
 mod new_workspace_dialog;
 mod notifications;
 mod pull_dialog;
+mod scripts_bar;
 mod search_view;
 mod settings_dialog;
 mod shell;

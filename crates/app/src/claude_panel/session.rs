@@ -240,6 +240,10 @@ pub(super) struct Session {
     pub(super) needs_transcript: bool,
     /// Its subagents, for the card at the bottom right of the conversation.
     pub(super) agents: agents::Agents,
+    /// The agent's own task list, for the card above the input ([`todos`](super::todos)).
+    pub(super) todos: api::TodoList,
+    /// That card shows only its header.
+    pub(super) todos_folded: bool,
     /// Questions Claude waits on, for the card above the input.
     pub(super) asking: Option<questions::Asking>,
     pub(super) _input_events: Subscription,
@@ -302,6 +306,14 @@ impl ClaudePanel {
     /// not for the frequent events of a session that is not shown (its streamed text, token
     /// counts, a subagent's progress), which change nothing on screen. The caller notifies.
     pub(super) fn on_claude_event(&mut self, key: u64, event: ClaudeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // What a prompt can start with is known for the whole ticket, not only this session.
+        let event = match event {
+            ClaudeEvent::Commands(names) => {
+                self.commands_reported(names, cx);
+                return false;
+            }
+            event => event,
+        };
         // Only some events need the folders or the settings: don't copy them for every token.
         let roots = match &event {
             ClaudeEvent::ToolUse { .. } | ClaudeEvent::PermissionRequest { .. } | ClaudeEvent::Questions { .. } => self.roots(),
@@ -372,6 +384,11 @@ impl ClaudePanel {
                         session.items.push(Item::Assistant(cx.new(|cx| TextViewState::markdown(&text, cx))));
                     }
                 }
+            }
+            // the task card shows these calls; their results find no row and change nothing
+            ClaudeEvent::ToolUse { name, .. } if api::is_todo_tool(&name) => session.streaming = None,
+            ClaudeEvent::Todo(step) => {
+                session.todos.apply(step);
             }
             ClaudeEvent::ToolUse { name, summary, id, parent, lines } => {
                 session.streaming = None;
@@ -560,6 +577,8 @@ impl ClaudePanel {
                 session.agents.command_started(task_id, description);
             }
             ClaudeEvent::TurnBegan => session.agents.turn_began(),
+            // handled above
+            ClaudeEvent::Commands(_) => {}
             ClaudeEvent::BackgroundTasks(count) => session.agents.background_tasks(count),
             ClaudeEvent::AgentProgress { task_id, activity, tool_uses, tokens } => {
                 session.agents.progress(&task_id, activity, tool_uses, tokens);

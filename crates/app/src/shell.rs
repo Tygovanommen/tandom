@@ -50,6 +50,10 @@ use crate::ui_state::{self, TicketUi, UiState};
 
 /// How often git state is read again while the window has focus.
 const GIT_POLL: Duration = Duration::from_secs(5);
+/// After Update was clicked for an agent's CLI: how often it is asked its version, and how many
+/// times (ten minutes; an update that takes longer, or was cancelled, is not waited for).
+const CLI_UPDATE_CHECK_EVERY: Duration = Duration::from_secs(5);
+const CLI_UPDATE_CHECKS: u32 = 120;
 /// Coming back to the window sooner than this after the last time does not read everything again.
 const ACTIVATION_REFRESH: Duration = Duration::from_secs(2);
 /// How long after a change the tab and folder state is written.
@@ -1341,6 +1345,7 @@ impl Shell {
             SettingsEvent::ProjectsDir(dir) => this.set_projects_dir(dir.clone(), window, cx),
             SettingsEvent::Claude(settings) => this.set_claude_settings(settings.clone(), cx),
             SettingsEvent::ProjectInstructions { root, text } => this.set_project_instructions(root.clone(), text.clone(), cx),
+            SettingsEvent::UpdateCli { provider, command, version } => this.update_cli(*provider, command.clone(), version.clone(), window, cx),
         }));
         // `on_ok` false: Enter in the folder field applies the folder, it does not close the dialog.
         // No padding, title or close button: the dialog draws its own tree, page and footer.
@@ -1391,6 +1396,48 @@ impl Shell {
         for view in self.views.values() {
             view.claude.update(cx, |panel, cx| panel.set_settings(settings.clone(), cx));
         }
+    }
+
+    /// Update was clicked for an agent's CLI in the Settings dialog. The update is the CLI's own
+    /// (or its package manager's) and may ask or fail, so it runs in a terminal tab of the open
+    /// ticket, without the dialog over it; with no ticket open the command goes to the clipboard.
+    /// Then the CLI is asked its version now and then: once that is another than `version`, the
+    /// sessions that still run the old program start the new one with their next prompt.
+    fn update_cli(&mut self, provider: api::Provider, command: String, version: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = provider.cli_name();
+        window.close_dialog(cx);
+        match self.active.clone().filter(|dir| self.views.contains_key(dir)) {
+            Some(dir) => self.run_in_terminal(&dir, &dir.clone(), format!("Update {name}"), command, window, cx),
+            None => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                let note = format!("No ticket is open to run it in. \"{command}\" is on the clipboard: paste it into a terminal.");
+                window.push_notification(Notification::info(note).closes_after(LONG), cx);
+            }
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..CLI_UPDATE_CHECKS {
+                cx.background_executor().timer(CLI_UPDATE_CHECK_EVERY).await;
+                let now = cx.background_spawn(async move { api::installed_cli(provider).version }).await;
+                let Some(now) = now.filter(|now| *now != version) else {
+                    continue;
+                };
+                this.update_in(cx, |this, window, cx| {
+                    let mut running = false;
+                    for view in this.views.values() {
+                        running |= view.claude.update(cx, |panel, _| panel.cli_updated(provider));
+                    }
+                    let note = if running {
+                        format!("{name} is now {now}. Open sessions use it from their next prompt.")
+                    } else {
+                        format!("{name} is now {now}.")
+                    };
+                    window.push_notification(Notification::success(note).closes_after(SHORT), cx);
+                })
+                .ok();
+                return;
+            }
+        })
+        .detach();
     }
 
     /// A workspace's instructions changed in the Settings dialog: saved (keyed by

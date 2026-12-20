@@ -31,7 +31,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
 
 use crate::theme::px;
-use crate::claude_contract::{ClaudePanelEvent, PanelContext};
+use crate::claude_contract::{Capture, ClaudePanelEvent, PanelContext};
 use crate::collapse::{PanelSlide, SidePanel};
 use crate::claude_panel::ClaudePanel;
 use crate::diff_view::DiffView;
@@ -558,6 +558,10 @@ impl Shell {
                         }
                     }
                     TerminalPanelEvent::OpenLink(url) => this.open_link(&dir, url, window, cx),
+                    TerminalPanelEvent::AddToClaude { label, dir: started_in, text, selection } => {
+                        let (name, text) = crate::terminal_panel::capture_text(label, started_in, text, *selection);
+                        this.add_to_claude(&dir, vec![Capture::Text { name, text }], window, cx);
+                    }
                 }
             }),
             cx.subscribe_in(&git, window, {
@@ -1017,6 +1021,7 @@ impl Shell {
             EditorEvent::RunInTerminal { cwd, title, commands } => {
                 self.run_in_repo_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
             }
+            EditorEvent::AddToClaude(captures) => self.add_to_claude(dir, captures.clone(), window, cx),
         }
     }
 
@@ -1143,6 +1148,17 @@ impl Shell {
             view.editor.update(cx, |editor, cx| editor.open(path.to_path_buf(), at, true, window, cx));
         }
         cx.notify();
+    }
+
+    /// "Add to Claude" in the terminal or a browser tab: what it captured goes into the Claude
+    /// input of the ticket (the panel opens when it was hidden); nothing is sent.
+    fn add_to_claude(&mut self, dir: &Path, captures: Vec<Capture>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.claude_collapsed {
+            self.toggle_claude_panel(window, cx);
+        }
+        if let Some(view) = self.views.get(dir) {
+            view.claude.update(cx, |panel, cx| panel.attach_captures(captures, window, cx));
+        }
     }
 
     /// A web address clicked in the Claude panel or a terminal of ticket `dir`: macOS shows it

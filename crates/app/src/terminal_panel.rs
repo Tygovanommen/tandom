@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -20,6 +21,9 @@ pub enum TerminalPanelEvent {
     Hide,
     /// A web address was Cmd+clicked in a terminal.
     OpenLink(String),
+    /// "Add to Claude": attach this text of the tab `label` (started in `dir`) to the Claude
+    /// input. `selection`: it is what the user selected, not the latest output.
+    AddToClaude { label: String, dir: PathBuf, text: String, selection: bool },
 }
 
 struct TerminalTab {
@@ -177,6 +181,16 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    /// "Add to Claude" in the header: the selection of the shown tab, else its latest output.
+    fn add_to_claude(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if let Some((text, selection)) = tab.view.read(cx).capture() {
+            cx.emit(TerminalPanelEvent::AddToClaude { label: tab.label.to_string(), dir: tab.dir.clone(), text, selection });
+        }
+    }
+
     fn close_active(&mut self, _: &CloseTerminalTab, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active;
         self.close(active, window, cx);
@@ -304,6 +318,13 @@ impl TerminalPanel {
                     .on_click(cx.listener(|this, _, window, cx| this.new_tab_action(&NewTerminalTab, window, cx))),
             )
             .child(div().flex_1())
+            .when(!self.tabs.is_empty(), |header| {
+                header.child(
+                    icon_button("terminal-add-to-claude", assets::ICON_ADD_TO_CLAUDE)
+                        .tooltip(|window, cx| Tooltip::new("Add to Claude: the selection, or the latest output").build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))),
+                )
+            })
             .child(icon_button("terminal-hide", assets::ICON_MINUS).on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Hide))))
     }
 }
@@ -332,6 +353,14 @@ impl Render for TerminalPanel {
     }
 }
 
+/// What "Add to Claude" hands over for terminal text: the name of the attachment and the text
+/// with a line on where it comes from.
+pub fn capture_text(label: &str, dir: &Path, text: &str, selection: bool) -> (String, String) {
+    let what = if selection { "Text selected in" } else { "The latest output of" };
+    let text = format!("{what} the terminal tab \"{label}\" (started in {}), in Tandom.\n\n{}\n", dir.display(), text.trim_end());
+    (format!("Terminal {label}.log"), text)
+}
+
 /// The repo holding `dir`: the deepest root it is in.
 fn repo_of<'a>(repos: &'a [RepoRoot], dir: &Path) -> Option<&'a RepoRoot> {
     repos.iter().filter(|repo| dir.starts_with(&repo.dir)).max_by_key(|repo| repo.dir.components().count())
@@ -354,7 +383,7 @@ fn unique_label<'a>(base: &str, taken: impl Iterator<Item = &'a str> + Clone) ->
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{repo_of, shell_quote, unique_label};
+    use super::{capture_text, repo_of, shell_quote, unique_label};
     use crate::file_tree::RepoRoot;
 
     fn root(name: &str, dir: &str) -> RepoRoot {
@@ -370,6 +399,14 @@ mod tests {
         assert_eq!(repo_of(&repos, Path::new("/ws/t-1")).map(|r| r.name.as_str()), None);
         let nested = [root("outer", "/ws/main"), root("inner", "/ws/main/inner")];
         assert_eq!(repo_of(&nested, Path::new("/ws/main/inner/x")).map(|r| r.name.as_str()), Some("inner"));
+    }
+
+    #[test]
+    fn terminal_text_says_where_it_comes_from() {
+        let (name, text) = capture_text("backend (2)", Path::new("/p/acme/T-1/backend"), "$ npm test\nFAIL\n\n", false);
+        assert_eq!(name, "Terminal backend (2).log");
+        assert_eq!(text, "The latest output of the terminal tab \"backend (2)\" (started in /p/acme/T-1/backend), in Tandom.\n\n$ npm test\nFAIL\n");
+        assert!(capture_text("Local", Path::new("/p"), "FAIL", true).1.starts_with("Text selected in the terminal tab \"Local\""));
     }
 
     #[test]

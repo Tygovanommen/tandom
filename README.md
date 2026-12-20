@@ -77,6 +77,10 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   ticket, history, model, effort and permission pickers per session, file and image attachments,
   a queue for prompts sent while it works (edit them in place, or send one now), and settings for
   the default provider, login or API key, and sounds.
+- **Show Claude what you see.** *Add to Claude* in a browser tab attaches a screenshot of the
+  page and a report with its address, console messages and failed requests; in the terminal it
+  attaches the selected text, or the last 300 lines of output. Both only fill the input, so you
+  can add more and say what to do with it before you send.
 - **Works with the PhpStorm plugin.** Same folders and the same `.workspace.json` as
   [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so you can use both
   on the same projects.

@@ -23,6 +23,9 @@ actions!(terminal, [Copy, Paste, SelectAll, NewTerminalTab, CloseTerminalTab]);
 
 /// Space between the panel's edge and the first cell.
 fn padding_size() -> Pixels { px(8.) }
+/// How much output "Add to Claude" takes when nothing is selected: enough for a failing test
+/// run or a stack trace, without filling the conversation with an hour of logs.
+pub const CAPTURE_LINES: usize = 300;
 /// Line height as a multiple of the font size.
 const LINE_HEIGHT: f32 = 1.3;
 /// Commands queued for a new shell are typed once its line editor is ready (it enables
@@ -268,6 +271,17 @@ impl TerminalView {
             terminal.select_all();
             cx.notify();
         }
+    }
+
+    /// What "Add to Claude" takes from this terminal: the selected text, else the last
+    /// [`CAPTURE_LINES`] lines of output. The flag says it is the selection. `None` when there
+    /// is nothing to take (no shell, or nothing printed yet).
+    pub fn capture(&self) -> Option<(String, bool)> {
+        let terminal = self.terminal.as_ref()?;
+        if let Some(selected) = terminal.selection_text().filter(|text| !text.trim().is_empty()) {
+            return Some((selected, true));
+        }
+        Some((terminal.recent_text(CAPTURE_LINES), false)).filter(|(text, _)| !text.trim().is_empty())
     }
 
     /// Looks up the web address under the mouse again; true when that changed what is drawn.

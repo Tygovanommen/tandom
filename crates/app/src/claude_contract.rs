@@ -17,6 +17,9 @@
 //! - `pub fn active_session_key(&self) -> Option<u64>` (the session whose tab is shown)
 //! - `pub fn show_session(&mut self, key: u64, window, cx)` (a notification was clicked)
 //! - `pub fn mark_seen(&mut self, cx)` (the shown session is in view: clear its tab's dot)
+//! - `pub fn attach_paths(&mut self, paths, cx)` and `pub fn attach_captures(&mut self, captures,
+//!   window, cx)` ("Add to Claude" elsewhere in the app: files of the tree, and what the browser
+//!   or the terminal shows, as [`Capture`]s). Both only fill the input; the user sends.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -30,6 +33,20 @@ pub struct AgentTask {
     /// Its own description, as given to the tool.
     pub label: String,
     pub started: Instant,
+}
+
+/// Something another part of the app captured for the Claude input: "Add to Claude" in a
+/// browser tab (a screenshot of the page, and its address, console and failed requests) and in
+/// the terminal (the selection, or the latest output). It becomes an attachment of the prompt
+/// being written, so the user can add more and say what to do with it before sending.
+#[derive(Debug, Clone)]
+pub enum Capture {
+    /// A picture, sent inside the message. `media_type` is `image/png` or `image/jpeg`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the browser panel takes one
+    Image { name: String, media_type: String, data: Vec<u8> },
+    /// Text, written to a file the agent reads. `name` is what the attachment is called and how
+    /// its file ends ("Terminal backend.log", "Page localhost-5173.md").
+    Text { name: String, text: String },
 }
 
 /// What a panel needs to know about its ticket.

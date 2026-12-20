@@ -113,6 +113,9 @@ pub enum EditorEvent {
     /// A Run button of a Markdown preview: type `commands` into a new terminal tab named
     /// `title`, started in `cwd`.
     RunInTerminal { cwd: PathBuf, title: String, commands: String },
+    /// "Add to Claude" in a browser tab: attach these to the Claude input.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the browser panel is macOS only
+    AddToClaude(Vec<crate::claude_contract::Capture>),
 }
 
 /// When a file was last changed and how long it is: a refresh that finds the same skips reading it.
@@ -1023,6 +1026,7 @@ impl EditorPane {
         }
         cx.subscribe_in(&browser, window, move |this, _, event: &BrowserEvent, window, cx| match event {
             BrowserEvent::NewTab(url) => this.new_browser_tab(url.clone(), window, cx),
+            BrowserEvent::AddToClaude(captures) => cx.emit(EditorEvent::AddToClaude(captures.clone())),
         })
         .detach();
         let focus = browser.read(cx).focus_handle(cx);
@@ -1044,6 +1048,7 @@ impl EditorPane {
         browser.update(cx, |browser, cx| browser.open_file(&path, window, cx));
         cx.subscribe_in(&browser, window, move |this, _, event: &BrowserEvent, window, cx| match event {
             BrowserEvent::NewTab(url) => this.new_browser_tab(url.clone(), window, cx),
+            BrowserEvent::AddToClaude(captures) => cx.emit(EditorEvent::AddToClaude(captures.clone())),
         })
         .detach();
         let focus = browser.read(cx).focus_handle(cx);

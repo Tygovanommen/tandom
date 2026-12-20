@@ -541,6 +541,17 @@ impl Terminal {
         term.selection_to_string().filter(|text| !text.is_empty())
     }
 
+    /// The last `max_lines` lines of output, history included, as plain text: what "Add to
+    /// Claude" sends when nothing is selected. Lines the terminal wrapped are joined again, and
+    /// the empty lines under the prompt are left out. Empty when nothing was printed yet.
+    pub fn recent_text(&self, max_lines: usize) -> String {
+        let term = self.term.lock();
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        let text = term.bounds_to_string(Point::new(term.topmost_line(), Column(0)), end);
+        let lines: Vec<&str> = text.trim_end().lines().map(str::trim_end).collect();
+        lines[lines.len().saturating_sub(max_lines)..].join("\n")
+    }
+
     /// Removes the screen and the history (Cmd+K): the shell redraws its prompt after
     /// a form feed.
     pub fn clear(&self) {
@@ -1162,6 +1173,9 @@ mod tests {
         assert!(terminal.screen().rows[0][0].selected);
         terminal.term.lock().selection = None;
         assert_eq!(terminal.selection_text(), None);
+        // the typed line and cat's echo, without the empty rest of the screen
+        assert_eq!(terminal.recent_text(100), "hi\nhi");
+        assert_eq!(terminal.recent_text(1), "hi");
         terminal.resize(20, 3, 8., 16.);
         let screen = terminal.screen();
         assert_eq!((screen.columns, screen.lines), (20, 3));

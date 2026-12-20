@@ -64,6 +64,9 @@ const PROVIDER_ICONS: &[(&str, &[u8])] = embed!("icons", ["claude", "openai"]);
 /// the in-app browser: zoom, downloads, clearing the cache.
 const BROWSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["zoom-in", "zoom-out", "download", "trash"]);
 
+/// "Add to Claude" in a browser tab and the terminal (Lucide, as above).
+const CLAUDE_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square-plus"]);
+
 /// The Symbols files that `file_icons.rs` maps to.
 const FILE_ICONS: &[(&str, &[u8])] = embed!(
     "file-icons",
@@ -85,6 +88,7 @@ impl AssetSource for AppAssets {
             .chain(GIT_ICONS)
             .chain(PROVIDER_ICONS)
             .chain(BROWSER_ICONS)
+            .chain(CLAUDE_ICONS)
             .chain(FILE_ICONS)
             .find(|(p, _)| *p == path)
         {
@@ -101,6 +105,7 @@ impl AssetSource for AppAssets {
                 .chain(GIT_ICONS)
                 .chain(PROVIDER_ICONS)
                 .chain(BROWSER_ICONS)
+            .chain(CLAUDE_ICONS)
                 .chain(FILE_ICONS)
                 .filter(|(p, _)| p.starts_with(path))
                 .map(|(p, _)| SharedString::from(*p)),
@@ -197,6 +202,8 @@ pub const ICON_FILE_TEXT: &str = "icons/file-text.svg";
 pub const ICON_COPY: &str = "icons/copy.svg";
 /// "Generate commit message" (Lucide sparkles, as PhpStorm's AI actions).
 pub const ICON_SPARKLES: &str = "icons/sparkles.svg";
+/// "Add to Claude": hand what a browser tab or the terminal shows to the Claude input.
+pub const ICON_ADD_TO_CLAUDE: &str = "icons/message-square-plus.svg";
 /// Claude's mark, for Claude sessions (the panel draws it in Claude's orange).
 pub const ICON_CLAUDE: &str = "icons/claude.svg";
 /// OpenAI's mark, for Codex sessions.

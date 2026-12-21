@@ -661,7 +661,7 @@ impl Shell {
             .max_by_key(|(depth, _, _)| *depth);
         let Some((_, repo, rest)) = found.filter(|(_, _, rest)| !rest.is_empty()) else {
             let about = self.active.clone();
-            let text = format!("{} is not in one of this ticket's repos.", path.display());
+            let text = format!("{} is not in one of this worktree's repos.", path.display());
             self.push_card(about.as_deref(), "Changes", &text, Tone::Info, None, cx);
             return;
         };

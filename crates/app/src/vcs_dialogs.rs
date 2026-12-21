@@ -65,7 +65,7 @@ impl Render for UpdateDialog {
             .gap(px(12.))
             .pt(px(6.))
             .child(div().text_color(theme::text_soft()).child(match (self.from_base, self.repos.len() == 1) {
-                (true, _) => "Bring in what was added to the base branch since the ticket started. The base is fetched first.",
+                (true, _) => "Bring in what was added to the base branch since the worktree started. The base is fetched first.",
                 (false, true) => "This branch and its remote both have new commits, so it can not simply be fast-forwarded.",
                 (false, false) => "These branches and their remotes both have new commits, so they can not simply be fast-forwarded.",
             }))
@@ -73,7 +73,7 @@ impl Render for UpdateDialog {
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Update type"))
             .child(
                 radio("update-merge", method == UpdateMethod::Merge, accent, "Merge", if self.from_base {
-                    "Merge the base branch into the ticket's branch."
+                    "Merge the base branch into the worktree's branch."
                 } else {
                     "Merge the incoming changes into the current branch."
                 })
@@ -84,7 +84,7 @@ impl Render for UpdateDialog {
             )
             .child(
                 radio("update-rebase", method == UpdateMethod::Rebase, accent, "Rebase", if self.from_base {
-                    "Replay the ticket's commits on top of the base. A branch that was pushed can then only be pushed with force, which Tandom never does."
+                    "Replay the worktree's commits on top of the base. A branch that was pushed can then only be pushed with force, which Tandom never does."
                 } else {
                     "Rebase the current branch on top of the incoming changes."
                 })

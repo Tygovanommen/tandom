@@ -837,7 +837,7 @@ impl Shell {
 
     fn update_title(&self, window: &mut Window, _cx: &mut Context<Self>) {
         let title = match (self.active_workspace(), self.active_ticket()) {
-            (Some((_, ws)), Some(_)) if ws.folder => format!("{} — Tandom", ws.name),
+            (Some((_, ws)), Some(ticket)) if ws.folder && ticket.is_main => format!("{} — Tandom", ws.name),
             (Some((_, ws)), Some(ticket)) => format!("{} · {} — Tandom", ws.name, ticket.name),
             _ => "Tandom".to_string(),
         };
@@ -1539,7 +1539,7 @@ impl Shell {
             Some(dir) => self.run_in_terminal(&dir, &dir.clone(), format!("Update {name}"), command, window, cx),
             None => {
                 cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                let note = format!("No ticket is open to run it in. \"{command}\" is on the clipboard: paste it into a terminal.");
+                let note = format!("No worktree is open to run it in. \"{command}\" is on the clipboard: paste it into a terminal.");
                 window.push_notification(Notification::info(note).closes_after(LONG), cx);
             }
         }
@@ -2004,11 +2004,11 @@ impl Shell {
 
     fn open_new_ticket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        let Some((_, workspace)) = self.active_workspace().filter(|(_, ws)| !ws.folder) else {
+        let Some((_, workspace)) = self.active_workspace().filter(|(_, ws)| ws.has_tickets()) else {
             return;
         };
         let workspace = workspace.clone();
-        let title = format!("New ticket in {}", workspace.name);
+        let title = format!("New worktree in {}", workspace.name);
         let dialog = cx.new(|cx| NewTicketDialog::new(workspace, window, cx));
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &NewTicketEvent, window, cx| {
             let NewTicketEvent::Created(ticket) = event;

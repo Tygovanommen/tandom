@@ -197,6 +197,12 @@ impl Ctx {
         }
     }
 
+    /// The workspace Tandom keeps for the tickets of a plain folder (its `main` is a link to the
+    /// folder): it gets no [links](links) next to it, nothing there looks for them.
+    fn for_folder(&self) -> bool {
+        fs::symlink_metadata(self.main_dir()).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
     fn link_scope(&self) -> LinkScope<'_> {
         LinkScope { root: &self.root, name: &self.cfg.name, single_repo: self.single_repo }
     }
@@ -232,13 +238,16 @@ pub fn create_ticket_logged(
 ) -> Result<Ticket, String> {
     let folder = ticket_folder_name(key);
     if !is_valid_ticket_key(key) || !is_valid_name(&folder) || folder.eq_ignore_ascii_case(MAIN) {
-        return Err(format!("Invalid ticket name: {key}"));
+        return Err(format!("Invalid worktree name: {key}"));
     }
     let branch = branch.trim();
     if branch.is_empty() {
         return Err("Branch name is empty".into());
     }
-    let ctx = load_ctx(&ws.root)?;
+    if ws.folder {
+        prepare_folder_tickets_root(ws)?;
+    }
+    let ctx = load_ctx(&ws.tickets_root)?;
     let dir = ctx.ticket_dir(&folder);
     if exists_no_follow(&dir) || exists_ignore_case(&ctx.root, &folder) {
         return Err(format!("{folder} already exists"));
@@ -281,6 +290,35 @@ pub fn create_ticket_logged(
         log.warn(&format!("Could not save the branch in {FILE_NAME}: {e}"));
     }
     Ok(ticket_on_disk(&ctx, &folder))
+}
+
+/// Makes the workspace that holds the tickets of plain folder `ws` ([`Workspace::tickets_root`])
+/// when it is not there yet: a `.workspace.json` named after the folder and a `main` that is a
+/// link to it. Refuses when there is no such place (the folder is no checkout) or its `main`
+/// leads somewhere else.
+fn prepare_folder_tickets_root(ws: &Workspace) -> Result<(), String> {
+    if !ws.has_tickets() {
+        return Err(format!("{} is not a git checkout, so it can't have worktrees", ws.root.display()));
+    }
+    let root = &ws.tickets_root;
+    let main = root.join(MAIN);
+    fs::create_dir_all(root).map_err(|e| format!("Could not create {}: {e}", root.display()))?;
+    if !exists_no_follow(&main) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&ws.root, &main).map_err(|e| format!("Could not create {}: {e}", main.display()))?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&ws.root, &main).map_err(|e| format!("Could not create {}: {e}", main.display()))?;
+    }
+    match (fs::canonicalize(&main), fs::canonicalize(&ws.root)) {
+        (Ok(a), Ok(b)) if a == b => {}
+        _ => return Err(format!("{} does not lead to {}", main.display(), ws.root.display())),
+    }
+    let file = root.join(FILE_NAME);
+    if !file.is_file() {
+        let cfg = serde_json::json!({ "name": ws.name });
+        fs::write(&file, format!("{cfg:#}\n")).map_err(|e| format!("Could not write {}: {e}", file.display()))?;
+    }
+    Ok(())
 }
 
 /// Loads the workspace at `root` as it is on disk now. Whether it is a single-repo workspace is
@@ -424,7 +462,9 @@ fn add_worktree_in(
             log.warn(&format!("{repo}: could not copy {entry} ({e})"));
         }
     }
-    links::create(&ctx.link_scope(), ticket, repo, &mut |w| log.warn(&w));
+    if !ctx.for_folder() {
+        links::create(&ctx.link_scope(), ticket, repo, &mut |w| log.warn(&w));
+    }
     Ok(())
 }
 
@@ -567,21 +607,21 @@ pub fn protection(ws_root: &Path, name: &str, dir: &Path) -> Option<String> {
         return Some(format!("{} is outside the workspace", dir.display()));
     }
     if dir.parent() != Some(root.as_path()) {
-        return Some(format!("{} is not a ticket folder of the workspace", dir.display()));
+        return Some(format!("{} is not a worktree folder of the workspace", dir.display()));
     }
     let folder = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if folder.eq_ignore_ascii_case(MAIN) || dir == main {
         return Some("The main checkout can't be finished".into());
     }
     if folder != name || !is_valid_name(name) {
-        return Some(format!("{} is not the folder of ticket {name}", dir.display()));
+        return Some(format!("{} is not the folder of worktree {name}", dir.display()));
     }
     if !root.join(FILE_NAME).is_file() {
         return Some(format!("{} is not a workspace", root.display()));
     }
     match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Some(format!("{} is a link, not a ticket folder", dir.display()));
+            return Some(format!("{} is a link, not a worktree folder", dir.display()));
         }
         Ok(meta) if !meta.is_dir() => return Some(format!("{} is not a folder", dir.display())),
         Ok(_) => {}
@@ -597,7 +637,7 @@ pub fn protection(ws_root: &Path, name: &str, dir: &Path) -> Option<String> {
         }
     }
     if exists_no_follow(&dir.join(FILE_NAME)) {
-        return Some(format!("{} is a workspace, not a ticket folder", dir.display()));
+        return Some(format!("{} is a workspace, not a worktree folder", dir.display()));
     }
     None
 }
@@ -609,7 +649,7 @@ fn finish_ctx(ticket: &Ticket) -> Result<(Ctx, PathBuf), String> {
     }
     let dir = normalize(&ticket.dir);
     let Some(root) = dir.parent().map(Path::to_path_buf) else {
-        return Err(format!("{} is not a ticket folder of a workspace", dir.display()));
+        return Err(format!("{} is not a worktree folder of a workspace", dir.display()));
     };
     if let Some(reason) = protection(&root, &ticket.name, &dir) {
         return Err(reason);
@@ -1029,7 +1069,7 @@ mod tests {
 }
 "#,
         );
-        let ws = Workspace { name: "acme".into(), root: root.clone(), single_repo: false, folder: false, tickets: Vec::new(), issue_url: None };
+        let ws = Workspace { name: "acme".into(), root: root.clone(), single_repo: false, folder: false, tickets_root: root.clone(), tickets: Vec::new(), issue_url: None };
         Fx { _tmp: tmp, parent, root, ws }
     }
 
@@ -1042,7 +1082,7 @@ mod tests {
         let remote = bare_repo(&base, "remote-solo", "main");
         clone(&remote, &root.join("main"));
         write(&root.join(FILE_NAME), r#"{"name":"solo","repos":{"solo":{"baseBranch":"main"}}}"#);
-        let ws = Workspace { name: "solo".into(), root: root.clone(), single_repo: true, folder: false, tickets: Vec::new(), issue_url: None };
+        let ws = Workspace { name: "solo".into(), root: root.clone(), single_repo: true, folder: false, tickets_root: root.clone(), tickets: Vec::new(), issue_url: None };
         Fx { _tmp: tmp, parent, root, ws }
     }
 
@@ -1293,12 +1333,60 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_folder_gets_tickets_in_a_workspace_of_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let remote = bare_repo(&base, "remote-app", "main");
+        let dir = base.join("p/app");
+        clone(&remote, &dir);
+        write(&dir.join(".env"), "APP_ENV=local\n");
+        let home = base.join("home");
+        let ws = crate::model::load_folder_in(&dir, &home).unwrap();
+        assert!(ws.folder && ws.has_tickets());
+        assert!(ws.tickets_root.starts_with(&home) && ws.tickets.len() == 1);
+
+        // through the api, which the app calls
+        let t = crate::api::create_ticket(&ws, "APP-1", "feature/APP-1", &[pick("app")]).unwrap().ticket;
+        assert_eq!(t.dir, ws.tickets_root.join("APP-1"));
+        assert!(t.dir.join(".git").is_file() && t.dir.join(".env").is_file());
+        assert_eq!(RepoStatus::read(&t.dir).branch.as_deref(), Some("feature/APP-1"));
+        assert_eq!(fs::canonicalize(ws.tickets_root.join(MAIN)).unwrap(), dir);
+        assert!(!dir.join("APP-1").exists(), "nothing lands in the folder itself");
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 1, "no links next to it");
+
+        // the folder lists it, with the folder's own name for the repo
+        let again = crate::model::load_folder_in(&dir, &home).unwrap();
+        assert_eq!(again.root, dir);
+        assert_eq!(again.tickets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["app", "APP-1"]);
+        assert_eq!(again.tickets[1].repos, vec![TicketRepo { name: "app".into(), dir: t.dir.clone(), kind: RepoKind::Worktree }]);
+        assert_eq!(saved_branch(&again, "APP-1"), "feature/APP-1");
+
+        let done = finish_ticket(&again.tickets[1], false, true).unwrap();
+        assert!(done.removed, "{done:?}");
+        assert!(dir.join(".git").is_dir() && dir.join(".env").is_file(), "the folder is untouched");
+        assert_eq!(crate::model::load_folder_in(&dir, &home).unwrap().tickets.len(), 1);
+
+        // a folder that is no checkout has no tickets
+        let plain = base.join("p/notes");
+        fs::create_dir_all(&plain).unwrap();
+        let notes = crate::model::load_folder_in(&plain, &home).unwrap();
+        assert!(!notes.has_tickets());
+        assert!(create_ticket(&notes, "N-1", "feature/N-1", &[pick("notes")]).is_err());
+        assert!(!exists_no_follow(&plain.join("N-1")));
+    }
+
+    fn saved_branch(ws: &Workspace, ticket: &str) -> String {
+        let cfg = WorkspaceConfig::load(&ws.tickets_root.join(FILE_NAME)).unwrap();
+        cfg.tickets.get(ticket).and_then(|t| t.get("branch")).and_then(|b| b.as_str()).unwrap_or_default().to_string()
+    }
+
+    #[test]
     fn invalid_tickets_are_rejected() {
         let fx = two_repos();
         let before: Vec<_> = fs::read_dir(&fx.root).unwrap().flatten().map(|e| e.file_name()).collect();
         for bad in ["", "a b", "../x", "..", ".hidden", "main", "MAIN", "Main", "/a", "a/", "a//b", "a/../b", "a/.x", "a\\b", "-x"] {
             let err = create_ticket(&fx.ws, bad, "feature/x", &[pick("backend")]).unwrap_err();
-            assert!(err.contains("Invalid ticket name"), "'{bad}': {err}");
+            assert!(err.contains("Invalid worktree name"), "'{bad}': {err}");
         }
         for bad_branch in ["", "  ", "--orphan", "-b", "a..b", "a b", "x.lock"] {
             assert!(create_ticket(&fx.ws, "BAD-1", bad_branch, &[pick("backend")]).is_err(), "branch '{bad_branch}'");
@@ -1323,7 +1411,7 @@ mod tests {
         }
         assert!(fx.root.join("docs/notes.md").is_file() && fx.root.join("TODO").is_file());
         // not a workspace
-        let nowhere = Workspace { root: fx.parent.clone(), ..fx.ws.clone() };
+        let nowhere = Workspace { root: fx.parent.clone(), tickets_root: fx.parent.clone(), ..fx.ws.clone() };
         assert!(create_ticket(&nowhere, "Z-1", "feature/Z-1", &[pick("backend")]).is_err());
         assert!(!exists_no_follow(&fx.parent.join("Z-1")));
 
@@ -1621,7 +1709,7 @@ mod tests {
         assert!(protection(root, "GONE-1", &fx.root.join("GONE-1")).is_none(), "a folder that is gone: nothing to lose");
         assert!(protection(root, "outside", &outside).unwrap().contains("outside the workspace"));
         assert!(protection(root, "acme", root).is_some());
-        assert!(protection(root, "backend", &nested).unwrap().contains("not a ticket folder"));
+        assert!(protection(root, "backend", &nested).unwrap().contains("not a worktree folder"));
         assert!(protection(root, "main", &fx.root.join("main")).is_some());
         assert!(protection(root, "LOGIN-42", &fx.root.join("main")).is_some());
         assert!(protection(&outside, "x", &outside.join("x")).unwrap().contains("not a workspace"));

@@ -375,7 +375,7 @@ pub fn codex_permission_modes() -> Vec<PermissionChoice> {
         PermissionChoice {
             id: "workspace-write",
             label: "Workspace",
-            hint: "Edits files in the ticket's repos; commands run in a sandbox",
+            hint: "Edits files in the worktree's repos; commands run in a sandbox",
         },
         PermissionChoice { id: "read-only", label: "Read only", hint: "Reads and answers, changes nothing" },
         PermissionChoice {

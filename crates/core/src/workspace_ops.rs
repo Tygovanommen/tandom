@@ -577,7 +577,7 @@ pub fn edit_workspace_logged(root: &Path, remove: &[String], add: &[NewRepo], lo
             .collect();
         if !checked_out.is_empty() {
             return Err(format!(
-                "{} has its one repo in main/ itself and tickets with a checkout of it ({}). Finish those before adding repos.",
+                "{} has its one repo in main/ itself and worktrees of it ({}). Finish those before adding repos.",
                 cfg.name,
                 checked_out.join(", ")
             ));
@@ -741,7 +741,7 @@ fn remove_one(
         if single {
             // the ticket folder was the worktree: the ticket is gone with it
             if let Err(e) = config::update(&config_file, |c| c.remove_ticket(&ticket.name)) {
-                log.warn(&format!("Could not remove ticket {} from {FILE_NAME}: {e}", ticket.name));
+                log.warn(&format!("Could not remove worktree {} from {FILE_NAME}: {e}", ticket.name));
             }
         }
     }

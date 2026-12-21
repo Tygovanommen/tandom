@@ -29,8 +29,9 @@ pub(super) fn badge(name: &str, accent: WorkspaceAccent, size: Pixels, radius: P
 impl Shell {
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.active_workspace().map(|(ix, ws)| (ws.name.clone(), WorkspaceAccent::for_index(ix)));
-        // A plain folder has no tickets: no ticket switcher, and its name only once.
-        let folder = self.active_workspace().is_some_and(|(_, ws)| ws.folder);
+        // A plain folder that is no git checkout has no tickets: no ticket switcher, and its name
+        // only once.
+        let folder = self.active_workspace().is_some_and(|(_, ws)| !ws.has_tickets());
         let ticket = self.active_ticket().filter(|_| !folder).map(|t| t.name.clone());
 
         let switcher = |id: &'static str, rest: Hsla, hover: Hsla| {
@@ -341,12 +342,12 @@ impl Shell {
             deferred(ui::pop_in(
                 "ticket-menu",
                 surface
-                    .child(ui::menu_title(format!("Tickets in {}", ws.name)))
+                    .child(ui::menu_title(format!("Worktrees in {}", ws.name)))
                     .child(div().id("ticket-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows))
                     .child(ui::menu_separator())
                     .child(
                         ui::menu_row("new-ticket", false)
-                            .child("New ticket…")
+                            .child("New worktree…")
                             .on_click(cx.listener(|this, _, window, cx| this.open_new_ticket(window, cx))),
                     )
                     .children(ticket_actions)

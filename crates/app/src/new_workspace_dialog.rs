@@ -389,7 +389,7 @@ impl NewWorkspaceDialog {
                     if !checked_out.is_empty() {
                         return Some(
                             format!(
-                                "{} has its one repo in main/ itself and tickets with a checkout of it ({}). Finish those before adding repos.",
+                                "{} has its one repo in main/ itself and worktrees of it ({}). Finish those before adding repos.",
                                 ws.name,
                                 checked_out.join(", ")
                             )
@@ -535,7 +535,7 @@ impl NewWorkspaceDialog {
                 let note = if row.removing {
                     let mut text = "Moves out of the workspace (not deleted)".to_string();
                     if !row.worktrees.is_empty() {
-                        let what = if ws.single_repo { "finishes ticket" } else { "removes its worktree in" };
+                        let what = if ws.single_repo { "finishes worktree" } else { "removes its worktree in" };
                         text.push_str(&format!("; {what} {}", row.worktrees.join(", ")));
                     }
                     (text, theme::amber_text())
@@ -782,7 +782,7 @@ impl Render for NewWorkspaceDialog {
                         .child(Input::new(&issue).id("edit-ws-issue").disabled(busy))
                         .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(
                             "A ticket's page: {ticket} becomes the key at the start of its name (LOGIN-42). \
-                             The ticket menu then opens it, and new pull requests link to it.",
+                             The worktree menu then opens it, and new pull requests link to it.",
                         )),
                 )
             })

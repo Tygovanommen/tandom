@@ -274,7 +274,7 @@ impl Shell {
         let (Some((_, ws)), Some(ticket)) = (self.active_workspace(), self.active_ticket()) else {
             return;
         };
-        let root = ws.root.clone();
+        let root = ws.tickets_root.clone();
         let ticket_name = ticket.name.clone();
         let issue = self.active_issue().map(|(_, link)| link);
         let repos = self.own_repos();
@@ -328,7 +328,7 @@ impl Shell {
         let (Some((_, ws)), Some(ticket)) = (self.active_workspace(), self.active_ticket().filter(|t| !t.is_main)) else {
             return;
         };
-        let root = ws.root.clone();
+        let root = ws.tickets_root.clone();
         let ticket_name = ticket.name.clone();
         let repos: Vec<RepoRoot> = ticket
             .repos

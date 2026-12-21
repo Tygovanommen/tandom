@@ -290,9 +290,8 @@ pub fn create_ticket_reporting(
     choices: &[RepoChoice],
     on_step: &mut dyn FnMut(&str),
 ) -> Result<CreateResult, String> {
-    if ws.folder {
-        return Err(format!("{} is a folder, not a workspace: it has no tickets.", ws.name));
-    }
+    // a plain folder that is a checkout gets its tickets in a workspace of its own (one that is
+    // no checkout is refused there)
     let mut log = crate::ops::ReportLog::new(on_step);
     let ticket = crate::ops::create_ticket_logged(ws, key, branch, choices, &mut log)?;
     Ok(CreateResult { ticket, warnings: log.warnings })

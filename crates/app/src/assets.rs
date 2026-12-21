@@ -25,7 +25,7 @@ macro_rules! embed {
 /// Add a name per SVG file. These must use `currentColor`-style strokes/fills.
 const ICONS: &[(&str, &[u8])] = embed!(
     "icons",
-    ["git-branch", "branch", "chevron-down", "chevron-right", "search", "close", "more", "check", "grid", "dot"]
+    ["git-branch", "branch", "chevron-down", "chevron-right", "search", "close", "more", "check", "grid", "dot", "box"]
 );
 
 /// Lucide icons of the git workflow that gpui-kit's default bundle (`default-icons.txt`) leaves
@@ -136,6 +136,8 @@ pub const ICON_CLOSE: &str = "icons/close.svg";
 pub const ICON_FOLDER: &str = "icons/folder.svg";
 pub const ICON_FOLDER_OPEN: &str = "icons/folder-open.svg";
 pub const ICON_GRID: &str = "icons/grid.svg";
+/// A type definition in the search popup's Classes results (Lucide "box").
+pub const ICON_CLASS: &str = "icons/box.svg";
 pub const ICON_MORE: &str = "icons/more.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";
 /// A filled circle, for dots that pulse (`claude_panel::motion::pulse_dot`).

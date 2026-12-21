@@ -43,6 +43,7 @@ use crate::new_ticket_dialog::{NewTicketDialog, NewTicketEvent};
 use crate::clone_dialog::{CloneDialog, CloneEvent};
 use crate::new_workspace_dialog::{NewWorkspaceDialog, NewWorkspaceEvent};
 use crate::settings_dialog::{SettingsDialog, SettingsEvent};
+use crate::search_modal::{SearchModal, SearchModalEvent};
 use crate::git_panel::{GitPanel, GitPanelEvent};
 use crate::terminal_panel::{TerminalPanel, TerminalPanelEvent};
 use crate::theme::{self, WorkspaceAccent};
@@ -251,6 +252,10 @@ pub struct Shell {
     pulls: pulls::PullsState,
     /// What is installed, for the welcome screen (`shell/welcome.rs`); `None` until checked.
     setup: Option<tandom_core::setup::SetupCheck>,
+    /// The "Search files and text" popup while it is open (the dialog keeps it alive); used to
+    /// put the cursor back in it when the search shortcut is pressed again.
+    search_modal: Option<WeakEntity<SearchModal>>,
+    _search_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -361,6 +366,8 @@ impl Shell {
             vcs: vcs::VcsState::default(),
             pulls: pulls::PullsState::default(),
             setup: None,
+            search_modal: None,
+            _search_subscription: None,
             _subscriptions: subscriptions,
             _poll: poll,
         };
@@ -1108,6 +1115,21 @@ impl Shell {
                     self.claude_attention(turn, &title, None, !*ok, window, cx);
                 }
             }
+            ClaudePanelEvent::NeedsPermission { session, session_title, provider, summary } => {
+                let watched = self.session_watched(dir, *session, window, cx);
+                // The prompt is in front of a user looking at the session: no sound, card or
+                // notification. Otherwise the attention sound, as a turn that needs the user.
+                if !watched {
+                    if let Some(sound) =
+                        crate::claude_panel::sound_for_turn(&self.state.claude, Duration::ZERO, true, false, false)
+                    {
+                        api::play_sound(sound);
+                    }
+                }
+                let turn = ClaudeTurn { dir, session: *session, session_title, watched };
+                let name = provider.name();
+                self.claude_attention(turn, &format!("{name} needs your permission"), Some(summary), true, window, cx);
+            }
             // macOS shows web pages in a browser tab of the ticket; elsewhere the system
             // browser opens them.
             ClaudePanelEvent::OpenServer(url) => {
@@ -1640,9 +1662,32 @@ impl Shell {
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(view) = self.active_view() {
-            view.files.update(cx, |files, cx| files.focus_search(window, cx));
+        // Already open: just put the cursor back in the field.
+        if let Some(modal) = self.search_modal.as_ref().and_then(WeakEntity::upgrade).filter(|_| window.has_active_dialog(cx)) {
+            modal.update(cx, |modal, cx| modal.focus(window, cx));
+            return;
         }
+        // Nothing open to search in (the welcome screen).
+        if self.active_view().is_none() {
+            return;
+        }
+        let repos = self.active_repos();
+        let roots: Vec<PathBuf> = repos.iter().map(|r| r.dir.clone()).collect();
+        let names: Vec<String> = repos.iter().map(|r| r.name.clone()).collect();
+        let modal = cx.new(|cx| SearchModal::new(roots, names, window, cx));
+        self._search_subscription = Some(cx.subscribe_in(&modal, window, |this, _, event: &SearchModalEvent, window, cx| match event {
+            SearchModalEvent::Open { path, at } => {
+                window.close_dialog(cx);
+                if let Some(view) = this.active_view() {
+                    view.editor.update(cx, |editor, cx| editor.open(path.clone(), *at, true, window, cx));
+                }
+            }
+            SearchModalEvent::Close => window.close_dialog(cx),
+        }));
+        let content = modal.clone();
+        window.open_dialog(cx, move |dialog, _, _| dialog.w(px(560.)).close_button(false).child(content.clone()));
+        modal.update(cx, |modal, cx| modal.focus(window, cx));
+        self.search_modal = Some(modal.downgrade());
     }
 
     fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {

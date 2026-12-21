@@ -1,14 +1,10 @@
 //! The Files panel of one ticket, with a "Project | Commit" switch at the top as PhpStorm's
-//! left tool windows: Project is a search box with either the file tree (one root per repo) or
-//! the search results below it; Commit is the Commit tool window (`commit_panel.rs`).
+//! left tool windows: Project is the file tree (one root per repo); Commit is the Commit tool
+//! window (`commit_panel.rs`). File and text search lives in its own popup (`search_modal.rs`).
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
 
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::notification::Notification;
 use crate::toast::{Countdown as _, LONG};
 use gpui_kit::component::tooltip::Tooltip;
@@ -16,7 +12,6 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, FileChange, RepoStatus};
-use tandom_core::search;
 
 use crate::theme::px;
 use crate::collapse::{self, Disclosure};
@@ -24,15 +19,11 @@ use crate::commit_panel::{CommitPanel, CommitPanelEvent, CommitRequest};
 use crate::file_menu::{self, NameDialog, NameEvent, NewKind};
 use crate::git_log::LogTarget;
 use crate::file_tree::{self, Change, Changes, RepoRoot, Row, RowKind, Selection, TreeModel};
-use crate::search_view::{self, SearchResults, SearchRow, FILE_LIMIT, TEXT_LIMIT};
 use crate::{assets, file_icons, theme, ui};
 
 /// Row numbers given to the rows of a closing folder while they fade, so their ids do not
 /// clash with the rows of the list.
 const GHOST_ROWS: usize = 1 << 20;
-
-/// How long typing must pause before a search starts.
-const SEARCH_DEBOUNCE: Duration = Duration::from_millis(140);
 
 pub enum FilesEvent {
     /// Open this file in the editor; with a 1-based line and column to jump to. `focus`: move
@@ -147,15 +138,6 @@ pub struct FilesPanel {
     disclosure: Disclosure<Row>,
     /// A folder that was opened before its contents were read: it slides open once they are.
     opening: Option<PathBuf>,
-    search_input: Entity<InputState>,
-    /// The search box is hidden until a search is started (Double Shift or the menu); it slides
-    /// shut again on Escape, or when it loses focus while empty.
-    search_open: bool,
-    /// `Some` while the search box holds a query.
-    results: Option<Rc<SearchResults>>,
-    results_scroll: UniformListScrollHandle,
-    search_generation: usize,
-    search_cancel: Arc<AtomicBool>,
     /// The open right-click menu of the tree.
     menu: Option<TreeMenu>,
     /// The New File / New Directory dialog's events.
@@ -173,18 +155,10 @@ impl ui::MenuOwner for FilesPanel {
 
 impl FilesPanel {
     pub fn new(repos: Vec<RepoRoot>, expanded: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files and text"));
         let commit = cx.new(|cx| CommitPanel::new(repos.clone(), window, cx));
         let tree_focus = cx.focus_handle();
         let subscriptions = vec![
             cx.on_blur(&tree_focus, window, |this, _, cx| this.end_speed_search(cx)),
-            cx.subscribe_in(&search_input, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.query_changed(cx),
-                InputEvent::PressEnter { .. } => this.open_selected(window, cx),
-                // Clicking away from an empty box puts it away again.
-                InputEvent::Blur if this.search_input.read(cx).value().trim().is_empty() => this.close_search(cx),
-                _ => {}
-            }),
             cx.subscribe_in(&commit, window, |this, _, event: &CommitPanelEvent, window, cx| {
                 cx.emit(match event {
                     CommitPanelEvent::OpenDiff { repo, file } => {
@@ -198,7 +172,7 @@ impl FilesPanel {
                     CommitPanelEvent::OpenFile(path) => FilesEvent::Open { path: path.clone(), at: None, focus: true },
                     CommitPanelEvent::ShowGitLog(target) => FilesEvent::ShowGitLog(target.clone()),
                     CommitPanelEvent::AddToClaude(paths) => FilesEvent::AddToClaude(paths.clone()),
-                    CommitPanelEvent::Delete(path) => return this.request_delete(vec![path.clone()], window, cx),
+                    CommitPanelEvent::Delete(paths) => return this.request_delete(paths.clone(), window, cx),
                     CommitPanelEvent::Ignore { repo, path } => return this.ignore(repo.dir.clone(), path.clone(), window, cx),
                 })
             }),
@@ -222,12 +196,6 @@ impl FilesPanel {
             tree_scroll: UniformListScrollHandle::new(),
             disclosure: Disclosure::default(),
             opening: None,
-            search_input,
-            search_open: false,
-            results: None,
-            results_scroll: UniformListScrollHandle::new(),
-            search_generation: 0,
-            search_cancel: Arc::new(AtomicBool::new(false)),
             menu: None,
             dialog_subscription: None,
             _subscriptions: subscriptions,
@@ -862,167 +830,7 @@ impl FilesPanel {
             ))
     }
 
-    // ----- search --------------------------------------------------------------------------
-
-    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = LeftView::Project;
-        self.search_open = true;
-        cx.notify();
-        self.search_input.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
-    }
-
-    fn query_changed(&mut self, cx: &mut Context<Self>) {
-        let query = self.search_input.read(cx).value().to_string();
-        // Whatever is still running is for an older query.
-        self.search_cancel.store(true, Ordering::Relaxed);
-        self.search_cancel = Arc::new(AtomicBool::new(false));
-        self.search_generation += 1;
-        if query.trim().is_empty() {
-            self.results = None;
-            cx.notify();
-            return;
-        }
-        if self.results.is_none() {
-            self.results = Some(Rc::new(SearchResults::searching()));
-        }
-        cx.notify();
-
-        let generation = self.search_generation;
-        let cancel = self.search_cancel.clone();
-        let roots: Vec<PathBuf> = self.tree.roots().iter().map(|r| r.dir.clone()).collect();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let flag = cancel.clone();
-            let (files, text) = cx
-                .background_spawn(async move {
-                    let files = search::find_files_cancellable(&roots, &query, FILE_LIMIT, &flag);
-                    // One letter matches nearly every line; wait for a second one.
-                    let text = if query.trim().chars().count() >= 2 {
-                        search::find_text_cancellable(&roots, &query, TEXT_LIMIT, &flag)
-                    } else {
-                        Vec::new()
-                    };
-                    (files, text)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                // A newer query was typed while this one ran: drop the stale results.
-                if this.search_generation != generation {
-                    return;
-                }
-                this.results = Some(Rc::new(SearchResults::new(files, text)));
-                this.results_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn move_selection(&mut self, down: bool, cx: &mut Context<Self>) {
-        let Some(results) = &mut self.results else {
-            return;
-        };
-        let results = Rc::make_mut(results);
-        results.move_selection(down);
-        if let Some(ix) = results.selected {
-            self.results_scroll.scroll_to_item(ix, ScrollStrategy::Center);
-        }
-        cx.notify();
-    }
-
-    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.results.as_ref().and_then(|r| r.selected) else {
-            return;
-        };
-        self.open_result(row, window, cx);
-    }
-
-    fn open_result(&mut self, row: usize, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, at)) = self.results.as_ref().and_then(|r| r.target(row)) else {
-            return;
-        };
-        if let Some(results) = &mut self.results {
-            Rc::make_mut(results).selected = Some(row);
-        }
-        cx.emit(FilesEvent::Open { path, at, focus: true });
-        cx.notify();
-    }
-
-    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_input.update(cx, |input, cx| input.set_value("", window, cx));
-        // set_value does not emit Change.
-        self.query_changed(cx);
-    }
-
-    fn close_search(&mut self, cx: &mut Context<Self>) {
-        if self.search_open {
-            self.search_open = false;
-            cx.notify();
-        }
-    }
-
     // ----- rendering -----------------------------------------------------------------------
-
-    /// The search box, sliding open below the Project | Commit switch (pushing the tree down)
-    /// and fading in as it comes; `t` is how far open it is.
-    fn render_search_box(&self, t: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let field = div()
-            .relative()
-            .top(px(-6.) * (1. - t))
-            .opacity(t)
-            .px(px(8.))
-            .pt(px(8.))
-            .pb(px(6.));
-        let height = search_closed_gap() + (search_box_height() - search_closed_gap()) * t;
-        div().flex_none().h(height).overflow_hidden().when(t > 0., |slot| slot.child(field.child(
-            ui::well()
-                .id("search-box")
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .h(px(28.))
-                .pl(px(8.))
-                .pr(px(8.))
-                // Up, Down and Escape belong to the result list while the box has focus.
-                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                    if this.results.is_some() {
-                        this.move_selection(false, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                    if this.results.is_some() {
-                        this.move_selection(true, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                // Escape drops the query and puts the box away.
-                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                    this.clear_search(window, cx);
-                    this.close_search(cx);
-                    window.blur(cx);
-                    cx.stop_propagation();
-                }))
-                .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
-                .child(div().flex_1().min_w_0().child(
-                    Input::new(&self.search_input).id("search").appearance(false).bordered(false).focus_bordered(false),
-                ))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(theme::font_tiny())
-                        .text_color(theme::muted())
-                        .child(ui::search_shortcut()),
-                ),
-        )))
-    }
 
     fn render_tree(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.rows.clone();
@@ -1262,55 +1070,6 @@ impl FilesPanel {
             })
     }
 
-    fn render_results(&self, results: &Rc<SearchResults>, cx: &mut Context<Self>) -> impl IntoElement {
-        let results = results.clone();
-        let repo_names: Rc<Vec<String>> = Rc::new(self.tree.roots().iter().map(|r| r.name.clone()).collect());
-        let mono = cx.theme().mono_font_family.clone();
-        let view = cx.entity();
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(
-                uniform_list("search-results", results.rows.len(), move |range, _window, _cx| {
-                    range
-                        .map(|ix| {
-                            let row = &results.rows[ix];
-                            let selected = results.selected == Some(ix);
-                            let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_));
-                            let view = view.clone();
-                            let line = ui::clickable(ui::eid("result", ix))
-                                .h(theme::tree_row_height())
-                                .w_full()
-                                .rounded(theme::radius_row())
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .map(|line| {
-                                    if selected {
-                                        line.bg(theme::selected())
-                                    } else if openable {
-                                        line.hover(|s| s.bg(theme::hover()))
-                                    } else {
-                                        line
-                                    }
-                                })
-                                .child(search_view::render_row(row, &results, &repo_names, &mono))
-                                .when(openable, |line| {
-                                    line.cursor_pointer().on_click(move |_, window, cx| {
-                                        view.update(cx, |this, cx| this.open_result(ix, window, cx));
-                                    })
-                                });
-                            div().w_full().h(theme::tree_row_height()).px(px(6.)).child(line)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .track_scroll(&self.results_scroll)
-                .size_full(),
-            )
-            .child(ui::scrollbar(&self.results_scroll, true))
-    }
-
     fn render_menu(&self, menu: &TreeMenu, cx: &mut Context<Self>) -> impl IntoElement {
         let TreeMenu { path, selection, kind, at, paste, git } = menu;
         let (kind, at) = (*kind, *at);
@@ -1548,17 +1307,8 @@ fn relative(path: &Path, root: &Path) -> Option<String> {
     Some(rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
 }
 
-/// The search box's full height: its 28 px field and the padding around it.
-fn search_box_height() -> Pixels { px(8. + 28. + 6.) }
-
-/// The room between the Project | Commit switch and the tree while the search box is shut.
-fn search_closed_gap() -> Pixels { px(8.) }
-
 impl Render for FilesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Asked every frame, also under Commit, so the motion keeps its state.
-        let search_id = ui::eid("files-search", cx.entity_id().as_u64() as usize);
-        let search_t = collapse::openness(search_id, self.search_open, window, cx);
         let panel = div()
             .id("files-panel")
             .size_full()
@@ -1575,12 +1325,9 @@ impl Render for FilesPanel {
             return panel.child(div().flex_1().min_h_0().child(self.commit.clone()));
         }
         panel
-            // Fully shut, only the gap is left: the field is out, so nothing can focus or click it.
-            .child(self.render_search_box(search_t, cx))
-            .map(|panel| match self.results.clone() {
-                Some(results) => panel.child(self.render_results(&results, cx)),
-                None => panel.child(self.render_tree(window, cx)),
-            })
+            // The gap between the Project | Commit switch and the tree.
+            .child(div().flex_none().h(px(8.)))
+            .child(self.render_tree(window, cx))
             .when_some(self.menu.as_ref(), |panel, menu| panel.child(self.render_menu(menu, cx)))
     }
 }

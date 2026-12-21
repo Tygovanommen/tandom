@@ -56,8 +56,8 @@ pub enum CommitPanelEvent {
     Refresh,
     /// "Open in Editor" of a file's menu.
     OpenFile(PathBuf),
-    /// "Delete…" of a file's menu; the files panel asks first.
-    Delete(PathBuf),
+    /// "Delete…" of a file's (or the selection's) menu; the files panel asks first.
+    Delete(Vec<PathBuf>),
     /// "Show Git History" / "Show Git Log" of a menu.
     ShowGitLog(LogTarget),
     /// "Add to .gitignore" of a new file (`path` as git lists it).
@@ -71,9 +71,8 @@ pub enum CommitPanelEvent {
     MessageGenerated(Result<(), String>),
 }
 
-/// The open right-click menu: the row it is for and where it opened.
+/// The open right-click menu: where it opened. It acts on the current selection.
 struct RowMenu {
-    row: Row,
     at: Point<Pixels>,
 }
 
@@ -82,6 +81,88 @@ struct RowMenu {
 enum Row {
     Repo(usize),
     File(usize, FileChange),
+}
+
+impl Row {
+    /// A stable id for the row, so a selection survives a rebuild.
+    fn key(&self) -> RowKey {
+        match self {
+            Row::Repo(repo) => RowKey::Repo(*repo),
+            Row::File(repo, file) => RowKey::File(*repo, file.path.clone()),
+        }
+    }
+}
+
+/// The stable id of a row (its repo, or its repo and path): what a selection remembers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowKey {
+    Repo(usize),
+    File(usize, String),
+}
+
+/// The selected rows, by stable key, so a selection outlives a rebuild. As in the files tree and
+/// PhpStorm: a click selects one row, Cmd+click adds or removes one, Shift+click selects the rows
+/// between the anchor (the last row clicked without Shift) and the clicked one.
+#[derive(Default)]
+struct Selection {
+    keys: Vec<RowKey>,
+    /// Where a Shift range starts.
+    anchor: Option<RowKey>,
+    /// The row the keyboard moves from: the last one clicked or moved to.
+    lead: Option<RowKey>,
+}
+
+impl Selection {
+    fn contains(&self, key: &RowKey) -> bool {
+        self.keys.contains(key)
+    }
+
+    fn lead(&self) -> Option<&RowKey> {
+        self.lead.as_ref()
+    }
+
+    /// Only `key`.
+    fn select(&mut self, key: RowKey) {
+        self.keys = vec![key.clone()];
+        self.anchor = Some(key.clone());
+        self.lead = Some(key);
+    }
+
+    /// Cmd+click: adds `key`, or takes it out when it was in.
+    fn toggle(&mut self, key: RowKey) {
+        if let Some(at) = self.keys.iter().position(|k| *k == key) {
+            self.keys.remove(at);
+        } else {
+            self.keys.push(key.clone());
+        }
+        self.anchor = Some(key.clone());
+        self.lead = Some(key);
+    }
+
+    /// Shift+click or Shift+arrow: the rows from the anchor to `key`, ends included.
+    fn extend(&mut self, rows: &[Row], key: RowKey) {
+        let to = rows.iter().position(|r| r.key() == key);
+        let from = self.anchor.as_ref().and_then(|a| rows.iter().position(|r| r.key() == *a));
+        let (Some(from), Some(to)) = (from.or(to), to) else {
+            return;
+        };
+        let (start, end) = (from.min(to), from.max(to));
+        self.keys = rows[start..=end].iter().map(Row::key).collect();
+        self.anchor = Some(rows[from].key());
+        self.lead = Some(key);
+    }
+
+    /// Forgets what is no longer a row (committed, rolled back, collapsed into its repo).
+    fn retain(&mut self, rows: &[Row]) {
+        let shown = |k: &RowKey| rows.iter().any(|r| r.key() == *k);
+        self.keys.retain(&shown);
+        if !self.anchor.as_ref().is_some_and(&shown) {
+            self.anchor = None;
+        }
+        if !self.lead.as_ref().is_some_and(&shown) {
+            self.lead = self.keys.last().cloned();
+        }
+    }
 }
 
 pub struct CommitPanel {
@@ -95,7 +176,7 @@ pub struct CommitPanel {
     collapsed: HashSet<usize>,
     /// A repo's files sliding open or shut.
     disclosure: Disclosure<Row>,
-    selected: Option<usize>,
+    selection: Selection,
     message: Entity<TextareaState>,
     amend: bool,
     /// The message "Amend" filled in, so unticking it can take it out again.
@@ -144,7 +225,7 @@ impl CommitPanel {
             seen: HashSet::new(),
             collapsed: HashSet::new(),
             disclosure: Disclosure::default(),
-            selected: None,
+            selection: Selection::default(),
             message,
             amend: false,
             amend_message: None,
@@ -176,7 +257,6 @@ impl CommitPanel {
 
     /// Git state per repo, in the order of the repos.
     pub fn set_statuses(&mut self, statuses: Vec<Option<RepoStatus>>, cx: &mut Context<Self>) {
-        let selected = self.selected.and_then(|ix| self.rows.get(ix).cloned());
         self.statuses = statuses;
         let mut present = HashSet::new();
         for (repo, status) in self.statuses.iter().enumerate() {
@@ -192,8 +272,8 @@ impl CommitPanel {
         self.ticked.retain(|key| present.contains(key));
         self.seen.retain(|key| present.contains(key));
         self.rebuild_rows();
-        // Keep the same row selected when it is still there.
-        self.selected = selected.and_then(|row| self.rows.iter().position(|r| same_row(r, &row))).or(self.selected.filter(|ix| *ix < self.rows.len()));
+        // Keep selected the rows that are still there.
+        self.selection.retain(&self.rows);
         cx.notify();
     }
 
@@ -258,14 +338,49 @@ impl CommitPanel {
         cx.notify();
     }
 
-    fn select(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.rows.len() {
-            return; // a row of a closing repo, while it fades
-        }
-        self.selected = Some(ix);
+    /// The row the keyboard moves from, as a list index.
+    fn lead_ix(&self) -> Option<usize> {
+        self.selection.lead().and_then(|lead| self.rows.iter().position(|r| r.key() == *lead))
+    }
+
+    /// Puts row `ix` on screen and focuses the list.
+    fn reveal(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// A click on a row: Cmd adds or removes it, Shift selects up to it, a plain click selects
+    /// just it (and a double click opens it).
+    fn click_row(&mut self, ix: usize, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.rows.get(ix).map(Row::key) else {
+            return; // a row of a closing repo, while it fades
+        };
+        let modifiers = event.modifiers();
+        if modifiers.secondary(cx) {
+            self.selection.toggle(key);
+        } else if modifiers.shift {
+            self.selection.extend(&self.rows, key);
+        } else {
+            self.selection.select(key);
+            if event.click_count() == 2 {
+                self.activate(ix, cx);
+            }
+        }
+        self.reveal(ix, window, cx);
+    }
+
+    /// Keyboard selection: selects row `ix`, or extends the selection to it with Shift.
+    fn select_row(&mut self, ix: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.rows.get(ix).map(Row::key) else {
+            return; // a row of a closing repo, while it fades
+        };
+        if extend {
+            self.selection.extend(&self.rows, key);
+        } else {
+            self.selection.select(key);
+        }
+        self.reveal(ix, window, cx);
     }
 
     fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -285,24 +400,26 @@ impl CommitPanel {
         if count == 0 {
             return;
         }
+        let shift = event.keystroke.modifiers.shift;
+        let lead = self.lead_ix();
         match event.keystroke.key.as_str() {
-            "down" => self.select(self.selected.map_or(0, |ix| (ix + 1).min(count - 1)), window, cx),
-            "up" => self.select(self.selected.map_or(0, |ix| ix.saturating_sub(1)), window, cx),
+            "down" => self.select_row(lead.map_or(0, |ix| (ix + 1).min(count - 1)), shift, window, cx),
+            "up" => self.select_row(lead.map_or(0, |ix| ix.saturating_sub(1)), shift, window, cx),
             "enter" => {
-                if let Some(ix) = self.selected {
+                if let Some(ix) = lead {
                     self.activate(ix, cx);
                 }
             }
-            "space" => match self.selected.and_then(|ix| self.rows.get(ix).cloned()) {
+            "space" => match lead.and_then(|ix| self.rows.get(ix).cloned()) {
                 Some(Row::File(repo, file)) => self.toggle_file(repo, &file.path, cx),
                 Some(Row::Repo(repo)) => self.toggle_repo(repo, cx),
                 None => return,
             },
-            "left" => match self.selected.and_then(|ix| self.rows.get(ix).cloned()) {
+            "left" => match lead.and_then(|ix| self.rows.get(ix).cloned()) {
                 Some(Row::Repo(repo)) if !self.collapsed.contains(&repo) => self.toggle_collapsed(repo, cx),
                 _ => return,
             },
-            "right" => match self.selected.and_then(|ix| self.rows.get(ix).cloned()) {
+            "right" => match lead.and_then(|ix| self.rows.get(ix).cloned()) {
                 Some(Row::Repo(repo)) if self.collapsed.contains(&repo) => self.toggle_collapsed(repo, cx),
                 _ => return,
             },
@@ -311,106 +428,211 @@ impl CommitPanel {
         cx.stop_propagation();
     }
 
-    /// Selects row `ix` and opens its right-click menu at `at`.
+    /// Opens the right-click menu at `at`. A right-click on a row that is not part of the
+    /// selection selects just it first (as the Finder and PhpStorm do); one inside the selection
+    /// keeps it, so the menu acts on every selected row.
     fn open_menu(&mut self, ix: usize, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.get(ix).cloned() else {
+        let Some(key) = self.rows.get(ix).map(Row::key) else {
             return; // a row of a closing repo, while it fades
         };
-        self.select(ix, window, cx);
-        self.menu = Some(RowMenu { row, at });
+        if !self.selection.contains(&key) {
+            self.selection.select(key);
+        }
+        self.reveal(ix, window, cx);
+        self.menu = Some(RowMenu { at });
         cx.notify();
     }
 
-    fn render_menu(&self, menu: &RowMenu, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.busy;
-        let mut rows: Vec<AnyElement> = Vec::new();
-        match &menu.row {
-            Row::Repo(repo) => {
-                let Some(root) = self.repos.get(*repo).cloned() else {
-                    return div().into_any_element();
-                };
-                let files = self.files_of(*repo).to_vec();
-                rows.push(ui::menu_title(root.name.clone()).into_any_element());
-                rows.push(if files.is_empty() {
-                    ui::menu_item_disabled("commit-menu-rollback", "Rollback All…", "no changes").into_any_element()
-                } else if busy {
-                    ui::menu_item_disabled("commit-menu-rollback", "Rollback All…", "committing").into_any_element()
-                } else {
-                    let all = vec![(root.clone(), files.clone())];
-                    ui::menu_item("commit-menu-rollback", "Rollback All…", files.len().to_string(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Rollback(all.clone()))))
-                        .into_any_element()
-                });
-                rows.push(ui::menu_separator().into_any_element());
-                let target = LogTarget { repo: root.clone(), path: None, is_file: false };
-                rows.push(ui::menu_item("commit-menu-history", "Show Git Log", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::ShowGitLog(target.clone())))).into_any_element());
-                let dir = root.dir.display().to_string();
-                rows.push(ui::menu_item("commit-menu-copy-path", "Copy Path", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dir.clone())))).into_any_element());
-            }
-            Row::File(repo, file) => {
-                let Some(root) = self.repos.get(*repo).cloned() else {
-                    return div().into_any_element();
-                };
-                let plain = file.path.trim_end_matches('/').to_string();
-                let is_dir = file.path.ends_with('/');
-                let full = root.dir.join(&plain);
-                let name = plain.rsplit('/').next().unwrap_or(&plain).to_string();
-                let new = file.kind == "?" || file.kind == "A";
-                let gone = file.kind == "D";
-                rows.push(ui::menu_title(name).into_any_element());
-                {
-                    let (root, file) = (root.clone(), file.clone());
-                    rows.push(
-                        ui::menu_item("commit-menu-diff", "Show Diff", "Enter", cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::OpenDiff { repo: root.clone(), file: file.clone() })))
-                            .into_any_element(),
-                    );
+    /// The selected rows, in the order of the list.
+    fn selected_rows(&self) -> Vec<Row> {
+        self.rows.iter().filter(|r| self.selection.contains(&r.key())).cloned().collect()
+    }
+
+    /// The files of the selection, deduped: a selected repo heading brings all of its files.
+    fn selected_files(&self) -> Vec<(usize, FileChange)> {
+        let mut out: Vec<(usize, FileChange)> = Vec::new();
+        let mut seen: HashSet<(usize, String)> = HashSet::new();
+        for row in self.rows.iter().filter(|r| self.selection.contains(&r.key())) {
+            match row {
+                Row::Repo(repo) => {
+                    for file in self.files_of(*repo) {
+                        if seen.insert((*repo, file.path.clone())) {
+                            out.push((*repo, file.clone()));
+                        }
+                    }
                 }
-                if gone || is_dir {
-                    rows.push(ui::menu_item_disabled("commit-menu-open", "Open in Editor", if gone { "deleted" } else { "folder" }).into_any_element());
-                } else {
-                    let full = full.clone();
-                    rows.push(ui::menu_item("commit-menu-open", "Open in Editor", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::OpenFile(full.clone())))).into_any_element());
-                }
-                rows.push(ui::menu_separator().into_any_element());
-                if busy {
-                    rows.push(ui::menu_item_disabled("commit-menu-rollback", "Rollback…", "committing").into_any_element());
-                } else {
-                    let files = vec![(root.clone(), vec![file.clone()])];
-                    rows.push(ui::menu_item("commit-menu-rollback", "Rollback…", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Rollback(files.clone())))).into_any_element());
-                }
-                if new {
-                    rows.push(ui::menu_item_disabled("commit-menu-history", "Show Git History", "new file").into_any_element());
-                } else {
-                    let target = LogTarget { repo: root.clone(), path: Some(plain.clone()), is_file: !is_dir };
-                    rows.push(ui::menu_item("commit-menu-history", "Show Git History", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::ShowGitLog(target.clone())))).into_any_element());
-                }
-                if file.kind == "?" {
-                    let (root, path) = (root.clone(), file.path.clone());
-                    rows.push(
-                        ui::menu_item("commit-menu-ignore", "Add to .gitignore", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Ignore { repo: root.clone(), path: path.clone() })))
-                            .into_any_element(),
-                    );
-                }
-                rows.push(ui::menu_separator().into_any_element());
-                if !gone {
-                    let full = full.clone();
-                    rows.push(ui::menu_item("commit-menu-claude", "Add to Claude", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::AddToClaude(vec![full.clone()])))).into_any_element());
-                }
-                {
-                    let text = full.display().to_string();
-                    rows.push(ui::menu_item("commit-menu-copy-path", "Copy Path", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))).into_any_element());
-                }
-                {
-                    let rel = plain.clone();
-                    rows.push(ui::menu_item("commit-menu-copy-relative", "Copy Relative Path", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(rel.clone())))).into_any_element());
-                }
-                if !gone {
-                    rows.push(ui::menu_separator().into_any_element());
-                    let label = if file_menu::TRASH { "Move to Trash…" } else { "Delete…" };
-                    rows.push(ui::menu_item("commit-menu-delete", label, String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Delete(full.clone())))).text_color(theme::red_text()).into_any_element());
+                Row::File(repo, file) => {
+                    if seen.insert((*repo, file.path.clone())) {
+                        out.push((*repo, file.clone()));
+                    }
                 }
             }
         }
+        out
+    }
+
+    fn render_menu(&self, menu: &RowMenu, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.selected_rows();
+        let rows: Vec<AnyElement> = match selected.as_slice() {
+            [Row::Repo(repo)] => self.repo_menu(*repo, cx),
+            [Row::File(repo, file)] => self.file_menu(*repo, file, cx),
+            [] => Vec::new(),
+            _ => self.multi_menu(cx),
+        };
+        if rows.is_empty() {
+            return div().into_any_element();
+        }
         ui::context_menu(menu.at, 1, ui::menu_popup(px(240.), cx).id("commit-menu").children(rows)).into_any_element()
+    }
+
+    /// The right-click menu of a repo heading: roll back all of its files, show its Git Log.
+    fn repo_menu(&self, repo: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let busy = self.busy;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let Some(root) = self.repos.get(repo).cloned() else {
+            return rows;
+        };
+        let files = self.files_of(repo).to_vec();
+        rows.push(ui::menu_title(root.name.clone()).into_any_element());
+        rows.push(if files.is_empty() {
+            ui::menu_item_disabled("commit-menu-rollback", "Rollback All…", "no changes").into_any_element()
+        } else if busy {
+            ui::menu_item_disabled("commit-menu-rollback", "Rollback All…", "committing").into_any_element()
+        } else {
+            let all = vec![(root.clone(), files.clone())];
+            ui::menu_item("commit-menu-rollback", "Rollback All…", files.len().to_string(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Rollback(all.clone()))))
+                .into_any_element()
+        });
+        rows.push(ui::menu_separator().into_any_element());
+        let target = LogTarget { repo: root.clone(), path: None, is_file: false };
+        rows.push(ui::menu_item("commit-menu-history", "Show Git Log", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::ShowGitLog(target.clone())))).into_any_element());
+        let dir = root.dir.display().to_string();
+        rows.push(ui::menu_item("commit-menu-copy-path", "Copy Path", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dir.clone())))).into_any_element());
+        rows
+    }
+
+    /// The right-click menu of a single file.
+    fn file_menu(&self, repo: usize, file: &FileChange, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let busy = self.busy;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let Some(root) = self.repos.get(repo).cloned() else {
+            return rows;
+        };
+        let plain = file.path.trim_end_matches('/').to_string();
+        let is_dir = file.path.ends_with('/');
+        let full = root.dir.join(&plain);
+        let name = plain.rsplit('/').next().unwrap_or(&plain).to_string();
+        let new = file.kind == "?" || file.kind == "A";
+        let gone = file.kind == "D";
+        rows.push(ui::menu_title(name).into_any_element());
+        {
+            let (root, file) = (root.clone(), file.clone());
+            rows.push(
+                ui::menu_item("commit-menu-diff", "Show Diff", "Enter", cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::OpenDiff { repo: root.clone(), file: file.clone() })))
+                    .into_any_element(),
+            );
+        }
+        if gone || is_dir {
+            rows.push(ui::menu_item_disabled("commit-menu-open", "Open in Editor", if gone { "deleted" } else { "folder" }).into_any_element());
+        } else {
+            let full = full.clone();
+            rows.push(ui::menu_item("commit-menu-open", "Open in Editor", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::OpenFile(full.clone())))).into_any_element());
+        }
+        rows.push(ui::menu_separator().into_any_element());
+        if busy {
+            rows.push(ui::menu_item_disabled("commit-menu-rollback", "Rollback…", "committing").into_any_element());
+        } else {
+            let files = vec![(root.clone(), vec![file.clone()])];
+            rows.push(ui::menu_item("commit-menu-rollback", "Rollback…", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Rollback(files.clone())))).into_any_element());
+        }
+        if new {
+            rows.push(ui::menu_item_disabled("commit-menu-history", "Show Git History", "new file").into_any_element());
+        } else {
+            let target = LogTarget { repo: root.clone(), path: Some(plain.clone()), is_file: !is_dir };
+            rows.push(ui::menu_item("commit-menu-history", "Show Git History", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::ShowGitLog(target.clone())))).into_any_element());
+        }
+        if file.kind == "?" {
+            let (root, path) = (root.clone(), file.path.clone());
+            rows.push(
+                ui::menu_item("commit-menu-ignore", "Add to .gitignore", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Ignore { repo: root.clone(), path: path.clone() })))
+                    .into_any_element(),
+            );
+        }
+        rows.push(ui::menu_separator().into_any_element());
+        if !gone {
+            let full = full.clone();
+            rows.push(ui::menu_item("commit-menu-claude", "Add to Claude", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::AddToClaude(vec![full.clone()])))).into_any_element());
+        }
+        {
+            let text = full.display().to_string();
+            rows.push(ui::menu_item("commit-menu-copy-path", "Copy Path", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))).into_any_element());
+        }
+        {
+            let rel = plain.clone();
+            rows.push(ui::menu_item("commit-menu-copy-relative", "Copy Relative Path", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(rel.clone())))).into_any_element());
+        }
+        if !gone {
+            rows.push(ui::menu_separator().into_any_element());
+            let label = if file_menu::TRASH { "Move to Trash…" } else { "Delete…" };
+            rows.push(ui::menu_item("commit-menu-delete", label, String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Delete(vec![full.clone()])))).text_color(theme::red_text()).into_any_element());
+        }
+        rows
+    }
+
+    /// The right-click menu of a multi-row selection: one action for every selected file at once.
+    fn multi_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let busy = self.busy;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let files = self.selected_files();
+        if files.is_empty() {
+            return rows;
+        }
+        let grouped = self.group_by_repo(&files);
+        // Full paths of the files that still exist (Add to Claude and Delete leave out deleted).
+        let live: Vec<PathBuf> = files
+            .iter()
+            .filter(|(_, f)| f.kind != "D")
+            .filter_map(|(repo, f)| self.repos.get(*repo).map(|root| root.dir.join(f.path.trim_end_matches('/'))))
+            .collect();
+        let all_paths = files
+            .iter()
+            .filter_map(|(repo, f)| self.repos.get(*repo).map(|root| root.dir.join(f.path.trim_end_matches('/')).display().to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        rows.push(ui::menu_title(files_word(files.len())).into_any_element());
+        rows.push(if busy {
+            ui::menu_item_disabled("commit-menu-rollback", "Rollback…", "committing").into_any_element()
+        } else {
+            ui::menu_item("commit-menu-rollback", format!("Rollback {}…", files_word(files.len())), String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Rollback(grouped.clone())))).into_any_element()
+        });
+        if !live.is_empty() {
+            let claude = live.clone();
+            rows.push(ui::menu_item("commit-menu-claude", "Add to Claude", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::AddToClaude(claude.clone())))).into_any_element());
+        }
+        rows.push(ui::menu_separator().into_any_element());
+        rows.push(ui::menu_item("commit-menu-copy-path", "Copy Paths", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(all_paths.clone())))).into_any_element());
+        if !live.is_empty() {
+            rows.push(ui::menu_separator().into_any_element());
+            let label = if file_menu::TRASH { format!("Move {} to Trash…", files_word(live.len())) } else { format!("Delete {}…", files_word(live.len())) };
+            let del = live.clone();
+            rows.push(ui::menu_item("commit-menu-delete", label, String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Delete(del.clone())))).text_color(theme::red_text()).into_any_element());
+        }
+        rows
+    }
+
+    /// Groups `files` (as [`Self::selected_files`] gives them) per repo, in the order they came.
+    fn group_by_repo(&self, files: &[(usize, FileChange)]) -> Vec<(RepoRoot, Vec<FileChange>)> {
+        let mut out: Vec<(RepoRoot, Vec<FileChange>)> = Vec::new();
+        for (repo, file) in files {
+            let Some(root) = self.repos.get(*repo).cloned() else {
+                continue;
+            };
+            match out.iter_mut().find(|(r, _)| r.dir == root.dir) {
+                Some((_, list)) => list.push(file.clone()),
+                None => out.push((root, vec![file.clone()])),
+            }
+        }
+        out
     }
 
     fn ticked_files(&self) -> Vec<(RepoRoot, Vec<FileChange>)> {
@@ -563,7 +785,7 @@ impl CommitPanel {
         let view = cx.entity();
         let accent = theme::active_accent(cx).color();
         let mono = cx.theme().mono_font_family.clone();
-        let selected = self.selected;
+        let selected: HashSet<usize> = self.rows.iter().enumerate().filter(|(_, r)| self.selection.contains(&r.key())).map(|(ix, _)| ix).collect();
         let focused = self.focus.contains_focused(window, cx);
         let repos = self.repos.clone();
         let statuses = self.statuses.clone();
@@ -589,7 +811,7 @@ impl CommitPanel {
                 uniform_list("commit-list", rows.len(), move |range, _window, _cx| {
                     // Draws a row; `ix` is its number, which ids and clicks use.
                     let draw = |ix: usize, row: &Row| -> AnyElement {
-                            let is_selected = selected == Some(ix);
+                            let is_selected = selected.contains(&ix);
                             let line = if is_selected {
                                 let bg = if focused { theme::selected() } else { theme::raised() };
                                 ui::fade(ui::eid("commit-row", ix), bg, bg)
@@ -607,12 +829,7 @@ impl CommitPanel {
                             .cursor_pointer();
                             let click_view = view.clone();
                             let line = line.on_click(move |event: &ClickEvent, window, cx| {
-                                click_view.update(cx, |this, cx| {
-                                    this.select(ix, window, cx);
-                                    if event.click_count() == 2 {
-                                        this.activate(ix, cx);
-                                    }
-                                });
+                                click_view.update(cx, |this, cx| this.click_row(ix, event, window, cx));
                             });
                             let menu_view = view.clone();
                             let line = line.on_mouse_down(MouseButton::Right, move |event, window, cx| {
@@ -771,12 +988,11 @@ const CHEVRON: f32 = 14.;
 /// Space between a row's parts.
 const ROW_GAP: f32 = 6.;
 
-/// Whether two rows are the same repo heading or the same file.
-fn same_row(a: &Row, b: &Row) -> bool {
-    match (a, b) {
-        (Row::Repo(x), Row::Repo(y)) => x == y,
-        (Row::File(rx, fx), Row::File(ry, fy)) => rx == ry && fx.path == fy.path,
-        _ => false,
+/// "1 file" or "N files", for menu labels.
+fn files_word(n: usize) -> String {
+    match n {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
     }
 }
 
@@ -838,10 +1054,8 @@ impl Render for CommitPanel {
         let has_message = !self.message.read(cx).value().trim().is_empty();
         let disabled = busy || generating || ticked == 0 || !has_message;
         let can_generate = !busy && !generating && ticked > 0;
-        let selected_file = match self.selected.and_then(|ix| self.rows.get(ix)) {
-            Some(Row::File(..)) => self.selected,
-            _ => None,
-        };
+        let lead = self.lead_ix();
+        let selected_file = lead.filter(|ix| matches!(self.rows.get(*ix), Some(Row::File(..))));
         let loaded = self.statuses.iter().any(Option::is_some);
 
         let toolbar = div()

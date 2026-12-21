@@ -295,7 +295,7 @@ impl Parser {
                 _ => "",
             };
             let server_url = crate::dev_server::announced_url(output);
-            events.extend((0..rows).map(|_| ClaudeEvent::ToolResult { ok, server_url: server_url.clone(), reason: None, id: None }));
+            events.extend((0..rows).map(|_| ClaudeEvent::ToolResult { ok, server_url: server_url.clone(), reason: None, output: None, id: None }));
             // web pages the command opened through Tandom's `open`
             events.extend(crate::browser_shim::opened_urls(output).into_iter().map(ClaudeEvent::OpenUrl));
         }
@@ -1267,13 +1267,13 @@ mod tests {
                 ClaudeEvent::SessionStarted { session_id: "01a28593-b11d-78f2-9c11-d96984d384d4".into(), model: None },
                 ClaudeEvent::Text("I’ll read `a.txt` and then run `ls` in the workspace.".into()),
                 tool("Bash", "cat a.txt"),
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: None },
                 tool("Bash", "ls"),
-                ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None, id: None },
+                ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None, output: None, id: None },
                 tool("Write", "/private/tmp/codex-probe/b.txt"),
                 tool("Edit", "/private/tmp/codex-probe/a.txt"),
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: None },
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: None },
                 ClaudeEvent::Text("hello".into()),
                 ClaudeEvent::Usage { message_id: None, input: 39053, output: 121 },
                 ClaudeEvent::Done { ok: true, cost_usd: None, denied_tools: Vec::new() },
@@ -1303,7 +1303,7 @@ mod tests {
         }
         // a tool item that only completes still gets its row
         let late = r#"{"type":"item.completed","item":{"id":"x","type":"file_change","changes":[{"path":"/a","kind":"delete"}],"status":"failed"}}"#;
-        assert_eq!(parser.line(late), vec![tool("Delete", "/a"), ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None, id: None }]);
+        assert_eq!(parser.line(late), vec![tool("Delete", "/a"), ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None, output: None, id: None }]);
         let search = r#"{"type":"item.started","item":{"id":"w","type":"web_search","query":"rust  gpui"}}"#;
         assert_eq!(parser.line(search), vec![tool("WebSearch", "rust gpui")]);
         let mcp = r#"{"type":"item.started","item":{"id":"m","type":"mcp_tool_call","server":"docs","tool":"search","status":"in_progress"}}"#;
@@ -1315,7 +1315,7 @@ mod tests {
         let mut parser = Parser::default();
         parser.line(r#"{"type":"item.started","item":{"id":"c","type":"command_execution","command":"/bin/zsh -lc 'npm run dev'","status":"in_progress"}}"#);
         let done = r#"{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"/bin/zsh -lc 'npm run dev'","aggregated_output":"  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/\n","exit_code":0,"status":"completed"}}"#;
-        assert_eq!(parser.line(done), vec![ClaudeEvent::ToolResult { ok: true, server_url: Some("http://localhost:5173/".into()), reason: None, id: None }]);
+        assert_eq!(parser.line(done), vec![ClaudeEvent::ToolResult { ok: true, server_url: Some("http://localhost:5173/".into()), reason: None, output: None, id: None }]);
     }
 
     #[test]

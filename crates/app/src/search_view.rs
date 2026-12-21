@@ -5,21 +5,24 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::search::{FileHit, TextHit};
+use tandom_core::search::{ClassHit, FileHit, TextHit};
 
 use crate::theme::px;
-use crate::{file_icons, theme, ui};
+use crate::{assets, file_icons, theme, ui};
 
 pub const FILE_LIMIT: usize = 30;
+pub const CLASS_LIMIT: usize = 100;
 pub const TEXT_LIMIT: usize = 200;
 
 /// One row of the result list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchRow {
-    /// "Files", "Text".
+    /// "Files", "Classes", "Text".
     Header(SharedString),
     /// Index into `files`.
     File(usize),
+    /// Index into `classes`.
+    Class(usize),
     /// The file a group of text hits is in; index of its first hit in `text`.
     TextFile(usize),
     /// Index into `text`.
@@ -34,6 +37,7 @@ pub type Target = (PathBuf, Option<(usize, usize)>);
 #[derive(Debug, Clone, Default)]
 pub struct SearchResults {
     pub files: Vec<FileHit>,
+    pub classes: Vec<ClassHit>,
     pub text: Vec<TextHit>,
     pub rows: Vec<SearchRow>,
     /// Index into `rows` of the row that Enter opens.
@@ -45,11 +49,20 @@ impl SearchResults {
         SearchResults { rows: vec![SearchRow::Info("Searching…".into())], ..Default::default() }
     }
 
-    pub fn new(files: Vec<FileHit>, text: Vec<TextHit>) -> Self {
+    /// A one-line note instead of results (e.g. "Keep typing…").
+    pub fn note(text: impl Into<SharedString>) -> Self {
+        SearchResults { rows: vec![SearchRow::Info(text.into())], ..Default::default() }
+    }
+
+    pub fn new(files: Vec<FileHit>, classes: Vec<ClassHit>, text: Vec<TextHit>) -> Self {
         let mut rows = Vec::new();
         if !files.is_empty() {
             rows.push(SearchRow::Header("Files".into()));
             rows.extend((0..files.len()).map(SearchRow::File));
+        }
+        if !classes.is_empty() {
+            rows.push(SearchRow::Header("Classes".into()));
+            rows.extend((0..classes.len()).map(SearchRow::Class));
         }
         if !text.is_empty() {
             let more = if text.len() >= TEXT_LIMIT { "+" } else { "" };
@@ -65,11 +78,11 @@ impl SearchResults {
             rows.push(SearchRow::Info("No results".into()));
         }
         let selected = rows.iter().position(Self::selectable);
-        SearchResults { files, text, rows, selected }
+        SearchResults { files, classes, text, rows, selected }
     }
 
     fn selectable(row: &SearchRow) -> bool {
-        matches!(row, SearchRow::File(_) | SearchRow::Text(_))
+        matches!(row, SearchRow::File(_) | SearchRow::Class(_) | SearchRow::Text(_))
     }
 
     /// Moves the selection to the next (`down`) or previous row that can be opened.
@@ -90,6 +103,7 @@ impl SearchResults {
     pub fn target(&self, row: usize) -> Option<Target> {
         match self.rows.get(row)? {
             SearchRow::File(ix) => self.files.get(*ix).map(|hit| (hit.path.clone(), None)),
+            SearchRow::Class(ix) => self.classes.get(*ix).map(|hit| (hit.path.clone(), Some((hit.line, hit.column)))),
             SearchRow::Text(ix) => self.text.get(*ix).map(|hit| (hit.path.clone(), Some((hit.line, hit.column)))),
             SearchRow::TextFile(ix) => self.text.get(*ix).map(|hit| (hit.path.clone(), None)),
             SearchRow::Header(_) | SearchRow::Info(_) => None,
@@ -145,6 +159,34 @@ fn file_row(path: &Path, rel: &str, repo: &str, matched: &[usize]) -> Div {
         )
 }
 
+/// A class/type result: its icon, its name (with the matched characters marked) and the file it
+/// lives in.
+fn class_row(name: &str, rel: &str, repo: &str, matched: &[usize]) -> Div {
+    let mark = HighlightStyle { color: Some(theme::white()), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    let marks: Vec<_> = name
+        .char_indices()
+        .enumerate()
+        .filter(|(ix, _)| matched.contains(ix))
+        .map(|(_, (at, c))| (at..at + c.len_utf8(), mark))
+        .collect();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_w_0()
+        .child(ui::glyph(assets::ICON_CLASS, theme::icon_size(), theme::muted()))
+        .child(div().flex_none().child(StyledText::new(SharedString::from(name.to_string())).with_highlights(marks)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::font_tiny())
+                .text_color(theme::muted())
+                .child(location(repo, rel)),
+        )
+}
+
 /// Draws one result row (without the click handling, which the panel adds).
 pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String], mono: &SharedString) -> Div {
     let repo = |root: usize| repo_names.get(root).map(String::as_str).unwrap_or("");
@@ -159,6 +201,10 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
         SearchRow::Info(label) => div().flex().items_center().px(px(8.)).text_color(theme::muted()).child(label.clone()),
         SearchRow::File(ix) => match results.files.get(*ix) {
             Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root), &hit.positions).px(px(8.)),
+            None => div(),
+        },
+        SearchRow::Class(ix) => match results.classes.get(*ix) {
+            Some(hit) => class_row(&hit.name, &hit.rel, repo(hit.root), &hit.positions).px(px(8.)),
             None => div(),
         },
         SearchRow::TextFile(ix) => match results.text.get(*ix) {
@@ -210,10 +256,24 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
 mod tests {
     use super::{SearchResults, SearchRow};
     use std::path::PathBuf;
-    use tandom_core::search::{FileHit, TextHit};
+    use tandom_core::search::{ClassHit, ClassKind, FileHit, TextHit};
 
     fn file(rel: &str) -> FileHit {
         FileHit { path: PathBuf::from("/r").join(rel), root: 0, rel: rel.into(), score: 1, positions: vec![] }
+    }
+
+    fn class(rel: &str, name: &str, line: usize) -> ClassHit {
+        ClassHit {
+            path: PathBuf::from("/r").join(rel),
+            root: 0,
+            rel: rel.into(),
+            name: name.into(),
+            kind: ClassKind::Class,
+            line,
+            column: 7,
+            score: 1,
+            positions: vec![],
+        }
     }
 
     fn text(rel: &str, line: usize) -> TextHit {
@@ -230,7 +290,8 @@ mod tests {
 
     #[test]
     fn rows_group_text_hits_by_file_and_selection_skips_headers() {
-        let mut results = SearchResults::new(vec![file("a.php")], vec![text("b.php", 2), text("b.php", 9), text("c.php", 1)]);
+        let mut results =
+            SearchResults::new(vec![file("a.php")], vec![], vec![text("b.php", 2), text("b.php", 9), text("c.php", 1)]);
         assert_eq!(
             results.rows,
             vec![
@@ -262,8 +323,24 @@ mod tests {
     }
 
     #[test]
+    fn classes_get_their_own_section_and_jump_to_the_definition() {
+        let results = SearchResults::new(vec![file("a.php")], vec![class("app/Models/User.php", "User", 2)], vec![]);
+        assert_eq!(
+            results.rows,
+            vec![
+                SearchRow::Header("Files".into()),
+                SearchRow::File(0),
+                SearchRow::Header("Classes".into()),
+                SearchRow::Class(0),
+            ]
+        );
+        // The class row opens its file at the definition's line and column.
+        assert_eq!(results.target(3), Some((PathBuf::from("/r/app/Models/User.php"), Some((2, 7)))));
+    }
+
+    #[test]
     fn no_hits_gives_one_info_row() {
-        let results = SearchResults::new(vec![], vec![]);
+        let results = SearchResults::new(vec![], vec![], vec![]);
         assert_eq!(results.rows, vec![SearchRow::Info("No results".into())]);
         assert_eq!(results.selected, None);
     }

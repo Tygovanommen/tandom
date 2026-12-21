@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tandom_core::api::{is_command_name, ClaudeSettings, ModelChoice, Provider, SlashCommand, Sound};
+use tandom_core::api::{is_command_name, ClaudeSettings, ModelChoice, Provider, SlashCommand, Sound, LATEST_CLAUDE_MODEL};
 
 /// The tab title of a session nothing was sent in yet.
 pub const NEW_SESSION_TITLE: &str = "New session";
@@ -458,21 +458,23 @@ pub struct PickerLabel {
     pub hint: String,
 }
 
-/// The tooltip of the model button while nobody knows what "Default" stands for.
-pub const DEFAULT_MODEL_HINT: &str = "Set by Claude Code; shown after the first reply";
-
 /// The tooltip of a Codex session's model button on "Default": the CLI does not say which.
 pub const CODEX_DEFAULT_MODEL_HINT: &str = "Codex's own default model";
 
-/// The label of the model button: `chosen` is the session's model (`None` = Default),
-/// `resolved` the model id the CLI last reported while the session was on Default, `models`
-/// the provider's picker list.
+/// The label of the model button: `chosen` is the session's model, `resolved` the model id the
+/// CLI last reported, `models` the provider's picker list. A Claude session always runs on a
+/// concrete model: with none chosen it is the latest ([`LATEST_CLAUDE_MODEL`]). Only Codex keeps
+/// a "Default", named once the CLI reports what it stands for.
 pub fn picker_label(
     provider: Provider,
     models: &[ModelChoice],
     chosen: Option<&str>,
     resolved: Option<&str>,
 ) -> PickerLabel {
+    let chosen = match (chosen, provider) {
+        (None, Provider::Claude) => Some(LATEST_CLAUDE_MODEL),
+        (chosen, _) => chosen,
+    };
     match chosen {
         Some(id) => {
             let listed = models.iter().find(|choice| choice.id.as_deref() == Some(id));
@@ -484,12 +486,9 @@ pub fn picker_label(
             PickerLabel {
                 main: "Default".to_string(),
                 detail: resolved.map(friendly_model),
-                hint: match (resolved, provider) {
-                    (Some(id), _) => {
-                        format!("{}'s default model, currently {id}", provider.cli_name())
-                    }
-                    (None, Provider::Claude) => DEFAULT_MODEL_HINT.to_string(),
-                    (None, Provider::Codex) => CODEX_DEFAULT_MODEL_HINT.to_string(),
+                hint: match resolved {
+                    Some(id) => format!("{}'s default model, currently {id}", provider.cli_name()),
+                    None => CODEX_DEFAULT_MODEL_HINT.to_string(),
                 },
             }
         }
@@ -841,13 +840,13 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use tandom_core::api::{claude_models, ClaudeSettings, ModelChoice, Provider, Sound};
+    use tandom_core::api::{self, claude_models, ClaudeSettings, ModelChoice, Provider, Sound};
 
     use super::{
         link_file, split_line, ago, denied_reason, effort_hint, effort_label, effort_short, friendly_model, login_needed, model_label,
         pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
         sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
-        CODEX_DEFAULT_MODEL_HINT, DEFAULT_MODEL_HINT,
+        CODEX_DEFAULT_MODEL_HINT,
     };
     use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
@@ -1150,31 +1149,30 @@ mod tests {
 
     #[test]
     fn model_button() {
-        let unknown = picker_label(Provider::Claude, &claude_models(), None, None);
-        assert_eq!(
-            (unknown.main.as_str(), unknown.detail.as_deref(), unknown.hint.as_str()),
-            ("Default", None, DEFAULT_MODEL_HINT)
-        );
-        assert_eq!(picker_label(Provider::Claude, &claude_models(), None, Some("  ")), unknown);
+        // Claude always shows a concrete model+version; with none chosen it is the latest
+        let latest = picker_label(Provider::Claude, &claude_models(), None, None);
+        assert_eq!((latest.main.as_str(), latest.detail.as_deref()), ("Opus 4.8", None));
+        assert_eq!(latest.main, model_label(&claude_models(), Some(api::LATEST_CLAUDE_MODEL)));
+        assert_eq!(latest.hint, "Model for this session");
 
-        let known = picker_label(Provider::Claude, &claude_models(), None, Some("claude-opus-5-5[1m]"));
-        assert_eq!((known.main.as_str(), known.detail.as_deref()), ("Default", Some("Opus 5.5")));
-        assert!(known.hint.contains("claude-opus-5-5[1m]"), "{}", known.hint);
-
-        // a chosen model is shown alone, whatever the default was
-        let chosen = picker_label(Provider::Claude, &claude_models(), Some("sonnet"), Some("claude-opus-5-5"));
-        assert_eq!((chosen.main.as_str(), chosen.detail.as_deref()), ("Sonnet", None));
+        // a chosen version shows by its family-and-version label; a full id outside the list is
+        // shown friendly, an unknown one as it is
+        let chosen = picker_label(Provider::Claude, &claude_models(), Some("claude-sonnet-4-6"), None);
+        assert_eq!((chosen.main.as_str(), chosen.detail.as_deref()), ("Sonnet 4.6", None));
         assert_eq!(picker_label(Provider::Claude, &claude_models(), Some("claude-fable-5-2"), None).main, "Fable 5.2");
         assert_eq!(picker_label(Provider::Claude, &claude_models(), Some("odd one"), None).main, "odd one");
 
-        // Codex: labels from its own list; its default is never named
+        // Codex keeps its Default, named only once the CLI reports what it stands for
         let codex = [
             ModelChoice { id: None, label: "Default".into() },
             ModelChoice { id: Some("gpt-6-luna".into()), label: "GPT-6-Luna".into() },
         ];
+        let default = picker_label(Provider::Codex, &codex, None, None);
+        assert_eq!((default.main.as_str(), default.detail.as_deref(), default.hint.as_str()), ("Default", None, CODEX_DEFAULT_MODEL_HINT));
+        let resolved = picker_label(Provider::Codex, &codex, None, Some("gpt-6-luna"));
+        assert_eq!((resolved.main.as_str(), resolved.detail.as_deref()), ("Default", Some("gpt-6-luna")));
         assert_eq!(picker_label(Provider::Codex, &codex, Some("gpt-6-luna"), None).main, "GPT-6-Luna");
         assert_eq!(picker_label(Provider::Codex, &codex, Some("gpt-x"), None).main, "gpt-x");
-        assert_eq!(picker_label(Provider::Codex, &codex, None, None).hint, CODEX_DEFAULT_MODEL_HINT);
     }
 
     #[test]
@@ -1217,8 +1215,7 @@ mod tests {
         assert_eq!(ago(1_000_000, 1_000_000 - 86_400), "1 day ago");
         assert_eq!(ago(1_000_000, 1_000_000 - 3 * 86_400), "3 days ago");
         assert_eq!(ago(5, 10), "just now");
-        assert_eq!(model_label(&claude_models(), None), "Default");
-        assert_eq!(model_label(&claude_models(), Some("opus")), "Opus");
+        assert_eq!(model_label(&claude_models(), Some("claude-opus-4-8")), "Opus 4.8");
         assert_eq!(model_label(&claude_models(), Some("claude-x-1")), "claude-x-1");
         assert_eq!(permission_label("acceptEdits"), "Accept edits");
         assert_eq!(permission_label("bypassPermissions"), "Full access");

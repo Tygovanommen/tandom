@@ -458,19 +458,61 @@ pub struct ModelChoice {
     pub label: String,
 }
 
-/// The models offered in the picker: "Default" (no `--model`, the CLI's own setting) and the
-/// aliases for the latest model of each family. `fable`, `opus` and `sonnet` are named by
-/// `claude --help` (v2.1.351); `haiku` is not in the help text but occurs as a model setting in
-/// that CLI's own messages. A full model name can be passed as well; it is not listed here.
-pub fn claude_models() -> Vec<ModelChoice> {
-    let alias = |id: &str, label: &str| ModelChoice { id: Some(id.to_string()), label: label.to_string() };
+/// A family of Claude models (Opus, Sonnet, …) with the versions offered under it. The picker
+/// shows the family as a heading and its `models` as the rows beneath it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelFamily {
+    /// The family's name, shown as the heading ("Opus").
+    pub label: String,
+    /// Its versions, newest first. Each [`ModelChoice`]'s `label` is the version alone ("4.8")
+    /// and its `id` the full model name passed to `--model`.
+    pub models: Vec<ModelChoice>,
+}
+
+/// The full name of the newest Claude model: what a session runs on when neither it nor the
+/// settings name one. Keep it the first id of [`claude_model_families`].
+pub const LATEST_CLAUDE_MODEL: &str = "claude-opus-4-8";
+
+/// The Claude models offered in the picker, grouped by family and newest first. Each version
+/// passes its full model name to `--model`; `claude --help` (v2.1.351) describes the value as
+/// "an alias for the latest model (e.g. 'fable', 'opus', or 'sonnet') or a model's full name",
+/// so a session always lands on a concrete version rather than an alias that drifts.
+///
+/// This list is maintained by hand: add a version or a family here when one ships, newest first,
+/// and keep [`LATEST_CLAUDE_MODEL`] equal to the first id below.
+pub fn claude_model_families() -> Vec<ModelFamily> {
+    let version = |id: &str, label: &str| ModelChoice { id: Some(id.to_string()), label: label.to_string() };
+    let family = |label: &str, models: Vec<ModelChoice>| ModelFamily { label: label.to_string(), models };
     vec![
-        ModelChoice { id: None, label: "Default".to_string() },
-        alias("fable", "Fable"),
-        alias("opus", "Opus"),
-        alias("sonnet", "Sonnet"),
-        alias("haiku", "Haiku"),
+        family(
+            "Opus",
+            vec![
+                version("claude-opus-4-8", "4.8"),
+                version("claude-opus-4-7", "4.7"),
+                version("claude-opus-4-6", "4.6"),
+                version("claude-opus-4-5", "4.5"),
+            ],
+        ),
+        family("Sonnet", vec![version("claude-sonnet-4-6", "4.6"), version("claude-sonnet-4-5", "4.5")]),
+        family("Haiku", vec![version("claude-haiku-4-5", "4.5")]),
     ]
+}
+
+/// The Claude models as one flat picker list, newest first, each labelled with family and
+/// version ("Opus 4.8"). Unlike the grouped [`claude_model_families`] it has no "Default": a
+/// Claude session always runs on a concrete model (the settings' default, else
+/// [`LATEST_CLAUDE_MODEL`]). Used to label the model button and to look an id's name up.
+pub fn claude_models() -> Vec<ModelChoice> {
+    claude_model_families()
+        .into_iter()
+        .flat_map(|family| {
+            let name = family.label;
+            family
+                .models
+                .into_iter()
+                .map(move |version| ModelChoice { id: version.id, label: format!("{name} {}", version.label) })
+        })
+        .collect()
 }
 
 /// The models offered for `provider`'s sessions: "Default" first. For Codex these are the

@@ -806,20 +806,41 @@ impl ClaudePanel {
                             this.choose(key, provider, pick.clone(), window, cx)
                         })
                     };
-                    let menu = models.iter().fold(menu.min_w(px(190.)).label("Model"), |menu, choice| {
-                        // the Default row says what it stands for, when that is known
-                        let known =
-                            choice.id.is_none().then(|| resolved.as_deref().map(logic::friendly_model)).flatten();
-                        let text = match known {
-                            Some(known) => format!("{} ({known})", choice.label),
-                            None => choice.label.clone(),
-                        };
-                        menu.item(
-                            PopupMenuItem::new(text)
-                                .checked(choice.id == current)
-                                .on_click(pick(Pick::Model(choice.id.clone()))),
-                        )
-                    });
+                    let menu = menu.min_w(px(190.));
+                    let menu = match provider {
+                        // Claude: a concrete version under each family heading, the latest ticked
+                        // when the session names none
+                        Provider::Claude => {
+                            let effective = match current.clone() {
+                                Some(id) => Some(id),
+                                None => Some(api::LATEST_CLAUDE_MODEL.to_string()),
+                            };
+                            api::claude_model_families().into_iter().enumerate().fold(menu, |menu, (i, family)| {
+                                let menu = if i == 0 { menu.label(family.label) } else { menu.separator().label(family.label) };
+                                family.models.into_iter().fold(menu, |menu, version| {
+                                    menu.item(
+                                        PopupMenuItem::new(version.label)
+                                            .checked(version.id == effective)
+                                            .on_click(pick(Pick::Model(version.id.clone()))),
+                                    )
+                                })
+                            })
+                        }
+                        // Codex: its own flat list, the Default row named once the CLI reports it
+                        Provider::Codex => models.iter().fold(menu.label("Model"), |menu, choice| {
+                            let known =
+                                choice.id.is_none().then(|| resolved.as_deref().map(logic::friendly_model)).flatten();
+                            let text = match known {
+                                Some(known) => format!("{} ({known})", choice.label),
+                                None => choice.label.clone(),
+                            };
+                            menu.item(
+                                PopupMenuItem::new(text)
+                                    .checked(choice.id == current)
+                                    .on_click(pick(Pick::Model(choice.id.clone()))),
+                            )
+                        }),
+                    };
                     api::efforts_for(provider).into_iter().fold(menu.separator().label("Effort"), |menu, choice| {
                         menu.item(
                             PopupMenuItem::new(choice.label)

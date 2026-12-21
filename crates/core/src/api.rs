@@ -612,9 +612,10 @@ pub fn notify_native(title: &str, body: &str) {
 
 pub use crate::cli::{installed as installed_cli, latest as latest_cli, update_available as cli_update_available, InstalledCli, UpdateWay};
 pub use crate::agent::{
-    claude_efforts, claude_models, claude_permission_modes, codex_permission_modes, efforts_for, is_full_access, models_for,
-    permission_modes_for, api_key_in_env, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions, ClaudeSession, EffortChoice,
-    ModelChoice, PastSession, PermissionChoice, Provider, Question, QuestionOption, RateWindow, TranscriptItem,
+    claude_efforts, claude_model_families, claude_models, claude_permission_modes, codex_permission_modes, efforts_for,
+    is_full_access, models_for, permission_modes_for, api_key_in_env, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions,
+    ClaudeSession, EffortChoice, ModelChoice, ModelFamily, PastSession, PermissionChoice, Provider, Question, QuestionOption,
+    RateWindow, TranscriptItem, LATEST_CLAUDE_MODEL,
 };
 
 /// The [`Attachment`] for a file the user picked or dropped: an `Image` for `.png`, `.jpg`,
@@ -798,11 +799,13 @@ mod tests {
 
     #[test]
     fn claude_surface() {
+        // every Claude row is a concrete model+version; the newest one leads and is the fallback
         let models = claude_models();
-        assert_eq!(models[0], ModelChoice { id: None, label: "Default".into() });
-        let ids: Vec<_> = models.iter().filter_map(|m| m.id.as_deref()).collect();
-        assert_eq!(ids, ["fable", "opus", "sonnet", "haiku"]);
-        assert!(models.iter().all(|m| !m.label.is_empty()));
+        assert_eq!(models[0], ModelChoice { id: Some(LATEST_CLAUDE_MODEL.into()), label: "Opus 4.8".into() });
+        assert!(models.iter().all(|m| m.id.is_some() && !m.label.is_empty()));
+        let families = claude_model_families();
+        assert_eq!(families[0].label, "Opus");
+        assert!(families.iter().all(|f| !f.models.is_empty() && f.models.iter().all(|m| m.id.is_some())));
 
         // every effort and permission mode offered is one the command line passes on
         let efforts = claude_efforts();

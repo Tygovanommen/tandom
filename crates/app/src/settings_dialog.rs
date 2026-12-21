@@ -1228,26 +1228,47 @@ impl SettingsDialog {
         let model = {
             let view = view.clone();
             let current = defaults.default_model.clone();
-            picker(id("model"), logic::model_label(&models, current.as_deref()))
-                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
-                    models.iter().cloned().fold(menu, |menu, choice| {
+            // Claude has no stored default when it is on the latest; Codex names its own default
+            let label = match (current.as_deref(), provider) {
+                (None, Provider::Claude) => "Latest".to_string(),
+                _ => logic::model_label(&models, current.as_deref()),
+            };
+            picker(id("model"), label).dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                // the on-click that stores `chosen` as this provider's default model
+                macro_rules! store {
+                    ($chosen:expr) => {{
+                        let chosen = $chosen;
+                        window.listener_for(&view, move |this: &mut SettingsDialog, _, _, cx| {
+                            let chosen = chosen.clone();
+                            this.change_claude(|s| s.set_default_model(provider, chosen), cx)
+                        })
+                    }};
+                }
+                match provider {
+                    // Claude: "Latest" (no stored default) then a concrete version per family
+                    Provider::Claude => {
+                        let menu = menu
+                            .item(PopupMenuItem::new("Latest").checked(current.is_none()).on_click(store!(None)));
+                        api::claude_model_families().into_iter().fold(menu, |menu, family| {
+                            family.models.into_iter().fold(menu.separator().label(family.label), |menu, version| {
+                                let chosen = version.id.clone();
+                                menu.item(
+                                    PopupMenuItem::new(version.label)
+                                        .checked(current == version.id)
+                                        .on_click(store!(chosen)),
+                                )
+                            })
+                        })
+                    }
+                    // Codex: its own flat list, Default included
+                    Provider::Codex => models.iter().cloned().fold(menu, |menu, choice| {
                         let chosen = choice.id.clone();
                         menu.item(
-                            PopupMenuItem::new(choice.label)
-                                .checked(current == choice.id)
-                                .on_click(window.listener_for(
-                                    &view,
-                                    move |this: &mut SettingsDialog, _, _, cx| {
-                                        let chosen = chosen.clone();
-                                        this.change_claude(
-                                            |s| s.set_default_model(provider, chosen),
-                                            cx,
-                                        )
-                                    },
-                                )),
+                            PopupMenuItem::new(choice.label).checked(current == choice.id).on_click(store!(chosen)),
                         )
-                    })
-                })
+                    }),
+                }
+            })
         };
         let effort =
             {

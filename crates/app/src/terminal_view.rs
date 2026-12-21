@@ -17,7 +17,7 @@ use gpui_kit::*;
 use tandom_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, ScreenLink, SelectionKind, Terminal, TerminalEvent, TerminalOptions};
 
 use crate::theme::px;
-use crate::theme;
+use crate::{theme, ui};
 
 actions!(terminal, [Copy, Paste, SelectAll, NewTerminalTab, CloseTerminalTab]);
 
@@ -37,7 +37,8 @@ pub enum TerminalViewEvent {
     /// The shell exited. `quick_failure`: it failed right after starting, so the tab should
     /// stay to show why.
     Exited { quick_failure: bool },
-    /// Cmd+click (Ctrl+click off macOS) on a web address: open it.
+    /// Cmd+click (Ctrl+click off macOS) on a web address, or Open Link in its right-click
+    /// menu: open it.
     OpenLink(String),
 }
 
@@ -86,11 +87,19 @@ pub struct TerminalView {
     hovered_link: Option<ScreenLink>,
     /// Cmd (Ctrl off macOS) is held: the address under the mouse opens on a click.
     link_modifier: bool,
+    /// The right-click menu of a web address: the address, and where it opened.
+    link_menu: Option<(String, Point<Pixels>)>,
     _events: Option<Task<()>>,
     _run: Option<Task<()>>,
 }
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
+
+impl ui::MenuOwner for TerminalView {
+    fn close_menu(&mut self) {
+        self.link_menu = None;
+    }
+}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -145,6 +154,7 @@ impl TerminalView {
             mouse: None,
             hovered_link: None,
             link_modifier: false,
+            link_menu: None,
             _events: events,
             _run: None,
         }
@@ -356,6 +366,25 @@ impl TerminalView {
         }
     }
 
+    /// A right-click on a web address: its menu (Open Link, Open in Default Browser, Copy Link).
+    fn on_right_mouse_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(terminal) = &self.terminal else {
+            return;
+        };
+        let (line, column, _) = self.layout.get().cell_at(event.position);
+        if let Some(link) = terminal.link_at(line, column) {
+            self.link_menu = Some((link.url, event.position));
+            cx.notify();
+        }
+    }
+
+    fn render_link_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (url, at) = self.link_menu.as_ref()?;
+        let open = url.clone();
+        let rows = ui::link_menu_rows("terminal-link-menu", url, cx, Box::new(move |_, _, cx| cx.emit(TerminalViewEvent::OpenLink(open.clone()))));
+        Some(ui::context_menu(*at, 1, ui::menu_popup(px(220.), cx).id("terminal-link-menu").children(rows)))
+    }
+
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.selecting = false;
     }
@@ -555,7 +584,9 @@ impl Render for TerminalView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(body)
+            .children(self.render_link_menu(cx))
     }
 }

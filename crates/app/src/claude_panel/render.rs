@@ -109,7 +109,8 @@ pub(super) fn popover_surface(name: &'static str, opened: u64, content: impl Int
 impl ClaudePanel {
     /// The provider's name, and the hide button on the right. As in PhpStorm, that button only
     /// shows while the pointer is over the panel; it keeps its place when hidden, so nothing
-    /// moves when it appears (History lives in the tab strip for the same reason).
+    /// moves when it appears (History lives in the tab strip for the same reason). Agentic
+    /// (wide) mode has no hide button: the conversation is all there is to show.
     pub(super) fn render_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reveal = crate::collapse::reveal("claude-hide-reveal", self.hovered, window, cx);
         let hide_button = ghost("claude-hide", theme::tab_height(), false)
@@ -134,7 +135,7 @@ impl ClaudePanel {
                     .child(provider_mark(self.active_provider(), px(14.)))
                     .child(self.active_provider().name()),
             )
-            .child(hide_button)
+            .when(!self.wide, |header| header.child(hide_button))
     }
 
     /// The clock right of "+" in the tab strip: earlier sessions in this ticket, in a popover.
@@ -651,7 +652,7 @@ impl ClaudePanel {
             // (a right-click on an answer opens the menu with that answer, and goes no further)
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| this.open_chat_menu(event.position, None, window, cx)),
+                cx.listener(|this, event: &MouseDownEvent, window, cx| this.open_chat_menu(event.position, None, None, window, cx)),
             )
             .child(rows.size_full());
         let card = self.render_agents_card(key, card_rows, accent, &mono, cx);

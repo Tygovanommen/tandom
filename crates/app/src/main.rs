@@ -174,7 +174,7 @@ fn terminal_bindings(cx: &mut App) {
 /// Scoped the same way as `terminal_bindings`, so they only fire while a browser tab has focus.
 #[cfg(target_os = "macos")]
 fn browser_bindings(cx: &mut App) {
-    use browser_panel::{FindOnPage, ZoomIn, ZoomOut, ZoomReset};
+    use browser_panel::{FindOnPage, ShowDevTools, ZoomIn, ZoomOut, ZoomReset};
     const CONTEXT: Option<&str> = Some("Browser");
     cx.bind_keys([
         // the last binding is the one menus show: plain Cmd+= rather than Cmd+Shift+=
@@ -183,6 +183,7 @@ fn browser_bindings(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, CONTEXT),
         KeyBinding::new("cmd-0", ZoomReset, CONTEXT),
         KeyBinding::new("cmd-f", FindOnPage, CONTEXT),
+        KeyBinding::new("cmd-alt-i", ShowDevTools, CONTEXT),
     ]);
 }
 

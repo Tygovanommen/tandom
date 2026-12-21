@@ -491,6 +491,12 @@ pub fn forge_account(forge: Forge, host: &str) -> Account {
     crate::forge::account(forge, host)
 }
 
+/// *blocking* (runs `gh`, under a second). Makes `user`, one of [`Account::LoggedIn`]'s
+/// `others`, the active account of `host` in `gh`, for Tandom and the terminal alike.
+pub fn forge_switch_account(forge: Forge, host: &str, user: &str) -> Result<(), String> {
+    crate::forge::switch_account(forge, host, user)
+}
+
 /// *blocking* (one request per 100 repos). The repos the account of `host` can clone, the most
 /// recently pushed first.
 pub fn forge_repos(forge: Forge, host: &str) -> Result<Vec<RemoteRepo>, String> {

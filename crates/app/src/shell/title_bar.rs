@@ -137,7 +137,7 @@ impl Shell {
                         });
                         // An open Claude panel hides itself from its own header; collapsed, it
                         // comes back from here.
-                        right.when(self.state.claude_collapsed && self.active_view().is_some(), |right| {
+                        right.when(self.claude_hidden() && self.active_view().is_some(), |right| {
                             right.child(
                                 toggle("toggle-claude-panel", assets::ICON_PANEL_RIGHT_OPEN)
                                     .tooltip(|window, cx| Tooltip::new("Show Claude").build(window, cx))

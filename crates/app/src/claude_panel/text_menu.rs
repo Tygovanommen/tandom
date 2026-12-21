@@ -10,8 +10,8 @@ use super::*;
 pub(super) enum TextMenu {
     /// In the conversation, which can only be read. `copy` is what was selected when the menu
     /// opened (a click on the menu could clear it); `block` is the answer clicked, which Select
-    /// All selects.
-    Chat { at: Point<Pixels>, copy: String, block: Option<Entity<TextViewState>> },
+    /// All selects; `link` the web address right-clicked in it.
+    Chat { at: Point<Pixels>, copy: String, block: Option<Entity<TextViewState>>, link: Option<String> },
     /// In the input: the commands run on it as its own menu ran them.
     Input { input: Entity<TextareaState>, at: Point<Pixels>, can: InputContextMenuCapabilities },
 }
@@ -23,11 +23,13 @@ impl ui::MenuOwner for ClaudePanel {
 }
 
 impl ClaudePanel {
-    /// A right-click in the conversation, on the answer `block` when one was clicked.
+    /// A right-click in the conversation, on the answer `block` when one was clicked, on the
+    /// web address `link` in it when it was one.
     pub(super) fn open_chat_menu(
         &mut self,
         at: Point<Pixels>,
         block: Option<Entity<TextViewState>>,
+        link: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -36,7 +38,7 @@ impl ClaudePanel {
             // a selection of the answer's own, such as its Select All
             copy = block.as_ref().map(|block| block.read(cx).selected_text()).unwrap_or_default();
         }
-        self.text_menu = Some(TextMenu::Chat { at, copy, block });
+        self.text_menu = Some(TextMenu::Chat { at, copy, block, link });
         cx.notify();
     }
 
@@ -58,8 +60,13 @@ impl ClaudePanel {
             .child(div().flex_1().child(label))
             .child(ui::menu_hint(ui::shortcut(key)))
         };
+        let mut link_rows = Vec::new();
         let (at, cut, copy, paste, select_all) = match menu {
-            TextMenu::Chat { at, copy, block } => {
+            TextMenu::Chat { at, copy, block, link } => {
+                if let Some(url) = link {
+                    let open = url.clone();
+                    link_rows = ui::link_menu_rows("claude-link-menu", url, cx, Box::new(move |_, _, cx| cx.emit(ClaudePanelEvent::OpenLink(open.clone()))));
+                }
                 let text = copy.clone();
                 let block = block.clone();
                 let copy = row("claude-text-menu-copy", "Copy", "C", !text.is_empty()).when(!text.is_empty(), |row| {
@@ -108,6 +115,7 @@ impl ClaudePanel {
             .id("claude-text-menu")
             // a press on the menu leaves the selection it acts on as it is
             .keep_text_selection("claude-text-menu-keep")
+            .when(!link_rows.is_empty(), |popup| popup.children(link_rows).child(ui::menu_separator()))
             .child(cut)
             .child(copy)
             .child(paste)

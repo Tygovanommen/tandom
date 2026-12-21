@@ -146,7 +146,12 @@ fn logged_in(forge: Forge, host: &str) -> bool {
     let Some(cli) = env::find(forge.cli()) else {
         return false;
     };
-    run_cli(&cli, &["auth", "status", "--hostname", host], None).0
+    // --active: without it gh fails when any other account on the host has a stale token
+    let args: &[&str] = match forge {
+        Forge::GitHub => &["auth", "status", "--active", "--hostname", host],
+        Forge::GitLab => &["auth", "status", "--hostname", host],
+    };
+    run_cli(&cli, args, None).0
 }
 
 /// Host and path of a remote URL: `https://host[:port]/a/b(.git)`, `ssh://user@host[:port]/a/b`

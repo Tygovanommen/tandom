@@ -6,12 +6,16 @@
 //!   `ssh://user@host:2222/path`, `user@host:path`), with a Test button (`git ls-remote`).
 //! - **GitHub / GitLab**: the repos of the account the host's CLI (`gh`, `glab`) is logged in
 //!   with, searchable; a host field for GitHub Enterprise and self-hosted GitLab; SSH or HTTPS.
+//!   The account name is a menu: `gh` keeps several accounts per host, and picking one makes it
+//!   gh's active account (`gh auth switch`), or adds one with `gh auth login`.
 //!   Without the CLI or its login the pane says what to run (and runs the login in a terminal tab).
 
 use std::path::PathBuf;
 
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, Account, Forge, NewRepo, Protocol, RemoteInfo, RemoteRepo, RepoSource, Workspace};
@@ -40,10 +44,17 @@ enum HostStatus {
     /// Not looked at yet.
     Idle,
     Loading,
+    /// Making this account gh's active one.
+    Switching(SharedString),
     NoCli,
-    LoggedOut(SharedString),
+    LoggedOut { why: SharedString, others: Vec<SharedString> },
     Failed(SharedString),
-    Ready { user: SharedString, repos: Vec<RemoteRepo> },
+    Ready {
+        user: SharedString,
+        /// The CLI's other accounts on the host, to switch to.
+        others: Vec<SharedString>,
+        repos: Vec<RemoteRepo>,
+    },
 }
 
 /// The GitHub or GitLab pane.
@@ -249,9 +260,14 @@ impl CloneDialog {
                 .background_spawn(async move {
                     match api::forge_account(forge, &host) {
                         Account::NoCli => (HostStatus::NoCli, None),
-                        Account::LoggedOut(why) => (HostStatus::LoggedOut(why.into()), None),
-                        Account::LoggedIn { user, protocol } => match api::forge_repos(forge, &host) {
-                            Ok(repos) => (HostStatus::Ready { user: user.into(), repos }, Some(protocol)),
+                        Account::LoggedOut { why, others } => {
+                            (HostStatus::LoggedOut { why: why.into(), others: others.into_iter().map(SharedString::from).collect() }, None)
+                        }
+                        Account::LoggedIn { user, protocol, others } => match api::forge_repos(forge, &host) {
+                            Ok(repos) => {
+                                let others = others.into_iter().map(SharedString::from).collect();
+                                (HostStatus::Ready { user: user.into(), others, repos }, Some(protocol))
+                            }
                             Err(error) => (HostStatus::Failed(error.into()), Some(protocol)),
                         },
                     }
@@ -274,6 +290,37 @@ impl CloneDialog {
                     this.search.update(cx, |input, cx| input.focus(window, cx));
                 }
                 this.url_changed(window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Makes `user` the CLI's active account on the pane's host, then loads its repos.
+    fn switch_account(&mut self, forge: Forge, user: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        let host = self.pane(forge).host.read(cx).value().trim().to_string();
+        let pane = self.pane_mut(forge);
+        pane.generation += 1;
+        let generation = pane.generation;
+        pane.status = HostStatus::Switching(user.clone());
+        pane.chosen = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let switched = cx.background_spawn(async move { api::forge_switch_account(forge, &host, &user) }).await;
+            this.update_in(cx, |this, window, cx| {
+                if this.pane(forge).generation != generation {
+                    return;
+                }
+                match switched {
+                    Ok(()) => this.load(forge, window, cx),
+                    Err(error) => {
+                        this.pane_mut(forge).status = HostStatus::Failed(error.into());
+                        this.url_changed(window, cx);
+                    }
+                }
             })
             .ok();
         })
@@ -629,12 +676,48 @@ impl CloneDialog {
             )
     }
 
+    /// The logged-in account as a menu: gh's other accounts on the host to switch to, and adding
+    /// one. GitLab's CLI has one account per host, so there it only offers to log in again.
+    fn account_picker(&self, forge: Forge, user: SharedString, others: Vec<SharedString>, host: &str, busy: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let has_terminal = self.has_terminal;
+        let login = forge.login_command(host);
+        let multi = forge == Forge::GitHub;
+        Button::new(ui::eid("clone-account", forge as usize))
+            .small()
+            .label(user.clone())
+            .dropdown_caret(true)
+            .disabled(busy)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                let menu = menu.label(format!("{} account", forge.label())).item(PopupMenuItem::new(user.clone()).checked(true));
+                let menu = others.iter().cloned().fold(menu, |menu, other| {
+                    let to = other.clone();
+                    menu.item(PopupMenuItem::new(other).on_click(window.listener_for(&view, move |this: &mut CloneDialog, _, window, cx| {
+                        this.switch_account(forge, to.clone(), window, cx)
+                    })))
+                });
+                let add = if multi { "Add account" } else { "Log in again" };
+                let menu = menu.separator();
+                if has_terminal {
+                    menu.item(PopupMenuItem::new(format!("{add} in terminal…")).on_click(
+                        window.listener_for(&view, move |this: &mut CloneDialog, _, _, cx| this.login(forge, cx)),
+                    ))
+                } else {
+                    let copy = login.clone();
+                    menu.item(
+                        PopupMenuItem::new(format!("{add}: copy `{login}`"))
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                    )
+                }
+            })
+    }
+
     fn render_host_pane(&self, forge: Forge, cx: &mut Context<Self>) -> Div {
         let busy = self.is_busy();
         let pane = self.pane(forge);
         let host = pane.host.read(cx).value().trim().to_string();
         let host_shown = tandom_core::forge::clean_host(forge, &host);
-        let can_refresh = !busy && !matches!(pane.status, HostStatus::Loading);
+        let can_refresh = !busy && !matches!(pane.status, HostStatus::Loading | HostStatus::Switching(_));
 
         let header = div()
             .flex()
@@ -710,6 +793,9 @@ impl CloneDialog {
             HostStatus::Idle | HostStatus::Loading => {
                 message(vec![(format!("Loading your repositories on {host_shown}…"), theme::text_soft())]).into_any_element()
             }
+            HostStatus::Switching(user) => {
+                message(vec![(format!("Switching {} to {user} on {host_shown}…", forge.cli()), theme::text_soft())]).into_any_element()
+            }
             HostStatus::NoCli => message(vec![
                 (format!("{} uses the {} command line tool for your account. Install it, log in, then Refresh:", forge.label(), forge.cli()), theme::text()),
             ])
@@ -717,15 +803,32 @@ impl CloneDialog {
             .child(command_row("clone-login", forge.login_command(&host), false, cx))
             .child(div().text_color(theme::muted()).child("Or paste the URL under Repository URL."))
             .into_any_element(),
-            HostStatus::LoggedOut(why) => message(vec![
+            HostStatus::LoggedOut { why, others } => message(vec![
                 (format!("{} is not logged in to {host_shown}.", forge.cli()), theme::text()),
                 (why.to_string(), theme::muted()),
             ])
+            .when(!others.is_empty(), |body| {
+                // gh's active account is the broken one: another account it holds may work
+                body.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().text_color(theme::text()).child("Switch to another account:"))
+                        .children(others.iter().enumerate().map(|(ix, other)| {
+                            let to = other.clone();
+                            ui::small_button(ui::eid("clone-switch", ix), other.clone())
+                                .when(busy, |b| b.opacity(0.45))
+                                .when(!busy, |b| b.on_click(cx.listener(move |this, _, window, cx| this.switch_account(forge, to.clone(), window, cx))))
+                        })),
+                )
+            })
             .child(command_row("clone-login", forge.login_command(&host), self.has_terminal, cx))
             .child(div().text_color(theme::muted()).child("Refresh when you are logged in."))
             .into_any_element(),
             HostStatus::Failed(error) => message(vec![(error.to_string(), theme::red_text())]).into_any_element(),
-            HostStatus::Ready { user, repos } => {
+            HostStatus::Ready { user, others, repos } => {
                 let hits = self.hits(forge, cx);
                 let chosen = pane.chosen.clone();
                 let count = hits.len();
@@ -780,7 +883,8 @@ impl CloneDialog {
                                     .flex_1()
                                     .child(Input::new(&self.search).id(ui::eid("clone-search", forge as usize)).prefix(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted())).disabled(busy)),
                             )
-                            .child(ui::field_label(format!("{user} · {}", if count == total { total.to_string() } else { format!("{count} of {total}") }))),
+                            .child(ui::field_label(if count == total { total.to_string() } else { format!("{count} of {total}") }))
+                            .child(self.account_picker(forge, user.clone(), others.clone(), &host, busy, cx)),
                     )
                     .child(if count == 0 {
                         div()

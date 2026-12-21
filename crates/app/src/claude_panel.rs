@@ -130,6 +130,10 @@ pub struct ClaudePanel {
     /// Every agent's models (some, like Codex's, read from a file of its CLI): read off the UI
     /// thread when the panel opens and each time the model picker opens.
     agent_models: Vec<(Provider, Vec<ModelChoice>)>,
+    /// The version of the Claude Code on this computer, read with the models; `None` until it
+    /// answered, or when it is not installed. A model the picker knows this version can not run
+    /// is greyed out, instead of failing the turn with an API error.
+    claude_cli_version: Option<String>,
     history: Vec<PastSession>,
     history_loaded: bool,
     /// The history is being read for the starters of an empty session.
@@ -207,6 +211,7 @@ impl ClaudePanel {
             program: std::env::var_os("WS_CLAUDE_CLI").filter(|path| !path.is_empty()).map(PathBuf::from),
             codex_program: std::env::var_os("WS_CODEX_CLI").filter(|path| !path.is_empty()).map(PathBuf::from),
             agent_models: Vec::new(),
+            claude_cli_version: None,
             history: Vec::new(),
             history_loaded: false,
             history_loading: false,
@@ -253,17 +258,20 @@ impl ClaudePanel {
         panel
     }
 
-    /// Reads every agent's model list again, off the UI thread.
+    /// Reads every agent's model list again, off the UI thread, with the version of the Claude
+    /// Code that would have to run them: a model that one is too old for is not offered.
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let models = cx
+            let (models, claude) = cx
                 .background_spawn(async move {
-                    Provider::ALL.into_iter().map(|p| (p, api::models_for(p))).collect::<Vec<_>>()
+                    let models = Provider::ALL.into_iter().map(|p| (p, api::models_for(p))).collect::<Vec<_>>();
+                    (models, api::installed_cli_once(Provider::Claude).version)
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if this.agent_models != models {
+                if this.agent_models != models || this.claude_cli_version != claude {
                     this.agent_models = models;
+                    this.claude_cli_version = claude;
                     cx.notify();
                 }
             })

@@ -2,7 +2,8 @@
 //! and from which branch.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, RepoChoice, Ticket, Workspace};
@@ -37,8 +38,15 @@ pub struct NewTicketDialog {
     key: Entity<InputState>,
     repos: Vec<RepoRow>,
     phase: Phase,
+    /// What creating has done so far, oldest first, as the steps come in. Only the last few are
+    /// shown; the point is that the user sees it moving.
+    steps: Vec<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// How many of the steps so far stay on screen: enough to see progress, few enough that the
+/// dialog does not grow while it works.
+const STEPS_SHOWN: usize = 4;
 
 impl EventEmitter<NewTicketEvent> for NewTicketDialog {}
 
@@ -71,6 +79,7 @@ impl NewTicketDialog {
             key,
             repos,
             phase: Phase::Editing,
+            steps: Vec::new(),
             _subscriptions: subscriptions,
         };
         this.load_defaults(window, cx);
@@ -160,9 +169,32 @@ impl NewTicketDialog {
             .collect();
         let workspace = self.workspace.clone();
         self.phase = Phase::Creating;
+        self.steps.clear();
         cx.notify();
+        // The fetches take seconds to minutes, so creating says what it is doing while it does
+        // it: the steps come over a channel and land in `steps` as they happen. The sender is
+        // dropped when the work ends, which ends the loop reading them.
+        let (send_step, steps) = async_channel::unbounded::<String>();
+        cx.spawn(async move |this, cx| {
+            while let Ok(step) = steps.recv().await {
+                this.update(cx, |this, cx| {
+                    this.steps.push(step.into());
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_spawn(async move { api::create_ticket(&workspace, &key, &branch, &choices) }).await;
+            let result = cx
+                .background_spawn(async move {
+                    // unbounded: sending never waits, so a slow UI can not hold up the work
+                    let mut report = |step: &str| {
+                        send_step.send_blocking(step.to_string()).ok();
+                    };
+                    api::create_ticket_reporting(&workspace, &key, &branch, &choices, &mut report)
+                })
+                .await;
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(created) => {
@@ -182,6 +214,41 @@ impl NewTicketDialog {
         .detach();
     }
 
+    /// What creating is doing now, under a spinner, so it is plain that the dialog is working
+    /// and not stuck. The step it is on leads; the [`STEPS_SHOWN`] before it stay as ticked-off
+    /// lines, so the list does not grow with the number of repos.
+    fn progress(&self) -> Div {
+        let shown = self.steps.len().saturating_sub(STEPS_SHOWN);
+        let (now, done) = match self.steps[shown..].split_last() {
+            Some((now, done)) => (now.clone(), done),
+            // before the first step arrives: the fetch it is about to do is the slow part
+            None => ("Creating worktrees… fetching from the remote can take a moment.".into(), &[][..]),
+        };
+        let done = done.iter().map(|step| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_color(theme::muted())
+                .child(ui::glyph("icons/check.svg", px(12.), theme::muted()))
+                .child(step.clone())
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .text_size(theme::font_small())
+            .children(done)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(theme::text_soft())
+                    .child(div().flex_none().child(Spinner::new().with_size(px(12.)).color(theme::text_soft())))
+                    .child(now),
+            )
+    }
 }
 
 impl Render for NewTicketDialog {
@@ -277,26 +344,19 @@ impl Render for NewTicketDialog {
                     }),
             )
             .child(match (&self.phase, &problem) {
-                (Phase::Creating, _) => div()
-                    .text_size(theme::font_small())
-                    .text_color(theme::text_soft())
-                    .child("Creating worktrees… fetching from the remote can take a moment."),
+                (Phase::Creating, _) => self.progress(),
                 (Phase::Failed(message), _) => ui::error_text(message.clone()),
                 (_, Some(problem)) => div().text_size(theme::font_small()).text_color(theme::amber_text()).child(problem.clone()),
                 _ => div(),
             })
             .child(
-                ui::dialog_footer(ui::cancel_button("new-ticket-cancel", "Cancel", busy))
-                    .child({
-                        let disabled = busy || problem.is_some();
-                        ui::button(
-                            "new-ticket-create",
-                            if busy { "Creating…" } else { "Create ticket" },
-                            ui::ButtonKind::Primary(accent),
-                            disabled,
-                        )
+                ui::dialog_footer(ui::cancel_button("new-ticket-cancel", "Cancel", busy)).child(if busy {
+                    ui::busy_button("new-ticket-create", "Creating…", ui::ButtonKind::Primary(accent))
+                } else {
+                    let disabled = problem.is_some();
+                    ui::button("new-ticket-create", "Create ticket", ui::ButtonKind::Primary(accent), disabled)
                         .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.create(window, cx))))
-                    }),
+                }),
             )
             .into_any_element()
     }

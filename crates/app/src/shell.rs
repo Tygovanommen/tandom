@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use crate::toast::{Countdown as _, LONG, SHORT};
@@ -55,6 +56,11 @@ const GIT_POLL: Duration = Duration::from_secs(5);
 /// times (ten minutes; an update that takes longer, or was cancelled, is not waited for).
 const CLI_UPDATE_CHECK_EVERY: Duration = Duration::from_secs(5);
 const CLI_UPDATE_CHECKS: u32 = 120;
+/// The first look for a newer agent CLI. A little after [`crate::updater`]'s own first check,
+/// so the two do not ask the network at the same moment.
+const CLI_CHECK_AFTER: Duration = Duration::from_secs(45);
+/// Between those looks; the same rhythm Tandom uses for itself.
+const CLI_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Coming back to the window sooner than this after the last time does not read everything again.
 const ACTIVATION_REFRESH: Duration = Duration::from_secs(2);
 /// How long after a change the tab and folder state is written.
@@ -241,6 +247,9 @@ pub struct Shell {
     git_running: Option<SharedString>,
     /// The open settings dialog, to tell it how many workspaces a new projects folder has.
     settings_dialog: Option<WeakEntity<SettingsDialog>>,
+    /// The newest version of each agent's CLI the user was told about, so the check every few
+    /// hours does not say the same thing again.
+    cli_offered: HashMap<api::Provider, String>,
     /// macOS: a press on the empty part of the title bar that may become a window drag.
     title_drag: bool,
     /// Agentic mode: a file of Claude's Changes card was opened, so the editor shows next to the
@@ -361,6 +370,7 @@ impl Shell {
             next_card: 0,
             git_running: None,
             settings_dialog: None,
+            cli_offered: HashMap::new(),
             title_drag: false,
             agentic_review: false,
             vcs: vcs::VcsState::default(),
@@ -372,7 +382,101 @@ impl Shell {
             _poll: poll,
         };
         this.load(window, cx);
+        this.watch_cli_updates(window, cx);
         this
+    }
+
+    /// Looks for newer agent CLIs a little after the start and then every few hours, and says so
+    /// once per version — the rhythm [`crate::updater`] uses for Tandom itself, under the same
+    /// "Check for updates" setting.
+    ///
+    /// Without this nothing ever looks: the Settings dialog checks when it opens, so a user who
+    /// does not go there keeps a CLI that is months old until a model refuses to run on it. The
+    /// check is also what keeps [`api::installed_cli_once`] (the version the model picker greys
+    /// models out by) from going stale after the CLI was updated.
+    ///
+    /// A CLI that comes with another app (Codex inside ChatGPT.app) is skipped: it updates with
+    /// that app and there is nothing to offer.
+    fn watch_cli_updates(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(CLI_CHECK_AFTER).await;
+            loop {
+                for provider in api::Provider::ALL {
+                    let Ok(enabled) = this.read_with(cx, |this, _| this.state.ui.check_updates) else {
+                        return; // the window is gone
+                    };
+                    if !enabled {
+                        continue;
+                    }
+                    // fresh, not `installed_cli_once`: this is the one call that refreshes it
+                    let installed = cx.background_spawn(async move { api::installed_cli(provider) }).await;
+                    let Some(version) = installed.version.clone() else {
+                        continue;
+                    };
+                    if matches!(installed.update, api::UpdateWay::WithApp(_)) {
+                        continue;
+                    }
+                    let latest = match cx.background_spawn(async move { api::latest_cli(provider) }).await {
+                        Ok(latest) => latest,
+                        // offline, or npm did not answer: quietly try again in a few hours
+                        Err(error) => {
+                            tandom_core::log::warn(&format!("{} update check: {error}", provider.cli_name()));
+                            continue;
+                        }
+                    };
+                    if !api::cli_update_available(&version, &latest) {
+                        continue;
+                    }
+                    this.update_in(cx, |this, window, cx| {
+                        if this.cli_offered.get(&provider) == Some(&latest) {
+                            return;
+                        }
+                        this.cli_offered.insert(provider, latest.clone());
+                        this.offer_cli_update(provider, &installed, &version, &latest, window, cx);
+                    })
+                    .ok();
+                }
+                cx.background_executor().timer(CLI_CHECK_EVERY).await;
+            }
+        })
+        .detach();
+    }
+
+    /// "Claude Code 2.1.353 is available", with Update when the way to update this copy is known
+    /// (the same button the Settings dialog shows, running the same command in a terminal tab).
+    fn offer_cli_update(
+        &mut self,
+        provider: api::Provider,
+        installed: &api::InstalledCli,
+        version: &str,
+        latest: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = provider.cli_name();
+        let title = format!("{name} {latest} is available");
+        let note = match &installed.update {
+            api::UpdateWay::Command(command) => {
+                let shell = cx.entity().downgrade();
+                let (command, version) = (command.clone(), version.to_string());
+                let id = SharedString::from(format!("cli-update-{}", provider.name().to_ascii_lowercase()));
+                Notification::info(format!("You have {version}. The newest models need a recent {name}."))
+                    .action(move |_, _, _| {
+                        let (shell, command, version) = (shell.clone(), command.clone(), version.clone());
+                        Button::new(id.clone()).primary().label("Update").cursor_pointer().on_click(
+                            move |_, window, cx| {
+                                let (command, version) = (command.clone(), version.clone());
+                                shell
+                                    .update(cx, |this, cx| this.update_cli(provider, command, version, window, cx))
+                                    .ok();
+                            },
+                        )
+                    })
+            }
+            // installed in a way Tandom has no command for: say so, do not pretend to fix it
+            _ => Notification::info(format!("You have {version}. Update it the way you installed it.")),
+        };
+        window.push_notification(note.title(title).closes_after(LONG), cx);
     }
 
     /// Reads the saved state and finds the workspaces, then shows the ticket that was active.

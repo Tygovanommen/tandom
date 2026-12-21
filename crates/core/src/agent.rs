@@ -2,7 +2,9 @@
 //! reports, and the pickers' choices. [`ClaudeSession`] runs either; the CLIs themselves are
 //! driven by [`crate::claude`] and [`crate::codex`].
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -509,6 +511,68 @@ pub fn claude_models() -> Vec<ModelChoice> {
                 .map(move |version| ModelChoice { id: version.id, label: format!("{name} {}", version.label) })
         })
         .collect()
+}
+
+/// The oldest Claude Code that can run a model. A CLI older than that refuses it halfway
+/// through the turn with "Claude Code 2.1.159 does not support this model; version 2.1.280 or
+/// newer is required", which reaches the user as a red API error long after they picked it.
+/// The picker uses this to grey the model out up front instead, saying what to update to.
+///
+/// Hand-maintained like [`claude_model_families`], and on purpose incomplete: a model is listed
+/// only once a CLI was actually seen asking for a version, never on a guess. An unlisted model
+/// is offered, and if the CLI then refuses it, [`note_cli_refused`] remembers that for the rest
+/// of this run so the same wall is not walked into twice.
+fn listed_min_cli(model: &str) -> Option<&'static str> {
+    match model {
+        // seen on 2026-12-21: Claude Code 2.1.159 refused it, asking for this
+        "claude-opus-5-5" => Some("2.1.280"),
+        _ => None,
+    }
+}
+
+/// What the CLI itself asked for this run, per model. Filled by [`note_cli_refused`] and never
+/// saved: a CLI that was updated must not stay greyed out until the app is restarted twice.
+static REFUSED: Mutex<Option<BTreeMap<String, String>>> = Mutex::new(None);
+
+/// The oldest Claude Code that can run `model`: what is listed for it, or the higher version the
+/// CLI asked for this run. `None` when nothing is known, which means "offer it".
+pub fn min_cli_version(model: &str) -> Option<String> {
+    let listed = listed_min_cli(model).map(String::from);
+    let refused = REFUSED.lock().ok().and_then(|map| map.as_ref()?.get(model).cloned());
+    match (listed, refused) {
+        (Some(listed), Some(refused)) => Some(if crate::update::is_newer(&refused, &listed) { refused } else { listed }),
+        (listed, refused) => listed.or(refused),
+    }
+}
+
+/// The version a "does not support this model" complaint asks for, when `error` is one.
+pub fn cli_version_required(error: &str) -> Option<String> {
+    if !error.contains("does not support this model") {
+        return None;
+    }
+    error.split("version ").skip(1).find_map(|rest| {
+        let (word, tail) = rest.split_once(' ')?;
+        let word = word.trim_end_matches(',');
+        (tail.starts_with("or newer") && crate::update::parse_version(word).is_some()).then(|| word.to_string())
+    })
+}
+
+/// Remembers that the CLI refused `model` in `error`, so [`min_cli_version`] knows about it from
+/// now on. Returns the version it asked for; `None` when `error` was about something else.
+pub fn note_cli_refused(model: &str, error: &str) -> Option<String> {
+    let needed = cli_version_required(error)?;
+    if let Ok(mut map) = REFUSED.lock() {
+        map.get_or_insert_with(BTreeMap::new).insert(model.to_string(), needed.clone());
+    }
+    Some(needed)
+}
+
+/// The Claude Code `model` needs when the copy on this computer (`installed`, as
+/// [`crate::cli::InstalledCli::version`] has it) is too old for it; `None` when it can run the
+/// model, when no requirement is known, or when the CLI did not say its version.
+pub fn cli_too_old_for(model: &str, installed: Option<&str>) -> Option<String> {
+    let needed = min_cli_version(model)?;
+    crate::update::is_newer(&needed, installed?).then_some(needed)
 }
 
 /// The models offered for `provider`'s sessions: "Default" first. For Codex these are the

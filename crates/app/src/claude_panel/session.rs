@@ -541,6 +541,12 @@ impl ClaudePanel {
                 if logic::login_needed(&message) {
                     session.attention = Some(logic::login_reason(session.info.provider).to_string());
                 }
+                // A Claude Code too old for the model refuses it only once the turn is under
+                // way. Remember what it asked for, so the picker greys that model out from now
+                // on instead of letting it be chosen into the same error again.
+                if let Some(model) = session.sent_model.as_deref() {
+                    api::note_cli_refused(model, &message);
+                }
                 session.items.push(Item::Error(message.into()));
                 // No Done follows when the process died: unlock here, the next send starts a
                 // new process that resumes the conversation.

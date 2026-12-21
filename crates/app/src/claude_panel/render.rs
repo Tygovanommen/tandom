@@ -837,8 +837,21 @@ impl ClaudePanel {
         let resolved = session.info.resolved_model.clone();
         let effort = session.info.effort.clone();
         let label = logic::picker_label(provider, &self.models(provider), current.as_deref(), resolved.as_deref());
-        let model_tip =
-            format!("{}: {}\n{}", provider.name(), label.hint, logic::effort_hint(provider, effort.as_deref()));
+        let cli_version = self.claude_cli_version.clone();
+        // the chosen model may be one the Claude Code here is too old for: say so where the
+        // model is named, not only in the picker's greyed-out row
+        let too_old = (provider == Provider::Claude)
+            .then(|| current.as_deref().and_then(|id| api::cli_too_old_for(id, cli_version.as_deref())))
+            .flatten();
+        let model_tip = match &too_old {
+            Some(needed) => format!(
+                "{}: {}\nNeeds Claude Code {needed}; this computer has {}. Run \"claude update\".",
+                provider.name(),
+                label.hint,
+                cli_version.as_deref().unwrap_or("an older one")
+            ),
+            None => format!("{}: {}\n{}", provider.name(), label.hint, logic::effort_hint(provider, effort.as_deref())),
+        };
         // a session that has begun stays with its provider: another one opens a new session
         let begun = session.info.id.is_some() || session.running || !session.items.is_empty();
         let view = cx.entity();
@@ -887,7 +900,7 @@ impl ClaudePanel {
 
         // the model of that provider
         let model_button = shrinking(ghost("claude-model", control_size(), self.model_open))
-            .child(picker_text(label.main))
+            .child(picker_text(label.main).when(too_old.is_some(), |text| text.text_color(theme::amber_text())))
             .when(roomy, |button| {
                 button.children(label.detail.map(|detail| picker_text(detail).text_color(theme::muted())))
             })
@@ -923,9 +936,20 @@ impl ClaudePanel {
                                     let mark = Icon::empty()
                                         .path(provider_mark_path(Provider::Claude))
                                         .text_color(provider_mark_colour(Provider::Claude));
+                                    // A CLI too old for a model refuses it halfway through the
+                                    // turn; the row says so beforehand and can not be picked.
+                                    let needed = version
+                                        .id
+                                        .as_deref()
+                                        .and_then(|id| api::cli_too_old_for(id, cli_version.as_deref()));
+                                    let label = match &needed {
+                                        Some(needed) => format!("{name} {} · needs Claude Code {needed}", version.label),
+                                        None => format!("{name} {}", version.label),
+                                    };
                                     menu.item(
-                                        PopupMenuItem::new(format!("{name} {}", version.label))
+                                        PopupMenuItem::new(label)
                                             .icon(mark)
+                                            .disabled(needed.is_some())
                                             .checked(version.id == effective)
                                             .on_click(pick(Pick::Model(version.id.clone()))),
                                     )

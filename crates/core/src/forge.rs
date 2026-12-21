@@ -76,12 +76,16 @@ pub enum Protocol {
 pub enum Account {
     /// The CLI is not installed (not on the login shell's PATH).
     NoCli,
-    /// Installed, but not logged in to this host. The text is the CLI's own explanation.
-    LoggedOut(String),
+    /// Installed, but not logged in to this host (or the active account's token is bad). The
+    /// text is the CLI's own explanation; `others` as in `LoggedIn`, to switch to one of them.
+    LoggedOut { why: String, others: Vec<String> },
     LoggedIn {
         user: String,
         /// The protocol the user chose in the CLI (`git_protocol`); SSH when unset.
         protocol: Protocol,
+        /// The CLI's other accounts on this host, which [`switch_account`] can make the active
+        /// one (`gh` keeps several per host; `glab` one, so this is empty for GitLab).
+        others: Vec<String>,
     },
 }
 
@@ -134,9 +138,17 @@ pub fn account(forge: Forge, host: &str) -> Account {
         Forge::GitHub => run_cli(&cli, &["api", "--hostname", &host, "user"], None),
         Forge::GitLab => run_cli(&cli, &["api", "user"], Some(&host)),
     };
+    let others = || match forge {
+        Forge::GitHub => {
+            let (ok, out, _) = run_cli(&cli, &["auth", "status", "--json", "hosts", "--hostname", &host], None);
+            if ok { other_github_accounts(&out, &host) } else { Vec::new() }
+        }
+        Forge::GitLab => Vec::new(),
+    };
     if !ok {
         let why = first_line(if err.trim().is_empty() { &out } else { &err });
-        return Account::LoggedOut(if why.is_empty() { format!("Not logged in to {host}") } else { why });
+        let why = if why.is_empty() { format!("Not logged in to {host}") } else { why };
+        return Account::LoggedOut { why, others: others() };
     }
     let user = serde_json::from_str::<Value>(&out)
         .ok()
@@ -147,7 +159,45 @@ pub fn account(forge: Forge, host: &str) -> Account {
         Forge::GitLab => run_cli(&cli, &["config", "get", "git_protocol", "--host", &host], Some(&host)),
     };
     let protocol = if protocol.0 && protocol.1.trim() == "https" { Protocol::Https } else { Protocol::Ssh };
-    Account::LoggedIn { user, protocol }
+    Account::LoggedIn { user, protocol, others: others() }
+}
+
+/// The logins in `gh auth status --json hosts` for `host`, except the active one.
+fn other_github_accounts(out: &str, host: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<Value>(out) else {
+        return Vec::new();
+    };
+    let Some(accounts) = value.get("hosts").and_then(|hosts| hosts.get(host)).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut others: Vec<String> = accounts
+        .iter()
+        .filter(|a| a.get("active").and_then(Value::as_bool) != Some(true))
+        .filter_map(|a| a.get("login")?.as_str())
+        .filter(|login| !login.is_empty())
+        .map(str::to_string)
+        .collect();
+    others.sort_by_key(|login| login.to_lowercase());
+    others.dedup();
+    others
+}
+
+/// *blocking* (runs the CLI, under a second). Makes `user` the CLI's active account on `host`:
+/// what every later `gh` call (listing repos, pull requests, `git push` over HTTPS through gh's
+/// credential helper) uses, in Tandom and in the terminal alike.
+pub fn switch_account(forge: Forge, host: &str, user: &str) -> Result<(), String> {
+    if forge != Forge::GitHub {
+        return Err(format!("{} keeps one account per host; log in again to change it.", forge.cli()));
+    }
+    let cli = env::find(forge.cli()).ok_or_else(|| format!("{} is not installed ({})", forge.cli(), forge.install_hint()))?;
+    let host = clean_host(forge, host);
+    let (ok, out, err) = run_cli(&cli, &["auth", "switch", "--hostname", &host, "--user", user], None);
+    if ok {
+        Ok(())
+    } else {
+        let why = first_line(if err.trim().is_empty() { &out } else { &err });
+        Err(format!("Could not switch to {user} on {host}: {why}"))
+    }
 }
 
 /// *blocking* (one request per 100 repos). The repos the account can clone: its own, its
@@ -379,6 +429,15 @@ mod tests {
         assert_eq!(clean_host(Forge::GitLab, " https://git.acme.nl/ "), "git.acme.nl");
         assert_eq!(Forge::GitHub.login_command(""), "gh auth login --hostname github.com");
         assert_eq!(Forge::GitLab.login_command("a b"), "glab auth login --hostname 'a b'");
+    }
+
+    #[test]
+    fn other_github_accounts_are_read() {
+        let out = r#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"me"},{"state":"error","active":false,"host":"github.com","login":"Work"},{"state":"success","active":false,"host":"github.com","login":"alt"}],"ghe.acme.nl":[{"login":"other"}]}}"#;
+        assert_eq!(other_github_accounts(out, "github.com"), vec!["alt".to_string(), "Work".to_string()]);
+        assert_eq!(other_github_accounts(out, "ghe.acme.nl"), vec!["other".to_string()]);
+        assert!(other_github_accounts(out, "nope.example").is_empty());
+        assert!(other_github_accounts("not json", "github.com").is_empty());
     }
 
     #[test]

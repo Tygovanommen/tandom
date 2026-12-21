@@ -87,16 +87,30 @@ pub(super) fn render_item(
         Item::Assistant(block) => {
             let panel = panel.clone();
             let (menu_panel, menu_block) = (panel.clone(), block.clone());
+            let link_block = block.clone();
+            // The menu of an answer opens when the right button comes up, not when it goes down
+            // as elsewhere: a link learns it was right-clicked then (and the menu, once open,
+            // would cover it).
             div()
                 .w_full()
                 .min_w_0()
-                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Right, move |event, window, cx| {
                     cx.stop_propagation();
                     let block = Some(menu_block.clone());
-                    menu_panel.update(cx, |this, cx| this.open_chat_menu(event.position, block, window, cx)).ok();
+                    menu_panel.update(cx, |this, cx| this.open_chat_menu(event.position, block, None, window, cx)).ok();
                 })
                 .child(TextView::new(block).selectable(true).stream_fade(!motion::reduced(cx)).on_link_click(
                     move |url, event, window, cx| {
+                        // a right-click: the menu, with the link's rows when it is a web address
+                        if let ClickEvent::Mouse(click) = event {
+                            if click.up.button == MouseButton::Right {
+                                let web = url.starts_with("http://") || url.starts_with("https://");
+                                let (block, link) = (Some(link_block.clone()), web.then(|| url.to_string()));
+                                panel.update(cx, |this, cx| this.open_chat_menu(click.up.position, block, link, window, cx)).ok();
+                                return;
+                            }
+                        }
                         // as the text view does without a handler: left or middle click, or the keyboard
                         let opens = match event {
                             ClickEvent::Mouse(click) => {

@@ -15,7 +15,9 @@
 
 #![cfg(target_os = "macos")]
 
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -35,16 +37,20 @@ use gpui_kit::*;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::Bool;
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_core_foundation::CGRect;
-use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSImage, NSMenu, NSMenuItem, NSModalResponse,
+    NSModalResponseOK, NSOpenPanel, NSResponder, NSTextField, NSUserInterfaceItemIdentification as _, NSView, NSWorkspace,
+};
 use objc2_foundation::{
-    NSData, NSDate, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSSet,
+    NSArray, NSData, NSPoint, NSRect, NSSize, NSDate, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSSet,
     NSString, NSURLRequest, NSURLResponse, NSURL,
 };
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKFindConfiguration, WKFindResult, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKScriptMessage,
+    WKFrameInfo, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKOpenPanelParameters, WKScriptMessage, WKUIDelegate, WKWindowFeatures,
     WKScriptMessageHandler, WKSnapshotConfiguration, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
     WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
     WKWebsiteDataTypeOfflineWebApplicationCache,
@@ -54,7 +60,7 @@ use crate::claude_contract::Capture;
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
-actions!(browser, [ZoomIn, ZoomOut, ZoomReset, FindOnPage]);
+actions!(browser, [ZoomIn, ZoomOut, ZoomReset, FindOnPage, ShowDevTools]);
 
 /// How often the toolbar re-reads the webview's loading/back/forward/URL/progress state.
 const POLL: Duration = Duration::from_millis(200);
@@ -246,6 +252,11 @@ pub enum BrowserEvent {
     /// "Add to Claude" in the toolbar: attach these (a screenshot of the page, and a report
     /// with its address, console and failed requests) to the Claude input.
     AddToClaude(Vec<Capture>),
+    /// The page opened a window: show it in a new tab ([`BrowserPanel::popup`]). Taken out of
+    /// the cell by whoever opens the tab.
+    Popup(Rc<RefCell<Option<WebViewParts>>>),
+    /// The page closed its window (`window.close()`): close the tab.
+    Close,
 }
 
 /// One finished or running download, most recent first; see [`BrowserPanel::downloads`].
@@ -286,6 +297,41 @@ enum NativeEvent {
     /// The screenshot for "Add to Claude", as a media type and the file's bytes; `None` when
     /// none could be taken.
     Snapshot(Option<(&'static str, Vec<u8>)>),
+    /// The page opened a window, already loading in this webview.
+    Popup(WebViewParts),
+    /// The page called `window.close()`.
+    Closed,
+}
+
+/// A webview with its delegate and the channel the delegate reports on, before a panel owns it.
+pub struct WebViewParts {
+    webview: Retained<TandomWebView>,
+    delegate: Retained<BrowserDelegate>,
+    sender: mpsc::UnboundedSender<NativeEvent>,
+    receiver: mpsc::UnboundedReceiver<NativeEvent>,
+}
+
+impl WebViewParts {
+    /// A new webview on `configuration` (WebKit's own for a window a page opens) with its own
+    /// delegate.
+    fn new(mtm: MainThreadMarker, configuration: &WKWebViewConfiguration) -> Self {
+        let (sender, receiver) = mpsc::unbounded();
+        let delegate = BrowserDelegate::new(mtm, sender.clone());
+        let webview = TandomWebView::new(mtm, configuration, sender.clone());
+        // SAFETY: the view is freshly made and in no view hierarchy yet; the delegate is kept
+        // alive by the panel for as long as the webview (the properties are weak).
+        unsafe {
+            webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            webview.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            // Safari's Develop menu can attach to it too (macOS 13.3+).
+            if NSProcessInfo::processInfo()
+                .isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 13, minorVersion: 3, patchVersion: 0 })
+            {
+                webview.setInspectable(true);
+            }
+        }
+        WebViewParts { webview, delegate, sender, receiver }
+    }
 }
 
 pub struct BrowserPanel {
@@ -356,20 +402,18 @@ pub struct BrowserPanel {
 impl BrowserPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mtm = MainThreadMarker::new().expect("the UI runs on the main thread");
-
-        let (native_tx, mut native_rx) = mpsc::unbounded();
-        let sender = native_tx.clone();
-        let delegate = BrowserDelegate::new(mtm, native_tx);
-
-        // SAFETY: the view is freshly allocated and initialized here, and is not yet in any view
-        // hierarchy; `NativeView::new` below is the only thing that attaches it to a window.
-        let webview = unsafe {
+        // The hover messages of every webview on this configuration (windows the page opens
+        // share it) go to the webview that sent them (see `script_message`), so any delegate
+        // can take them: this one reports nowhere else.
+        let hover_handler = BrowserDelegate::new(mtm, mpsc::unbounded().0);
+        // SAFETY: a fresh configuration, set up before any webview uses it.
+        let configuration = unsafe {
             let configuration = WKWebViewConfiguration::new(mtm);
             // Already exists on a fresh configuration (`WKWebViewConfiguration` always carries
             // one); adding to it is enough, no `setUserContentController:` needed.
             let controller = configuration.userContentController();
             controller.addScriptMessageHandler_name(
-                ProtocolObject::from_ref(&*delegate),
+                ProtocolObject::from_ref(&*hover_handler),
                 &NSString::from_str(HOVER_HANDLER),
             );
             let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
@@ -386,10 +430,27 @@ impl BrowserPanel {
                 true,
             );
             controller.addUserScript(&console);
-            let webview = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), CGRect::default(), &configuration);
-            webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-            webview
+            // "Inspect Element" in the page's right-click menu, and the Web Inspector
+            // (`show_inspector`). Not in the public API; Safari's Develop menu sets the same.
+            let preferences = configuration.preferences();
+            let _: () = msg_send![&*preferences, setValue: &*NSNumber::new_bool(true), forKey: &*NSString::from_str("developerExtrasEnabled")];
+            configuration
         };
+        let parts = WebViewParts::new(mtm, &configuration);
+        Self::with_parts(parts, window, cx)
+    }
+
+    /// A tab for a window the page opened (`target="_blank"`, `window.open`, "Open Link in New
+    /// Tab"): WebKit is already loading it.
+    pub fn popup(parts: WebViewParts, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut panel = Self::with_parts(parts, window, cx);
+        panel.loaded = true;
+        panel
+    }
+
+    fn with_parts(parts: WebViewParts, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let WebViewParts { webview, delegate, sender, receiver: mut native_rx } = parts;
+        let mtm = MainThreadMarker::from(&*webview);
         // SAFETY: `webview` is a live `NSView` owned by `self` for at least as long as the
         // `NativeView` handle below (both are dropped together), and is attached to no other
         // window.
@@ -451,7 +512,7 @@ impl BrowserPanel {
         };
 
         BrowserPanel {
-            webview,
+            webview: Retained::into_super(webview),
             _delegate: delegate,
             sender,
             _bridge: bridge,
@@ -600,6 +661,24 @@ impl BrowserPanel {
         self.spin.start();
         self.spin.stop(cx, |this| &mut this.spin);
         cx.notify();
+    }
+
+    /// The Web Inspector (console, elements, network), in a window of its own.
+    /// WebKit has no public call for it; without one, "Inspect Element" in the page's
+    /// right-click menu opens it too.
+    fn show_inspector(&mut self, _: &ShowDevTools, _window: &mut Window, _cx: &mut Context<Self>) {
+        // SAFETY: `_inspector` is only sent after the webview says it answers it; `show` is
+        // the inspector's own method.
+        unsafe {
+            let answers: bool = msg_send![&*self.webview, respondsToSelector: sel!(_inspector)];
+            if !answers {
+                return;
+            }
+            let inspector: Option<Retained<AnyObject>> = msg_send![&*self.webview, _inspector];
+            if let Some(inspector) = inspector {
+                let _: () = msg_send![&*inspector, show];
+            }
+        }
     }
 
     fn zoom_in(&mut self, cx: &mut Context<Self>) {
@@ -769,6 +848,8 @@ impl BrowserPanel {
             NativeEvent::Favicon(href) => self.load_favicon(href, cx),
             NativeEvent::NavigationFailed(message) => self.error = Some(message),
             NativeEvent::Hover(href) => self.hovered_link = href,
+            NativeEvent::Popup(parts) => cx.emit(BrowserEvent::Popup(Rc::new(RefCell::new(Some(parts))))),
+            NativeEvent::Closed => cx.emit(BrowserEvent::Close),
             NativeEvent::FindResult { found } => self.find_no_match = !found,
             NativeEvent::DownloadStarted { id, filename, path } => {
                 self.downloads.insert(0, Download { id, filename, path, state: DownloadState::InProgress });
@@ -1191,14 +1272,122 @@ fn is_benign_navigation_error(domain: &str, code: isize) -> bool {
     (domain == "NSURLErrorDomain" && code == -999) || (domain == "WebKitErrorDomain" && code == 102)
 }
 
+/// The alert for a page's `alert`, `confirm` or `prompt`: the site that asks as the title (a
+/// page can not pass itself off as Tandom), its text below, and `buttons`.
+fn page_alert(mtm: MainThreadMarker, frame: &WKFrameInfo, message: &NSString, buttons: &[&str]) -> Retained<NSAlert> {
+    // SAFETY: `frame` is valid for the duration of the delegate call this runs in.
+    let host = unsafe { frame.request() }.URL().and_then(|url| url.host()).map(|host| host.to_string());
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(&match host {
+        Some(host) if !host.is_empty() => format!("{host} says"),
+        _ => "This page says".to_string(),
+    }));
+    alert.setInformativeText(message);
+    for button in buttons {
+        alert.addButtonWithTitle(&NSString::from_str(button));
+    }
+    alert
+}
+
+/// Shows `alert` as a sheet on the webview's window (modal when it has none) and hands the
+/// button pressed to `done`.
+fn run_sheet(web_view: &WKWebView, alert: &NSAlert, done: impl Fn(NSModalResponse) + 'static) {
+    match web_view.window() {
+        Some(window) => alert.beginSheetModalForWindow_completionHandler(&window, Some(&RcBlock::new(done))),
+        None => done(alert.runModal()),
+    }
+}
+
+struct WebViewIvars {
+    /// Where the page's hover messages go ([`NativeEvent::Hover`]).
+    sender: mpsc::UnboundedSender<NativeEvent>,
+    /// The link the mouse is over, for the right-click menu's "Open Link in Default Browser".
+    hovered: RefCell<Option<String>>,
+}
+
+define_class!(
+    // SAFETY: `WKWebView` may be subclassed; `TandomWebView` only adds to the right-click menu
+    // and does not implement `Drop`.
+    #[unsafe(super(WKWebView, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = WebViewIvars]
+    struct TandomWebView;
+
+    impl TandomWebView {
+        /// WebKit's menu, with "New Window" read as "New Tab" (they open as tabs) and "Open
+        /// Link in Default Browser" after the link's Open items.
+        #[unsafe(method(willOpenMenu:withEvent:))]
+        fn will_open_menu(&self, menu: &NSMenu, event: &NSEvent) {
+            // SAFETY: the method WebKit itself implements, with the arguments it was given.
+            let _: () = unsafe { msg_send![super(self), willOpenMenu: menu, withEvent: event] };
+            self.adjust_menu(menu);
+        }
+
+        #[unsafe(method(tandomOpenLinkInDefaultBrowser:))]
+        fn open_in_default_browser(&self, item: &NSMenuItem) {
+            let url = item.representedObject().and_then(|object| object.downcast::<NSString>().ok());
+            if let Some(url) = url.and_then(|url| NSURL::URLWithString(&url)) {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
+        }
+    }
+);
+
+impl TandomWebView {
+    fn new(mtm: MainThreadMarker, configuration: &WKWebViewConfiguration, sender: mpsc::UnboundedSender<NativeEvent>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(WebViewIvars { sender, hovered: RefCell::new(None) });
+        // SAFETY: `WKWebView`'s designated initializer.
+        unsafe { msg_send![super(this), initWithFrame: CGRect::default(), configuration: configuration] }
+    }
+
+    fn adjust_menu(&self, menu: &NSMenu) {
+        let mtm = MainThreadMarker::from(self);
+        let mut link_item = None;
+        for item in menu.itemArray().iter() {
+            let id = item.identifier().map(|id| id.to_string()).unwrap_or_default();
+            let renamed = match id.as_str() {
+                "WKMenuItemIdentifierOpenLinkInNewWindow" => Some("Open Link in New Tab"),
+                "WKMenuItemIdentifierOpenImageInNewWindow" => Some("Open Image in New Tab"),
+                "WKMenuItemIdentifierOpenMediaInNewWindow" => Some("Open Video in New Tab"),
+                "WKMenuItemIdentifierOpenFrameInNewWindow" => Some("Open Frame in New Tab"),
+                _ => None,
+            };
+            if let Some(title) = renamed {
+                item.setTitle(&NSString::from_str(title));
+            }
+            if id == "WKMenuItemIdentifierOpenLinkInNewWindow" {
+                link_item = Some(item.clone());
+            }
+        }
+        let Some(after) = link_item else {
+            return;
+        };
+        let Some(url) = self.ivars().hovered.borrow().clone() else {
+            return;
+        };
+        // SAFETY: a fresh menu item; its target is this view, which outlives the open menu.
+        unsafe {
+            let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str("Open Link in Default Browser"),
+                Some(sel!(tandomOpenLinkInDefaultBrowser:)),
+                &NSString::new(),
+            );
+            item.setTarget(Some(self));
+            item.setRepresentedObject(Some(&NSString::from_str(&url)));
+            menu.insertItem_atIndex(&item, menu.indexOfItem(&after) + 1);
+        }
+    }
+}
+
 struct DelegateIvars {
     sender: mpsc::UnboundedSender<NativeEvent>,
 }
 
 define_class!(
     // SAFETY: `NSObject` has no subclassing requirements and `BrowserDelegate` does not
-    // implement `Drop`. `WKNavigationDelegate`, `WKDownloadDelegate` and `WKScriptMessageHandler`
-    // all require `MainThreadOnly`, which this class provides.
+    // implement `Drop`. `WKNavigationDelegate`, `WKUIDelegate`, `WKDownloadDelegate` and
+    // `WKScriptMessageHandler` all require `MainThreadOnly`, which this class provides.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = DelegateIvars]
@@ -1309,13 +1498,120 @@ define_class!(
         }
     }
 
+    unsafe impl WKUIDelegate for BrowserDelegate {
+        /// `target="_blank"`, `window.open`, "Open Link in New Tab": a webview on WebKit's
+        /// configuration (so `window.opener` works, as for sign-in popups), shown in a new tab.
+        #[unsafe(method(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
+        fn create_web_view(
+            &self,
+            _web_view: &WKWebView,
+            configuration: &WKWebViewConfiguration,
+            _navigation_action: &WKNavigationAction,
+            _window_features: &WKWindowFeatures,
+        ) -> *mut WKWebView {
+            let parts = WebViewParts::new(MainThreadMarker::from(self), configuration);
+            let webview: Retained<WKWebView> = Retained::into_super(parts.webview.clone());
+            self.ivars().sender.unbounded_send(NativeEvent::Popup(parts)).ok();
+            Retained::autorelease_return(webview)
+        }
+
+        #[unsafe(method(webViewDidClose:))]
+        fn did_close(&self, _web_view: &WKWebView) {
+            self.ivars().sender.unbounded_send(NativeEvent::Closed).ok();
+        }
+
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn alert(&self, web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, completion_handler: &block2::DynBlock<dyn Fn()>) {
+            let done = completion_handler.copy();
+            let alert = page_alert(MainThreadMarker::from(self), frame, message, &["OK"]);
+            run_sheet(web_view, &alert, move |_| done.call(()));
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn confirm(&self, web_view: &WKWebView, message: &NSString, frame: &WKFrameInfo, completion_handler: &block2::DynBlock<dyn Fn(Bool)>) {
+            let done = completion_handler.copy();
+            let alert = page_alert(MainThreadMarker::from(self), frame, message, &["OK", "Cancel"]);
+            run_sheet(web_view, &alert, move |response| done.call((Bool::new(response == NSAlertFirstButtonReturn),)));
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn prompt(
+            &self,
+            web_view: &WKWebView,
+            prompt: &NSString,
+            default_text: Option<&NSString>,
+            frame: &WKFrameInfo,
+            completion_handler: &block2::DynBlock<dyn Fn(*mut NSString)>,
+        ) {
+            let mtm = MainThreadMarker::from(self);
+            let done = completion_handler.copy();
+            let alert = page_alert(mtm, frame, prompt, &["OK", "Cancel"]);
+            let field = NSTextField::initWithFrame(NSTextField::alloc(mtm), NSRect::new(NSPoint::new(0., 0.), NSSize::new(300., 24.)));
+            if let Some(text) = default_text {
+                field.setStringValue(text);
+            }
+            alert.setAccessoryView(Some(&field));
+            alert.window().setInitialFirstResponder(Some(&field));
+            run_sheet(web_view, &alert, move |response| {
+                if response == NSAlertFirstButtonReturn {
+                    done.call((Retained::autorelease_ptr(field.stringValue()),));
+                } else {
+                    done.call((std::ptr::null_mut(),));
+                }
+            });
+        }
+
+        /// `<input type="file">`: the system's open panel.
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn open_panel(
+            &self,
+            web_view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _frame: &WKFrameInfo,
+            completion_handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            let done = completion_handler.copy();
+            let panel = NSOpenPanel::openPanel(MainThreadMarker::from(self));
+            panel.setCanChooseFiles(true);
+            // SAFETY: `parameters` is valid for the duration of this call.
+            unsafe {
+                panel.setCanChooseDirectories(parameters.allowsDirectories());
+                panel.setAllowsMultipleSelection(parameters.allowsMultipleSelection());
+            }
+            let chosen = panel.clone();
+            let finish = RcBlock::new(move |response: NSModalResponse| {
+                if response == NSModalResponseOK {
+                    done.call((Retained::autorelease_ptr(chosen.URLs()),));
+                } else {
+                    done.call((std::ptr::null_mut(),));
+                }
+            });
+            match web_view.window() {
+                Some(window) => panel.beginSheetModalForWindow_completionHandler(&window, &finish),
+                None => finish.call((panel.runModal(),)),
+            }
+        }
+    }
+
     unsafe impl WKScriptMessageHandler for BrowserDelegate {
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn script_message(&self, _user_content_controller: &WKUserContentController, message: &WKScriptMessage) {
             // SAFETY: `message` is valid for the duration of this call.
             let body: Retained<AnyObject> = unsafe { message.body() };
             let href = body.downcast::<NSString>().ok().map(|s| s.to_string()).filter(|s| !s.is_empty());
-            self.ivars().sender.unbounded_send(NativeEvent::Hover(href)).ok();
+            // A window the page opened shares its opener's content controller, so its messages
+            // come here too: they go to the webview that sent them.
+            // SAFETY: as above.
+            let view = unsafe { message.webView() }.and_then(|view| view.downcast::<TandomWebView>().ok());
+            match view {
+                Some(view) => {
+                    view.ivars().hovered.replace(href.clone());
+                    view.ivars().sender.unbounded_send(NativeEvent::Hover(href)).ok();
+                }
+                None => {
+                    self.ivars().sender.unbounded_send(NativeEvent::Hover(href)).ok();
+                }
+            }
         }
     }
 );
@@ -1379,6 +1675,7 @@ impl Render for BrowserPanel {
         let focus = self.focus.clone();
         let clearing_cache = self.clearing_cache;
         let can_find = self.can_find;
+        let has_page = self.url(cx).is_some();
         let more_button = nav("browser-more", assets::ICON_MORE, true)
             .when(!self.menu_open, |b| b.tooltip(|window, cx| Tooltip::new("More").build(window, cx)))
             .when(self.menu_open, |b| b.bg(theme::raised()));
@@ -1392,6 +1689,14 @@ impl Render for BrowserPanel {
                 menu.min_w(px(200.))
                     .action_context(focus.clone())
                     .item(item("New tab", Some(assets::ICON_PLUS), |_, _, cx| cx.emit(BrowserEvent::NewTab(None))))
+                    .item(
+                        item("Open in default browser", None, |this, _, cx| {
+                            if let Some(url) = this.url(cx) {
+                                cx.open_url(&url);
+                            }
+                        })
+                        .disabled(!has_page),
+                    )
                     .separator()
                     .label(format!("Zoom ({zoom_pct}%)"))
                     .item(item("Zoom in", Some(assets::ICON_ZOOM_IN), |this, _, cx| this.zoom_in(cx)).action(Box::new(ZoomIn)).disabled(!can_zoom_in))
@@ -1400,6 +1705,8 @@ impl Render for BrowserPanel {
                     .separator()
                     .item(item("Find on page", Some(assets::ICON_SEARCH), |this, window, cx| this.open_find(&FindOnPage, window, cx)).action(Box::new(FindOnPage)).disabled(!can_find))
                     .item(item("Clear cache", Some(assets::ICON_TRASH), |this, _, cx| this.clear_cache(cx)).disabled(clearing_cache))
+                    .separator()
+                    .item(item("Developer tools", None, |this, window, cx| this.show_inspector(&ShowDevTools, window, cx)).action(Box::new(ShowDevTools)).disabled(!has_page))
             })
             .on_open_change({
                 let view = weak_view;
@@ -1622,6 +1929,7 @@ impl Render for BrowserPanel {
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_out(cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom_reset(cx)))
             .on_action(cx.listener(Self::open_find))
+            .on_action(cx.listener(Self::show_inspector))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.find_open && event.keystroke.key == "escape" {
                     this.close_find(window, cx);

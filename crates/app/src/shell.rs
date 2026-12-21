@@ -26,7 +26,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use crate::toast::{Countdown as _, LONG, SHORT};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizablePanel, ResizablePanelEvent, ResizableState};
-use gpui_kit::component::{h_flex, ActiveTheme as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
@@ -215,6 +215,8 @@ pub struct Shell {
     work_columns: Entity<ResizableState>,
     /// Files, editor and Claude above, the terminal below at the full width.
     rows: Entity<ResizableState>,
+    /// Agentic mode: the editor (a browser tab, a diff under review) | the conversation.
+    agentic_columns: Entity<ResizableState>,
     /// The Files, Claude and terminal panels sliding in and out.
     files_slide: SidePanel,
     claude_slide: SidePanel,
@@ -347,6 +349,7 @@ impl Shell {
             menu_closed: None,
             columns: cx.new(|_| ResizableState::default()),
             work_columns: cx.new(|_| ResizableState::default()),
+            agentic_columns: cx.new(|_| ResizableState::default()),
             rows,
             files_slide: SidePanel::default(),
             claude_slide: SidePanel::default(),
@@ -1310,14 +1313,14 @@ impl Shell {
     fn session_watched(&self, dir: &Path, session: u64, window: &Window, cx: &App) -> bool {
         window.is_window_active()
             && self.active.as_deref() == Some(dir)
-            && !self.state.claude_collapsed
+            && !self.claude_hidden()
             && self.views.get(dir).is_some_and(|view| view.claude.read(cx).active_session_key() == Some(session))
     }
 
     /// The shown Claude session came into view (ticket shown, panel opened, window activated):
     /// its tab loses its dot.
     fn claude_session_seen(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !window.is_window_active() || self.state.claude_collapsed {
+        if !window.is_window_active() || self.claude_hidden() {
             return;
         }
         if let Some(view) = self.active_view() {
@@ -1822,6 +1825,12 @@ impl Shell {
         self.state.files_collapsed = !self.state.files_collapsed;
         self.save_state(cx);
         cx.notify();
+    }
+
+    /// Whether the conversation is out of view. Agentic mode always shows it: a panel hidden in
+    /// the normal layout stays hidden only there.
+    pub(super) fn claude_hidden(&self) -> bool {
+        self.state.claude_collapsed && !self.state.agentic_mode
     }
 
     pub(super) fn toggle_claude_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2377,12 +2386,8 @@ impl Render for Shell {
             // animate (unused here) so the panels are back at the right width the moment agentic
             // mode is turned off.
             //
-            // The conversation's own Hide button (and the title bar's matching toggle) still
-            // collapses it here: there is nothing else to show in its place, so the body is just
-            // left empty until it is shown again.
-            Some((_, _)) if self.state.agentic_mode && self.state.claude_collapsed => {
-                div().flex_1().min_w_0().h_full().into_any_element()
-            }
+            // The conversation always shows here, also when its panel is hidden in the normal
+            // layout: there is nothing else to show in its place (so no Hide button either).
             Some((view, _)) if self.state.agentic_mode => {
                 view.claude.update(cx, |panel, cx| panel.set_wide(true, cx));
                 #[cfg(target_os = "macos")]
@@ -2391,17 +2396,29 @@ impl Render for Shell {
                 let browser_open = false;
                 // A diff opened from the Changes card shows there too, until its tab is closed.
                 let reviewing = self.agentic_review && view.editor.read(cx).diff_tab_open();
-                let island = || div().size_full().bg(theme::panel()).rounded(theme::radius_panel()).overflow_hidden();
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .gap(theme::gap())
-                    .when(browser_open || reviewing, |row| {
-                        row.child(div().flex_1().min_w(px(360.)).h_full().child(island().child(cached(&view.editor))))
-                    })
-                    .child(div().flex_1().min_w_0().h_full().child(cached(&view.claude)))
-                    .into_any_element()
+                if browser_open || reviewing {
+                    // Editor | conversation, half each until the (invisible) handle in the gap
+                    // between them is dragged; the split then keeps its proportions as the
+                    // window resizes, and for the next time the editor shows here.
+                    let island = div().size_full().bg(theme::panel()).rounded(theme::radius_panel()).overflow_hidden();
+                    let no_handle = std::rc::Rc::new(|_: &_, _: &mut Window, _: &mut App| Some(div().into_any_element()));
+                    let columns = h_resizable("agentic-columns")
+                        .with_state(&self.agentic_columns)
+                        .with_handle_appearance(no_handle)
+                        .child(
+                            resizable_panel()
+                                .size_range(px(360.)..Pixels::MAX)
+                                .child(div().size_full().pr(half).child(island.child(cached(&view.editor)))),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(320.) + half..Pixels::MAX)
+                                .child(div().size_full().pl(half).child(cached(&view.claude))),
+                        );
+                    div().flex_1().min_w_0().h_full().overflow_hidden().child(columns).into_any_element()
+                } else {
+                    div().flex_1().min_w_0().h_full().child(cached(&view.claude)).into_any_element()
+                }
             }
             Some((view, (files, claude, terminal))) => {
                 view.claude.update(cx, |panel, cx| panel.set_wide(false, cx));

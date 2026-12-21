@@ -217,6 +217,8 @@ pub struct EditorPane {
     /// The right-click menu inside an editor, drawn like the other menus instead of the
     /// platform's own (which follows the system appearance, not Tandom's).
     text_menu: Option<TextMenu>,
+    /// The right-click menu of a web link in a Markdown preview: the address, and where.
+    link_menu: Option<(String, Point<Pixels>)>,
     /// Files whose tabs were closed, most recent last, for "Reopen Closed Tab".
     closed: Vec<PathBuf>,
     /// Numbers the browser tabs, so each gets its own key.
@@ -269,6 +271,7 @@ impl ui::MenuOwner for EditorPane {
         self.add_menu_open = false;
         self.tab_menu = None;
         self.text_menu = None;
+        self.link_menu = None;
     }
 }
 
@@ -293,6 +296,7 @@ impl EditorPane {
             add_menu_open: false,
             tab_menu: None,
             text_menu: None,
+            link_menu: None,
             closed: Vec::new(),
             #[cfg(target_os = "macos")]
             next_browser: 0,
@@ -1029,22 +1033,46 @@ impl EditorPane {
 
     #[cfg(target_os = "macos")]
     fn open_browser_tab(&mut self, url: Option<String>, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.next_browser += 1;
-        let key = format!("browser-{}", self.next_browser);
         let browser = cx.new(|cx| BrowserPanel::new(window, cx));
         if let Some(url) = url {
             browser.update(cx, |browser, cx| browser.open_url(&url, window, cx));
         }
-        cx.subscribe_in(&browser, window, move |this, _, event: &BrowserEvent, window, cx| match event {
-            BrowserEvent::NewTab(url) => this.new_browser_tab(url.clone(), window, cx),
-            BrowserEvent::AddToClaude(captures) => cx.emit(EditorEvent::AddToClaude(captures.clone())),
-        })
-        .detach();
+        self.add_browser_tab(browser, take_focus, window, cx);
+    }
+
+    /// A browser tab for `browser`, after the others.
+    #[cfg(target_os = "macos")]
+    fn add_browser_tab(&mut self, browser: Entity<BrowserPanel>, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_browser += 1;
+        let key = format!("browser-{}", self.next_browser);
+        self.watch_browser(&browser, window, cx);
         let focus = browser.read(cx).focus_handle(cx);
         let title = |browser: &BrowserPanel, _: &App| browser.tab_title();
         let favicon = browser.clone();
         let icon = TabIcon::Image(Rc::new(move |cx| favicon.read(cx).favicon()), assets::ICON_GLOBE);
         self.open_view_focused(key, icon, browser, title, Some(focus), take_focus, window, cx);
+    }
+
+    /// What a browser tab asks of the pane: new tabs, Add to Claude, closing.
+    #[cfg(target_os = "macos")]
+    fn watch_browser(&mut self, browser: &Entity<BrowserPanel>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(browser, window, move |this, browser, event: &BrowserEvent, window, cx| match event {
+            BrowserEvent::NewTab(url) => this.new_browser_tab(url.clone(), window, cx),
+            BrowserEvent::AddToClaude(captures) => cx.emit(EditorEvent::AddToClaude(captures.clone())),
+            BrowserEvent::Popup(parts) => {
+                if let Some(parts) = parts.borrow_mut().take() {
+                    let popup = cx.new(|cx| BrowserPanel::popup(parts, window, cx));
+                    this.add_browser_tab(popup, true, window, cx);
+                }
+            }
+            BrowserEvent::Close => {
+                let id = browser.entity_id();
+                if let Some(ix) = this.views.iter().position(|v| v.view.entity_id() == id) {
+                    this.remove_view(ix, window, cx);
+                }
+            }
+        })
+        .detach();
     }
 
     /// Shows `path` in a browser tab keyed by the path, so opening it again shows that tab.
@@ -1057,11 +1085,7 @@ impl EditorPane {
         }
         let browser = cx.new(|cx| BrowserPanel::new(window, cx));
         browser.update(cx, |browser, cx| browser.open_file(&path, window, cx));
-        cx.subscribe_in(&browser, window, move |this, _, event: &BrowserEvent, window, cx| match event {
-            BrowserEvent::NewTab(url) => this.new_browser_tab(url.clone(), window, cx),
-            BrowserEvent::AddToClaude(captures) => cx.emit(EditorEvent::AddToClaude(captures.clone())),
-        })
-        .detach();
+        self.watch_browser(&browser, window, cx);
         let focus = browser.read(cx).focus_handle(cx);
         let name: SharedString = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into();
         let icon = TabIcon::File(name.clone());
@@ -1344,7 +1368,25 @@ impl EditorPane {
                 #[cfg(not(target_os = "macos"))]
                 cx.open_url(&url);
             }
+            PreviewAction::LinkMenu { url, at } => {
+                ui::MenuOwner::close_menu(self);
+                self.link_menu = Some((url, at));
+                cx.notify();
+            }
         }
+    }
+
+    /// The right-click menu of a web link in a Markdown preview.
+    fn render_link_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (url, at) = self.link_menu.as_ref()?;
+        let open = url.clone();
+        let rows = ui::link_menu_rows(
+            "preview-link-menu",
+            url,
+            cx,
+            Box::new(move |this, window, cx| this.on_preview_action(PreviewAction::OpenUrl(open.clone()), window, cx)),
+        );
+        Some(ui::context_menu(*at, 1, ui::menu_popup(px(220.), cx).id("preview-link-menu").children(rows)))
     }
 
     fn set_md_mode(&mut self, ix: usize, mode: MdMode, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2009,6 +2051,7 @@ impl Render for EditorPane {
             .text_menu
             .as_ref()
             .map(|menu| self.render_text_menu(menu, cx));
+        let link_menu = self.render_link_menu(cx);
         div()
             .size_full()
             .min_w_0()
@@ -2018,6 +2061,7 @@ impl Render for EditorPane {
             .child(body)
             .children(menu)
             .children(text_menu)
+            .children(link_menu)
     }
 }
 

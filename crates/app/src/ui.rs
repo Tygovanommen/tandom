@@ -326,6 +326,20 @@ pub fn menu_item<V: MenuOwner>(
         }))
 }
 
+/// The rows of a right-click menu on a web address: open it as a click does (`open`: a
+/// browser tab of the ticket on macOS, the system browser elsewhere), open it in the default
+/// browser of the system (macOS only, elsewhere that is what Open Link does), and copy it.
+pub fn link_menu_rows<V: MenuOwner>(id: &'static str, url: &str, cx: &mut Context<V>, open: MenuAction<V>) -> Vec<Fade> {
+    let mut rows = vec![menu_item((id, 0usize), "Open Link", "", cx, open)];
+    if cfg!(target_os = "macos") {
+        let url = url.to_string();
+        rows.push(menu_item((id, 1usize), "Open in Default Browser", "", cx, Box::new(move |_, _, cx| cx.open_url(&url))));
+    }
+    let url = url.to_string();
+    rows.push(menu_item((id, 2usize), "Copy Link", "", cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())))));
+    rows
+}
+
 /// A row of a right-click menu that can not be used right now, with why at its right end (none
 /// when empty).
 pub fn menu_item_disabled(id: impl Into<ElementId>, label: impl Into<SharedString>, why: impl Into<SharedString>) -> Fade {

@@ -51,7 +51,9 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   and new pull requests link to it.
 - **Clone a repository.** Paste any git URL (HTTPS, `git@host:…`, `ssh://user@host:port/…`) or pick
   one of your repos on GitHub or GitLab, including GitHub Enterprise and self-hosted GitLab. The
-  account comes from the `gh` or `glab` CLI, so Tandom stores no tokens.
+  account comes from the `gh` or `glab` CLI, so Tandom stores no tokens. Click the account name
+  to switch between the GitHub accounts `gh` is logged in with, or to add one; the switch is
+  gh's own (`gh auth switch`), so pull requests and the terminal use that account too.
 - **Git, PhpStorm style.** A VCS widget with the branch and incoming/outgoing commits, a branches
   popup, a Commit view with side-by-side or unified diffs, and a Git Log with the commit graph.
   See [Git in detail](#git-in-detail) below.

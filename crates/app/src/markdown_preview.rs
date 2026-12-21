@@ -76,6 +76,8 @@ pub enum PreviewAction {
     Open(PathBuf),
     /// Open a web link (`http://`, `https://`) in a browser tab.
     OpenUrl(String),
+    /// A right-click on a web link: show its menu at `at`.
+    LinkMenu { url: String, at: Point<Pixels> },
 }
 
 /// The preview side of a Markdown tab.
@@ -328,12 +330,22 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                     )
                 })
         })
-        .on_link_click(move |url, _event, window, cx| {
+        .on_link_click(move |url, event, window, cx| {
             let url = url.to_string();
             if url.starts_with('#') {
                 return; // an anchor in the same file: not handled
             }
-            if url.starts_with("http://") || url.starts_with("https://") {
+            let web = url.starts_with("http://") || url.starts_with("https://");
+            // a right-click opens nothing; on a web link it shows the link's menu
+            if let ClickEvent::Mouse(click) = event {
+                if click.up.button == MouseButton::Right {
+                    if web {
+                        let _ = actions.try_send(PreviewAction::LinkMenu { url, at: click.up.position });
+                    }
+                    return;
+                }
+            }
+            if web {
                 let _ = actions.try_send(PreviewAction::OpenUrl(url));
                 return;
             }

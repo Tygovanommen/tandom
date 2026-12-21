@@ -1,5 +1,5 @@
 //! The Clone repository dialog, PhpStorm's "Get from Version Control": the sources on the left
-//! (Repository URL, GitHub, GitLab), the source's pane on the right, and below it where the
+//! (Repository URL, GitHub, GitLab, Bitbucket), the source's pane on the right, and below it where the
 //! clone goes: a new workspace, or a workspace that already has several repos.
 //!
 //! - **Repository URL**: any git URL (`https://…`, `git@host:org/repo.git`,
@@ -9,6 +9,9 @@
 //!   The account name is a menu: `gh` keeps several accounts per host, and picking one makes it
 //!   gh's active account (`gh auth switch`), or adds one with `gh auth login`.
 //!   Without the CLI or its login the pane says what to run (and runs the login in a terminal tab).
+//! - **Bitbucket** (bitbucket.org only): the same list, with the login git's credential helper
+//!   keeps for the host (an API token); without one the pane links to the token page and runs a
+//!   command that stores a token for git.
 
 use std::path::PathBuf;
 
@@ -57,7 +60,7 @@ enum HostStatus {
     },
 }
 
-/// The GitHub or GitLab pane.
+/// The GitHub, GitLab or Bitbucket pane.
 struct HostPane {
     host: Entity<InputState>,
     status: HostStatus,
@@ -102,6 +105,7 @@ pub struct CloneDialog {
     test_generation: u64,
     github: HostPane,
     gitlab: HostPane,
+    bitbucket: HostPane,
     search: Entity<InputState>,
     into: Target,
     ws_name: Entity<InputState>,
@@ -133,6 +137,8 @@ impl CloneDialog {
         };
         let github = pane(Forge::GitHub, window, cx);
         let gitlab = pane(Forge::GitLab, window, cx);
+        let mut bitbucket = pane(Forge::Bitbucket, window, cx);
+        bitbucket.protocol = Protocol::Https;
 
         let mut subscriptions = vec![
             cx.subscribe_in(&url, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -193,6 +199,7 @@ impl CloneDialog {
             test_generation: 0,
             github,
             gitlab,
+            bitbucket,
             search,
             into: Target::NewWorkspace,
             ws_name,
@@ -222,6 +229,7 @@ impl CloneDialog {
         match forge {
             Forge::GitHub => &self.github,
             Forge::GitLab => &self.gitlab,
+            Forge::Bitbucket => &self.bitbucket,
         }
     }
 
@@ -229,6 +237,7 @@ impl CloneDialog {
         match forge {
             Forge::GitHub => &mut self.github,
             Forge::GitLab => &mut self.gitlab,
+            Forge::Bitbucket => &mut self.bitbucket,
         }
     }
 
@@ -620,6 +629,7 @@ impl CloneDialog {
             .child(item("clone-src-url", assets::ICON_LINK, "Repository URL", Source::Url, cx))
             .child(item("clone-src-github", assets::ICON_GITHUB, "GitHub", Source::Hosted(Forge::GitHub), cx))
             .child(item("clone-src-gitlab", assets::ICON_GITLAB, "GitLab", Source::Hosted(Forge::GitLab), cx))
+            .child(item("clone-src-bitbucket", assets::ICON_BITBUCKET, "Bitbucket", Source::Hosted(Forge::Bitbucket), cx))
     }
 
     fn render_url_pane(&self, cx: &mut Context<Self>) -> Div {
@@ -724,7 +734,13 @@ impl CloneDialog {
             .items_center()
             .gap(px(6.))
             .child(ui::field_label("Host"))
-            .child(div().w(px(200.)).child(Input::new(&pane.host).id(ui::eid("clone-host", forge as usize)).disabled(busy)))
+            .map(|row| {
+                if forge.has_host_field() {
+                    row.child(div().w(px(200.)).child(Input::new(&pane.host).id(ui::eid("clone-host", forge as usize)).disabled(busy)))
+                } else {
+                    row.child(div().text_color(theme::text_soft()).child(forge.default_host()))
+                }
+            })
             .child(
                 ui::small_button(ui::eid("clone-refresh", forge as usize), "Refresh")
                     .text_size(theme::font_small())
@@ -783,7 +799,7 @@ impl CloneDialog {
                 )
                 .when(runnable, |row| {
                     row.child(
-                        ui::small_button(ElementId::Name(format!("{id}-run").into()), "Log in in terminal")
+                        ui::small_button(ElementId::Name(format!("{id}-run").into()), if forge == Forge::Bitbucket { "Run in terminal" } else { "Log in in terminal" })
                             .on_click(cx.listener(move |this, _, _, cx| this.login(forge, cx))),
                     )
                 })
@@ -802,6 +818,22 @@ impl CloneDialog {
             .child(command_row("clone-install", forge.install_hint().to_string(), false, cx))
             .child(command_row("clone-login", forge.login_command(&host), false, cx))
             .child(div().text_color(theme::muted()).child("Or paste the URL under Repository URL."))
+            .into_any_element(),
+            HostStatus::LoggedOut { why, .. } if forge == Forge::Bitbucket => message(vec![
+                ("Bitbucket uses the login git keeps for bitbucket.org: an API token.".to_string(), theme::text()),
+                (why.to_string(), theme::muted()),
+                (
+                    "1. Create an API token with the scopes read:user, read:repository, write:repository, read:pullrequest and write:pullrequest:"
+                        .to_string(),
+                    theme::text(),
+                ),
+            ])
+            .child(div().flex().child(
+                ui::small_button("clone-bitbucket-token", "Create API token").on_click(|_, _, cx| cx.open_url(tandom_core::forge::bitbucket::TOKEN_PAGE)),
+            ))
+            .child(div().text_color(theme::text()).child("2. Store it for git (your Keychain, through git's credential helper):"))
+            .child(command_row("clone-login", forge.login_command(&host), self.has_terminal, cx))
+            .child(div().text_color(theme::muted()).child("Refresh when it is stored."))
             .into_any_element(),
             HostStatus::LoggedOut { why, others } => message(vec![
                 (format!("{} is not logged in to {host_shown}.", forge.cli()), theme::text()),

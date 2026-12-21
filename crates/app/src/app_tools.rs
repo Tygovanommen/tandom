@@ -1,0 +1,457 @@
+//! The app's side of Tandom's MCP tools (`tandom_core::app_tools`): runs each call of an agent
+//! against the browser tabs and terminal tabs of the worktree it works in.
+//!
+//! [`start`] listens; every call becomes a task on the UI thread. A browser tool runs a script
+//! of ours in the page (`browser_agent.js`, through `BrowserPanel::call_js`), waits for what it
+//! started (a page load), and says where the page is now.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui_kit::*;
+use serde_json::Value;
+use tandom_core::app_tools::{self, Replier, ToolCall, ToolReply};
+
+use crate::editor_pane::EditorPane;
+use crate::shell::Shell;
+use crate::terminal_panel::TerminalPanel;
+
+/// Starts Tandom's tool server; the task hands its calls to the worktrees' tabs. `None` when it
+/// could not listen (the agents then run without these tools).
+pub fn start(window: &mut Window, cx: &mut Context<Shell>) -> Option<Task<()>> {
+    let (sender, receiver) = async_channel::unbounded::<(ToolCall, Replier)>();
+    if let Err(error) = app_tools::serve(move |call, replier| {
+        let _ = sender.send_blocking((call, replier));
+    }) {
+        tandom_core::log::warn(&format!("Tandom's tools for agents are off: {error}"));
+        return None;
+    }
+    Some(cx.spawn_in(window, async move |shell, cx| {
+        while let Ok((call, replier)) = receiver.recv().await {
+            let shell = shell.clone();
+            cx.spawn(async move |cx| {
+                let reply = run(shell, call, cx).await;
+                replier.send(reply);
+            })
+            .detach();
+        }
+    }))
+}
+
+async fn run(shell: WeakEntity<Shell>, call: ToolCall, cx: &mut AsyncWindowContext) -> ToolReply {
+    let Some((editor, terminal)) = shell.update(cx, |shell, _| shell.tool_views(&call.dir)).ok().flatten() else {
+        return ToolReply::error(format!("The worktree {} is not open in Tandom.", call.dir.display()));
+    };
+    let args = &call.args;
+    match call.name.as_str() {
+        "terminal_tabs" => terminal_tabs(&terminal, cx),
+        "terminal_read" => terminal_read(&terminal, args, cx),
+        #[cfg(target_os = "macos")]
+        name if name.starts_with("browser_") => browser::run(&editor, name, args, cx).await,
+        name => {
+            let _ = editor;
+            ToolReply::error(format!("{name} is not available here: the in-app browser is macOS only."))
+        }
+    }
+}
+
+fn terminal_tabs(terminal: &Entity<TerminalPanel>, cx: &mut AsyncWindowContext) -> ToolReply {
+    let tabs = terminal.read_with(cx, |terminal, cx| terminal.agent_tabs(cx));
+    if tabs.is_empty() {
+        return ToolReply::text("No terminal tab is open in this worktree.");
+    }
+    let lines: Vec<String> = tabs
+        .iter()
+        .enumerate()
+        .map(|(ix, (label, dir, busy, shown))| {
+            let state = if *busy { "a command is running" } else { "at the prompt" };
+            format!("{}. \"{label}\" in {}: {state}{}", ix + 1, dir.display(), if *shown { " (shown)" } else { "" })
+        })
+        .collect();
+    ToolReply::text(lines.join("\n"))
+}
+
+/// Lines `terminal_read` gives when not asked, and at most.
+const TERMINAL_LINES: usize = 100;
+const TERMINAL_MAX_LINES: usize = 2000;
+
+fn terminal_read(terminal: &Entity<TerminalPanel>, args: &Value, cx: &mut AsyncWindowContext) -> ToolReply {
+    let which = match args.get("tab") {
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let lines = args.get("lines").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(TERMINAL_LINES).clamp(1, TERMINAL_MAX_LINES);
+    match terminal.read_with(cx, |terminal, cx| terminal.agent_read(which.as_deref(), lines, cx)) {
+        Ok((label, text)) if text.trim().is_empty() => ToolReply::text(format!("The terminal tab \"{label}\" shows nothing yet.")),
+        Ok((label, text)) => ToolReply::text(format!("The last {lines} lines of the terminal tab \"{label}\" (at most):\n\n{text}")),
+        Err(error) => ToolReply::error(error),
+    }
+}
+
+/// The folder an agent runs in, as the shell knows its worktrees: the worktree folder itself
+/// or one inside it.
+pub fn owns(worktree: &Path, dir: &Path) -> bool {
+    dir.starts_with(worktree)
+}
+
+/// For [`Shell`]: the editor and terminal of the worktree `dir` is in, the deepest one.
+pub fn pick_view<'a, T>(views: impl Iterator<Item = (&'a PathBuf, &'a T)>, dir: &Path) -> Option<&'a T> {
+    views.filter(|(worktree, _)| owns(worktree, dir)).max_by_key(|(worktree, _)| worktree.components().count()).map(|(_, view)| view)
+}
+
+#[cfg(target_os = "macos")]
+mod browser {
+    use std::time::Instant;
+
+    use serde_json::{json, Value};
+    use tandom_core::app_tools::{Content, ToolReply};
+
+    use super::*;
+    use crate::browser_panel::BrowserPanel;
+
+    /// The script that does the work in the page (it installs itself once per page).
+    const AGENT_JS: &str = include_str!("browser_agent.js");
+    /// How long a page may take to load before the tool answers anyway.
+    const LOAD_WAIT: Duration = Duration::from_secs(20);
+    /// After an action, a moment for what it started (a navigation, a request) to begin.
+    const SETTLE: Duration = Duration::from_millis(350);
+    const POLL: Duration = Duration::from_millis(150);
+
+    struct Tab {
+        number: u32,
+        browser: Entity<BrowserPanel>,
+    }
+
+    pub(super) async fn run(editor: &Entity<EditorPane>, name: &str, args: &Value, cx: &mut AsyncWindowContext) -> ToolReply {
+        let result = match name {
+            "browser_tabs" => Ok(tabs(editor, cx)),
+            "browser_open" => open(editor, args, cx).await,
+            _ => match pick(editor, args, cx) {
+                Ok(tab) => on_tab(editor, &tab, name, args, cx).await,
+                Err(error) => Err(error),
+            },
+        };
+        result.unwrap_or_else(ToolReply::error)
+    }
+
+    fn tabs(editor: &Entity<EditorPane>, cx: &mut AsyncWindowContext) -> ToolReply {
+        let tabs = editor.read_with(cx, |editor, _| editor.browser_tabs());
+        if tabs.is_empty() {
+            return ToolReply::text("No browser tab is open in this worktree. browser_open opens one.");
+        }
+        let lines: Vec<String> = tabs
+            .iter()
+            .map(|(number, browser, shown)| {
+                browser.read_with(cx, |browser, cx| {
+                    let url = browser.url(cx).unwrap_or_else(|| "(empty)".into());
+                    let title = browser.title_now().map(|t| format!(" \"{t}\"")).unwrap_or_default();
+                    let mut notes = Vec::new();
+                    if *shown {
+                        notes.push("shown".to_string());
+                    }
+                    if browser.loading_now() {
+                        notes.push("loading".into());
+                    }
+                    if let Some(error) = browser.load_error() {
+                        notes.push(format!("failed to load: {error}"));
+                    }
+                    let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
+                    format!("Tab {number}: {url}{title}{notes}")
+                })
+            })
+            .collect();
+        ToolReply::text(lines.join("\n"))
+    }
+
+    /// The tab `args.tab` names, else the one shown, else the last one opened.
+    fn pick(editor: &Entity<EditorPane>, args: &Value, cx: &mut AsyncWindowContext) -> Result<Tab, String> {
+        let tabs = editor.read_with(cx, |editor, _| editor.browser_tabs());
+        if tabs.is_empty() {
+            return Err("No browser tab is open in this worktree. Open a page with browser_open first.".into());
+        }
+        let found = match args.get("tab").and_then(Value::as_u64) {
+            Some(want) => tabs.iter().find(|(number, _, _)| u64::from(*number) == want).ok_or_else(|| {
+                let numbers: Vec<String> = tabs.iter().map(|(n, _, _)| n.to_string()).collect();
+                format!("There is no browser tab {want}. The tabs: {}.", numbers.join(", "))
+            })?,
+            None => tabs.iter().find(|(_, _, shown)| *shown).or_else(|| tabs.iter().max_by_key(|(n, _, _)| *n)).expect("not empty"),
+        };
+        Ok(Tab { number: found.0, browser: found.1.clone() })
+    }
+
+    async fn open(editor: &Entity<EditorPane>, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+        let url = args.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()).ok_or("Say which address (url).")?.to_string();
+        let tabs = editor.read_with(cx, |editor, _| editor.browser_tabs());
+        let reuse = if args.get("new_tab").and_then(Value::as_bool).unwrap_or(false) {
+            None
+        } else if args.get("tab").is_some() {
+            Some(pick(editor, args, cx)?)
+        } else {
+            // a tab on the same server, the shown one first
+            let wanted = with_scheme(&url);
+            let mut same: Vec<&(u32, Entity<BrowserPanel>, bool)> = tabs
+                .iter()
+                .filter(|(_, browser, _)| {
+                    browser.read_with(cx, |browser, cx| browser.url(cx)).is_some_and(|open| tandom_core::dev_server::same_server(&open, &wanted))
+                })
+                .collect();
+            same.sort_by_key(|(_, _, shown)| !*shown);
+            same.first().map(|(number, browser, _)| Tab { number: *number, browser: browser.clone() })
+        };
+        let tab = match reuse {
+            Some(tab) => {
+                let (number, browser) = (tab.number, tab.browser.clone());
+                cx.update(|window, cx| {
+                    browser.update(cx, |browser, cx| browser.open_url(&url, window, cx));
+                    editor.update(cx, |editor, cx| editor.show_browser_tab(number, window, cx));
+                })
+                .map_err(|_| "Tandom's window is closed.")?;
+                tab
+            }
+            None => {
+                let (number, browser) = cx
+                    .update(|window, cx| editor.update(cx, |editor, cx| editor.open_browser_for_agent(&url, window, cx)))
+                    .map_err(|_| "Tandom's window is closed.")?;
+                Tab { number, browser }
+            }
+        };
+        cx.background_executor().timer(SETTLE).await;
+        let finished = wait_loaded(&tab.browser, LOAD_WAIT, cx).await;
+        if let Some(error) = tab.browser.read_with(cx, |browser, _| browser.load_error()) {
+            return Err(format!(
+                "Tab {}: {url} did not load: {error}. If it is a dev server, is it running? (terminal_tabs and terminal_read show the terminals.)",
+                tab.number
+            ));
+        }
+        let status = agent(&tab.browser, "status", json!({}), cx).await?;
+        let still = if finished { "" } else { "\n(It is still loading.)" };
+        Ok(ToolReply::text(format!("Opened in browser tab {}.\n{}{still}", tab.number, text_of(&status))))
+    }
+
+    async fn on_tab(editor: &Entity<EditorPane>, tab: &Tab, name: &str, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+        let browser = &tab.browser;
+        let prefix = format!("Browser tab {}: ", tab.number);
+        match name {
+            "browser_navigate" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or_default();
+                if !matches!(action, "back" | "forward" | "reload") {
+                    return Err("action is back, forward or reload.".into());
+                }
+                let went = browser.update(cx, |browser, cx| browser.go(action, cx));
+                if !went {
+                    return Err(format!("{prefix}there is no page to go {action} to."));
+                }
+                cx.background_executor().timer(SETTLE).await;
+                wait_loaded(browser, LOAD_WAIT, cx).await;
+                if let Some(error) = browser.read_with(cx, |browser, _| browser.load_error()) {
+                    return Err(format!("{prefix}the page did not load: {error}"));
+                }
+                let status = agent(browser, "status", json!({}), cx).await?;
+                Ok(ToolReply::text(text_of(&status)))
+            }
+            "browser_snapshot" => {
+                wait_loaded(browser, LOAD_WAIT, cx).await;
+                let answer = agent(browser, "snapshot", json!({ "selector": args.get("selector") }), cx).await?;
+                let mut text = format!("Browser tab {}\n", tab.number);
+                if let Some(error) = browser.read_with(cx, |browser, _| browser.load_error()) {
+                    text.push_str(&format!("The last page asked for did not load: {error}\n"));
+                }
+                text.push_str(&text_of(&answer));
+                Ok(ToolReply::text(text))
+            }
+            "browser_console" => {
+                let answer = agent(browser, "console", json!({ "errors_only": args.get("errors_only"), "clear": args.get("clear") }), cx).await?;
+                Ok(ToolReply::text(format!("{prefix}{}", text_of(&answer))))
+            }
+            "browser_screenshot" => screenshot(editor, tab, args, cx).await,
+            "browser_click" | "browser_type" | "browser_select" | "browser_press_key" | "browser_scroll" => {
+                let tool = &name["browser_".len()..];
+                let tool = if tool == "press_key" { "press" } else { tool };
+                wait_loaded(browser, LOAD_WAIT, cx).await;
+                let done = agent(browser, tool, args.clone(), cx).await?;
+                cx.background_executor().timer(SETTLE).await;
+                let finished = wait_loaded(browser, LOAD_WAIT, cx).await;
+                // a page that is gone answers no more: run `after` in the new one
+                let after = agent(browser, "after", json!({ "mark": done.get("mark") }), cx).await.map(|a| text_of(&a)).unwrap_or_default();
+                let did = done.get("did").and_then(Value::as_str).unwrap_or("Done.");
+                let mut text = format!("{did}\n{after}");
+                if let Some(error) = browser.read_with(cx, |browser, _| browser.load_error()) {
+                    text.push_str(&format!("\nA page did not load: {error}"));
+                }
+                if !finished {
+                    text.push_str("\n(A page is still loading.)");
+                }
+                Ok(ToolReply::text(text))
+            }
+            "browser_wait_for" => {
+                let (text, selector) = (args.get("text").and_then(Value::as_str), args.get("selector").and_then(Value::as_str));
+                if text.is_none() && selector.is_none() {
+                    return Err("Say what to wait for: text or selector.".into());
+                }
+                let gone = args.get("gone").and_then(Value::as_bool).unwrap_or(false);
+                let seconds = args.get("timeout_seconds").and_then(Value::as_f64).unwrap_or(10.).clamp(0.1, 60.);
+                let started = Instant::now();
+                let what = text.map(|t| format!("the text \"{t}\"")).or_else(|| selector.map(|s| format!("{s}"))).unwrap_or_default();
+                loop {
+                    if !browser.read_with(cx, |browser, _| browser.loading_now()) {
+                        // a page between two loads has no script to answer: try again
+                        if let Ok(answer) = agent(browser, "check", json!({ "text": text, "selector": selector }), cx).await {
+                            if answer.get("found").and_then(Value::as_bool).unwrap_or(false) != gone {
+                                let took = started.elapsed().as_secs_f64();
+                                let state = if gone { "is gone" } else { "is there" };
+                                return Ok(ToolReply::text(format!("{prefix}{what} {state} (after {took:.1} s).")));
+                            }
+                        }
+                    }
+                    if started.elapsed().as_secs_f64() >= seconds {
+                        let state = if gone { "was still there" } else { "did not show up" };
+                        return Err(format!("{prefix}{what} {state} within {seconds} s. browser_snapshot shows what the page has."));
+                    }
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                }
+            }
+            "browser_evaluate" => {
+                let script = args.get("script").and_then(Value::as_str).ok_or("Say what to run (script).")?;
+                evaluate(browser, script, cx).await.map(|text| ToolReply::text(text))
+            }
+            _ => Err(format!("Unknown tool {name}.")),
+        }
+    }
+
+    async fn screenshot(editor: &Entity<EditorPane>, tab: &Tab, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+        let browser = &tab.browser;
+        wait_loaded(browser, LOAD_WAIT, cx).await;
+        if args.get("ref").is_some() || args.get("selector").is_some() || args.get("name").is_some() {
+            agent(browser, "reveal", args.clone(), cx).await?;
+        }
+        // A hidden tab does not draw: bring it to the front of its pane (the keyboard focus
+        // stays where it is).
+        if !browser.read_with(cx, |browser, _| browser.on_screen()) {
+            let number = tab.number;
+            cx.update(|window, cx| editor.update(cx, |editor, cx| editor.show_browser_tab(number, window, cx))).map_err(|_| "Tandom's window is closed.")?;
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+        } else {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+        }
+        if !browser.read_with(cx, |browser, _| browser.on_screen()) {
+            return Err(format!(
+                "Browser tab {} is not on screen (its worktree is not the one shown, or the editor is hidden), so there is nothing to take a picture of. browser_snapshot reads the page anyway.",
+                tab.number
+            ));
+        }
+        let mut picture = take(browser, cx).await;
+        // one flat colour: most likely it had not drawn yet
+        if picture.as_ref().is_none_or(|(_, data)| crate::browser_panel::is_flat_png(data)) {
+            cx.background_executor().timer(Duration::from_millis(1200)).await;
+            picture = take(browser, cx).await.or(picture);
+        }
+        let Some((media_type, data)) = picture else {
+            return Err(format!("Browser tab {}: no screenshot could be taken.", tab.number));
+        };
+        let status = agent(browser, "status", json!({}), cx).await.map(|s| text_of(&s)).unwrap_or_default();
+        Ok(ToolReply {
+            content: vec![Content::Text(format!("Browser tab {}\n{status}", tab.number)), Content::Image { media_type: media_type.to_string(), data }],
+            is_error: false,
+        })
+    }
+
+    async fn take(browser: &Entity<BrowserPanel>, cx: &mut AsyncWindowContext) -> Option<(&'static str, Vec<u8>)> {
+        let receiver = browser.read_with(cx, |browser, _| browser.screenshot());
+        receiver.await.ok().flatten()
+    }
+
+    /// Waits until the tab has loaded, at most `max`; false when it is still loading.
+    async fn wait_loaded(browser: &Entity<BrowserPanel>, max: Duration, cx: &mut AsyncWindowContext) -> bool {
+        let started = Instant::now();
+        loop {
+            if !browser.read_with(cx, |browser, _| browser.loading_now()) {
+                return true;
+            }
+            if started.elapsed() >= max {
+                return false;
+            }
+            cx.background_executor().timer(POLL).await;
+        }
+    }
+
+    /// Runs tool `name` of `browser_agent.js` in the page; its answer, or its `error`.
+    async fn agent(browser: &Entity<BrowserPanel>, name: &str, args: Value, cx: &mut AsyncWindowContext) -> Result<Value, String> {
+        let body = format!("{AGENT_JS}\nreturn JSON.stringify(window.__tandomAgent.run({}, {}));", json!(name), args);
+        let answer = run_js(browser, &body, cx).await?;
+        let value: Value = serde_json::from_str(&answer).map_err(|_| "The page gave no answer (it may have been loading).".to_string())?;
+        match value.get("error").and_then(Value::as_str) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(value),
+        }
+    }
+
+    async fn run_js(browser: &Entity<BrowserPanel>, body: &str, cx: &mut AsyncWindowContext) -> Result<String, String> {
+        let receiver = browser.read_with(cx, |browser, _| browser.call_js(body));
+        match receiver.await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(error)) => Err(format!("The page could not run it: {error}")),
+            Err(_) => Err("The page went away before it answered.".into()),
+        }
+    }
+
+    /// `browser_evaluate`: `script` as an expression, else as a function body. The page parses
+    /// it ([`AGENT_JS`]'s `evaluate`); only when its Content-Security-Policy forbids that is
+    /// the script sent as it is.
+    async fn evaluate(browser: &Entity<BrowserPanel>, script: &str, cx: &mut AsyncWindowContext) -> Result<String, String> {
+        let body = format!("{AGENT_JS}\nreturn JSON.stringify(await window.__tandomAgent.evaluate({}));", json!(script));
+        let answer = run_js(browser, &body, cx).await?;
+        let value: Value = serde_json::from_str(&answer).map_err(|_| "The page gave no answer.".to_string())?;
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return Err(error.to_string());
+        }
+        if value.get("blocked").is_none() {
+            return Ok(text_of(&value));
+        }
+        let wrap = |inner: String| {
+            format!(
+                "{AGENT_JS}\nlet __tandomValue;\ntry {{ __tandomValue = await (async () => {{ {inner} }})(); }} catch (e) {{ return JSON.stringify({{ error: 'The script threw ' + window.__tandomAgent.show(e) }}); }}\nreturn JSON.stringify({{ text: window.__tandomAgent.serialize(__tandomValue) }});"
+            )
+        };
+        // A syntax error keeps all of it from running, so the second try is safe.
+        let answer = match run_js(browser, &wrap(format!("return ({script}\n);")), cx).await {
+            Ok(answer) => answer,
+            Err(_) => run_js(browser, &wrap(format!("{script}\n")), cx).await?,
+        };
+        let value: Value = serde_json::from_str(&answer).map_err(|_| "The page gave no answer.".to_string())?;
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return Err(error.to_string());
+        }
+        Ok(text_of(&value))
+    }
+
+    fn text_of(answer: &Value) -> String {
+        answer.get("text").and_then(Value::as_str).unwrap_or_default().to_string()
+    }
+
+    /// `localhost:5173` as the browser loads it, to compare servers.
+    fn with_scheme(url: &str) -> String {
+        if url.contains("://") {
+            url.to_string()
+        } else {
+            format!("http://{url}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::pick_view;
+
+    #[test]
+    fn calls_go_to_the_deepest_worktree_holding_the_folder() {
+        let views = [(PathBuf::from("/p/acme"), "workspace"), (PathBuf::from("/p/acme/LOGIN-42"), "ticket"), (PathBuf::from("/p/other"), "other")];
+        let pick = |dir: &str| pick_view(views.iter().map(|(p, v)| (p, v)), Path::new(dir)).copied();
+        assert_eq!(pick("/p/acme/LOGIN-42"), Some("ticket"));
+        assert_eq!(pick("/p/acme/LOGIN-42/backend"), Some("ticket"));
+        assert_eq!(pick("/p/acme"), Some("workspace"));
+        assert_eq!(pick("/p/acme-2"), None);
+    }
+}

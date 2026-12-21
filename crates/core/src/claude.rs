@@ -834,6 +834,11 @@ pub fn build_args_with(
         args.push("--mcp-config".into());
         args.push(config.into());
     }
+    // Tandom's own tools: reading the page, clicking and typing run without asking
+    if mcp_servers.iter().any(|s| s.enabled && s.name == crate::app_tools::SERVER_NAME) {
+        args.push("--allowedTools".into());
+        args.push(crate::app_tools::allowed_tools_arg().into());
+    }
     for dir in add_dirs {
         args.push("--add-dir".into());
         args.push(dir.into());

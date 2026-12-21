@@ -902,7 +902,14 @@ impl ClaudePanel {
                 Provider::Codex => self.codex_program.clone(),
             },
             system_prompt_addition: (!parts.is_empty()).then(|| parts.join("\n\n")),
-            mcp_servers: self.settings.mcp_servers.iter().filter(|s| s.enabled).cloned().collect(),
+            mcp_servers: {
+                // Tandom's own (its browser and terminals), when the app serves them; a server
+                // of the user's under the same name gives way
+                let own = tandom_core::app_tools::server_config(&self.ctx.ticket_dir);
+                let serving = own.is_some();
+                let theirs = self.settings.mcp_servers.iter().filter(|s| s.enabled && !(serving && s.name == tandom_core::app_tools::SERVER_NAME));
+                theirs.cloned().chain(own).collect()
+            },
         }
     }
 

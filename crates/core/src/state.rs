@@ -111,6 +111,10 @@ pub struct UiSettings {
     /// itself changes; the title bar's own toggle still freely overrides it after that, and that
     /// stays in effect across restarts.
     pub default_agentic_mode: bool,
+    /// Web links clicked in the app (terminals, the Claude panel, Markdown previews, cards) open
+    /// in a browser tab of the worktree; off, the system's default browser opens them. macOS
+    /// only: elsewhere there is no in-app browser and the system browser always opens them.
+    pub links_in_app_browser: bool,
 }
 
 impl UiSettings {
@@ -163,6 +167,7 @@ impl Default for UiSettings {
             reduce_motion: false,
             check_updates: true,
             default_agentic_mode: false,
+            links_in_app_browser: true,
         }
     }
 }
@@ -692,6 +697,7 @@ mod tests {
             reduce_motion: true,
             check_updates: false,
             default_agentic_mode: false,
+            links_in_app_browser: false,
         };
         state.rail = vec!["/p/chat".into(), "/p/acme".into()];
         state.folders = vec!["/elsewhere/notes".into()];

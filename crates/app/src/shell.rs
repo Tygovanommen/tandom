@@ -29,7 +29,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, 
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
-use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Ticket, UiSettings, Workspace};
+use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, SetupRun, Ticket, UiSettings, Workspace};
 
 use crate::theme::px;
 use crate::claude_contract::{Capture, ClaudePanelEvent, PanelContext};
@@ -230,6 +230,9 @@ pub struct Shell {
     state_save: Option<Task<()>>,
     ui_save: Option<Task<()>>,
     dialog_subscription: Option<Subscription>,
+    /// A ticket just created and the setup commands to run in its terminal once the reload that
+    /// finds it has opened it.
+    pending_setup: Option<(PathBuf, Vec<SetupRun>)>,
     /// Ticket folders in which Claude finished (or needs the user) and that were not shown since.
     unread: HashSet<PathBuf>,
     rail_scroll: ScrollHandle,
@@ -269,6 +272,9 @@ pub struct Shell {
     _search_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
+    /// Hands the agents' calls of Tandom's own tools (browser, terminals) to the worktrees
+    /// (`app_tools.rs`); `None` when they could not be served.
+    _app_tools: Option<Task<()>>,
 }
 
 impl Shell {
@@ -335,6 +341,7 @@ impl Shell {
                 break;
             }
         });
+        let app_tools = crate::app_tools::start(window, cx);
         let this = Shell {
             state: AppState::default(),
             ui_state: UiState::new(),
@@ -361,6 +368,7 @@ impl Shell {
             state_save: None,
             ui_save: None,
             dialog_subscription: None,
+            pending_setup: None,
             unread: HashSet::new(),
             rail_scroll: ScrollHandle::new(),
             rail_hover: None,
@@ -383,6 +391,7 @@ impl Shell {
             _search_subscription: None,
             _subscriptions: subscriptions,
             _poll: poll,
+            _app_tools: app_tools,
         };
         this.load(window, cx);
         this.watch_cli_updates(window, cx);
@@ -886,11 +895,27 @@ impl Shell {
                         }
                     }
                 }
+                this.run_pending_setup(window, cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Runs the setup commands of a ticket just created, each in a terminal tab of its repo, once
+    /// the ticket has a view. Until then they wait: a reload that started before the ticket
+    /// existed can end first, and the one New worktree started finds it.
+    fn run_pending_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pending_setup.as_ref().is_some_and(|(dir, _)| self.views.contains_key(dir)) {
+            return;
+        }
+        let Some((dir, runs)) = self.pending_setup.take() else {
+            return;
+        };
+        for run in runs {
+            self.run_in_repo_terminal(&dir, &run.dir, run.repo, run.command, window, cx);
+        }
     }
 
     /// The unsaved editor texts of a ticket folder that is gone exist only in its tabs, which
@@ -1283,6 +1308,12 @@ impl Shell {
         cx.notify();
     }
 
+    /// The editor and terminal of the open worktree that `dir` (where an agent runs) is in, for
+    /// the agents' own tools (`app_tools.rs`).
+    pub(crate) fn tool_views(&self, dir: &Path) -> Option<(Entity<EditorPane>, Entity<TerminalPanel>)> {
+        crate::app_tools::pick_view(self.views.iter(), dir).map(|view| (view.editor.clone(), view.terminal.clone()))
+    }
+
     /// "Add to Claude" in the terminal or a browser tab: what it captured goes into the Claude
     /// input of the ticket (the panel opens when it was hidden); nothing is sent.
     fn add_to_claude(&mut self, dir: &Path, captures: Vec<Capture>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1294,18 +1325,18 @@ impl Shell {
         }
     }
 
-    /// A web address clicked in the Claude panel or a terminal of ticket `dir`: macOS shows it
-    /// in a browser tab of the ticket; elsewhere the system browser opens it.
+    /// A web address clicked in the Claude panel or a terminal of ticket `dir`: a browser tab of
+    /// the ticket shows it, or the system browser when the setting says so (and always off macOS).
     fn open_link(&mut self, dir: &Path, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
-        if let Some(view) = self.views.get(dir) {
-            view.editor.update(cx, |editor, cx| editor.new_browser_tab(Some(url.to_string()), window, cx));
+        if crate::ui::links_in_app_browser(cx) {
+            if let Some(view) = self.views.get(dir) {
+                view.editor.update(cx, |editor, cx| editor.new_browser_tab(Some(url.to_string()), window, cx));
+            }
+            return;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (dir, window);
-            cx.open_url(url);
-        }
+        let _ = (dir, window);
+        cx.open_url(url);
     }
 
     /// The Claude session is in front of the user: the window is active, its ticket is shown
@@ -1453,10 +1484,12 @@ impl Shell {
 
     // ----- settings ------------------------------------------------------------------------
 
-    /// Pushes the saved settings into the running app: zoom, editor font size and reduced motion.
+    /// Pushes the saved settings into the running app: zoom, editor font size, reduced motion and
+    /// where links open.
     fn apply_ui_settings(&mut self, cx: &mut Context<Self>) {
         theme::set_ui_zoom(self.state.ui.zoom(), self.state.ui.font_size(), cx);
         cx.set_reduce_motion(self.state.ui.reduce_motion);
+        crate::ui::set_links_in_app_browser(self.state.ui.links_in_app_browser, cx);
         crate::updater::set_enabled(self.state.ui.check_updates, cx);
     }
 
@@ -1468,6 +1501,14 @@ impl Shell {
             (ws.root.clone(), ws.name.clone(), self.state.project_instructions_for(&ws.root).to_string())
         });
         let dialog = cx.new(|cx| SettingsDialog::new(settings, claude, dir, count, workspace, window, cx));
+        // what Edit workspace can change: not a plain folder that is no checkout
+        let open = self.active_workspace().filter(|(_, ws)| !ws.folder || ws.has_tickets()).map(|(_, ws)| crate::settings_dialog::OpenWorkspace {
+            name: ws.name.clone(),
+            folder: ws.folder,
+            repos: ws.tickets.iter().find(|t| t.is_main).map(|t| t.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default(),
+            issue_url: ws.issue_url.clone(),
+        });
+        dialog.update(cx, |dialog, cx| dialog.set_open_workspace(open, cx));
         self.settings_dialog = Some(dialog.downgrade());
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &SettingsEvent, window, cx| match event {
             SettingsEvent::Ui(settings) => this.set_ui_settings(settings.clone(), window, cx),
@@ -1475,6 +1516,11 @@ impl Shell {
             SettingsEvent::Claude(settings) => this.set_claude_settings(settings.clone(), cx),
             SettingsEvent::ProjectInstructions { root, text } => this.set_project_instructions(root.clone(), text.clone(), cx),
             SettingsEvent::UpdateCli { provider, command, version } => this.update_cli(*provider, command.clone(), version.clone(), window, cx),
+            SettingsEvent::EditWorkspace => {
+                window.close_dialog(cx);
+                // after this event: opening it replaces the subscription that delivers it
+                cx.defer_in(window, |this, window, cx| this.open_edit_workspace(window, cx));
+            }
         }));
         // `on_ok` false: Enter in the folder field applies the folder, it does not close the dialog.
         // No padding, title or close button: the dialog draws its own tree, page and footer.
@@ -2011,7 +2057,8 @@ impl Shell {
         let title = format!("New worktree in {}", workspace.name);
         let dialog = cx.new(|cx| NewTicketDialog::new(workspace, window, cx));
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &NewTicketEvent, window, cx| {
-            let NewTicketEvent::Created(ticket) = event;
+            let NewTicketEvent::Created(ticket, setup) = event;
+            this.pending_setup = (!setup.is_empty()).then(|| (ticket.dir.clone(), setup.clone()));
             this.reload_workspaces(Some(ticket.dir.clone()), window, cx);
         }));
         let content = dialog.clone();
@@ -2062,7 +2109,8 @@ impl Shell {
         self.menu = None;
         self.save_open_files(cx);
         self.rail_hover = None;
-        let Some((_, ws)) = self.active_workspace().filter(|(_, ws)| !ws.folder) else {
+        // a plain folder that is a checkout: for its setup command
+        let Some((_, ws)) = self.active_workspace().filter(|(_, ws)| !ws.folder || ws.has_tickets()) else {
             return;
         };
         let ws = ws.clone();
@@ -2139,7 +2187,7 @@ impl Shell {
     }
 
     /// The Clone repository dialog (workspace menu, File menu): a URL, or
-    /// a repo of the GitHub or GitLab account, cloned into a new workspace or added to one.
+    /// a repo of the GitHub, GitLab or Bitbucket account, cloned into a new workspace or added to one.
     /// When it is done the workspace's main folder opens.
     pub fn open_clone_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;

@@ -1040,9 +1040,9 @@ impl EditorPane {
         self.add_browser_tab(browser, take_focus, window, cx);
     }
 
-    /// A browser tab for `browser`, after the others.
+    /// A browser tab for `browser`, after the others; its number (see [`Self::browser_tabs`]).
     #[cfg(target_os = "macos")]
-    fn add_browser_tab(&mut self, browser: Entity<BrowserPanel>, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_browser_tab(&mut self, browser: Entity<BrowserPanel>, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) -> u32 {
         self.next_browser += 1;
         let key = format!("browser-{}", self.next_browser);
         self.watch_browser(&browser, window, cx);
@@ -1051,6 +1051,41 @@ impl EditorPane {
         let favicon = browser.clone();
         let icon = TabIcon::Image(Rc::new(move |cx| favicon.read(cx).favicon()), assets::ICON_GLOBE);
         self.open_view_focused(key, icon, browser, title, Some(focus), take_focus, window, cx);
+        self.next_browser
+    }
+
+    /// The browser tabs (not the PDFs), in tab order: the tab's number (the agent's tools name
+    /// tabs by it), its panel, and whether it is the tab shown.
+    #[cfg(target_os = "macos")]
+    pub fn browser_tabs(&self) -> Vec<(u32, Entity<BrowserPanel>, bool)> {
+        self.views
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, v)| {
+                let number = v.key.strip_prefix("browser-")?.parse().ok()?;
+                let browser = v.view.clone().downcast::<BrowserPanel>().ok()?;
+                Some((number, browser, self.active == Some(Tab::View(ix))))
+            })
+            .collect()
+    }
+
+    /// A browser tab the agent opens to load `url`: it comes to the front, the keyboard focus
+    /// stays where it is.
+    #[cfg(target_os = "macos")]
+    pub fn open_browser_for_agent(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) -> (u32, Entity<BrowserPanel>) {
+        let browser = cx.new(|cx| BrowserPanel::new(window, cx));
+        browser.update(cx, |browser, cx| browser.open_url(url, window, cx));
+        let number = self.add_browser_tab(browser.clone(), false, window, cx);
+        (number, browser)
+    }
+
+    /// Brings browser tab `number` to the front, without the keyboard focus.
+    #[cfg(target_os = "macos")]
+    pub fn show_browser_tab(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let key = format!("browser-{number}");
+        if let Some(ix) = self.views.iter().position(|v| v.key.as_ref() == key) {
+            self.activate_tab(Tab::View(ix), false, window, cx);
+        }
     }
 
     /// What a browser tab asks of the pane: new tabs, Add to Claude, closing.
@@ -1361,11 +1396,14 @@ impl EditorPane {
                     window.push_notification(Notification::warning(format!("{} does not exist.", path.display())).closes_after(SHORT), cx);
                 }
             }
-            // macOS shows web pages in a browser tab; elsewhere the system browser opens them.
+            // a browser tab shows web pages, or the system browser when the setting says so
+            // (and always off macOS)
             PreviewAction::OpenUrl(url) => {
                 #[cfg(target_os = "macos")]
-                self.new_browser_tab(Some(url), window, cx);
-                #[cfg(not(target_os = "macos"))]
+                if ui::links_in_app_browser(cx) {
+                    self.new_browser_tab(Some(url), window, cx);
+                    return;
+                }
                 cx.open_url(&url);
             }
             PreviewAction::LinkMenu { url, at } => {

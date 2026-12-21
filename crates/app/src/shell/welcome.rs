@@ -66,7 +66,7 @@ impl Shell {
             "welcome-clone",
             assets::ICON_DOWNLOAD,
             "Clone a repository",
-            "From a URL, GitHub or GitLab".into(),
+            "From a URL, GitHub, GitLab or Bitbucket".into(),
             accent,
             cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx)),
         ));

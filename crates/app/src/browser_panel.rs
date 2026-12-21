@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::StreamExt as _;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -51,7 +51,7 @@ use objc2_foundation::{
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKFindConfiguration, WKFindResult, WKNavigation, WKNavigationAction,
     WKFrameInfo, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKOpenPanelParameters, WKScriptMessage, WKUIDelegate, WKWindowFeatures,
-    WKScriptMessageHandler, WKSnapshotConfiguration, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKContentWorld, WKScriptMessageHandler, WKSnapshotConfiguration, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
     WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
     WKWebsiteDataTypeOfflineWebApplicationCache,
 };
@@ -114,8 +114,14 @@ const HOVER_SCRIPT: &str = r#"
 const CONSOLE_SCRIPT: &str = r#"
 (function () {
     if (window.__tandomLog) return;
-    var log = [], dropped = 0, MAX = MAX_LOG, MAX_TEXT = 2000;
-    Object.defineProperty(window, '__tandomLog', { value: function () { return { entries: log, dropped: dropped }; } });
+    var log = [], dropped = 0, seq = 0, MAX = MAX_LOG, MAX_TEXT = 2000;
+    // `clear`: empty the list after reading it (the agent's browser_console). `seq` counts
+    // every entry and repeat, so the agent's tools can tell what came after an action.
+    Object.defineProperty(window, '__tandomLog', { value: function (clear) {
+        var kept = { entries: log, dropped: dropped, seq: seq };
+        if (clear) { log = []; dropped = 0; }
+        return kept;
+    } });
     function show(value) {
         try {
             if (typeof value === 'string') return value;
@@ -130,9 +136,10 @@ const CONSOLE_SCRIPT: &str = r#"
     function add(kind, text) {
         text = String(text);
         if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT) + '…';
+        seq += 1;
         var last = log[log.length - 1];
-        if (last && last.kind === kind && last.text === text) { last.count += 1; return; }
-        log.push({ kind: kind, text: text, count: 1, at: new Date().toTimeString().slice(0, 8) });
+        if (last && last.kind === kind && last.text === text) { last.count += 1; last.seq = seq; return; }
+        log.push({ kind: kind, text: text, count: 1, seq: seq, at: new Date().toTimeString().slice(0, 8) });
         if (log.length > MAX) { log.shift(); dropped += 1; }
     }
     ['debug', 'log', 'info', 'warn', 'error'].forEach(function (level) {
@@ -963,10 +970,18 @@ impl BrowserPanel {
     /// pixels wide; it arrives as [`NativeEvent::Snapshot`].
     fn take_snapshot(&self) {
         let sender = self.sender.clone();
+        self.snapshot_then(move |picture| {
+            sender.unbounded_send(NativeEvent::Snapshot(picture)).ok();
+        });
+    }
+
+    /// Takes a picture of the part of the page that is in view (see [`Self::take_snapshot`])
+    /// and hands it to `done`, once.
+    fn snapshot_then(&self, done: impl Fn(Option<(&'static str, Vec<u8>)>) + 'static) {
         let completion = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
             // SAFETY: WebKit hands a valid image, or nil, for the duration of this call.
             let picture = unsafe { image.as_ref() }.and_then(encode_snapshot);
-            sender.unbounded_send(NativeEvent::Snapshot(picture)).ok();
+            done(picture);
         });
         let mtm = MainThreadMarker::new().expect("the UI runs on the main thread");
         // SAFETY: `webview` is a live, uniquely-owned `WKWebView` in a window; the configuration
@@ -1037,6 +1052,102 @@ impl BrowserPanel {
         self.downloads.retain(|d| d.id != id);
         cx.notify();
     }
+
+    // ----- for the agent's tools (`app_tools.rs`) ----------------------------------------
+
+    /// Runs `body` in the page as the body of an async function (`return` gives the value,
+    /// `await` works) and hands back the string it returned (empty for anything else), or
+    /// what went wrong: a syntax error, an exception outside the body's own `try`.
+    pub fn call_js(&self, body: &str) -> oneshot::Receiver<Result<String, String>> {
+        let (sender, receiver) = oneshot::channel();
+        let sender = std::cell::Cell::new(Some(sender));
+        let completion = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
+            let Some(sender) = sender.take() else {
+                return;
+            };
+            // SAFETY: WebKit hands valid objects, or nil, for the duration of this call.
+            let answer = match unsafe { error.as_ref() } {
+                Some(error) => Err(script_error(error)),
+                None => Ok(unsafe { result.as_ref() }
+                    .and_then(|result| result.downcast_ref::<NSString>())
+                    .map(|text| text.to_string())
+                    .unwrap_or_default()),
+            };
+            let _ = sender.send(answer);
+        });
+        let mtm = MainThreadMarker::new().expect("the UI runs on the main thread");
+        // SAFETY: `webview` is a live `WKWebView`; the arguments are fresh Foundation objects;
+        // the block outlives the call (WebKit retains it until it has run).
+        unsafe {
+            let world = WKContentWorld::pageWorld(mtm);
+            self.webview.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+                &NSString::from_str(body),
+                None,
+                None,
+                &world,
+                Some(&completion),
+            );
+        }
+        receiver
+    }
+
+    /// A picture of the part of the page in view, as for "Add to Claude"; `None` when none
+    /// could be taken.
+    pub fn screenshot(&self) -> oneshot::Receiver<Option<(&'static str, Vec<u8>)>> {
+        let (sender, receiver) = oneshot::channel();
+        let sender = std::cell::Cell::new(Some(sender));
+        self.snapshot_then(move |picture| {
+            if let Some(sender) = sender.take() {
+                let _ = sender.send(picture);
+            }
+        });
+        receiver
+    }
+
+    /// The webview is loading a page now (not as last polled).
+    pub fn loading_now(&self) -> bool {
+        // SAFETY: see `navigate`.
+        unsafe { self.webview.isLoading() }
+    }
+
+    /// The failure the banner over the page shows, if any.
+    pub fn load_error(&self) -> Option<String> {
+        self.error.clone()
+    }
+
+    /// The page's title now; `None` when it has none.
+    pub fn title_now(&self) -> Option<String> {
+        // SAFETY: see `navigate`.
+        unsafe { self.webview.title() }.map(|t| t.to_string()).filter(|t| !t.trim().is_empty())
+    }
+
+    /// The tab is drawn: GPUI hides the view while its tab or worktree is not shown.
+    pub fn on_screen(&self) -> bool {
+        !self.webview.isHiddenOrHasHiddenAncestor()
+    }
+
+    /// `back`, `forward` or `reload`; false when there is nowhere to go.
+    pub fn go(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+        // SAFETY: see `navigate`.
+        match action {
+            "back" if unsafe { self.webview.canGoBack() } => self.go_back(cx),
+            "forward" if unsafe { self.webview.canGoForward() } => self.go_forward(cx),
+            "reload" if self.loaded => self.reload(cx),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// What a script that failed in the page says: WebKit's message of the exception, else the
+/// error's own description.
+fn script_error(error: &NSError) -> String {
+    let info = error.userInfo();
+    let message = info
+        .objectForKey(&NSString::from_str("WKJavaScriptExceptionMessage"))
+        .and_then(|message| message.downcast::<NSString>().ok())
+        .map(|message| message.to_string());
+    message.unwrap_or_else(|| error.localizedDescription().to_string())
 }
 
 impl EventEmitter<BrowserEvent> for BrowserPanel {}
@@ -1064,7 +1175,7 @@ fn encode_snapshot(image: &NSImage) -> Option<(&'static str, Vec<u8>)> {
 
 /// Whether a PNG is (nearly) one flat colour, told from how small it is for its size: such a
 /// picture packs to a thousandth of its pixels, a page with anything on it to far more.
-fn is_flat_png(data: &[u8]) -> bool {
+pub fn is_flat_png(data: &[u8]) -> bool {
     // width and height follow the signature and the IHDR chunk's length and name
     let (Some(width), Some(height)) = (data.get(16..20), data.get(20..24)) else {
         return false;

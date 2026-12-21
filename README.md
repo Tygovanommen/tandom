@@ -40,19 +40,24 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   switcher.
 - **Worktrees.** *New worktree* creates a git worktree in every repo you tick, on
   `feature/<name>`, and copies `.env`, `vendor/` and `node_modules/` from your main checkout.
-  *Finish* removes them again and refuses while there is uncommitted work. Name it after a ticket
-  (`LOGIN-42`) and the issue tracker link below finds its page.
+  Give a repo a setup command in *Edit workspace…* (`composer install && php artisan migrate`)
+  and it runs in that repo's terminal of each new worktree. *Finish* removes them again and
+  refuses while there is uncommitted work. Name it after a ticket (`LOGIN-42`) and the issue
+  tracker link below finds its page.
 - **From worktree to pull request.** The worktree menu has *Create pull request…* (one title and
   description for every repo; branches that are not pushed yet are pushed first) and *Update from
   base branch…* (merge or rebase the branch each repo started from). The title bar shows the
   worktree's pull requests with their checks and review, and the worktree menu shows them for every
   worktree, so a merged one is easy to spot before *Finish*. It works through the `gh` and `glab`
-  CLIs, for GitHub and GitLab. Set an issue tracker link in *Edit workspace…*
+  CLIs for GitHub and GitLab, and for Bitbucket (bitbucket.org) with the API token git keeps for
+  it. Set an issue tracker link in *Edit workspace…*
   (`https://acme.atlassian.net/browse/{ticket}`) and the worktree menu opens the ticket's page,
   and new pull requests link to it.
 - **Clone a repository.** Paste any git URL (HTTPS, `git@host:…`, `ssh://user@host:port/…`) or pick
-  one of your repos on GitHub or GitLab, including GitHub Enterprise and self-hosted GitLab. The
-  account comes from the `gh` or `glab` CLI, so Tandom stores no tokens. Click the account name
+  one of your repos on GitHub, GitLab or Bitbucket, including GitHub Enterprise and self-hosted
+  GitLab. The account comes from the `gh` or `glab` CLI, and for Bitbucket from the API token
+  git's credential helper keeps for bitbucket.org (the pane shows how to store one), so Tandom
+  stores no tokens. Click the account name
   to switch between the GitHub accounts `gh` is logged in with, or to add one; the switch is
   gh's own (`gh auth switch`), so pull requests and the terminal use that account too.
 - **Git, PhpStorm style.** A VCS widget with the branch and incoming/outgoing commits, a branches

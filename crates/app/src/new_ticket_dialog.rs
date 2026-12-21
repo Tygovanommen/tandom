@@ -6,7 +6,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, RepoChoice, Ticket, Workspace};
+use tandom_core::api::{self, RepoChoice, SetupRun, Ticket, Workspace};
 use tandom_core::{config, git, model};
 
 use crate::theme::px;
@@ -14,13 +14,16 @@ use crate::{theme, ui};
 
 pub enum NewTicketEvent {
     /// The ticket exists on disk now (possibly with warnings, which the dialog keeps showing).
-    Created(Ticket),
+    /// The setup commands of its new worktrees are for the shell to run in their terminals.
+    Created(Ticket, Vec<SetupRun>),
 }
 
 struct RepoRow {
     name: String,
     worktree: bool,
     base: Entity<InputState>,
+    /// Its setup command from `.workspace.json` (empty: none), to say it will run.
+    setup: String,
 }
 
 enum Phase {
@@ -61,6 +64,7 @@ impl NewTicketDialog {
                 name: name.clone(),
                 worktree: true,
                 base: cx.new(|cx| InputState::new(window, cx).placeholder("default branch")),
+                setup: String::new(),
             })
             .collect();
         let subscriptions = vec![cx.subscribe_in(&key, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -93,6 +97,7 @@ impl NewTicketDialog {
     /// Reads the branch pattern and each repo's base branch, to show what will happen.
     fn load_defaults(&self, window: &mut Window, cx: &mut Context<Self>) {
         let config_file = self.workspace.tickets_root.join(config::FILE_NAME);
+        let workspace = self.workspace.clone();
         let main_repos: Vec<(String, std::path::PathBuf)> = self
             .workspace
             .tickets
@@ -100,7 +105,7 @@ impl NewTicketDialog {
             .map(|main| main.repos.iter().map(|r| (r.name.clone(), r.dir.clone())).collect())
             .unwrap_or_default();
         cx.spawn_in(window, async move |this, cx| {
-            let (pattern, bases) = cx
+            let (pattern, bases, setups) = cx
                 .background_spawn(async move {
                     let config = config::WorkspaceConfig::load(&config_file).ok();
                     let bases: Vec<(String, String)> = main_repos
@@ -111,7 +116,7 @@ impl NewTicketDialog {
                             (name, base)
                         })
                         .collect();
-                    (config.map(|c| c.branch_pattern), bases)
+                    (config.map(|c| c.branch_pattern), bases, api::setup_commands(&workspace))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -121,6 +126,11 @@ impl NewTicketDialog {
                 for (name, base) in bases {
                     if let Some(row) = this.repos.iter().find(|r| r.name == name) {
                         row.base.update(cx, |input, cx| input.set_placeholder(base, window, cx));
+                    }
+                }
+                for (name, setup) in setups {
+                    if let Some(row) = this.repos.iter_mut().find(|r| r.name == name) {
+                        row.setup = setup;
                     }
                 }
                 cx.notify();
@@ -198,7 +208,7 @@ impl NewTicketDialog {
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(created) => {
-                        cx.emit(NewTicketEvent::Created(created.ticket));
+                        cx.emit(NewTicketEvent::Created(created.ticket, created.setup));
                         if created.warnings.is_empty() {
                             window.close_dialog(cx);
                         } else {
@@ -212,6 +222,20 @@ impl NewTicketDialog {
             .ok();
         })
         .detach();
+    }
+
+    /// Which setup commands will run once it is created (Edit workspace sets them), or `None`.
+    fn setup_note(&self) -> Option<String> {
+        let runs: Vec<String> = self
+            .repos
+            .iter()
+            .filter(|row| row.worktree && !row.setup.is_empty())
+            .map(|row| {
+                let command = row.setup.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ");
+                if self.repos.len() == 1 { command } else { format!("{}: {command}", row.name) }
+            })
+            .collect();
+        (!runs.is_empty()).then(|| format!("Then runs in the terminal: {}", runs.join(" · ")))
     }
 
     /// What creating is doing now, under a spinner, so it is plain that the dialog is working
@@ -343,6 +367,11 @@ impl Render for NewTicketDialog {
                         )
                     }),
             )
+            .when_some(self.setup_note(), |col, note| {
+                col.child(
+                    div().id("new-ticket-setup").text_size(theme::font_small()).text_color(theme::muted()).child(note),
+                )
+            })
             .child(match (&self.phase, &problem) {
                 (Phase::Creating, _) => self.progress(),
                 (Phase::Failed(message), _) => ui::error_text(message.clone()),
@@ -354,7 +383,7 @@ impl Render for NewTicketDialog {
                     ui::busy_button("new-ticket-create", "Creating…", ui::ButtonKind::Primary(accent))
                 } else {
                     let disabled = problem.is_some();
-                    ui::button("new-ticket-create", "Create ticket", ui::ButtonKind::Primary(accent), disabled)
+                    ui::button("new-ticket-create", "Create worktree", ui::ButtonKind::Primary(accent), disabled)
                         .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.create(window, cx))))
                 }),
             )

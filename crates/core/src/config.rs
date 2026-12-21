@@ -5,7 +5,7 @@
 //!   "name": "klant-x",
 //!   "branchPattern": "feature/{ticket}",
 //!   "repos": {
-//!     "backend":  { "baseBranch": "develop", "copy": [".env", "auth.json", "vendor"] },
+//!     "backend":  { "baseBranch": "develop", "copy": [".env", "auth.json", "vendor"], "setup": "composer install" },
 //!     "frontend": { "baseBranch": "main",    "copy": [".env", "node_modules"] }
 //!   },
 //!   "issueUrl": "https://acme.atlassian.net/browse/{ticket}",
@@ -57,6 +57,10 @@ pub struct RepoConfig {
     pub copy: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopted_from: Option<String>,
+    /// Shell commands run in a new worktree of the repo, in a terminal tab of it, once it is
+    /// created (`composer install && php artisan migrate`). Tandom's own; the plugin keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -67,7 +71,7 @@ fn default_copy() -> Vec<String> {
 
 impl Default for RepoConfig {
     fn default() -> Self {
-        RepoConfig { url: None, base_branch: None, copy: default_copy(), adopted_from: None, extra: Map::new() }
+        RepoConfig { url: None, base_branch: None, copy: default_copy(), adopted_from: None, setup: None, extra: Map::new() }
     }
 }
 

@@ -225,6 +225,7 @@ impl Render for PullDialog {
             let forge_icon = row.plan.as_ref().and_then(|p| p.remote.as_ref().ok()).map(|remote| match remote.forge {
                 Forge::GitHub => assets::ICON_GITHUB,
                 Forge::GitLab => assets::ICON_GITLAB,
+                Forge::Bitbucket => assets::ICON_BITBUCKET,
             });
             let (detail, tone) = match (&row.done, &row.plan) {
                 (Some(pr), _) => (format!("Opened {}", pr.reference()), theme::green_text()),

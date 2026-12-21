@@ -4,7 +4,9 @@
 //!
 //! The same screen edits a workspace (workspace menu > Edit workspace…): its name is fixed, the
 //! repos it has are listed read-only and can be marked for removal (their clone is moved out of
-//! the workspace, never deleted), and new ones are added as above.
+//! the workspace, never deleted), and new ones are added as above. Each repo it has also gets
+//! its setup command there: what runs in a new worktree of it (`composer install`). A plain
+//! folder that is a git checkout gets only that: it has no repos to add or remove.
 
 use std::path::PathBuf;
 
@@ -50,6 +52,9 @@ struct ExistingRow {
     /// Tickets with their own worktree of it; removing the repo removes those.
     worktrees: Vec<String>,
     removing: bool,
+    /// Its setup command, run in each new worktree of it, and what it was when read.
+    setup: Entity<InputState>,
+    setup_was: String,
 }
 
 struct RepoRow {
@@ -98,7 +103,8 @@ impl NewWorkspaceDialog {
         this
     }
 
-    /// Edit workspace: `ws` must be a workspace, not a folder.
+    /// Edit workspace: `ws` is a workspace, or a plain folder that can have worktrees (then only
+    /// its setup command can be edited).
     pub fn edit(ws: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let main = ws.tickets.iter().find(|t| t.is_main);
         let existing: Vec<ExistingRow> = main
@@ -118,7 +124,10 @@ impl NewWorkspaceDialog {
                     })
                     .map(|t| t.name.clone())
                     .collect();
-                ExistingRow { name: repo.name.clone(), name_input, source, worktrees, removing: false }
+                let setup = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder("Runs in each new worktree, e.g. npm ci")
+                });
+                ExistingRow { name: repo.name.clone(), name_input, source, worktrees, removing: false, setup, setup_was: String::new() }
             })
             .collect();
         let ws_name = ws.name.clone();
@@ -131,18 +140,38 @@ impl NewWorkspaceDialog {
                 this.edited(cx);
             }
         });
+        let setup_changed: Vec<Subscription> = existing
+            .iter()
+            .map(|row| {
+                cx.subscribe_in(&row.setup, window, |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => this.edited(cx),
+                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                    _ => {}
+                })
+            })
+            .collect();
         let mut this = Self::with_mode(Mode::Edit { ws, existing, issue, issue_was }, window, cx);
         this._subscriptions.push(issue_changed);
+        this._subscriptions.extend(setup_changed);
         this.name.update(cx, |input, cx| input.set_value(ws_name, window, cx));
         this.name_touched = true;
         // URLs come from the config or git: off the UI thread.
         cx.spawn_in(window, async move |this, cx| {
-            let sources = cx.background_spawn(async move { api::repo_sources(&read) }).await;
+            let (sources, setups) = cx.background_spawn(async move { (api::repo_sources(&read), api::setup_commands(&read)) }).await;
             this.update_in(cx, |this, window, cx| {
-                if let Mode::Edit { existing, .. } = &this.mode {
+                if let Mode::Edit { existing, .. } = &mut this.mode {
                     for (name, source) in sources {
                         if let Some(row) = existing.iter().find(|row| row.name == name) {
                             row.source.update(cx, |input, cx| input.set_value(source, window, cx));
+                        }
+                    }
+                    for (name, setup) in setups {
+                        if let Some(row) = existing.iter_mut().find(|row| row.name == name) {
+                            // not when the user typed one meanwhile
+                            if row.setup.read(cx).value().trim().is_empty() {
+                                row.setup.update(cx, |input, cx| input.set_value(setup.clone(), window, cx));
+                            }
+                            row.setup_was = setup;
                         }
                     }
                 }
@@ -342,6 +371,22 @@ impl NewWorkspaceDialog {
         (now != issue_was.trim()).then_some(now)
     }
 
+    /// The setup commands that were changed, as (repo, command); empty: removed. Not those of
+    /// repos marked for removal.
+    fn setup_changes(&self, cx: &App) -> Vec<(String, String)> {
+        let Some((_, existing)) = self.editing() else {
+            return Vec::new();
+        };
+        existing
+            .iter()
+            .filter(|row| !row.removing)
+            .filter_map(|row| {
+                let now = row.setup.read(cx).value().trim().to_string();
+                (now != row.setup_was.trim()).then(|| (row.name.clone(), now))
+            })
+            .collect()
+    }
+
     /// The edited workspace's repos marked for removal.
     fn removing(&self) -> Vec<String> {
         self.editing()
@@ -380,7 +425,7 @@ impl NewWorkspaceDialog {
                         return Some("The tracker link must start with https://.".into());
                     }
                 }
-                if filled.is_empty() && removing.is_empty() && issue.is_none() {
+                if filled.is_empty() && removing.is_empty() && issue.is_none() && self.setup_changes(cx).is_empty() {
                     return Some("".into());
                 }
                 if self.converting(cx) {
@@ -443,6 +488,7 @@ impl NewWorkspaceDialog {
             .collect();
         let removing = self.removing();
         let issue = self.issue_change(cx);
+        let setups = self.setup_changes(cx);
         let job = match &self.mode {
             Mode::Create { projects_dir, .. } => Err(projects_dir.clone()),
             Mode::Edit { ws, .. } => Ok(ws.clone()),
@@ -480,6 +526,9 @@ impl NewWorkspaceDialog {
                             if let Some(url) = &issue {
                                 api::set_issue_url(&ws.root, url)?;
                             }
+                            if !setups.is_empty() {
+                                api::set_setup_commands(&ws, &setups)?;
+                            }
                             if removing.is_empty() && repos.is_empty() {
                                 return Ok((NewWorkspaceEvent::Edited, Vec::new(), Vec::new()));
                             }
@@ -513,9 +562,16 @@ impl NewWorkspaceDialog {
 
     fn issue_input(&self) -> Option<Entity<InputState>> {
         match &self.mode {
+            // a plain folder's tracker link is not read anywhere
+            Mode::Edit { ws, .. } if ws.folder => None,
             Mode::Edit { issue, .. } => Some(issue.clone()),
             Mode::Create { .. } => None,
         }
+    }
+
+    /// Editing a plain folder: only its setup command can change.
+    fn folder(&self) -> bool {
+        self.editing().is_some_and(|(ws, _)| ws.folder)
     }
 
     /// The note under a repo row, indented to start under the source field.
@@ -532,7 +588,9 @@ impl NewWorkspaceDialog {
             .iter()
             .enumerate()
             .map(|(ix, row)| {
-                let note = if row.removing {
+                let note = if ws.folder {
+                    ("New worktrees go in ~/.tandom/worktrees".to_string(), theme::muted())
+                } else if row.removing {
                     let mut text = "Moves out of the workspace (not deleted)".to_string();
                     if !row.worktrees.is_empty() {
                         let what = if ws.single_repo { "finishes worktree" } else { "removes its worktree in" };
@@ -576,11 +634,37 @@ impl NewWorkspaceDialog {
                             )
                             // where the folder button is on a new row, so the buttons line up
                             .child(div().flex_none().size(px(28.)))
-                            .child(ui::icon_button(ui::eid(tooltip_id, ix), icon, busy).when(!busy, |b| {
-                                b.on_click(cx.listener(move |this, _, _, cx| this.toggle_removing(ix, cx)))
-                            })),
+                            .map(|line| {
+                                if ws.folder {
+                                    return line.child(div().flex_none().size(px(28.)));
+                                }
+                                line.child(ui::icon_button(ui::eid(tooltip_id, ix), icon, busy).when(!busy, |b| {
+                                    b.on_click(cx.listener(move |this, _, _, cx| this.toggle_removing(ix, cx)))
+                                }))
+                            }),
                     )
                     .child(Self::note(note.0, note.1))
+                    .when(!row.removing, |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .w(px(130.))
+                                        .flex_none()
+                                        .text_size(theme::font_small())
+                                        .text_color(theme::muted())
+                                        .child("Setup"),
+                                )
+                                .child(div().flex_1().min_w_0().child(
+                                    Input::new(&row.setup).id(ui::eid("edit-ws-setup", ix)).disabled(busy),
+                                ))
+                                // under the two buttons of the row above
+                                .child(div().flex_none().w(px(62.))),
+                        )
+                    })
             })
             .collect()
     }
@@ -659,6 +743,7 @@ impl Render for NewWorkspaceDialog {
             Some(_) => "Each repo has its own folder in main/. A removed repo's clone is moved out of the workspace, not deleted.".to_string(),
         };
         let existing_rows = self.existing_rows(busy, converting, cx);
+        let folder = self.folder();
 
         let repo_rows = self.rows.iter().enumerate().map(|(ix, row)| {
             let id = row.id;
@@ -747,10 +832,14 @@ impl Render for NewWorkspaceDialog {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(ui::field_label("Repos: a git URL to clone, or a folder with a clone on this computer"))
+                    .child(ui::field_label(if folder {
+                        "Project"
+                    } else {
+                        "Repos: a git URL to clone, or a folder with a clone on this computer"
+                    }))
                     .children(existing_rows)
                     .children(repo_rows)
-                    .child(
+                    .when(!folder, |col| col.child(
                         div().flex().items_center().gap(px(10.)).child(
                             ui::fade_row("new-ws-add-repo", theme::border_input())
                                 .flex()
@@ -769,8 +858,8 @@ impl Render for NewWorkspaceDialog {
                                     b.on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx)))
                                 }),
                         ),
-                    )
-                    .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(hint)),
+                    ))
+                    .when(!folder, |col| col.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(hint))),
             )
             .when_some(self.issue_input(), |col, issue| {
                 col.child(

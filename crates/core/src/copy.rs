@@ -7,7 +7,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use wait_timeout::ChildExt;
@@ -71,7 +71,7 @@ pub fn copy(src: &Path, dst: &Path) -> Result<Option<Method>, String> {
 
 /// Runs `cp <flags> -- src dst`; output is discarded so a hung cp can't block past the timeout.
 fn run_cp(program: &Path, flags: &[&str], src: &Path, dst: &Path) -> bool {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::env::command(program);
     cmd.args(flags).arg("--").arg(src).arg(dst).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
         return false;

@@ -273,10 +273,27 @@ pub fn create_ticket(
     branch: &str,
     choices: &[RepoChoice],
 ) -> Result<CreateResult, String> {
+    create_ticket_reporting(ws, key, branch, choices, &mut |_| {})
+}
+
+/// [`create_ticket`], saying what it is doing while it does it ("backend: fetching origin/main",
+/// "backend: creating worktree on feature/LOGIN-42"). The fetches make this take seconds to
+/// minutes, so a dialog that shows these lines is the difference between "it is working" and
+/// "it is stuck".
+///
+/// `on_step` is called on the thread doing the work, before the step it names is done, so it
+/// must return at once: pass the line to the UI, never wait for it.
+pub fn create_ticket_reporting(
+    ws: &Workspace,
+    key: &str,
+    branch: &str,
+    choices: &[RepoChoice],
+    on_step: &mut dyn FnMut(&str),
+) -> Result<CreateResult, String> {
     if ws.folder {
         return Err(format!("{} is a folder, not a workspace: it has no tickets.", ws.name));
     }
-    let mut log = crate::ops::CollectLog::default();
+    let mut log = crate::ops::ReportLog::new(on_step);
     let ticket = crate::ops::create_ticket_logged(ws, key, branch, choices, &mut log)?;
     Ok(CreateResult { ticket, warnings: log.warnings })
 }
@@ -610,10 +627,14 @@ pub fn notify_native(title: &str, body: &str) {
 // Claude and Codex
 // ---------------------------------------------------------------------------------------------
 
-pub use crate::cli::{installed as installed_cli, latest as latest_cli, update_available as cli_update_available, InstalledCli, UpdateWay};
+pub use crate::cli::{
+    installed as installed_cli, installed_once as installed_cli_once, latest as latest_cli,
+    update_available as cli_update_available, InstalledCli, UpdateWay,
+};
 pub use crate::agent::{
-    claude_efforts, claude_model_families, claude_models, claude_permission_modes, codex_permission_modes, efforts_for,
-    is_full_access, models_for, permission_modes_for, api_key_in_env, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions,
+    claude_efforts, claude_model_families, claude_models, claude_permission_modes, cli_too_old_for, codex_permission_modes,
+    efforts_for, is_full_access, min_cli_version, models_for, note_cli_refused, permission_modes_for, api_key_in_env,
+    AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions,
     ClaudeSession, EffortChoice, ModelChoice, ModelFamily, PastSession, PermissionChoice, Provider, Question, QuestionOption,
     RateWindow, TranscriptItem, LATEST_CLAUDE_MODEL,
 };
@@ -831,6 +852,30 @@ mod tests {
         fs::write(&file, "x").unwrap();
         assert_eq!(attachment_from_path(&file), Ok(Attachment::File(file)));
         assert!(list_past_sessions(&gone).is_empty());
+    }
+
+    #[test]
+    fn a_model_the_installed_cli_is_too_old_for_is_known_before_it_is_picked() {
+        // the listed requirement is keyed on a model that is really offered
+        let needed = min_cli_version(LATEST_CLAUDE_MODEL).expect("the newest model's requirement is listed");
+        assert_eq!(cli_too_old_for(LATEST_CLAUDE_MODEL, Some("2.1.159")).as_deref(), Some(needed.as_str()));
+        assert_eq!(cli_too_old_for(LATEST_CLAUDE_MODEL, Some(&needed)), None, "exactly the version asked for is enough");
+        assert_eq!(cli_too_old_for(LATEST_CLAUDE_MODEL, Some("9.0.0")), None);
+        // nothing known, or a CLI that did not say its version: the model is offered
+        assert_eq!(cli_too_old_for("claude-made-up-9", Some("2.1.159")), None);
+        assert_eq!(cli_too_old_for(LATEST_CLAUDE_MODEL, None), None);
+
+        // what the CLI says when it refuses one, and what it says about anything else
+        let refusal = "API Error: 400 Claude Code 2.1.159 does not support this model; version 2.1.280 or newer is required. \
+                       Run 'claude update', or update the Claude desktop app, then try again.";
+        assert_eq!(note_cli_refused("claude-test-only-1", refusal).as_deref(), Some("2.1.280"));
+        assert_eq!(note_cli_refused("claude-test-only-2", "API Error: 500 Internal server error"), None);
+        assert_eq!(note_cli_refused("claude-test-only-2", "does not support this model; version soon or newer is required"), None);
+
+        // and from then on the picker greys that model out without being told again
+        assert_eq!(cli_too_old_for("claude-test-only-1", Some("2.1.159")).as_deref(), Some("2.1.280"));
+        assert_eq!(cli_too_old_for("claude-test-only-1", Some("2.1.280")), None);
+        assert_eq!(cli_too_old_for("claude-test-only-2", Some("2.1.159")), None);
     }
 
     #[test]

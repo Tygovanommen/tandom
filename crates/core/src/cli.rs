@@ -20,6 +20,7 @@
 //!   was written). They are the ones Codex's README gives for installing it.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -77,7 +78,31 @@ pub fn installed(provider: Provider) -> InstalledCli {
     let update = program.as_deref().map_or(UpdateWay::Unknown, |program| {
         update_way(provider, &std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf()))
     });
-    InstalledCli { provider, program, version, update }
+    let found = InstalledCli { provider, program, version, update };
+    remember(&found);
+    found
+}
+
+/// What [`installed`] last found, one entry per provider at most.
+static FOUND: Mutex<Vec<InstalledCli>> = Mutex::new(Vec::new());
+
+fn remember(cli: &InstalledCli) {
+    let Ok(mut found) = FOUND.lock() else {
+        return;
+    };
+    match found.iter_mut().find(|other| other.provider == cli.provider) {
+        Some(other) => *other = cli.clone(),
+        None => found.push(cli.clone()),
+    }
+}
+
+/// *blocking* the first time per provider (it runs the CLI's `--version`), free afterwards:
+/// what [`installed`] last found, looked up once if it has not run yet. For a screen that only
+/// wants the version in passing and should not start a CLI every time it is drawn; the settings
+/// re-check with [`installed`] and this follows along.
+pub fn installed_once(provider: Provider) -> InstalledCli {
+    let known = FOUND.lock().ok().and_then(|found| found.iter().find(|cli| cli.provider == provider).cloned());
+    known.unwrap_or_else(|| installed(provider))
 }
 
 /// *blocking* (one request, a second or so). The latest released version of `provider`'s CLI.

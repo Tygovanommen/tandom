@@ -120,6 +120,29 @@ impl Log for CollectLog {
     }
 }
 
+/// A [`Log`] that hands every step to `report` the moment it happens and keeps the warnings for
+/// the end. For an operation long enough that the user needs to see it is still going: `report`
+/// runs on the thread doing the work, so it should only pass the line on (a channel), never wait.
+pub struct ReportLog<'a> {
+    report: &'a mut dyn FnMut(&str),
+    pub warnings: Vec<String>,
+}
+
+impl<'a> ReportLog<'a> {
+    pub fn new(report: &'a mut dyn FnMut(&str)) -> Self {
+        ReportLog { report, warnings: Vec::new() }
+    }
+}
+
+impl Log for ReportLog<'_> {
+    fn step(&mut self, text: &str) {
+        (self.report)(text);
+    }
+    fn warn(&mut self, text: &str) {
+        self.warnings.push(text.to_string());
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------------------------
@@ -338,6 +361,9 @@ fn add_worktree_in(
     }
     if has_origin {
         // the ticket branch may already exist on the remote (pushed by a colleague); fails quietly when it doesn't
+        // Its own step: this is a second fetch, and without one the last line stands still for
+        // as long as it takes, which reads as a hang.
+        log.step(&format!("{repo}: looking for {branch} on origin"));
         let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
         git::run_timeout(&main_repo, git::FETCH_TIMEOUT, &["fetch", "origin", &refspec]);
     }

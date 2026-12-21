@@ -359,7 +359,7 @@ pub fn cleanup() {
 /// Starts `app` once this process has exited (call right before quitting).
 pub fn relaunch_after_exit(app: &Path) -> Result<(), String> {
     let pid = std::process::id().to_string();
-    std::process::Command::new("/bin/sh")
+    crate::env::command("/bin/sh")
         .args(["-c", r#"while kill -0 "$0" 2>/dev/null; do sleep 0.1; done; open "$1""#, &pid])
         .arg(app)
         .stdin(Stdio::null())

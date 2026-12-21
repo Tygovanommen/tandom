@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::motion::{transition, Transition};
 use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
-use gpui_kit::component::{Selectable, WindowExt as _};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Selectable, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -360,6 +361,25 @@ pub enum ButtonKind {
 /// A text button, 28 px high. `disabled` buttons are dimmed and must not get an `on_click`.
 /// The colour brightens on hover (120 ms) and the button dips slightly while pressed.
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: ButtonKind, disabled: bool) -> Fade {
+    button_frame(id, kind, disabled).child(label.into())
+}
+
+/// A [`button`] with a spinner where its label starts: the button that set a job going, saying
+/// so while the job runs. Always disabled, since pressing it again would do nothing.
+pub fn busy_button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: ButtonKind) -> Fade {
+    let colour = match kind {
+        ButtonKind::Primary(_) => theme::on_accent(),
+        ButtonKind::Secondary => theme::text(),
+        ButtonKind::Danger => theme::red_text(),
+    };
+    button_frame(id, kind, true)
+        .gap(px(6.))
+        .child(div().flex_none().child(Spinner::new().with_size(px(13.)).color(colour)))
+        .child(label.into())
+}
+
+/// The look of a button without its contents, so a plain one and a busy one are the same button.
+fn button_frame(id: impl Into<ElementId>, kind: ButtonKind, disabled: bool) -> Fade {
     let rest = match kind {
         ButtonKind::Primary(accent) => accent,
         ButtonKind::Secondary | ButtonKind::Danger => theme::border_input(),
@@ -386,7 +406,6 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Bu
                 b.cursor_pointer().active(|s| s.opacity(0.82))
             }
         })
-        .child(label.into())
 }
 
 /// The Cancel button of a dialog: closes it. Dimmed and not clickable while `busy`.

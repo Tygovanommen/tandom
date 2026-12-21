@@ -576,9 +576,14 @@ impl ClaudePanel {
         };
         let resolved_model =
             self.sessions.get(self.active).and_then(known).or_else(|| self.sessions.iter().rev().find_map(known));
+        // Claude always starts on a concrete model: the settings' default, else the latest.
+        let model = self
+            .settings
+            .default_model_for(provider)
+            .or_else(|| (provider == Provider::Claude).then(|| api::LATEST_CLAUDE_MODEL.to_string()));
         SessionInfo {
             provider,
-            model: self.settings.default_model_for(provider),
+            model,
             effort: self.settings.default_effort_for(provider),
             resolved_model,
             ..Default::default()

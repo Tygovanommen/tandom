@@ -59,7 +59,8 @@
 //!   is parsed here; the `SDKSystemMessage` type on the TypeScript SDK page could not be read
 //!   (the page is cut off before it) and the CLI binary is compiled, so
 //!   its init object could not be read either. If the field is absent or not a string,
-//!   `SessionStarted` carries `model: None` and the picker just says "Default".
+//!   `SessionStarted` carries `model: None`; the picker then falls back to the session's chosen
+//!   model (Claude always has one) rather than naming the resolved id.
 //! - When `system`/`init` is printed with stream-json input: at process start, or only once the
 //!   first prompt arrives. If it is the latter, `SessionStarted` for a new conversation arrives
 //!   after the first [`Session::send`], not right after [`Session::start`].

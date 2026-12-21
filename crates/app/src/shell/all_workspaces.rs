@@ -89,13 +89,13 @@ impl Shell {
                     "current".to_string()
                 } else if on_rail.contains(&ws_ix) {
                     "open".to_string()
-                } else if ws.folder {
+                } else if ws.folder && ws.tickets.len() == 1 {
                     "folder".to_string()
                 } else {
                     match ws.tickets.len().saturating_sub(1) {
                         0 => String::new(),
-                        1 => "1 ticket".to_string(),
-                        n => format!("{n} tickets"),
+                        1 => "1 worktree".to_string(),
+                        n => format!("{n} worktrees"),
                     }
                 };
                 (ws_ix, ws.name.clone().into(), WorkspaceAccent::for_index(ws_ix), note.into(), active == Some(ws_ix))

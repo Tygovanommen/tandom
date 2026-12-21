@@ -92,7 +92,7 @@ impl NewTicketDialog {
 
     /// Reads the branch pattern and each repo's base branch, to show what will happen.
     fn load_defaults(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let config_file = self.workspace.root.join(config::FILE_NAME);
+        let config_file = self.workspace.tickets_root.join(config::FILE_NAME);
         let main_repos: Vec<(String, std::path::PathBuf)> = self
             .workspace
             .tickets
@@ -316,7 +316,7 @@ impl Render for NewTicketDialog {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(ui::field_label("Ticket key"))
+                    .child(ui::field_label("Name"))
                     .child(Input::new(&self.key).id("new-ticket-key").disabled(busy)),
             )
             .child(

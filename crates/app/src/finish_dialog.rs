@@ -175,7 +175,7 @@ impl Render for FinishDialog {
                                 }),
                             ),
                         )
-                        .child(cancel("Keep ticket")),
+                        .child(cancel("Keep worktree")),
                 ),
             Phase::ConfirmDiscard => {
                 let lost = self.uncommitted();
@@ -201,7 +201,7 @@ impl Render for FinishDialog {
                             ui::button("finish-discard-confirm", "Yes, discard and finish", ui::ButtonKind::Danger, false)
                                 .on_click(cx.listener(|this, _, window, cx| this.finish(true, window, cx))),
                         )
-                        .child(cancel("Keep ticket")),
+                        .child(cancel("Keep worktree")),
                 )
             }
             Phase::Done(result) => body

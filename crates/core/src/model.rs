@@ -27,15 +27,28 @@ pub struct Workspace {
     pub root: PathBuf,
     /// True when `main/` is itself the clone (one repo, no sub-folders per repo).
     pub single_repo: bool,
-    /// A plain folder opened with "Open folder…" ([`load_folder`]): no `.workspace.json`, no
-    /// tickets. Its one ticket is the folder itself (`is_main`, named after the folder) with one
-    /// repo, the folder, which need not be a git checkout. Also `single_repo`.
+    /// A plain folder opened with "Open folder…" ([`load_folder`]): no `.workspace.json`. Its
+    /// first ticket is the folder itself (`is_main`, named after the folder) with one repo, the
+    /// folder, which need not be a git checkout. Also `single_repo`. When it is a checkout it can
+    /// have tickets too; they live in [`Workspace::tickets_root`], not next to it.
     pub folder: bool,
+    /// Where the tickets and the `.workspace.json` live: `root`, except for a [`folder`](Self::folder)
+    /// that is a git checkout, whose tickets go in a workspace of their own that Tandom keeps for
+    /// it ([`folder_tickets_root`]). Equal to `root` for a folder that can have no tickets.
+    pub tickets_root: PathBuf,
     /// `main` first, then ticket folders sorted by name.
     pub tickets: Vec<Ticket>,
     /// The issue tracker's page of a ticket, `{ticket}` standing for its key
     /// (`issueUrl` in the config); see [`issue_link`].
     pub issue_url: Option<String>,
+}
+
+impl Workspace {
+    /// Whether tickets can be made here: always in a workspace, in a plain folder only when it is a
+    /// git checkout.
+    pub fn has_tickets(&self) -> bool {
+        !self.folder || self.tickets_root != self.root
+    }
 }
 
 /// One folder in a workspace: `main` or a ticket such as `LOGIN-42`.
@@ -240,12 +253,18 @@ pub fn load_workspace(root: &Path) -> Option<Workspace> {
             Ticket { name: ticket, dir, is_main, repos }
         })
         .collect();
-    Some(Workspace { name, root: root.to_path_buf(), single_repo, folder: false, tickets, issue_url })
+    Some(Workspace { name, root: root.to_path_buf(), single_repo, folder: false, tickets_root: root.to_path_buf(), tickets, issue_url })
 }
 
 /// A folder opened on its own: its workspace when it has a `.workspace.json`, else a workspace
-/// whose one ticket and one repo are the folder itself. `None` when it is not a folder.
+/// whose first ticket and one repo are the folder itself, followed by the tickets made for it
+/// when it is a git checkout ([`folder_tickets_root`]). `None` when it is not a folder.
 pub fn load_folder(dir: &Path) -> Option<Workspace> {
+    load_folder_in(dir, &tickets_home())
+}
+
+/// [`load_folder`] with the folder workspaces under `home` instead of [`tickets_home`].
+pub(crate) fn load_folder_in(dir: &Path, home: &Path) -> Option<Workspace> {
     if !dir.is_dir() {
         return None;
     }
@@ -254,8 +273,42 @@ pub fn load_folder(dir: &Path) -> Option<Workspace> {
     }
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
     let repo = TicketRepo { name: name.clone(), dir: dir.to_path_buf(), kind: RepoKind::Clone };
-    let ticket = Ticket { name: name.clone(), dir: dir.to_path_buf(), is_main: true, repos: vec![repo] };
-    Some(Workspace { name, root: dir.to_path_buf(), single_repo: true, folder: true, tickets: vec![ticket], issue_url: None })
+    let mut tickets = vec![Ticket { name: name.clone(), dir: dir.to_path_buf(), is_main: true, repos: vec![repo] }];
+    let tickets_root = if is_git_dir(dir) { folder_tickets_root_in(dir, home) } else { dir.to_path_buf() };
+    // Only when its `main` still leads to this folder: a folder moved since gets a new one.
+    if tickets_root != dir && same_dir(&tickets_root.join(MAIN), dir) {
+        if let Some(own) = load_workspace(&tickets_root) {
+            tickets.extend(own.tickets.into_iter().filter(|t| !t.is_main).map(|mut t| {
+                for r in &mut t.repos {
+                    r.name = name.clone();
+                }
+                t
+            }));
+        }
+    }
+    Some(Workspace { name, root: dir.to_path_buf(), single_repo: true, folder: true, tickets_root, tickets, issue_url: None })
+}
+
+/// The folder that holds the workspaces Tandom keeps for the tickets of plain folders:
+/// `~/.tandom/worktrees`. Not in the projects folder (they are not workspaces of their own) and
+/// without spaces in the path (scripts and dev servers in a ticket run from there).
+pub fn tickets_home() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(".tandom").join("worktrees")
+}
+
+/// Where the tickets of plain folder `dir` go: a single-repo workspace whose `main` is a link to
+/// `dir`, so making, updating and finishing tickets work as in any workspace. Named after the
+/// folder plus a hash of its path, so two folders with the same name do not share one.
+/// Nothing is made on disk here.
+pub fn folder_tickets_root(dir: &Path) -> PathBuf {
+    folder_tickets_root_in(dir, &tickets_home())
+}
+
+pub(crate) fn folder_tickets_root_in(dir: &Path, home: &Path) -> PathBuf {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "folder".into());
+    // FNV-1a: the same folder must give the same name in every build (std's hasher may change)
+    let hash = dir.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    home.join(format!("{name}-{:08x}", hash as u32))
 }
 
 fn multi_repos(config_repos: &[String], main: &Path, dir: &Path, is_main: bool) -> Vec<TicketRepo> {

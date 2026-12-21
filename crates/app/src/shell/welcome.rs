@@ -37,11 +37,11 @@ impl Shell {
         let found = self.workspaces.len();
         let lead = if found == 0 {
             format!(
-                "Every project gets a workspace, every ticket its own folder with a git worktree of each repo, and Claude works next to your code. No workspaces in {} yet: start with one of these.",
+                "Every project gets a workspace, every task its own worktree of each repo, and Claude works next to your code. No workspaces in {} yet: start with one of these.",
                 self.projects_dir.display()
             )
         } else {
-            "Every project gets a workspace, every ticket its own folder with a git worktree of each repo, and Claude works next to your code.".to_string()
+            "Every project gets a workspace, every task its own worktree of each repo, and Claude works next to your code.".to_string()
         };
         let mut actions = Vec::new();
         if found > 0 {
@@ -74,7 +74,7 @@ impl Shell {
             "welcome-open-folder",
             assets::ICON_FOLDER_OPEN,
             "Open a folder",
-            "Any folder, without tickets".into(),
+            "Any folder, no workspace needed".into(),
             accent,
             cx.listener(|this, _, window, cx| this.open_folder(window, cx)),
         ));

@@ -5,7 +5,7 @@
 <h1 align="center">Tandom</h1>
 
 <p align="center">
-  <b>One window for all your projects. Backend and frontend side by side. A ticket is a tab, and Claude sits next to your code.</b>
+  <b>One window for all your projects. Backend and frontend side by side. A worktree is a tab, and Claude sits next to your code.</b>
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 
 Working on several tickets that each touch a backend and a frontend repo usually means stashing,
 switching branches, or juggling a pile of editor windows. Tandom gives every project a workspace,
-every ticket its own folder with a [git worktree](https://git-scm.com/docs/git-worktree) of each
+every task its own [git worktree](https://git-scm.com/docs/git-worktree) of each
 repo, and one Claude panel that can read and change all of them.
 
 It is a small native app written in Rust with [GPUI](https://gpui.rs). It is not a full IDE: it has
@@ -38,16 +38,17 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 - **Several repos per workspace.** One file tree, one search and one Claude conversation across
   backend and frontend. Add or remove repos later with *Edit workspace…* in the workspace
   switcher.
-- **Tickets as worktrees.** *New ticket* creates a worktree in every repo you tick, on
-  `feature/<ticket>`, and copies `.env`, `vendor/` and `node_modules/` from your main checkout.
-  *Finish ticket* removes them again and refuses while there is uncommitted work.
-- **From ticket to pull request.** The ticket menu has *Create pull request…* (one title and
+- **Worktrees.** *New worktree* creates a git worktree in every repo you tick, on
+  `feature/<name>`, and copies `.env`, `vendor/` and `node_modules/` from your main checkout.
+  *Finish* removes them again and refuses while there is uncommitted work. Name it after a ticket
+  (`LOGIN-42`) and the issue tracker link below finds its page.
+- **From worktree to pull request.** The worktree menu has *Create pull request…* (one title and
   description for every repo; branches that are not pushed yet are pushed first) and *Update from
   base branch…* (merge or rebase the branch each repo started from). The title bar shows the
-  ticket's pull requests with their checks and review, and the ticket menu shows them for every
-  ticket, so a merged one is easy to spot before *Finish*. It works through the `gh` and `glab`
+  worktree's pull requests with their checks and review, and the worktree menu shows them for every
+  worktree, so a merged one is easy to spot before *Finish*. It works through the `gh` and `glab`
   CLIs, for GitHub and GitLab. Set an issue tracker link in *Edit workspace…*
-  (`https://acme.atlassian.net/browse/{ticket}`) and the ticket menu opens the ticket's page,
+  (`https://acme.atlassian.net/browse/{ticket}`) and the worktree menu opens the ticket's page,
   and new pull requests link to it.
 - **Clone a repository.** Paste any git URL (HTTPS, `git@host:…`, `ssh://user@host:port/…`) or pick
   one of your repos on GitHub or GitLab, including GitHub Enterprise and self-hosted GitLab. The
@@ -58,7 +59,7 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   popup, a Commit view with side-by-side or unified diffs, and a Git Log with the commit graph.
   See [Git in detail](#git-in-detail) below.
 - **Search.** Double `Shift` (or `Cmd/Ctrl+Shift+O`) finds files by name and text across all repos
-  of the ticket. In the file tree, just start typing a name to jump to it.
+  of the worktree. In the file tree, just start typing a name to jump to it.
 - **Autosave and local history.** Files save themselves, as in PhpStorm: 15 seconds after you
   stop typing, when you click into the terminal or the Claude panel, when you leave the window or
   close the tab, and before a commit or another git action. Every save is kept for a week:
@@ -69,7 +70,7 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 - **Terminal.** A real terminal along the bottom of the window: your login shell, colours, `vim`,
   `htop`, `npm run dev`, Ctrl+C. Opening it starts one tab per repo, already in that repo's folder
   and named after it, so you never have to `cd`; `+` opens another shell in the repo of the tab
-  you're on. The tabs keep running while you look at another ticket.
+  you're on. The tabs keep running while you look at another worktree.
 - **Markdown preview with Run buttons.** A `.md` file opens as a preview (switch to Editor or Split
   at the top right). Code blocks tagged `bash`, `sh`, `zsh`, `shell` or `console` get a **Run**
   button that types them into the terminal of the repo the file is in (a new tab for that repo when
@@ -81,12 +82,12 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   left out.
 - **Claude panel, with Claude or Codex.** Runs the [Claude Code CLI](https://code.claude.com) or
   OpenAI's [Codex CLI](https://github.com/openai/codex) you already have. Several sessions per
-  ticket, history, model, effort and permission pickers per session, file and image attachments,
+  worktree, history, model, effort and permission pickers per session, file and image attachments,
   a queue for prompts sent while it works (edit them in place, or send one now), and settings for
   the default provider, login or API key, and sounds. On a bigger job the task list Claude keeps
   for itself shows as a card above the input: what is done, what runs now and what is left.
 - **`@` a file, `/` a skill.** Type `@` and a part of a file's name in the Claude input to pick
-  a file of the ticket; its path goes into the prompt. A prompt that starts with `/` lists your
+  a file of the worktree; its path goes into the prompt. A prompt that starts with `/` lists your
   skills and commands (your own, the repo's, those of plugins) with what they do. Up and Down
   choose, `Enter` or `Tab` picks, `Esc` closes the list. The `/` list is for Claude Code; Codex
   has no such commands.
@@ -106,7 +107,7 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 <details id="git-in-detail">
 <summary><b>Git in detail</b></summary>
 
-- **VCS widget.** Next to the ticket in the title bar: the branch (or "2 branches") with a blue ↙
+- **VCS widget.** Next to the worktree in the title bar: the branch (or "2 branches") with a blue ↙
   and a green ↗ when there are commits to pull or to push.
 - **Branches popup.** Search with a Fetch button, Update Project, Commit, Push, New Branch,
   Checkout Tag or Revision, then per repo the Local and Remote branches as a tree (`feature/` is a
@@ -203,7 +204,7 @@ signed in. A workspace is a folder like this:
 ~/PhpstormProjects/acme/       a workspace
   .workspace.json              repos, base branches, branch pattern
   main/backend  main/frontend  your real clones
-  LOGIN-42/backend  frontend   a ticket: worktrees on feature/LOGIN-42
+  LOGIN-42/backend  frontend   a worktree: one per repo, on feature/LOGIN-42
 ```
 
 Workspaces made with the PhpStorm plugin show up right away. To add one in Tandom, click **+** at
@@ -216,7 +217,7 @@ usually you only paste. Tandom then:
 - clones each URL into `main/<repo>`, or **moves** an existing clone there (its worktrees keep
   working, and a link at its old place points to the new one);
 - puts a workspace with a single repo in `main/` itself (adding a second repo later moves it to
-  `main/<repo>`, as long as no ticket has a checkout of it);
+  `main/<repo>`, as long as no worktree has a checkout of it);
 - opens the new workspace's `main`.
 
 It refuses a name that is taken and folders it must not move (a worktree, a link, a clone inside
@@ -224,10 +225,12 @@ another workspace). If a clone fails, everything it did is undone.
 
 To work in a folder without making a workspace, click the folder button under **+** (or *Open
 folder…* in the workspace menu or the File menu) and pick any folder. The file tree, editor,
-terminal, git and Claude all work, but there are no tickets. A folder with a `.workspace.json`
-opens as that workspace, and a ticket folder of a known workspace opens that ticket. Opened folders
-stay listed until you close them from the rail (right-click the badge > Close); nothing on disk
-changes.
+terminal, git and Claude all work. A folder that is a git checkout can have worktrees too: they
+go in `~/.tandom/worktrees/<folder>-<hash>/`, never inside the folder itself, and Update
+from base, Create pull request and Finish work as in a workspace. A folder with a `.workspace.json`
+opens as that workspace, and a worktree folder of a known workspace opens that worktree. Opened folders
+stay listed until you close them from the rail (right-click the badge > Close); closing one leaves
+its worktrees on disk.
 
 ## Keyboard shortcuts
 
@@ -256,7 +259,7 @@ changes.
   left), or per session with the shield button under the input. "Full access" runs every tool without asking, shell commands
   included; the button turns red while a session uses it. In a `main` tab Claude works in your
   real clones.
-- **Finish ticket removes the ticket folder.** Uncommitted and untracked files block it, and
+- **Finish removes the worktree folder.** Uncommitted and untracked files block it, and
   commits stay on the branch in `main/`. Files that git ignores (a locally edited `.env`, a sqlite
   file) are removed with the folder; the Finish dialog lists the ones that differ from `main/`
   first.
@@ -271,7 +274,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 scripts/verify-ui.sh                                   # Linux: drives the real UI on a virtual display
 ```
 
-- `crates/core` holds all logic (git, tickets, Claude and Codex CLIs, search) and has no GUI code.
+- `crates/core` holds all logic (git, worktrees, Claude and Codex CLIs, search) and has no GUI code.
 - `crates/app` is the interface, built on [gpui-kit](https://github.com/longbridge/gpui-kit).
 - `docs/GPUI_NOTES.md` collects the GPUI patterns and pitfalls the app relies on.
 

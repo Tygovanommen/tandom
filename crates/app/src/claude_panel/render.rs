@@ -184,13 +184,13 @@ impl ClaudePanel {
         let empty = if !self.history_loaded {
             Some("Looking for earlier sessions…")
         } else if self.history.is_empty() {
-            Some("No earlier sessions of Claude Code or Codex in this ticket folder.")
+            Some("No earlier sessions of Claude Code or Codex in this worktree.")
         } else {
             None
         };
         v_flex()
             .w(px(360.))
-            .child(popover_title("Earlier sessions in this ticket"))
+            .child(popover_title("Earlier sessions in this worktree"))
             .when_some(empty, |list, text| list.child(div().px_2().py_1().text_color(theme::muted()).child(text)))
             .child(v_flex().id("claude-history-list").max_h(px(320.)).overflow_y_scroll().children(rows))
     }
@@ -494,9 +494,9 @@ impl ClaudePanel {
             .gap(px(6.))
             .text_center()
             .child(provider_mark(provider, px(22.)))
-            .child(div().mt(px(4.)).font_weight(FontWeight::SEMIBOLD).child(format!("Ask {name} about this ticket")))
+            .child(div().mt(px(4.)).font_weight(FontWeight::SEMIBOLD).child(format!("Ask {name} about this worktree")))
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!(
-                "It works in the ticket folder and can read and edit {repos}. Switch between Claude and Codex with the button under the input."
+                "It works in this worktree and can read and edit {repos}. Switch between Claude and Codex with the button under the input."
             )))
             .children(permission);
 
@@ -523,9 +523,9 @@ impl ClaudePanel {
             (
                 assets::ICON_SEARCH,
                 "Review the changes on this branch",
-                "Review the changes on this ticket's branch in every repo and point out anything risky.".into(),
+                "Review the changes on this worktree's branch in every repo and point out anything risky.".into(),
             ),
-            (assets::ICON_CHECK, "Run the tests and fix what fails", "Run the tests of every repo in this ticket and fix what fails.".into()),
+            (assets::ICON_CHECK, "Run the tests and fix what fails", "Run the tests of every repo in this worktree and fix what fails.".into()),
             (assets::ICON_FOLDER, "Explain how the code fits together", explain),
         ];
         // Outside git there is no branch to review. The ids stay put so tests keep finding them.

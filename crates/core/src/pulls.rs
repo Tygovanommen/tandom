@@ -1,8 +1,9 @@
-//! Pull requests (GitHub) and merge requests (GitLab) of a ticket's branches: finding the one of
-//! a branch with its checks and review state, and opening a new one.
+//! Pull requests (GitHub, Bitbucket) and merge requests (GitLab) of a ticket's branches: finding
+//! the one of a branch with its checks and review state, and opening a new one.
 //!
-//! As in [`crate::forge`], the account is the one of the host's own CLI (`gh`, `glab`), so this
-//! app stores no tokens; a repo whose `origin` is on neither host simply has no pull requests.
+//! As in [`crate::forge`], the account is the one of the host's own CLI (`gh`, `glab`), or git's
+//! login for bitbucket.org ([`crate::forge::bitbucket`]), so this app stores no tokens; a repo
+//! whose `origin` is on none of these hosts simply has no pull requests.
 //! Every call goes to the host by name (`gh -R host/owner/repo`, `glab api` with
 //! `GITLAB_HOST`), never through the CLI's own idea of the current repo, so a fork or a second
 //! remote can not send it elsewhere.
@@ -25,7 +26,8 @@ pub enum PrState {
     Closed,
 }
 
-/// The checks (GitHub) or pipeline (GitLab) of the request's last commit, together.
+/// The checks (GitHub), pipeline (GitLab) or build statuses (Bitbucket) of the request's last
+/// commit, together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checks {
     /// No checks at all.
@@ -46,7 +48,7 @@ pub enum Review {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequest {
     pub forge: Forge,
-    /// The number on GitHub, the `iid` on GitLab.
+    /// The number on GitHub, the `iid` on GitLab, the `id` on Bitbucket.
     pub number: u64,
     pub title: String,
     /// The web page.
@@ -59,10 +61,10 @@ pub struct PullRequest {
 }
 
 impl PullRequest {
-    /// `#12` on GitHub, `!12` on GitLab, as the hosts write them.
+    /// `#12` on GitHub and Bitbucket, `!12` on GitLab, as the hosts write them.
     pub fn reference(&self) -> String {
         match self.forge {
-            Forge::GitHub => format!("#{}", self.number),
+            Forge::GitHub | Forge::Bitbucket => format!("#{}", self.number),
             Forge::GitLab => format!("!{}", self.number),
         }
     }
@@ -99,10 +101,10 @@ impl PullRequest {
     }
 }
 
-/// "pull request" on GitHub, "merge request" on GitLab.
+/// "pull request" on GitHub and Bitbucket, "merge request" on GitLab.
 pub fn noun(forge: Forge) -> &'static str {
     match forge {
-        Forge::GitHub => "pull request",
+        Forge::GitHub | Forge::Bitbucket => "pull request",
         Forge::GitLab => "merge request",
     }
 }
@@ -116,7 +118,7 @@ pub struct Remote {
     pub path: String,
 }
 
-/// *blocking* (runs git; for a host that is not obviously GitHub or GitLab, asks the CLIs which
+/// *blocking* (runs git; for a host that is not obviously GitHub, GitLab or Bitbucket, asks the CLIs which
 /// of them is logged in to it). Errors say why the repo has no pull requests.
 pub fn remote_of(repo: &Path) -> Result<Remote, String> {
     let remotes = git::remotes(repo);
@@ -125,10 +127,14 @@ pub fn remote_of(repo: &Path) -> Result<Remote, String> {
     };
     let url = git::run(repo, &["remote", "get-url", name]).out();
     let Some((host, path)) = parse_remote_url(&url) else {
-        return Err(format!("{name} ({url}) is not on GitHub or GitLab."));
+        return Err(format!("{name} ({url}) is not on GitHub, GitLab or Bitbucket."));
     };
     let lower = host.to_lowercase();
-    let forge = if lower.contains("github") {
+    let forge = if lower == crate::forge::bitbucket::HOST {
+        Forge::Bitbucket
+    } else if lower.contains("bitbucket") {
+        return Err(format!("{host} is a self-hosted Bitbucket; only bitbucket.org is supported."));
+    } else if lower.contains("github") {
         Forge::GitHub
     } else if lower.contains("gitlab") {
         Forge::GitLab
@@ -137,7 +143,7 @@ pub fn remote_of(repo: &Path) -> Result<Remote, String> {
     } else if logged_in(Forge::GitLab, &host) {
         Forge::GitLab
     } else {
-        return Err(format!("{host} is not GitHub or GitLab, or gh / glab is not logged in to it."));
+        return Err(format!("{host} is not GitHub, GitLab or Bitbucket, or gh / glab is not logged in to it."));
     };
     Ok(Remote { forge, host, path })
 }
@@ -150,6 +156,7 @@ fn logged_in(forge: Forge, host: &str) -> bool {
     let args: &[&str] = match forge {
         Forge::GitHub => &["auth", "status", "--active", "--hostname", host],
         Forge::GitLab => &["auth", "status", "--hostname", host],
+        Forge::Bitbucket => return false,
     };
     run_cli(&cli, args, None).0
 }
@@ -230,6 +237,9 @@ pub fn find(repo: &Path, branch: &str) -> Result<Option<PullRequest>, String> {
 }
 
 fn find_on(remote: &Remote, branch: &str) -> Result<Option<PullRequest>, String> {
+    if remote.forge == Forge::Bitbucket {
+        return Ok(pick(crate::forge::bitbucket::pulls_of(&remote.path, branch)?));
+    }
     let cli = cli(remote.forge)?;
     match remote.forge {
         Forge::GitHub => {
@@ -261,6 +271,7 @@ fn find_on(remote: &Remote, branch: &str) -> Result<Option<PullRequest>, String>
             }
             Ok(Some(pr))
         }
+        Forge::Bitbucket => unreachable!("asked above"),
     }
 }
 
@@ -448,7 +459,11 @@ pub struct NewPull {
 /// the pull request. Never forces a push: a rejected one is the error.
 pub fn create(repo: &Path, new: &NewPull) -> Result<PullRequest, String> {
     let remote = remote_of(repo)?;
-    let cli = cli(remote.forge)?;
+    // before the push: without an account there is nothing to push for
+    match remote.forge {
+        Forge::Bitbucket => crate::forge::bitbucket::check_login()?,
+        forge => drop(cli(forge)?),
+    }
     if new.title.trim().is_empty() {
         return Err("Give it a title.".into());
     }
@@ -462,6 +477,10 @@ pub fn create(repo: &Path, new: &NewPull) -> Result<PullRequest, String> {
     if unpushed {
         gitops::push(repo).map_err(|e| format!("Push failed: {}", e.message))?;
     }
+    if remote.forge == Forge::Bitbucket {
+        return crate::forge::bitbucket::create_pull(&remote.path, new);
+    }
+    let cli = cli(remote.forge)?;
     let title = new.title.trim();
     let (ok, out, err) = match remote.forge {
         Forge::GitHub => {
@@ -494,6 +513,7 @@ pub fn create(repo: &Path, new: &NewPull) -> Result<PullRequest, String> {
             }
             run_cli(&cli, &args, Some(&remote.host))
         }
+        Forge::Bitbucket => unreachable!("opened above"),
     };
     if !ok {
         return Err(cli_error(remote.forge, &out, &err));
@@ -510,7 +530,7 @@ pub fn create(repo: &Path, new: &NewPull) -> Result<PullRequest, String> {
             checks: Checks::None,
             review: None,
         },
-        Forge::GitLab => parse_gitlab(&json),
+        Forge::GitLab | Forge::Bitbucket => parse_gitlab(&json),
     })
 }
 

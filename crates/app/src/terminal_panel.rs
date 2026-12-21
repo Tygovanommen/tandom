@@ -181,6 +181,40 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    /// The tabs, for the agent's `terminal_tabs`: name, folder, whether a command runs in it
+    /// (its shell is not waiting at the prompt), and whether it is the tab shown.
+    pub fn agent_tabs(&self, cx: &App) -> Vec<(String, PathBuf, bool, bool)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, tab)| (tab.label.to_string(), tab.dir.clone(), !tab.view.read(cx).takes_commands(), ix == self.active))
+            .collect()
+    }
+
+    /// The last `lines` lines of tab `which` (its name, or its number from 1), else of the tab
+    /// shown, for the agent's `terminal_read`: the tab's name and the text.
+    pub fn agent_read(&self, which: Option<&str>, lines: usize, cx: &App) -> Result<(String, String), String> {
+        if self.tabs.is_empty() {
+            return Err("No terminal tab is open in this worktree.".into());
+        }
+        let ix = match which.map(str::trim).filter(|w| !w.is_empty()) {
+            None => self.active.min(self.tabs.len() - 1),
+            Some(which) => self
+                .tabs
+                .iter()
+                .position(|tab| tab.label.as_ref() == which)
+                .or_else(|| self.tabs.iter().position(|tab| tab.label.eq_ignore_ascii_case(which)))
+                .or_else(|| which.parse::<usize>().ok().filter(|n| (1..=self.tabs.len()).contains(n)).map(|n| n - 1))
+                .ok_or_else(|| {
+                    let names: Vec<String> = self.tabs.iter().map(|tab| format!("\"{}\"", tab.label)).collect();
+                    format!("There is no terminal tab \"{which}\". The tabs: {}.", names.join(", "))
+                })?,
+        };
+        let tab = &self.tabs[ix];
+        let text = tab.view.read(cx).recent_text(lines).ok_or_else(|| format!("The terminal tab \"{}\" has no shell.", tab.label))?;
+        Ok((tab.label.to_string(), text))
+    }
+
     /// "Add to Claude" in the header: the selection of the shown tab, else its latest output.
     fn add_to_claude(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {

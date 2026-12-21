@@ -1,5 +1,6 @@
 //! Tandom: window setup, global actions and key bindings.
 
+mod app_tools;
 mod assets;
 mod branch_dialog;
 mod branch_popup;
@@ -188,6 +189,10 @@ fn browser_bindings(cx: &mut App) {
 }
 
 fn main() {
+    // Started by an agent's CLI as Tandom's MCP server: pass its messages to the running app.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == tandom_core::app_tools::BRIDGE_ARG) {
+        std::process::exit(tandom_core::app_tools::run_bridge());
+    }
     // Before anything reads the state: settings saved under the old name are moved over.
     tandom_core::api::AppState::move_old_folder();
     // The log file and the crash report (`diagnostics.rs` shows it at the next start).

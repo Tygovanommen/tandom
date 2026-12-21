@@ -78,7 +78,7 @@ impl Shell {
         let active = self.active_workspace().map(|(ix, _)| ix);
         let selected = self.all_selected.min(hits.len().saturating_sub(1));
         let total = self.workspaces.len();
-        let editable = self.active_workspace().is_some_and(|(_, ws)| !ws.folder);
+        let editable = self.active_workspace().is_some_and(|(_, ws)| !ws.folder || ws.has_tickets());
         let rows: Vec<(usize, SharedString, WorkspaceAccent, SharedString, bool)> = hits
             .iter()
             .map(|&ws_ix| {
@@ -172,7 +172,8 @@ impl Shell {
                 }
             })
             .child(ui::menu_separator())
-            // A plain folder has no repos to manage.
+            // A plain folder has no repos to manage, only the setup command of its worktrees,
+            // and only when it is a checkout (else it has no worktrees).
             .when(editable, |menu| {
                 menu.child(
                     ui::menu_row("workspace-edit", false)

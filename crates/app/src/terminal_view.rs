@@ -283,6 +283,11 @@ impl TerminalView {
         }
     }
 
+    /// The last `lines` lines of output, for the agent's `terminal_read`; `None` without a shell.
+    pub fn recent_text(&self, lines: usize) -> Option<String> {
+        Some(self.terminal.as_ref()?.recent_text(lines))
+    }
+
     /// What "Add to Claude" takes from this terminal: the selected text, else the last
     /// [`CAPTURE_LINES`] lines of output. The flag says it is the selection. `None` when there
     /// is nothing to take (no shell, or nothing printed yet).

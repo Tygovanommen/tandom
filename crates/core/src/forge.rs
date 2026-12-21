@@ -1,10 +1,11 @@
-//! Cloning from a code host: listing the user's repos on GitHub and GitLab, and testing a URL
-//! before cloning it (PhpStorm's "Get from Version Control").
+//! Cloning from a code host: listing the user's repos on GitHub, GitLab and Bitbucket, and
+//! testing a URL before cloning it (PhpStorm's "Get from Version Control").
 //!
 //! The account is the one of the host's own CLI, `gh` for GitHub and `glab` for GitLab: they
 //! keep their token in the keychain and work for GitHub Enterprise and self-hosted GitLab, so
-//! this app stores no tokens. Without the CLI, or when it is not logged in, the user gets the
-//! command to run, and can always paste a URL instead.
+//! this app stores no tokens. Bitbucket has no such CLI: there it is the login git's credential
+//! helper keeps for bitbucket.org (see [`bitbucket`]). Without the CLI, or when it is not logged
+//! in, the user gets the command to run, and can always paste a URL instead.
 
 use std::io::Read;
 use std::path::Path;
@@ -16,6 +17,8 @@ use wait_timeout::ChildExt;
 
 use crate::{env, git};
 
+pub mod bitbucket;
+
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -23,6 +26,8 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum Forge {
     GitHub,
     GitLab,
+    /// Bitbucket Cloud only (bitbucket.org).
+    Bitbucket,
 }
 
 impl Forge {
@@ -30,6 +35,7 @@ impl Forge {
         match self {
             Forge::GitHub => "GitHub",
             Forge::GitLab => "GitLab",
+            Forge::Bitbucket => "Bitbucket",
         }
     }
 
@@ -38,14 +44,16 @@ impl Forge {
         match self {
             Forge::GitHub => "github.com",
             Forge::GitLab => "gitlab.com",
+            Forge::Bitbucket => bitbucket::HOST,
         }
     }
 
-    /// The CLI that holds the account.
+    /// The CLI that holds the account: git's credential helper for Bitbucket.
     pub fn cli(self) -> &'static str {
         match self {
             Forge::GitHub => "gh",
             Forge::GitLab => "glab",
+            Forge::Bitbucket => "git",
         }
     }
 
@@ -54,11 +62,20 @@ impl Forge {
         match self {
             Forge::GitHub => "brew install gh",
             Forge::GitLab => "brew install glab",
+            Forge::Bitbucket => "xcode-select --install",
         }
+    }
+
+    /// Whether the host can be another than [`Forge::default_host`] (Enterprise, self-hosted).
+    pub fn has_host_field(self) -> bool {
+        self != Forge::Bitbucket
     }
 
     /// The command that logs in to `host`, for a terminal.
     pub fn login_command(self, host: &str) -> String {
+        if self == Forge::Bitbucket {
+            return bitbucket::LOGIN_COMMAND.to_string();
+        }
         let host = clean_host(self, host);
         format!("{} auth login --hostname {}", self.cli(), shell_word(&host))
     }
@@ -130,20 +147,23 @@ pub fn clean_host(forge: Forge, host: &str) -> String {
 
 /// *blocking* (runs the CLI, a second or two). Who is logged in to `host`.
 pub fn account(forge: Forge, host: &str) -> Account {
+    if forge == Forge::Bitbucket {
+        return bitbucket::account();
+    }
     let Some(cli) = env::find(forge.cli()) else {
         return Account::NoCli;
     };
     let host = clean_host(forge, host);
     let (ok, out, err) = match forge {
         Forge::GitHub => run_cli(&cli, &["api", "--hostname", &host, "user"], None),
-        Forge::GitLab => run_cli(&cli, &["api", "user"], Some(&host)),
+        Forge::GitLab | Forge::Bitbucket => run_cli(&cli, &["api", "user"], Some(&host)),
     };
     let others = || match forge {
         Forge::GitHub => {
             let (ok, out, _) = run_cli(&cli, &["auth", "status", "--json", "hosts", "--hostname", &host], None);
             if ok { other_github_accounts(&out, &host) } else { Vec::new() }
         }
-        Forge::GitLab => Vec::new(),
+        Forge::GitLab | Forge::Bitbucket => Vec::new(),
     };
     if !ok {
         let why = first_line(if err.trim().is_empty() { &out } else { &err });
@@ -156,7 +176,7 @@ pub fn account(forge: Forge, host: &str) -> Account {
         .unwrap_or_default();
     let protocol = match forge {
         Forge::GitHub => run_cli(&cli, &["config", "get", "git_protocol", "--host", &host], None),
-        Forge::GitLab => run_cli(&cli, &["config", "get", "git_protocol", "--host", &host], Some(&host)),
+        Forge::GitLab | Forge::Bitbucket => run_cli(&cli, &["config", "get", "git_protocol", "--host", &host], Some(&host)),
     };
     let protocol = if protocol.0 && protocol.1.trim() == "https" { Protocol::Https } else { Protocol::Ssh };
     Account::LoggedIn { user, protocol, others: others() }
@@ -203,6 +223,9 @@ pub fn switch_account(forge: Forge, host: &str, user: &str) -> Result<(), String
 /// *blocking* (one request per 100 repos). The repos the account can clone: its own, its
 /// organisations' and groups', and those it collaborates on; the most recently pushed first.
 pub fn list_repos(forge: Forge, host: &str) -> Result<Vec<RemoteRepo>, String> {
+    if forge == Forge::Bitbucket {
+        return bitbucket::list_repos();
+    }
     let cli = env::find(forge.cli()).ok_or_else(|| format!("{} is not installed ({})", forge.cli(), forge.install_hint()))?;
     let host = clean_host(forge, host);
     let (ok, out, err) = match forge {
@@ -211,7 +234,7 @@ pub fn list_repos(forge: Forge, host: &str) -> Result<Vec<RemoteRepo>, String> {
             &["api", "--hostname", &host, "--paginate", "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member"],
             None,
         ),
-        Forge::GitLab => run_cli(
+        Forge::GitLab | Forge::Bitbucket => run_cli(
             &cli,
             &["api", "--paginate", "projects?membership=true&per_page=100&order_by=last_activity_at&archived=false"],
             Some(&host),
@@ -242,7 +265,7 @@ fn parse_repos(forge: Forge, out: &str) -> Result<Vec<RemoteRepo>, String> {
                     ssh_url: text("ssh_url"),
                     https_url: text("clone_url"),
                 },
-                Forge::GitLab => RemoteRepo {
+                Forge::GitLab | Forge::Bitbucket => RemoteRepo {
                     full_name: text("path_with_namespace"),
                     description: text("description"),
                     private: item.get("visibility").and_then(Value::as_str).is_some_and(|v| v != "public"),
@@ -315,7 +338,7 @@ pub fn explain_remote_error(url: &str, message: &str) -> String {
     } else if lower.contains("could not resolve hostname") || lower.contains("could not resolve host") {
         format!("Can't find host {host}. Check the URL and your network or VPN.")
     } else if lower.contains("could not read username") || lower.contains("authentication failed") {
-        format!("{host} wants a login for HTTPS. Clone over SSH, or log in with the host's CLI (gh auth login, glab auth login) or a credential helper.")
+        format!("{host} wants a login for HTTPS. Clone over SSH, or log in with the host's CLI (gh auth login, glab auth login) or a credential helper (a Bitbucket API token).")
     } else if lower.contains("repository not found") || lower.contains("does not appear to be a git repository") || lower.contains("error: 404") {
         format!("No repository at {url}, or your account can't see it. {first}")
     } else if lower.contains("connection refused") || lower.contains("connection timed out") || lower.contains("operation timed out") {

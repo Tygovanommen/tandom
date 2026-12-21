@@ -4,7 +4,8 @@
 //! right: a title, a line about what it is for, and its settings in rounded cards, each row with
 //! its explanation on the left and its control on the right.
 //!
-//! The pages: Appearance (font size, reduced motion), Workspaces (the projects folder),
+//! The pages: Appearance (font size, reduced motion, where links open), Workspaces (the projects folder, and the
+//! open workspace's repos with a button to the Edit workspace dialog),
 //! Notifications (cards, system notifications, sounds), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: its CLI's version with an Update
 //! button, sign-in and what a new session starts with; dev servers) with its subpages indented below it: Instructions (sent along with
@@ -41,6 +42,19 @@ pub enum SettingsEvent {
     /// Update was clicked for an agent's CLI: type `command` into a terminal. `version` is the
     /// one installed now, to tell when the update is done.
     UpdateCli { provider: Provider, command: String, version: String },
+    /// "Edit workspace…" was clicked: close Settings and open the Edit workspace dialog of the
+    /// open workspace (its repos, their setup commands, the issue tracker link).
+    EditWorkspace,
+}
+
+/// The open workspace as the Workspaces page shows it, with the Edit workspace button.
+pub struct OpenWorkspace {
+    pub name: String,
+    /// A plain folder that is a git checkout: it has no repos to manage, only its setup command.
+    pub folder: bool,
+    /// Its repos' names, in config order.
+    pub repos: Vec<String>,
+    pub issue_url: Option<String>,
 }
 
 /// The dialog's size; it shrinks with a small window.
@@ -97,7 +111,7 @@ impl Page {
     fn intro(self) -> SharedString {
         match self {
             Page::Appearance => "How Tandom looks and moves.".into(),
-            Page::Workspaces => "Where Tandom finds your workspaces.".into(),
+            Page::Workspaces => "Where Tandom finds your workspaces, and the git repos of the open one.".into(),
             Page::Notifications => "How you hear that a worktree is done or waiting for you.".into(),
             Page::Agents => "The coding agents that work in your worktrees: which one a new session talks to, how each signs in, and what a new session of it starts with.".into(),
             Page::Instructions => "What every session is told on top of what you type, and what \"Generate commit message\" asks for.".into(),
@@ -134,8 +148,21 @@ impl Page {
     /// What the search field finds the page by, besides its title: the words on it.
     fn keywords(self) -> &'static [&'static str] {
         match self {
-            Page::Appearance => &["Zoom", "Interface", "size", "bigger", "smaller", "Font size", "Editor", "Reduce motion", "animation", "Motion", "Agentic mode", "Focus"],
-            Page::Workspaces => &["Projects folder", "directory", "workspace.json"],
+            Page::Appearance => &["Zoom", "Interface", "size", "bigger", "smaller", "Font size", "Editor", "Reduce motion", "animation", "Motion", "Agentic mode", "Focus", "Links", "Browser", "Default browser"],
+            Page::Workspaces => &[
+                "Projects folder",
+                "directory",
+                "workspace.json",
+                "This workspace",
+                "Edit workspace",
+                "Git",
+                "Repos",
+                "Repository",
+                "Clone",
+                "Remote",
+                "Setup command",
+                "Issue tracker",
+            ],
             Page::Notifications => &[
                 "Cards in the window",
                 "System notifications",
@@ -228,6 +255,9 @@ pub struct SettingsDialog {
     /// folder's "workspace" still counts: it just has no project instructions worth a field of
     /// its own, since finishing or reopening it keeps nothing).
     workspace: Option<(PathBuf, String)>,
+    /// The open workspace's repos, for the "This workspace" card; `None` when none is open or
+    /// it has nothing to edit (a plain folder that is not a git checkout).
+    open_workspace: Option<OpenWorkspace>,
     general_instructions: Entity<TextareaState>,
     project_instructions: Entity<TextareaState>,
     commit_message_instructions: Entity<TextareaState>,
@@ -383,6 +413,7 @@ impl SettingsDialog {
                 .collect(),
             clis: Provider::ALL.into_iter().map(|provider| CliStatus { provider, installed: None, latest: None }).collect(),
             workspace: workspace.map(|(root, name, _)| (root, name)),
+            open_workspace: None,
             general_instructions,
             project_instructions,
             commit_message_instructions,
@@ -507,6 +538,12 @@ impl SettingsDialog {
             )
             .child(state)
             .into_any_element()
+    }
+
+    /// The open workspace, for the "This workspace" card of the Workspaces page.
+    pub fn set_open_workspace(&mut self, open: Option<OpenWorkspace>, cx: &mut Context<Self>) {
+        self.open_workspace = open;
+        cx.notify();
     }
 
     /// The shell found the workspaces of a new projects folder.
@@ -1021,7 +1058,7 @@ impl SettingsDialog {
             .child(zoom_step("settings-zoom-minus", "−", false, zoom > UiSettings::MIN_ZOOM, cx))
             .child(div().id("settings-zoom").test_support().w(px(44.)).text_center().child(format!("{zoom:.0}%")))
             .child(zoom_step("settings-zoom-plus", "+", true, zoom < UiSettings::MAX_ZOOM, cx));
-        vec![
+        let mut cards = vec![
             card(
                 "Interface",
                 vec![self.row("Zoom", "Makes all text, icons and spacing bigger or smaller. Also Cmd+= and Cmd+−, Cmd+0 for 100%.", zoom_stepper, cx)],
@@ -1049,7 +1086,22 @@ impl SettingsDialog {
                     cx,
                 )],
             ),
-        ]
+        ];
+        // elsewhere there is no browser of our own: links always open in the system's
+        if cfg!(target_os = "macos") {
+            cards.push(card(
+                "Links",
+                vec![self.ui_switch(
+                    "settings-links-in-app-browser",
+                    self.settings.links_in_app_browser,
+                    "Open links in Tandom's browser",
+                    "Links clicked in a terminal, a conversation or a Markdown preview open in a browser tab of the worktree. Off, your default browser opens them.",
+                    |s| s.links_in_app_browser = !s.links_in_app_browser,
+                    cx,
+                )],
+            ));
+        }
+        cards
     }
 
     fn render_workspaces(&self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -1088,7 +1140,56 @@ impl SettingsDialog {
                     ),
             )
             .child(status);
-        vec![card("Location", vec![folder.into_any_element()])]
+        vec![card("Location", vec![folder.into_any_element()]), card("This workspace", vec![self.open_workspace_row(cx)])]
+    }
+
+    /// The open workspace's git repos (and issue tracker link) with a button to the Edit
+    /// workspace dialog, which is where they are changed: the same one as the workspace menu's.
+    fn open_workspace_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let accent = theme::active_accent(cx).color();
+        let Some(open) = &self.open_workspace else {
+            return div()
+                .px(px(14.))
+                .py(px(12.))
+                .child(hint("Open a workspace (or a folder that is a git checkout) to edit its repos, their setup commands and its issue tracker link here.", theme::muted()))
+                .into_any_element();
+        };
+        let repos = match open.repos.as_slice() {
+            [] => "No repos yet.".to_string(),
+            [one] => format!("Repo: {one}"),
+            many => format!("Repos: {}", many.join(", ")),
+        };
+        let about = if open.folder {
+            "A git checkout opened as a folder: its setup command runs in each new worktree of it.".to_string()
+        } else {
+            "Add or remove git repos, set the setup command each new worktree runs, and the issue tracker link.".to_string()
+        };
+        let issue = open.issue_url.as_deref().map_or_else(|| "Issue tracker: not set".to_string(), |url| format!("Issue tracker: {url}"));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .px(px(14.))
+            .py(px(10.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(open.name.clone()))
+                    .child(hint(about, theme::muted()))
+                    .child(hint(repos, theme::text_soft()).pt(px(4.)).truncate())
+                    .when(!open.folder, |d| d.child(hint(issue, theme::text_soft()).truncate())),
+            )
+            .child(
+                div().flex_none().child(
+                    ui::button("settings-edit-workspace", "Edit workspace…", ui::ButtonKind::Primary(accent), false)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::EditWorkspace))),
+                ),
+            )
+            .into_any_element()
     }
 
     fn render_notifications(&self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -1682,6 +1783,8 @@ mod tests {
         assert_eq!(found("font"), vec![Page::Appearance]);
         assert_eq!(found("sound"), vec![Page::Notifications]);
         assert_eq!(found("projects"), vec![Page::Workspaces]);
+        assert_eq!(found("setup command"), vec![Page::Workspaces]);
+        assert_eq!(found("repos"), vec![Page::Workspaces]);
         assert_eq!(found("model"), vec![Page::Agents]);
         assert_eq!(found("openai"), vec![Page::Agents]);
         assert_eq!(found("commit message"), vec![Page::Instructions]);

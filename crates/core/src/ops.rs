@@ -292,11 +292,79 @@ pub fn create_ticket_logged(
     Ok(ticket_on_disk(&ctx, &folder))
 }
 
+/// The setup command of one repo of a new ticket, to run in its worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupRun {
+    pub repo: String,
+    /// The repo's worktree in the ticket.
+    pub dir: PathBuf,
+    /// Shell text as configured (`setup` in `.workspace.json`), trimmed; may be several lines.
+    pub command: String,
+}
+
+/// What to run in `ticket`'s worktrees now that it was created: each repo with a worktree whose
+/// config has a `setup` command, in the ticket's repo order. Repos shown from `main` get
+/// nothing: their clone is set up already.
+pub fn setup_runs(tickets_root: &Path, ticket: &Ticket) -> Vec<SetupRun> {
+    let Ok(ctx) = load_ctx(tickets_root) else {
+        return Vec::new();
+    };
+    ticket
+        .repos
+        .iter()
+        .filter(|repo| repo.kind == RepoKind::Worktree)
+        .filter_map(|repo| {
+            let command = ctx.repo_config(&repo.name)?.setup.as_deref()?.trim();
+            (!command.is_empty()).then(|| SetupRun { repo: repo.name.clone(), dir: repo.dir.clone(), command: command.to_string() })
+        })
+        .collect()
+}
+
+/// The `setup` command of each repo of the workspace at `root`, as (repo, command) for the repos
+/// in `repos`; an empty string when it has none.
+pub fn setup_commands(root: &Path, repos: &[String]) -> Vec<(String, String)> {
+    let ctx = load_ctx(root).ok();
+    repos
+        .iter()
+        .map(|repo| {
+            let command = ctx.as_ref().and_then(|ctx| ctx.repo_config(repo)).and_then(|rc| rc.setup.clone());
+            (repo.clone(), command.unwrap_or_default().trim().to_string())
+        })
+        .collect()
+}
+
+/// Saves the `setup` command of each (repo, command); an empty one removes it. A repo without
+/// an entry in `.workspace.json` gets one (with the default copy list, as it had before); the
+/// one repo of a single-repo workspace uses the entry it is read from, whatever its name.
+pub fn set_setup_commands(root: &Path, commands: &[(String, String)]) -> Result<(), String> {
+    let single_repo = load_ctx(root)?.single_repo;
+    crate::config::update(&root.join(FILE_NAME), |cfg| {
+        let mut changed = false;
+        for (repo, command) in commands {
+            let command = command.trim();
+            let value = (!command.is_empty()).then(|| command.to_string());
+            let key = match cfg.repos.keys().next() {
+                _ if cfg.repos.get(repo).is_some() => repo.clone(),
+                Some(first) if single_repo => first.clone(),
+                _ if is_valid_name(repo) => repo.clone(),
+                _ => continue,
+            };
+            let had = cfg.repos.get(&key).and_then(|rc| rc.setup.clone());
+            if had != value {
+                cfg.repos.entry(key).setup = value;
+                changed = true;
+            }
+        }
+        changed
+    })
+    .map(|_| ())
+}
+
 /// Makes the workspace that holds the tickets of plain folder `ws` ([`Workspace::tickets_root`])
 /// when it is not there yet: a `.workspace.json` named after the folder and a `main` that is a
 /// link to it. Refuses when there is no such place (the folder is no checkout) or its `main`
 /// leads somewhere else.
-fn prepare_folder_tickets_root(ws: &Workspace) -> Result<(), String> {
+pub(crate) fn prepare_folder_tickets_root(ws: &Workspace) -> Result<(), String> {
     if !ws.has_tickets() {
         return Err(format!("{} is not a git checkout, so it can't have worktrees", ws.root.display()));
     }
@@ -1282,6 +1350,60 @@ mod tests {
         assert!(check_before_finish(&t).is_empty(), "{:?}", check_before_finish(&t));
         // main's files are still there
         assert!(be.join("vendor/acme/lib.php").is_file() && fe.join("node_modules/x.js").is_file());
+    }
+
+    #[test]
+    fn setup_commands_are_saved_and_given_for_new_worktrees() {
+        let fx = two_repos();
+        let repos = ["backend".to_string(), "frontend".to_string()];
+        assert_eq!(setup_commands(&fx.root, &repos), vec![("backend".into(), String::new()), ("frontend".into(), String::new())]);
+        set_setup_commands(&fx.root, &[("backend".into(), "  composer install\nphp artisan migrate ".into()), ("frontend".into(), "npm ci".into())]).unwrap();
+        let cfg = WorkspaceConfig::load(&fx.root.join(FILE_NAME)).unwrap();
+        assert_eq!(cfg.repos.get("backend").unwrap().copy, vec![".env", "vendor", "../outside.txt", "missing.txt"], "rest of the entry kept");
+        assert!(cfg.extra.contains_key("keepMe"));
+
+        // only repos that got a worktree are set up
+        let t = create_ticket(&fx.ws, "S-1", "feature/S-1", &[pick("backend"), skip("frontend")]).unwrap();
+        let runs = setup_runs(&fx.root, &t);
+        assert_eq!(runs, vec![SetupRun { repo: "backend".into(), dir: t.dir.join("backend"), command: "composer install\nphp artisan migrate".into() }]);
+
+        // emptied: removed from the file, nothing to run
+        set_setup_commands(&fx.root, &[("backend".into(), " ".into())]).unwrap();
+        assert!(WorkspaceConfig::load(&fx.root.join(FILE_NAME)).unwrap().repos.get("backend").unwrap().setup.is_none());
+        let t = create_ticket(&fx.ws, "S-2", "feature/S-2", &[pick("backend"), pick("frontend")]).unwrap();
+        assert_eq!(setup_runs(&fx.root, &t).iter().map(|r| r.repo.as_str()).collect::<Vec<_>>(), vec!["frontend"]);
+    }
+
+    #[test]
+    fn setup_command_of_a_single_repo_workspace() {
+        let fx = single_repo();
+        // its repo is named after the folder by discovery; the entry in the file is "solo"
+        set_setup_commands(&fx.root, &[("other-name".into(), "composer install".into())]).unwrap();
+        let cfg = WorkspaceConfig::load(&fx.root.join(FILE_NAME)).unwrap();
+        assert_eq!(cfg.repos.keys().collect::<Vec<_>>(), vec!["solo"], "no second entry");
+        assert_eq!(cfg.repos.get("solo").unwrap().setup.as_deref(), Some("composer install"));
+        let t = create_ticket(&fx.ws, "S-1", "feature/S-1", &[pick("solo")]).unwrap();
+        let runs = setup_runs(&fx.root, &t);
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].dir.as_path(), runs[0].command.as_str()), (t.dir.as_path(), "composer install"));
+    }
+
+    #[test]
+    fn setup_command_of_a_plain_folder() {
+        let fx = single_repo();
+        let folder = fx.parent.join("shop");
+        fs::rename(fx.root.join("main"), &folder).unwrap();
+        let home = fx.parent.join("worktrees-home");
+        let ws = crate::model::load_folder_in(&folder, &home).unwrap();
+        assert!(ws.folder && ws.has_tickets());
+        assert_eq!(crate::api::setup_commands(&ws), vec![("shop".into(), String::new())], "no workspace of its own yet");
+        // its workspace is made on the first save
+        crate::api::set_setup_commands(&ws, &[("shop".into(), "composer install".into())]).unwrap();
+        assert_eq!(crate::api::setup_commands(&ws), vec![("shop".into(), "composer install".into())]);
+        let t = create_ticket(&ws, "F-1", "feature/F-1", &[pick("shop")]).unwrap();
+        let runs = setup_runs(&ws.tickets_root, &t);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!((runs[0].dir.as_path(), runs[0].command.as_str()), (t.dir.as_path(), "composer install"));
     }
 
     #[test]

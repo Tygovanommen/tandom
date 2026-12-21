@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 pub use crate::files::{FileEntry, ImageInfo, HIDDEN_NAMES, IMAGE_EXTENSIONS, MAX_IMAGE_DIFF_BYTES, MAX_TEXT_BYTES};
 pub use crate::git::{FileChange, RepoStatus};
 pub use crate::model::{RepoKind, Ticket, TicketRepo, Workspace};
-pub use crate::ops::{FinishResult, Problem, ProblemKind, RepoChoice};
+pub use crate::ops::{FinishResult, Problem, ProblemKind, RepoChoice, SetupRun};
 pub use crate::state::{AppState, ClaudeConnection, ClaudeSettings, McpServerConfig, ProviderDefaults, SessionInfo, UiSettings};
 
 // ---------------------------------------------------------------------------------------------
@@ -256,6 +256,9 @@ pub struct CreateResult {
     /// another one worked, a fetch that failed (the local state was used), a file that could not
     /// be copied from `main`, a link that could not be made. Empty when all went well.
     pub warnings: Vec<String>,
+    /// The repos' setup commands (`setup` in `.workspace.json`), for the UI to run in the new
+    /// worktrees' terminals. Creating does not run them.
+    pub setup: Vec<SetupRun>,
 }
 
 /// Creates ticket folder `key` in `ws` with a worktree on `branch` for every choice that has
@@ -294,7 +297,8 @@ pub fn create_ticket_reporting(
     // no checkout is refused there)
     let mut log = crate::ops::ReportLog::new(on_step);
     let ticket = crate::ops::create_ticket_logged(ws, key, branch, choices, &mut log)?;
-    Ok(CreateResult { ticket, warnings: log.warnings })
+    let setup = crate::ops::setup_runs(&ws.tickets_root, &ticket);
+    Ok(CreateResult { ticket, warnings: log.warnings, setup })
 }
 
 /// What finishing `ticket` would lose or leave behind, read from disk and git now. Empty means
@@ -441,6 +445,25 @@ pub fn set_issue_url(root: &Path, url: &str) -> Result<(), String> {
         changed
     })
     .map(|_| ())
+}
+
+/// The setup command of each repo of `ws` (`setup` in `.workspace.json`), as (repo, command) in
+/// the order of its main folder; an empty string when a repo has none. Reads the file.
+pub fn setup_commands(ws: &Workspace) -> Vec<(String, String)> {
+    let repos: Vec<String> =
+        ws.tickets.iter().find(|t| t.is_main).map(|main| main.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
+    crate::ops::setup_commands(&ws.tickets_root, &repos)
+}
+
+/// Saves setup commands of `ws` as (repo, command), run in each new worktree of that repo; an
+/// empty command removes it. A plain folder gets the workspace that holds its worktrees first
+/// (it is made by its first worktree otherwise). Errors when `.workspace.json` can not be read
+/// or written, or the folder is no git checkout (it has no worktrees to set up).
+pub fn set_setup_commands(ws: &Workspace, commands: &[(String, String)]) -> Result<(), String> {
+    if ws.folder {
+        crate::ops::prepare_folder_tickets_root(ws)?;
+    }
+    crate::ops::set_setup_commands(&ws.tickets_root, commands)
 }
 
 /// Where each repo of `ws` comes from, as (name, source) in the order of its main folder: the

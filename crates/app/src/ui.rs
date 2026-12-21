@@ -327,11 +327,11 @@ pub fn menu_item<V: MenuOwner>(
 }
 
 /// The rows of a right-click menu on a web address: open it as a click does (`open`: a
-/// browser tab of the ticket on macOS, the system browser elsewhere), open it in the default
-/// browser of the system (macOS only, elsewhere that is what Open Link does), and copy it.
+/// browser tab of the ticket, or the system browser, see [`links_in_app_browser`]), open it in
+/// the default browser of the system (only when Open Link does not already), and copy it.
 pub fn link_menu_rows<V: MenuOwner>(id: &'static str, url: &str, cx: &mut Context<V>, open: MenuAction<V>) -> Vec<Fade> {
     let mut rows = vec![menu_item((id, 0usize), "Open Link", "", cx, open)];
-    if cfg!(target_os = "macos") {
+    if links_in_app_browser(cx) {
         let url = url.to_string();
         rows.push(menu_item((id, 1usize), "Open in Default Browser", "", cx, Box::new(move |_, _, cx| cx.open_url(&url))));
     }
@@ -754,6 +754,22 @@ impl<E: IntoElement> IntoElement for MenuTrigger<E> {
 }
 
 impl<E: Styled + InteractiveElement + IntoElement + 'static> DropdownMenu for MenuTrigger<E> {}
+
+/// Whether clicked web links open in a browser tab of the worktree
+/// ([`tandom_core::state::UiSettings::links_in_app_browser`]); the shell keeps it in step with
+/// the settings.
+struct LinksInAppBrowser(bool);
+impl Global for LinksInAppBrowser {}
+
+pub fn set_links_in_app_browser(on: bool, cx: &mut App) {
+    cx.set_global(LinksInAppBrowser(on));
+}
+
+/// Clicked web links open in Tandom's own browser: macOS (the only place it exists) with the
+/// setting on, which it is until the settings say otherwise.
+pub fn links_in_app_browser(cx: &App) -> bool {
+    cfg!(target_os = "macos") && cx.try_global::<LinksInAppBrowser>().map_or(true, |links| links.0)
+}
 
 /// Opens a link that is not a web page or e-mail address (see
 /// `tandom_core::weblinks::opens_without_asking`) only after the user says so: a notification

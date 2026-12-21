@@ -83,6 +83,10 @@ pub(super) struct EditPair {
     conflict: bool,
     /// The scroll offsets of the editors as last seen (left, right), to tell which one moved.
     seen_scroll: [Point<Pixels>; 2],
+    /// An editor was told to follow the other one's scroll and has not got there yet: its next
+    /// scroll is that (applied a layout later, maybe clamped) and is not passed back, or the
+    /// sides would pull each other back while one is still scrolling.
+    following: [bool; 2],
     /// The caret's line on the right as last seen.
     cursor_line: Option<u32>,
     diff_task: Option<Task<()>>,
@@ -143,6 +147,7 @@ impl EditPair {
             unsaved: None,
             conflict: false,
             seen_scroll: [Point::default(); 2],
+            following: [false; 2],
             cursor_line: None,
             diff_task: None,
             save_task: None,
@@ -404,7 +409,10 @@ impl DiffView {
         let mut redraw = false;
         if offset != pair.seen_scroll[ix] {
             pair.seen_scroll[ix] = offset;
-            if other.read(cx).scroll_offset() != offset {
+            if std::mem::take(&mut pair.following[ix]) {
+                // the scroll this side was told to follow, not one of its own
+            } else if other.read(cx).scroll_offset() != offset {
+                pair.following[1 - ix] = true;
                 other.update(cx, |editor, cx| editor.set_scroll_offset(offset, cx));
             }
             redraw = true;

@@ -194,12 +194,15 @@ pub enum ClaudeEvent {
     /// output ([`crate::dev_server::shows_command_output`]). `reason`: one line of why it failed,
     /// when `ok` is false and the CLI said why (its `tool_result`'s own text, not a permission
     /// denial, which is reported separately through [`Done`](ClaudeEvent::Done)'s
-    /// `denied_tools`); `None` when it succeeded or said nothing. Always `None` for Codex, which
+    /// `denied_tools`); `None` when it succeeded or said nothing. `output`: the full text of a
+    /// failed call's result (the command's stderr/stdout, the error message), kept as-is over
+    /// several lines so the user can read what went wrong, capped at a few KB; `None` when it
+    /// succeeded or said nothing. Both `reason` and `output` are always `None` for Codex, which
     /// does not carry this text through yet. `id`: the [`ToolUse`]'s `id` it answers; `None`
     /// for Codex, whose results answer the latest calls in order.
     ///
     /// [`ToolUse`]: ClaudeEvent::ToolUse
-    ToolResult { ok: bool, server_url: Option<String>, reason: Option<String>, id: Option<String> },
+    ToolResult { ok: bool, server_url: Option<String>, reason: Option<String>, output: Option<String>, id: Option<String> },
     /// A command asked for a web page through Tandom's own `open` (see [`crate::browser_shim`]):
     /// show `0` in a browser tab. Comes right after the [`ToolResult`](ClaudeEvent::ToolResult)
     /// of that command, once per address. macOS only.
@@ -471,7 +474,7 @@ pub struct ModelFamily {
 
 /// The full name of the newest Claude model: what a session runs on when neither it nor the
 /// settings name one. Keep it the first id of [`claude_model_families`].
-pub const LATEST_CLAUDE_MODEL: &str = "claude-opus-4-8";
+pub const LATEST_CLAUDE_MODEL: &str = "claude-opus-5-5";
 
 /// The Claude models offered in the picker, grouped by family and newest first. Each version
 /// passes its full model name to `--model`; `claude --help` (v2.1.351) describes the value as
@@ -484,17 +487,10 @@ pub fn claude_model_families() -> Vec<ModelFamily> {
     let version = |id: &str, label: &str| ModelChoice { id: Some(id.to_string()), label: label.to_string() };
     let family = |label: &str, models: Vec<ModelChoice>| ModelFamily { label: label.to_string(), models };
     vec![
-        family(
-            "Opus",
-            vec![
-                version("claude-opus-4-8", "4.8"),
-                version("claude-opus-4-7", "4.7"),
-                version("claude-opus-4-6", "4.6"),
-                version("claude-opus-4-5", "4.5"),
-            ],
-        ),
-        family("Sonnet", vec![version("claude-sonnet-4-6", "4.6"), version("claude-sonnet-4-5", "4.5")]),
-        family("Haiku", vec![version("claude-haiku-4-5", "4.5")]),
+        family("Opus", vec![version("claude-opus-5-5", "5.5"), version("claude-opus-5", "5")]),
+        family("Fable", vec![version("claude-fable-5-2", "5.2"), version("claude-fable-5-1", "5.1")]),
+        family("Sonnet", vec![version("claude-sonnet-5-5", "5.5"), version("claude-sonnet-5", "5")]),
+        family("Haiku", vec![version("claude-haiku-5-5", "5.5")]),
     ]
 }
 

@@ -17,7 +17,26 @@ pub(super) fn render_item(
 ) -> AnyElement {
     let item_id = |part: &str| SharedString::from(format!("claude-item-{key}-{ix}{part}"));
     let element = match item {
-        Item::User { text, attachments } => v_flex()
+        Item::User { text, attachments, expanded } => {
+            // A long prompt folds to a preview with a "Show more" toggle, so a big paste does not
+            // bury the rest of the talk; the full text is one click away.
+            let long = logic::prompt_is_long(text);
+            let shown: SharedString =
+                if long && !*expanded { logic::prompt_preview(text).into() } else { text.clone() };
+            let toggle = long.then(|| {
+                let panel = panel.clone();
+                div()
+                    .id(item_id("-toggle"))
+                    .text_size(theme::font_small())
+                    .text_color(theme::text_soft())
+                    .cursor_pointer()
+                    .hover(|row| row.text_color(theme::text()))
+                    .child(if *expanded { "Show less" } else { "Show more" })
+                    .on_click(move |_, _, cx| {
+                        panel.update(cx, |this, cx| this.toggle_user(key, ix, cx)).ok();
+                    })
+            });
+            v_flex()
             .max_w(relative(0.86))
             .self_end()
             .px(px(10.))
@@ -26,7 +45,8 @@ pub(super) fn render_item(
             .rounded(px(8.))
             .bg(theme::raised())
             // selectable with the mouse and copyable, like the answers
-            .when(!text.is_empty(), |bubble| bubble.child(SelectableText::new(item_id("-text"), text.clone())))
+            .when(!text.is_empty(), |bubble| bubble.child(SelectableText::new(item_id("-text"), shown.clone())))
+            .children(toggle)
             .when(!attachments.is_empty(), |bubble| {
                 bubble.child(
                     h_flex()
@@ -62,7 +82,8 @@ pub(super) fn render_item(
                         })),
                 )
             })
-            .into_any_element(),
+            .into_any_element()
+        }
         Item::Assistant(block) => {
             let panel = panel.clone();
             let (menu_panel, menu_block) = (panel.clone(), block.clone());
@@ -146,41 +167,19 @@ pub(super) fn render_item(
                         ToolKind::Create => theme::green_text(),
                         ToolKind::Other => theme::text_soft(),
                     };
-                    let trailing = if let Some(pending) = &row.pending_permission {
-                        let request_id = pending.request_id.clone();
-                        let deny_id = request_id.clone();
-                        let allow_panel = panel.clone();
-                        let deny_panel = panel.clone();
-                        Some(
-                            h_flex()
-                                .flex_none()
-                                .gap_1()
-                                .child(ui::small_button(SharedString::from(format!("claude-tool-deny-{key}-{ix}-{row_ix}")), "Deny").on_click(
-                                    move |_, _, cx| {
-                                        let request_id = deny_id.clone();
-                                        deny_panel
-                                            .update(cx, |this, cx| this.respond_permission(key, request_id, false, cx))
-                                            .ok();
-                                    },
-                                ))
-                                .child(
-                                    ui::small_button(SharedString::from(format!("claude-tool-allow-{key}-{ix}-{row_ix}")), "Allow")
-                                        .on_click(move |_, _, cx| {
-                                            let request_id = request_id.clone();
-                                            allow_panel
-                                                .update(cx, |this, cx| this.respond_permission(key, request_id, true, cx))
-                                                .ok();
-                                        }),
-                                )
-                                .into_any_element(),
-                        )
+                    // The ask is answered in the card above the input (see `render_permission`);
+                    // the row only says it waits, so the eye can still find which call it is.
+                    let trailing = if row.pending_permission.is_some() {
+                        Some(div().flex_none().text_color(theme::amber_text()).child("Waiting for you").into_any_element())
                     } else if row.declined {
                         let said = if row.name == "AskUserQuestion" { "skipped" } else { "declined" };
                         Some(div().flex_none().text_color(theme::amber_text()).child(said).into_any_element())
                     } else if row.denied {
                         Some(div().flex_none().text_color(theme::amber_text()).child("denied").into_any_element())
                     } else if failed {
-                        Some(match row.fail_reason.clone() {
+                        // the one-line reason stays as a tooltip; a chevron shows the row opens to
+                        // its full output (the command's errors) when the CLI gave any
+                        let label = match row.fail_reason.clone() {
                             Some(reason) => div()
                                 .id(SharedString::from(format!("claude-tool-failed-{key}-{ix}-{row_ix}")))
                                 .flex_none()
@@ -189,7 +188,23 @@ pub(super) fn render_item(
                                 .tooltip(tip(reason))
                                 .into_any_element(),
                             None => div().flex_none().text_color(theme::red_text()).child("failed").into_any_element(),
-                        })
+                        };
+                        Some(
+                            h_flex()
+                                .flex_none()
+                                .gap(px(4.))
+                                .child(label)
+                                .when(row.fail_output.is_some(), |el| {
+                                    el.child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .xsmall()
+                                            .flex_none()
+                                            .text_color(theme::red_text())
+                                            .rotate(radians(if row.output_open { std::f32::consts::FRAC_PI_2 } else { 0. })),
+                                    )
+                                })
+                                .into_any_element(),
+                        )
                     } else if row.ok.is_none() {
                         Some(motion::pulse_dot(px(6.), accent).into_any_element())
                     } else if !row.line.repo.is_empty() {
@@ -252,6 +267,17 @@ pub(super) fn render_item(
                                     let path = path.clone();
                                     panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::OpenFile { path, line: None })).ok();
                                 })
+                        })
+                        // A failed call opens to its full output (what the command printed): a
+                        // click shows or hides it below the row.
+                        .when(failed && row.fail_output.is_some(), |el| {
+                            let panel = panel.clone();
+                            el.cursor_pointer()
+                                .hover(|el| el.bg(theme::hover()))
+                                .tooltip(tip(if row.output_open { "Hide the output" } else { "Show what went wrong" }))
+                                .on_click(move |_, _, cx| {
+                                    panel.update(cx, |this, cx| this.toggle_tool_output(key, ix, row_ix, cx)).ok();
+                                })
                         });
                     if animate {
                         motion::enter(line, SharedString::from(format!("claude-tool-in-{key}-{ix}-{row_ix}")), item_rise(), cx)
@@ -260,6 +286,37 @@ pub(super) fn render_item(
                     }
                 });
             let lines: Vec<AnyElement> = lines.collect();
+            // The full output of any failed call the user opened, under the rows, so what the
+            // command printed can be read and copied. Only while the rows are in view.
+            let outputs: Vec<AnyElement> = if open {
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(row_ix, row)| {
+                        let output = (row.ok == Some(false) && row.output_open)
+                            .then(|| row.fail_output.clone())
+                            .flatten()?;
+                        Some(
+                            div()
+                                .id(SharedString::from(format!("claude-tool-output-{key}-{ix}-{row_ix}")))
+                                .border_t_1()
+                                .border_color(theme::border())
+                                .bg(theme::raised())
+                                .max_h(px(260.))
+                                .overflow_y_scroll()
+                                .p(px(10.))
+                                .font_family(mono.clone())
+                                .text_color(theme::text_soft())
+                                .child(SelectableText::new(
+                                    SharedString::from(format!("claude-tool-output-text-{key}-{ix}-{row_ix}")),
+                                    output,
+                                ))
+                                .into_any_element(),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             return v_flex()
                 .border_1()
                 .border_color(theme::border())
@@ -278,6 +335,7 @@ pub(super) fn render_item(
                             window.child(v_flex().absolute().left_0().right_0().top(-offset).children(lines))
                         }),
                 )
+                .children(outputs)
                 .into_any_element();
         }
         Item::Changes { files, open } => {

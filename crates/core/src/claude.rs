@@ -205,7 +205,7 @@ use base64::Engine;
 use crate::agent::{clean_model, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions, Question, QuestionOption, RateWindow};
 use crate::proc::{collect_stderr, join_within, lock, terminate_owned, TERM_GRACE};
 use crate::state::{ClaudeConnection, McpServerConfig};
-use crate::text::{one_line, str_field};
+use crate::text::{capped, one_line, str_field};
 
 /// The error when the `claude` program is not on the PATH.
 pub const NOT_FOUND: &str = "Claude Code CLI not found; install it and run `claude` once to log in";
@@ -221,6 +221,10 @@ pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif",
 
 /// Longest tool summary, in characters: 80 and the "…" of a cut.
 const SUMMARY_CHARS: usize = 81;
+
+/// Longest failed-call output kept for the user to read, in characters: enough for a stack trace
+/// or a compiler's errors without letting a command that dumps megabytes bloat the conversation.
+const OUTPUT_CHARS: usize = 20_000;
 
 // ---------------------------------------------------------------------------------------------
 // Parsing
@@ -546,6 +550,9 @@ fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
             let text = tool_result_text(block);
             let server_url = crate::dev_server::announced_url(&text);
             let reason = is_error.then(|| one_line(&text, SUMMARY_CHARS)).filter(|r| !r.is_empty());
+            // The full result of a failed call, kept over its lines, so the user can open the row
+            // and read what actually went wrong, not just the one-line `reason`.
+            let output = is_error.then(|| capped(&text, OUTPUT_CHARS)).filter(|o| !o.is_empty());
             let id = str_field(block, "tool_use_id").filter(|id| !id.is_empty()).map(String::from);
             // web pages the command opened through Tandom's `open`
             let opened = crate::browser_shim::opened_urls(&text).into_iter().map(ClaudeEvent::OpenUrl);
@@ -554,7 +561,7 @@ fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
                 .then(|| crate::todos::claude_tool_result(value, id.as_deref().unwrap_or_default(), &text))
                 .flatten()
                 .map(ClaudeEvent::Todo);
-            std::iter::once(ClaudeEvent::ToolResult { ok: !is_error, server_url, reason, id }).chain(opened).chain(todo)
+            std::iter::once(ClaudeEvent::ToolResult { ok: !is_error, server_url, reason, output, id }).chain(opened).chain(todo)
         })
         .collect()
 }
@@ -1654,7 +1661,15 @@ mod tests {
     }
 
     fn result(ok: bool, reason: Option<&str>, id: &str) -> ClaudeEvent {
-        ClaudeEvent::ToolResult { ok, server_url: None, reason: reason.map(String::from), id: Some(id.into()) }
+        // For the short, single-line contents these tests use, the full `output` equals the
+        // one-line `reason`.
+        ClaudeEvent::ToolResult {
+            ok,
+            server_url: None,
+            reason: reason.map(String::from),
+            output: reason.map(String::from),
+            id: Some(id.into()),
+        }
     }
 
     fn user(content_json: &str) -> String {
@@ -1860,7 +1875,7 @@ mod tests {
         assert_eq!(
             parse_line(created),
             vec![
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: Some("toolu_013".into()) },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: Some("toolu_013".into()) },
                 ClaudeEvent::Todo(TodoStep::Created { call: "toolu_013".into(), id: "1".into(), text: Some("Alpha step".into()) }),
             ]
         );
@@ -1895,6 +1910,7 @@ mod tests {
                 ok: false,
                 server_url: None,
                 reason: Some("Claude requested permissions to use Bash, but you haven't granted it yet.".into()),
+                output: Some("Claude requested permissions to use Bash, but you haven't granted it yet.".into()),
                 id: Some("toolu_02".into()),
             }]
         );
@@ -1932,12 +1948,12 @@ mod tests {
             r#"[{"tool_use_id":"t","type":"tool_result","content":"  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/\n"}]"#,
         );
         let url = Some("http://localhost:5173/".to_string());
-        assert_eq!(parse_line(&vite), vec![ClaudeEvent::ToolResult { ok: true, server_url: url.clone(), reason: None, id: Some("t".into()) }]);
+        assert_eq!(parse_line(&vite), vec![ClaudeEvent::ToolResult { ok: true, server_url: url.clone(), reason: None, output: None, id: Some("t".into()) }]);
 
         let in_parts = user(
             r#"[{"tool_use_id":"t","type":"tool_result","content":[{"type":"text","text":"<stdout>\n  ➜  Local:   http://localhost:5173/\n</stdout>"}]}]"#,
         );
-        assert_eq!(parse_line(&in_parts), vec![ClaudeEvent::ToolResult { ok: true, server_url: url, reason: None, id: Some("t".into()) }]);
+        assert_eq!(parse_line(&in_parts), vec![ClaudeEvent::ToolResult { ok: true, server_url: url, reason: None, output: None, id: Some("t".into()) }]);
     }
 
     #[test]
@@ -2816,7 +2832,7 @@ done
                 ClaudeEvent::TextDelta("at the code.".into()),
                 ClaudeEvent::Text("Let me look at the code.".into()),
                 ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into(), id: Some("t1".into()), parent: None, lines: None },
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: Some("t1".into()) },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: Some("t1".into()) },
                 ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123), denied_tools: Vec::new() },
             ]
         }
@@ -3078,7 +3094,7 @@ done
             fake.session.respond_permission(request_id, true, input);
             assert_eq!(
                 fake.until_done(),
-                vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, id: Some("t9".into()) }, ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: Vec::new() }]
+                vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: Some("t9".into()) }, ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: Vec::new() }]
             );
 
             let stdin = fake.log("stdin.log");
@@ -3103,7 +3119,7 @@ done
             assert_eq!(
                 fake.until_done(),
                 vec![
-                    ClaudeEvent::ToolResult { ok: false, server_url: None, reason: Some("denied".into()), id: Some("t9".into()) },
+                    ClaudeEvent::ToolResult { ok: false, server_url: None, reason: Some("denied".into()), output: Some("denied".into()), id: Some("t9".into()) },
                     ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: vec!["Bash".into()] }
                 ]
             );

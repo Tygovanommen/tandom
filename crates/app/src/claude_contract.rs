@@ -104,6 +104,17 @@ pub enum ClaudePanelEvent {
         attention: Option<String>,
         tasks_running: bool,
     },
+    /// A tool call is waiting, mid-turn, for the user to allow or deny it (the card above the
+    /// input asks). The shell notifies as it does for a turn that needs the user — the sticky
+    /// card and the native notification — so it is noticed when the session is not in view.
+    /// `session` is the session's key; `summary` is the one-line action ("Run npm install",
+    /// "Edit src/foo.rs"); `provider` names the agent in the texts.
+    NeedsPermission {
+        session: u64,
+        session_title: String,
+        provider: Provider,
+        summary: String,
+    },
     /// Claude started a dev server (its output or Claude's answer named its local address):
     /// show it in a browser tab of the ticket, unless one already shows that server.
     OpenServer(String),

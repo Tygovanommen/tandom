@@ -814,7 +814,7 @@ impl ClaudePanel {
                 for item in transcript {
                     match item {
                         TranscriptItem::User(text) => {
-                            earlier.push(Item::User { text: text.into(), attachments: Vec::new() })
+                            earlier.push(Item::User { text: text.into(), attachments: Vec::new(), expanded: false })
                         }
                         TranscriptItem::Assistant(text) => {
                             earlier.push(Item::Assistant(cx.new(|cx| TextViewState::markdown(&weblinks::linkify_markdown(&text), cx))))
@@ -830,6 +830,8 @@ impl ClaudePanel {
                                 declined: false,
                                 asking: false,
                                 fail_reason: None,
+                                fail_output: None,
+                                output_open: false,
                                 started: Instant::now(),
                                 shows_output: false,
                                 id: None,
@@ -1085,7 +1087,7 @@ impl ClaudePanel {
             session.todos.clear();
         }
         session.turn_first_item = session.items.len();
-        session.items.push(Item::User { text: text.clone().into(), attachments: pending.clone() });
+        session.items.push(Item::User { text: text.clone().into(), attachments: pending.clone(), expanded: false });
         session.running = true;
         session.turn += 1;
         session.turn_started = Some(Instant::now());
@@ -1572,10 +1574,28 @@ impl ClaudePanel {
         }
     }
 
+    /// Shows or hides the full output of a failed tool call, so the user can read what went wrong.
+    fn toggle_tool_output(&mut self, key: u64, ix: usize, row_ix: usize, cx: &mut Context<Self>) {
+        if let Some(Item::Tools(group)) = self.session_mut(key).and_then(|session| session.items.get_mut(ix)) {
+            if let Some(row) = group.rows.get_mut(row_ix) {
+                row.output_open = !row.output_open;
+                cx.notify();
+            }
+        }
+    }
+
     /// Folds the Changes card under an answer open or closed.
     fn toggle_changes(&mut self, key: u64, ix: usize, cx: &mut Context<Self>) {
         if let Some(Item::Changes { open, .. }) = self.session_mut(key).and_then(|session| session.items.get_mut(ix)) {
             *open = !*open;
+            cx.notify();
+        }
+    }
+
+    /// Unfolds a long sent prompt to its full text, or folds it back to the preview.
+    fn toggle_user(&mut self, key: u64, ix: usize, cx: &mut Context<Self>) {
+        if let Some(Item::User { expanded, .. }) = self.session_mut(key).and_then(|session| session.items.get_mut(ix)) {
+            *expanded = !*expanded;
             cx.notify();
         }
     }

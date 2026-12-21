@@ -336,8 +336,22 @@ impl DiffView {
             Ok(files) => {
                 let language = api::language_for(&self.source.abs_path());
                 let files: Vec<DiffFile> = files.into_iter().map(|f| f.with_language(language)).collect();
-                self.file_path = files.first().map(|f| f.path().clone()).unwrap_or_default();
-                self.state.update(cx, |state, cx| state.set_files(files, cx));
+                let path = files.first().map(|f| f.path().clone()).unwrap_or_default();
+                // The same file read again (a save, Claude's edit, the git poll, Refresh): keep the
+                // reading place, as `set_files` resets the viewport to the top otherwise.
+                let anchor = (path == self.file_path)
+                    .then(|| {
+                        let state = self.state.read(cx);
+                        state.top_visible_line(DiffSide::Modified).or_else(|| state.top_visible_line(DiffSide::Original))
+                    })
+                    .flatten();
+                self.file_path = path;
+                self.state.update(cx, |state, cx| {
+                    state.set_files(files, cx);
+                    if let Some(anchor) = anchor {
+                        state.scroll_to_line(anchor, cx);
+                    }
+                });
             }
             Err(error) => self.message = Some(format!("Could not show this diff: {error}").into()),
         }

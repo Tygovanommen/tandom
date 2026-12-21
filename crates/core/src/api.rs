@@ -801,7 +801,7 @@ mod tests {
     fn claude_surface() {
         // every Claude row is a concrete model+version; the newest one leads and is the fallback
         let models = claude_models();
-        assert_eq!(models[0], ModelChoice { id: Some(LATEST_CLAUDE_MODEL.into()), label: "Opus 4.8".into() });
+        assert_eq!(models[0], ModelChoice { id: Some(LATEST_CLAUDE_MODEL.into()), label: "Opus 5.5".into() });
         assert!(models.iter().all(|m| m.id.is_some() && !m.label.is_empty()));
         let families = claude_model_families();
         assert_eq!(families[0].label, "Opus");

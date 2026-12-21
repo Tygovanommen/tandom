@@ -30,6 +30,40 @@ pub fn title_from_prompt(prompt: &str, first_attachment: Option<&str>) -> String
     cut
 }
 
+/// A sent prompt longer than this many lines, or [`PROMPT_PREVIEW_CHARS`] characters, is folded
+/// in the conversation to a preview with a "Show more" toggle, so a long paste does not push the
+/// rest of the talk off the screen.
+pub const PROMPT_PREVIEW_LINES: usize = 10;
+/// The character cap of a folded prompt's preview (see [`PROMPT_PREVIEW_LINES`]).
+pub const PROMPT_PREVIEW_CHARS: usize = 700;
+
+/// Whether a sent prompt is long enough to fold behind a "Show more" toggle.
+pub fn prompt_is_long(text: &str) -> bool {
+    text.lines().count() > PROMPT_PREVIEW_LINES || text.chars().count() > PROMPT_PREVIEW_CHARS
+}
+
+/// The preview of a folded prompt: its first [`PROMPT_PREVIEW_LINES`] lines, capped at
+/// [`PROMPT_PREVIEW_CHARS`] characters, with a trailing "…". The text comes back unchanged when it
+/// is not long (see [`prompt_is_long`]).
+pub fn prompt_preview(text: &str) -> String {
+    if !prompt_is_long(text) {
+        return text.to_string();
+    }
+    let mut preview = String::new();
+    for line in text.lines().take(PROMPT_PREVIEW_LINES) {
+        if !preview.is_empty() {
+            preview.push('\n');
+        }
+        preview.push_str(line);
+    }
+    if preview.chars().count() > PROMPT_PREVIEW_CHARS {
+        preview = preview.chars().take(PROMPT_PREVIEW_CHARS).collect();
+    }
+    preview.truncate(preview.trim_end().len());
+    preview.push('…');
+    preview
+}
+
 /// How a tool call is coloured in its row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
@@ -593,16 +627,6 @@ pub fn effort_label(id: Option<&str>) -> String {
         .unwrap_or_else(|| id.unwrap_or("Default").to_string())
 }
 
-/// The effort as the model button shows it: the level, short, or "Effort" for the CLI's
-/// default (which the button leaves out).
-pub fn effort_short(id: Option<&str>) -> String {
-    match id {
-        None => "Effort".to_string(),
-        Some("xhigh") => "XHigh".to_string(),
-        Some(other) => effort_label(Some(other)),
-    }
-}
-
 /// The effort line of the model button's tooltip.
 pub fn effort_hint(provider: Provider, id: Option<&str>) -> String {
     match id {
@@ -843,10 +867,10 @@ mod tests {
     use tandom_core::api::{self, claude_models, ClaudeSettings, ModelChoice, Provider, Sound};
 
     use super::{
-        link_file, split_line, ago, denied_reason, effort_hint, effort_label, effort_short, friendly_model, login_needed, model_label,
+        link_file, split_line, ago, denied_reason, effort_hint, effort_label, friendly_model, login_needed, model_label,
         pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
         sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
-        CODEX_DEFAULT_MODEL_HINT,
+        CODEX_DEFAULT_MODEL_HINT, prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
     };
     use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
@@ -1029,6 +1053,29 @@ mod tests {
         assert_eq!(title_from_prompt(&"é".repeat(60), None).chars().count(), 40);
     }
 
+    #[test]
+    fn long_prompts_fold_to_a_preview() {
+        // short ones are left alone
+        assert!(!prompt_is_long("Add a login endpoint"));
+        assert_eq!(prompt_preview("Add a login endpoint"), "Add a login endpoint");
+
+        // many lines: the preview keeps the first PROMPT_PREVIEW_LINES, then "…"
+        let many = (0..PROMPT_PREVIEW_LINES + 5).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        assert!(prompt_is_long(&many));
+        let preview = prompt_preview(&many);
+        assert_eq!(preview.lines().count(), PROMPT_PREVIEW_LINES);
+        assert!(preview.ends_with('…'));
+        assert!(preview.starts_with("line 0\nline 1\n"));
+        assert!(!preview.contains(&format!("line {}", PROMPT_PREVIEW_LINES)));
+
+        // one very long line: capped at the character budget, cut on a boundary, ellipsis added
+        let wall = "é".repeat(PROMPT_PREVIEW_CHARS + 50);
+        assert!(prompt_is_long(&wall));
+        let preview = prompt_preview(&wall);
+        assert_eq!(preview.chars().count(), PROMPT_PREVIEW_CHARS + 1);
+        assert!(preview.ends_with('…'));
+    }
+
     fn roots() -> Vec<(PathBuf, String)> {
         vec![
             (PathBuf::from("/p/acme/T-1/backend"), "backend".to_string()),
@@ -1151,14 +1198,14 @@ mod tests {
     fn model_button() {
         // Claude always shows a concrete model+version; with none chosen it is the latest
         let latest = picker_label(Provider::Claude, &claude_models(), None, None);
-        assert_eq!((latest.main.as_str(), latest.detail.as_deref()), ("Opus 4.8", None));
+        assert_eq!((latest.main.as_str(), latest.detail.as_deref()), ("Opus 5.5", None));
         assert_eq!(latest.main, model_label(&claude_models(), Some(api::LATEST_CLAUDE_MODEL)));
         assert_eq!(latest.hint, "Model for this session");
 
         // a chosen version shows by its family-and-version label; a full id outside the list is
         // shown friendly, an unknown one as it is
-        let chosen = picker_label(Provider::Claude, &claude_models(), Some("claude-sonnet-4-6"), None);
-        assert_eq!((chosen.main.as_str(), chosen.detail.as_deref()), ("Sonnet 4.6", None));
+        let chosen = picker_label(Provider::Claude, &claude_models(), Some("claude-sonnet-5-5"), None);
+        assert_eq!((chosen.main.as_str(), chosen.detail.as_deref()), ("Sonnet 5.5", None));
         assert_eq!(picker_label(Provider::Claude, &claude_models(), Some("claude-fable-5-2"), None).main, "Fable 5.2");
         assert_eq!(picker_label(Provider::Claude, &claude_models(), Some("odd one"), None).main, "odd one");
 
@@ -1215,7 +1262,7 @@ mod tests {
         assert_eq!(ago(1_000_000, 1_000_000 - 86_400), "1 day ago");
         assert_eq!(ago(1_000_000, 1_000_000 - 3 * 86_400), "3 days ago");
         assert_eq!(ago(5, 10), "just now");
-        assert_eq!(model_label(&claude_models(), Some("claude-opus-4-8")), "Opus 4.8");
+        assert_eq!(model_label(&claude_models(), Some("claude-opus-5-5")), "Opus 5.5");
         assert_eq!(model_label(&claude_models(), Some("claude-x-1")), "claude-x-1");
         assert_eq!(permission_label("acceptEdits"), "Accept edits");
         assert_eq!(permission_label("bypassPermissions"), "Full access");
@@ -1235,9 +1282,6 @@ mod tests {
         assert_eq!(effort_label(None), "Default");
         assert_eq!(effort_label(Some("xhigh")), "Extra high");
         assert_eq!(effort_label(Some("odd")), "odd");
-        assert_eq!(effort_short(None), "Effort");
-        assert_eq!(effort_short(Some("xhigh")), "XHigh");
-        assert_eq!(effort_short(Some("max")), "Max");
         assert!(effort_hint(Provider::Claude, None).contains("Claude Code's default"));
         assert!(effort_hint(Provider::Codex, None).contains("Codex's default"));
         assert!(effort_hint(Provider::Claude, Some("low")).ends_with("Low"));

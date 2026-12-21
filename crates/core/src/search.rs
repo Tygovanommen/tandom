@@ -9,8 +9,10 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::LazyLock;
 
 use ignore::WalkBuilder;
+use regex::Regex;
 
 use crate::api::HIDDEN_NAMES;
 
@@ -57,6 +59,40 @@ pub struct TextHit {
     pub preview: String,
     /// Where the match is in `preview`, as a byte range.
     pub preview_match: Range<usize>,
+}
+
+/// What kind of type a [`ClassHit`] is, for its row icon and ordering. All of these are found by
+/// the same `class`-filter; the kind only colours the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassKind {
+    Class,
+    Interface,
+    Trait,
+    Enum,
+    Struct,
+    Type,
+}
+
+/// A type definition (a `class`, `interface`, `trait`, `enum`, `struct` or type alias) whose name
+/// matches the query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassHit {
+    pub path: PathBuf,
+    /// Index into the `roots` given to the search.
+    pub root: usize,
+    /// The path relative to its root, with `/` separators.
+    pub rel: String,
+    /// The type's name.
+    pub name: String,
+    pub kind: ClassKind,
+    /// 1-based line number of the definition.
+    pub line: usize,
+    /// 1-based column of the name, in characters.
+    pub column: usize,
+    /// Higher is better.
+    pub score: i32,
+    /// Character indexes into `name` of the matched characters, ascending (for highlighting).
+    pub positions: Vec<usize>,
 }
 
 /// Files under `roots` whose relative path contains the characters of `query` in order
@@ -136,6 +172,144 @@ pub fn find_text_cancellable(roots: &[PathBuf], query: &str, limit: usize, cance
         true
     });
     hits
+}
+
+// ---------------------------------------------------------------------------------------------
+// Classes
+// ---------------------------------------------------------------------------------------------
+
+/// Type definitions under `roots` whose name fuzzy-matches `query` (as [`find_files`] matches
+/// paths), best first, at most `limit`. Only files of a known language are read; a definition is
+/// recognised by a per-language regex (`class X`, `interface X`, `fn`-less `struct X`, …). An
+/// empty query gives nothing.
+pub fn find_classes(roots: &[PathBuf], query: &str, limit: usize) -> Vec<ClassHit> {
+    find_classes_cancellable(roots, query, limit, &AtomicBool::new(false))
+}
+
+/// [`find_classes`] that stops early once `cancel` is set.
+pub fn find_classes_cancellable(roots: &[PathBuf], query: &str, limit: usize, cancel: &AtomicBool) -> Vec<ClassHit> {
+    let needle: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    if needle.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    walk(roots, cancel, |root, path, rel| {
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        let patterns = ext.as_deref().map(language_patterns).unwrap_or(&[]);
+        if patterns.is_empty() {
+            return true;
+        }
+        let Some(text) = read_searchable(path) else {
+            return true;
+        };
+        for (ix, line) in text.lines().enumerate() {
+            // The first pattern that matches wins, so a line is one definition at most.
+            for pat in patterns {
+                let Some(caps) = pat.re.captures(line) else {
+                    continue;
+                };
+                let Some(name) = caps.name("name") else {
+                    continue;
+                };
+                let Some((score, positions)) = fuzzy_score(&needle, name.as_str()) else {
+                    break;
+                };
+                let kind = match pat.kind {
+                    Kind::Fixed(kind) => kind,
+                    Kind::FromKeyword => kind_from_keyword(caps.name("kw").map_or("", |kw| kw.as_str())),
+                };
+                hits.push(ClassHit {
+                    path: path.to_path_buf(),
+                    root,
+                    rel: rel.to_string(),
+                    name: name.as_str().to_string(),
+                    kind,
+                    line: ix + 1,
+                    column: line[..name.start()].chars().count() + 1,
+                    score,
+                    positions,
+                });
+                break;
+            }
+        }
+        true
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    hits.sort_by(|a, b| {
+        b.score.cmp(&a.score).then(a.name.len().cmp(&b.name.len())).then(a.root.cmp(&b.root)).then(a.rel.cmp(&b.rel)).then(a.line.cmp(&b.line))
+    });
+    hits.truncate(limit);
+    hits
+}
+
+/// How a pattern's [`ClassKind`] is decided: a fixed one, or from the keyword it captured as `kw`
+/// (so `class|interface|trait|…` in one regex each keep their own kind).
+enum Kind {
+    Fixed(ClassKind),
+    FromKeyword,
+}
+
+/// One definition regex of a language. The regex must capture the type name as `name`, and the
+/// keyword as `kw` when [`Kind::FromKeyword`].
+struct ClassPattern {
+    re: &'static LazyLock<Regex>,
+    kind: Kind,
+}
+
+fn kind_from_keyword(keyword: &str) -> ClassKind {
+    match keyword {
+        "interface" | "protocol" => ClassKind::Interface,
+        "trait" => ClassKind::Trait,
+        "enum" => ClassKind::Enum,
+        "struct" | "union" => ClassKind::Struct,
+        // `record`, `object`, `module` and anything else read as a class.
+        _ => ClassKind::Class,
+    }
+}
+
+macro_rules! pattern {
+    ($name:ident, $src:literal) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($src).unwrap());
+    };
+}
+
+pattern!(PHP_TYPE, r"\b(?P<kw>class|interface|trait|enum)\s+(?P<name>[A-Za-z_]\w*)");
+pattern!(JS_TYPE, r"\b(?P<kw>class|interface|enum)\s+(?P<name>[A-Za-z_$][\w$]*)");
+pattern!(TS_ALIAS, r"\btype\s+(?P<name>[A-Za-z_$][\w$]*)\s*[=<]");
+pattern!(RS_TYPE, r"\b(?P<kw>struct|enum|trait|union)\s+(?P<name>[A-Za-z_]\w*)");
+pattern!(RS_ALIAS, r"\btype\s+(?P<name>[A-Za-z_]\w*)");
+pattern!(PY_CLASS, r"\bclass\s+(?P<name>[A-Za-z_]\w*)");
+pattern!(GO_TYPE, r"\btype\s+(?P<name>[A-Za-z_]\w*)\s+(?P<kw>struct|interface)\b");
+pattern!(JVM_TYPE, r"\b(?P<kw>class|interface|enum|record|object|protocol)\s+(?P<name>[A-Za-z_]\w*)");
+pattern!(RB_TYPE, r"\b(?P<kw>class|module)\s+(?P<name>[A-Z]\w*)");
+pattern!(C_TYPE, r"\b(?P<kw>class|struct|enum|union)\s+(?P<name>[A-Za-z_]\w*)");
+
+const PHP_PATS: &[ClassPattern] = &[ClassPattern { re: &PHP_TYPE, kind: Kind::FromKeyword }];
+const JS_PATS: &[ClassPattern] =
+    &[ClassPattern { re: &JS_TYPE, kind: Kind::FromKeyword }, ClassPattern { re: &TS_ALIAS, kind: Kind::Fixed(ClassKind::Type) }];
+const RS_PATS: &[ClassPattern] =
+    &[ClassPattern { re: &RS_TYPE, kind: Kind::FromKeyword }, ClassPattern { re: &RS_ALIAS, kind: Kind::Fixed(ClassKind::Type) }];
+const PY_PATS: &[ClassPattern] = &[ClassPattern { re: &PY_CLASS, kind: Kind::Fixed(ClassKind::Class) }];
+const GO_PATS: &[ClassPattern] = &[ClassPattern { re: &GO_TYPE, kind: Kind::FromKeyword }];
+const JVM_PATS: &[ClassPattern] = &[ClassPattern { re: &JVM_TYPE, kind: Kind::FromKeyword }];
+const RB_PATS: &[ClassPattern] = &[ClassPattern { re: &RB_TYPE, kind: Kind::FromKeyword }];
+const C_PATS: &[ClassPattern] = &[ClassPattern { re: &C_TYPE, kind: Kind::FromKeyword }];
+
+/// The definition patterns for a file extension, or nothing for a language we do not read.
+fn language_patterns(ext: &str) -> &'static [ClassPattern] {
+    match ext {
+        "php" => PHP_PATS,
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" => JS_PATS,
+        "rs" => RS_PATS,
+        "py" | "pyi" => PY_PATS,
+        "go" => GO_PATS,
+        "java" | "kt" | "kts" | "scala" | "swift" | "cs" => JVM_PATS,
+        "rb" => RB_PATS,
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" => C_PATS,
+        _ => &[],
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -605,6 +779,51 @@ mod tests {
         let cancel = AtomicBool::new(true);
         assert!(find_files_cancellable(&roots, "login", 50, &cancel).is_empty());
         assert!(find_text_cancellable(&roots, "login", 50, &cancel).is_empty());
+        assert!(find_classes_cancellable(&roots, "login", 50, &cancel).is_empty());
+    }
+
+    fn class_names(hits: &[ClassHit]) -> Vec<&str> {
+        hits.iter().map(|h| h.name.as_str()).collect()
+    }
+
+    #[test]
+    fn finds_classes_by_name_with_line_and_column() {
+        let (_tmp, roots) = fixture();
+        // The three PHP classes match "controller" / "user"; the .vue and .ts files have none.
+        let controllers = find_classes(&roots, "controller", 50);
+        let mut found = class_names(&controllers);
+        found.sort_unstable();
+        assert_eq!(found, vec!["LoginController", "LogoutController"]);
+
+        let hit = &find_classes(&roots, "user", 10)[0];
+        assert_eq!(hit.name, "User");
+        assert_eq!(hit.kind, ClassKind::Class);
+        assert_eq!(hit.rel, "app/Models/User.php");
+        // `class User` sits on line 2, the name after "class ".
+        assert_eq!((hit.line, hit.column), (2, 7));
+        assert_eq!(hit.path, roots[hit.root].join(&hit.rel));
+
+        // An exact name beats the longer ones that start the same.
+        assert_eq!(find_classes(&roots, "logincontroller", 10)[0].name, "LoginController");
+        // The fuzzy subsequence of a CamelCase name works too.
+        assert_eq!(find_classes(&roots, "lc", 10)[0].name, "LoginController");
+        assert!(find_classes(&roots, "zzzz", 10).is_empty());
+        assert!(find_classes(&roots, "user", 0).is_empty());
+    }
+
+    #[test]
+    fn class_kinds_come_from_the_keyword_per_language() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "a.ts", "export interface Shape {}\nexport type Id = string\n");
+        write(tmp.path(), "b.rs", "pub struct Point;\npub trait Draw {}\n");
+        write(tmp.path(), "c.php", "<?php\nenum Status: string {}\n");
+        let roots = [tmp.path().to_path_buf()];
+        let kind = |name: &str| find_classes(&roots, name, 10).into_iter().find(|h| h.name == name).map(|h| h.kind);
+        assert_eq!(kind("Shape"), Some(ClassKind::Interface));
+        assert_eq!(kind("Id"), Some(ClassKind::Type));
+        assert_eq!(kind("Point"), Some(ClassKind::Struct));
+        assert_eq!(kind("Draw"), Some(ClassKind::Trait));
+        assert_eq!(kind("Status"), Some(ClassKind::Enum));
     }
 
     #[test]

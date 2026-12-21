@@ -658,8 +658,113 @@ impl ClaudePanel {
         div().flex_1().min_h_0().relative().child(chat).vertical_scrollbar(&list_state).children(card).into_any_element()
     }
 
+    /// The card of the shown session's pending permission, if a tool call is waiting for the
+    /// user to allow or deny it. Like the questions card it sits above the input, prominent and
+    /// clear, rather than as buttons lost in the tool table. Only the first waiting call is
+    /// asked; the next takes its place once this one is answered.
+    pub(super) fn render_permission(&mut self, accent: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.sessions.get(self.active)?;
+        let key = session.key;
+        let provider = session.info.provider;
+        let mono = cx.theme().mono_font_family.clone();
+        // the calls of this session still waiting on the user, in the order they were asked
+        let mut waiting = session
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Tools(group) => Some(group.rows.iter()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|row| row.pending_permission.is_some());
+        let row = waiting.next()?;
+        let more = waiting.count();
+        let request_id = row.pending_permission.as_ref()?.request_id.clone();
+        let verb = SharedString::from(row.line.verb.clone());
+        let detail = SharedString::from(row.line.detail.clone());
+        let is_file = row.line.is_file;
+        let file_name = last_part(&row.line.detail).to_string();
+
+        // -- the header: who asks, and how many calls wait when more than one
+        let header = h_flex()
+            .gap_2()
+            .min_w_0()
+            .child(motion::pulse_dot(px(6.), theme::amber_text()))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("{} needs your permission", provider.name())),
+            )
+            .child(div().flex_1())
+            .when(more > 0, |head| {
+                head.child(
+                    div()
+                        .flex_none()
+                        .text_size(theme::font_small())
+                        .text_color(theme::muted())
+                        .child(format!("1 of {}", more + 1)),
+                )
+            });
+
+        // -- what it wants to do: the tool's verb and its target, as the row shows them
+        let action = h_flex()
+            .gap_2()
+            .px(px(8.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::input_bg())
+            .text_size(theme::font_small())
+            .child(div().flex_none().text_color(theme::amber_text()).font_weight(FontWeight::MEDIUM).child(verb))
+            .when(is_file, |line| line.child(ui::file_icon(file_icons::for_file(&file_name))))
+            .child(div().flex_1().min_w_0().truncate().font_family(mono).child(detail));
+
+        // -- Deny (quiet) and Allow (accent), as the questions card's Skip and Send
+        let deny_id = format!("claude-perm-deny-{key}");
+        let deny_request = request_id.clone();
+        let deny = on_raised(
+            h_flex().id(SharedString::from(deny_id.clone())).h(control_size()).px_3().rounded(px(5.)).cursor_pointer(),
+            &deny_id,
+        )
+        .text_color(theme::muted())
+        .child("Deny")
+        .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, deny_request.clone(), false, cx)));
+
+        let allow_id = format!("claude-perm-allow-{key}");
+        let lit = |by: f32| Hsla { l: (accent.l + by).clamp(0., 1.), ..accent };
+        let allow = crate::ui::fade_on(
+            h_flex().id(SharedString::from(allow_id.clone())).h(control_size()).px_3().rounded(px(5.)).cursor_pointer(),
+            allow_id.clone(),
+            accent,
+            lit(0.06),
+        )
+        .pressed(lit(-0.05))
+        .text_color(theme::on_accent())
+        .font_weight(FontWeight::SEMIBOLD)
+        .child("Allow")
+        .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, request_id.clone(), true, cx)));
+
+        let card = v_flex()
+            .flex_none()
+            .mx_2()
+            .mb_2()
+            .p(px(10.))
+            .gap(px(8.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::amber_text().opacity(0.55))
+            .bg(theme::raised())
+            .child(header)
+            .child(action)
+            .child(h_flex().gap(px(6.)).text_size(theme::font_small()).child(div().flex_1()).child(deny).child(allow));
+        Some(motion::enter(card, SharedString::from(format!("claude-perm-card-{key}")), item_rise(), cx))
+    }
+
     pub(super) fn render_input(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let questions = self.render_questions(accent, window, cx);
+        let permission = self.render_permission(accent, cx);
         let Some(session) = self.sessions.get(self.active) else {
             return div().into_any_element();
         };
@@ -726,7 +831,7 @@ impl ClaudePanel {
         let roomy = width == px(0.) || width >= composer_roomy();
         let narrow = !roomy && width < composer_narrow();
 
-        // -- model, and under the models the effort
+        // -- model
         let provider = session.info.provider;
         let current = session.info.model.clone();
         let resolved = session.info.resolved_model.clone();
@@ -780,46 +885,47 @@ impl ClaudePanel {
                 }
             });
 
-        // the model and effort of that provider
+        // the model of that provider
         let model_button = shrinking(ghost("claude-model", control_size(), self.model_open))
             .child(picker_text(label.main))
             .when(roomy, |button| {
                 button.children(label.detail.map(|detail| picker_text(detail).text_color(theme::muted())))
             })
-            // a chosen effort shows next to the model; the CLI's default says nothing
-            .when(effort.is_some(), |button| {
-                button
-                    .child(Icon::new(effort_icon(effort.as_deref())).small().flex_none().text_color(theme::muted()))
-                    .when(!narrow, |button| {
-                        button.child(picker_text(logic::effort_short(effort.as_deref())).text_color(theme::muted()))
-                    })
-            })
             .child(Icon::new(IconName::ChevronDown).xsmall().flex_none())
             .when(!self.model_open, |button| button.tooltip(tip(model_tip)));
         let models = self.models(provider);
+        // Like PhpStorm's picker, each model reads as one row with its full name and the Claude
+        // mark, grouped under a family heading, the current one ticked; the effort sits at the
+        // bottom as a nested dropdown of its own.
         let model = ui::MenuTrigger(model_button)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let view = view.clone();
-                move |menu, window, _| {
+                move |menu, window, cx| {
                     let pick = |pick: Pick| {
                         window.listener_for(&view, move |this: &mut ClaudePanel, _, window, cx| {
                             this.choose(key, provider, pick.clone(), window, cx)
                         })
                     };
-                    let menu = menu.min_w(px(190.));
+                    let menu = menu.min_w(px(200.));
                     let menu = match provider {
-                        // Claude: a concrete version under each family heading, the latest ticked
-                        // when the session names none
+                        // Claude: a concrete version under each family heading, named in full and
+                        // marked, the latest ticked when the session names none
                         Provider::Claude => {
                             let effective = match current.clone() {
                                 Some(id) => Some(id),
                                 None => Some(api::LATEST_CLAUDE_MODEL.to_string()),
                             };
                             api::claude_model_families().into_iter().enumerate().fold(menu, |menu, (i, family)| {
-                                let menu = if i == 0 { menu.label(family.label) } else { menu.separator().label(family.label) };
+                                let name = family.label.clone();
+                                let menu =
+                                    if i == 0 { menu.label(name.clone()) } else { menu.separator().label(name.clone()) };
                                 family.models.into_iter().fold(menu, |menu, version| {
+                                    let mark = Icon::empty()
+                                        .path(provider_mark_path(Provider::Claude))
+                                        .text_color(provider_mark_colour(Provider::Claude));
                                     menu.item(
-                                        PopupMenuItem::new(version.label)
+                                        PopupMenuItem::new(format!("{name} {}", version.label))
+                                            .icon(mark)
                                             .checked(version.id == effective)
                                             .on_click(pick(Pick::Model(version.id.clone()))),
                                     )
@@ -841,13 +947,31 @@ impl ClaudePanel {
                             )
                         }),
                     };
-                    api::efforts_for(provider).into_iter().fold(menu.separator().label("Effort"), |menu, choice| {
-                        menu.item(
-                            PopupMenuItem::new(choice.label)
-                                .checked(choice.id == effort)
-                                .on_click(pick(Pick::Effort(choice.id.clone()))),
-                        )
-                    })
+                    // the effort as a nested dropdown at the bottom: the row names the current
+                    // level, its submenu holds the choices, each marked with its battery
+                    let sub_view = view.clone();
+                    let sub_effort = effort.clone();
+                    menu.separator().submenu_with_icon(
+                        Some(Icon::new(effort_icon(effort.as_deref()))),
+                        format!("Effort: {}", logic::effort_label(effort.as_deref())),
+                        window,
+                        cx,
+                        move |submenu, window, _| {
+                            let epick = |id: Option<String>| {
+                                window.listener_for(&sub_view, move |this: &mut ClaudePanel, _, window, cx| {
+                                    this.choose(key, provider, Pick::Effort(id.clone()), window, cx)
+                                })
+                            };
+                            api::efforts_for(provider).into_iter().fold(submenu, |submenu, choice| {
+                                submenu.item(
+                                    PopupMenuItem::new(choice.label)
+                                        .icon(Icon::new(effort_icon(choice.id.as_deref())))
+                                        .checked(choice.id == sub_effort)
+                                        .on_click(epick(choice.id.clone())),
+                                )
+                            })
+                        },
+                    )
                 }
             })
             .on_open_change({
@@ -1111,9 +1235,16 @@ impl ClaudePanel {
         } else {
             card.into_any_element()
         };
-        match (todos, queue, questions) {
-            (None, None, None) => card,
-            (todos, queue, questions) => v_flex().flex_none().children(todos).children(queue).children(questions).child(card).into_any_element(),
+        match (todos, queue, questions, permission) {
+            (None, None, None, None) => card,
+            (todos, queue, questions, permission) => v_flex()
+                .flex_none()
+                .children(todos)
+                .children(queue)
+                .children(questions)
+                .children(permission)
+                .child(card)
+                .into_any_element(),
         }
     }
 

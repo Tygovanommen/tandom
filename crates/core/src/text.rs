@@ -16,6 +16,19 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
     }
 }
 
+/// `text` trimmed and cut to at most `max` characters (the "…" of a cut included), keeping its
+/// line breaks so a command's output stays readable over several lines.
+pub(crate) fn capped(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() > max {
+        let mut cut: String = trimmed.chars().take(max.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// The string field `key` of a JSON object; `None` when it is missing or not a string.
 pub(crate) fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
@@ -40,6 +53,16 @@ mod tests {
         assert_eq!(one_line("a\tb\r\nc\u{7}d", 50), "a b c d");
         // cut on characters, not bytes
         assert_eq!(one_line(&"é😀".repeat(50), 81), format!("{}…", "é😀".repeat(40)));
+    }
+
+    #[test]
+    fn capped_keeps_lines_and_cuts_on_length() {
+        // short text is only trimmed, its line breaks kept
+        assert_eq!(capped("  a\nb  ", 50), "a\nb");
+        assert_eq!(capped("   \n ", 5), "");
+        // over the cap it ends in an ellipsis, counting characters not bytes
+        assert_eq!(capped("abcdef", 5), "abcd…");
+        assert_eq!(capped(&"é😀".repeat(50), 81), format!("{}…", "é😀".repeat(40)));
     }
 
     #[test]

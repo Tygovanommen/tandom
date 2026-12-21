@@ -33,6 +33,7 @@ mod new_workspace_dialog;
 mod notifications;
 mod pull_dialog;
 mod scripts_bar;
+mod search_modal;
 mod search_view;
 mod settings_dialog;
 mod shell;
@@ -281,7 +282,17 @@ fn main() {
                 with_shell(cx, |shell, window, cx| shell.request_quit(window, cx));
             }
         });
-        // The macOS menu bar (ignored on other systems).
+        // The macOS menu bar (ignored on other systems). The Edit menu's standard items carry the
+        // native Cut/Copy/Paste/Select-All key equivalents, which AppKit sends down the responder
+        // chain: that is what makes Cmd+C/V/X/A work in the in-app browser's WKWebView (and in OS
+        // panels), where GPUI's own key handling does not reach. In a GPUI text input or the
+        // terminal those keys are caught by their own bindings before the menu is consulted, so the
+        // menu is only a fallback there. The actions bound here give the items their shortcuts and
+        // handle a menu click while a GPUI input (not a native view) has focus.
+        use gpui_kit::component::input::{
+            Copy as EditCopy, Cut as EditCut, Paste as EditPaste, Redo as EditRedo,
+            SelectAll as EditSelectAll, Undo as EditUndo,
+        };
         cx.set_menus(vec![
             gpui_kit::Menu {
                 name: "Tandom".into(),
@@ -311,6 +322,19 @@ fn main() {
                     MenuItem::action("Next Tab", NextTab),
                     MenuItem::separator(),
                     MenuItem::action("Terminal", ToggleTerminal),
+                ],
+            },
+            gpui_kit::Menu {
+                name: "Edit".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::os_action("Undo", EditUndo, OsAction::Undo),
+                    MenuItem::os_action("Redo", EditRedo, OsAction::Redo),
+                    MenuItem::separator(),
+                    MenuItem::os_action("Cut", EditCut, OsAction::Cut),
+                    MenuItem::os_action("Copy", EditCopy, OsAction::Copy),
+                    MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
+                    MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
                 ],
             },
             gpui_kit::Menu {

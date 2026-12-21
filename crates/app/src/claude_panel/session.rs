@@ -10,6 +10,8 @@ pub(super) enum Item {
         text: SharedString,
         /// What was attached, as in the input: a click shows a picture or opens a file.
         attachments: Vec<Pending>,
+        /// A long prompt folds to a preview; the user clicked "Show more" to see all of it.
+        expanded: bool,
     },
     /// A text block of the answer, rendered as Markdown. The entity is updated while it streams.
     Assistant(Entity<TextViewState>),
@@ -114,6 +116,12 @@ pub(super) struct ToolRow {
     /// Why it failed, one line, when `ok` is `Some(false)` and the CLI said why (not a permission
     /// denial, shown instead by `denied`/`declined`); `None` otherwise.
     pub(super) fail_reason: Option<String>,
+    /// The full result of a failed call (its command's output, the error), over its own lines, so
+    /// the user can open the row and read what went wrong; `None` otherwise. Not kept across a
+    /// reload from the history.
+    pub(super) fail_output: Option<String>,
+    /// The user clicked a failed row to show its full `fail_output` below it.
+    pub(super) output_open: bool,
     /// When the call started; only meaningful while `ok` is `None`.
     pub(super) started: Instant,
     /// Its result shows what a command printed, so a server it announces counts.
@@ -338,6 +346,8 @@ impl ClaudePanel {
         };
         let mut sessions_changed = false;
         let mut ended: Option<TurnEnd> = None;
+        // A tool call just asked for permission: tell the shell so it can notify.
+        let mut needs_permission: Option<ClaudePanelEvent> = None;
         // only a report of a background task is owed: see if its turn comes
         let mut await_report = false;
         // A dev server Claude started, to open in a browser tab.
@@ -407,6 +417,8 @@ impl ClaudePanel {
                     declined: false,
                     asking: false,
                     fail_reason: None,
+                    fail_output: None,
+                    output_open: false,
                     started: Instant::now(),
                     shows_output,
                     id,
@@ -422,11 +434,15 @@ impl ClaudePanel {
                     Item::Tools(group) => group.rows.iter_mut().rev().find(|row| row.ok.is_none()),
                     _ => None,
                 });
-                match open {
-                    Some(row) => row.pending_permission = Some(PendingPermission { request_id, input }),
+                let action = match open {
+                    Some(row) => {
+                        row.pending_permission = Some(PendingPermission { request_id, input });
+                        permission_summary(&row.line)
+                    }
                     None => {
                         let shows_output = dev_server::shows_command_output(&tool_name, &summary);
                         let line = logic::tool_line(&tool_name, &summary, &roots);
+                        let action = permission_summary(&line);
                         let row = ToolRow {
                             name: tool_name,
                             line,
@@ -436,16 +452,25 @@ impl ClaudePanel {
                             declined: false,
                             asking: false,
                             fail_reason: None,
+                            fail_output: None,
+                            output_open: false,
                             started: Instant::now(),
                             shows_output,
                             id: None,
                             parent: None,
                         };
                         push_tool_row(&mut session.items, row);
+                        action
                     }
-                }
+                };
                 // Claude cannot go on without the user: say so at once, not only at turn's end.
                 session.mark = Some(Mark::Attention);
+                needs_permission = Some(ClaudePanelEvent::NeedsPermission {
+                    session: session.key,
+                    provider: session.info.provider,
+                    session_title: tab_title(&session.info).to_string(),
+                    summary: action,
+                });
             }
             ClaudeEvent::Questions { request_id, questions, input } => {
                 session.streaming = None;
@@ -467,6 +492,8 @@ impl ClaudePanel {
                             declined: false,
                             asking: true,
                             fail_reason: None,
+                            fail_output: None,
+                            output_open: false,
                             started: Instant::now(),
                             shows_output: false,
                             id: None,
@@ -483,7 +510,7 @@ impl ClaudePanel {
                 session.asking = Some(asking);
                 session.mark = Some(Mark::Attention);
             }
-            ClaudeEvent::ToolResult { ok, server_url, reason, id } => {
+            ClaudeEvent::ToolResult { ok, server_url, reason, output, id } => {
                 // for the call it names; else (Codex, or a call whose ToolUse never came) the
                 // latest one without an id that has no result yet
                 let named = id.as_deref().is_some_and(|id| {
@@ -503,6 +530,7 @@ impl ClaudePanel {
                         session.asking = None;
                     }
                     row.fail_reason = reason;
+                    row.fail_output = output;
                     if row.shows_output {
                         server = server_url;
                     }
@@ -615,6 +643,9 @@ impl ClaudePanel {
         }
         if sessions_changed {
             self.emit_sessions(cx);
+        }
+        if let Some(event) = needs_permission {
+            cx.emit(event);
         }
         if let Some(end) = ended {
             self.emit_turn_end(end, cx);
@@ -789,6 +820,17 @@ pub(super) fn end_quiet(session: &mut Session, ok: bool) -> Option<TurnEnd> {
             tasks_running: false,
         },
     })
+}
+
+/// The one-line action a permission prompt is about, for the card above the input and the
+/// notification ("Run npm install", "Edit src/foo.rs"). Just the verb when there is no detail.
+fn permission_summary(line: &ToolLine) -> String {
+    let detail = line.detail.trim();
+    if detail.is_empty() {
+        line.verb.clone()
+    } else {
+        format!("{} {}", line.verb, detail)
+    }
 }
 
 /// A turn that ended leaves no tool row spinning: a call without a result did not finish.

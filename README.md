@@ -52,6 +52,14 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   git accounts (below). Set an issue tracker link in *Edit workspace…*
   (`https://acme.atlassian.net/browse/{ticket}`) and the worktree menu opens the ticket's page,
   and new pull requests link to it.
+- **Review and merge.** A pull request opens in a tab: its description, comments and threads (reply,
+  resolve), the changed files with comments on their lines, and its checks with their logs. Approve
+  or request changes, pick reviewers, assignees and labels, turn it into a draft or back, close it.
+  *Merge…* takes the pull requests of a worktree in the order you choose, with the methods the repo
+  allows, or lets the host merge one when its checks pass; after the last one it offers *Finish*.
+  Threads, failed logs and a whole review go to Claude with one click. *Open pull requests…* in the
+  worktree menu lists what waits for your review in every repo, and opens one in a worktree of its
+  own. For GitHub, GitLab and Bitbucket (labels and assignees not on Bitbucket).
 - **Clone a repository.** Paste any git URL (HTTPS, `git@host:…`, `ssh://user@host:port/…`) or pick
   one of your repos on GitHub, GitLab or Bitbucket, including GitHub Enterprise and self-hosted
   GitLab. Click the account name to switch to another account or add one.
@@ -253,6 +261,7 @@ its worktrees on disk.
 | `Cmd/Ctrl+K` | Commit view (changed files, message) |
 | `Cmd/Ctrl+Shift+K` | Push… (what goes where, per repo) |
 | `Cmd/Ctrl+T` | Update Project… (fetch, then merge or rebase) |
+| `Cmd/Ctrl+Enter` in a pull request | Send the comment |
 | `F7` / `Shift+F7` | Next / previous change in a diff |
 
 ## Good to know
@@ -275,6 +284,7 @@ its worktrees on disk.
 cargo test -p tandom_core                                  # logic, no GUI
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/verify-ui.sh                                   # Linux: drives the real UI on a virtual display
+scripts/pulls-demo.sh                                  # demo projects with pull requests on a pretend GitHub
 ```
 
 - `crates/core` holds all logic (git, worktrees, Claude and Codex CLIs, search) and has no GUI code.

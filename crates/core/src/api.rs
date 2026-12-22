@@ -632,6 +632,13 @@ pub use crate::pulls::{
 };
 pub use crate::model::{issue_key, issue_link};
 
+// One pull or merge request: reading it, answering, reviewing and merging. See `crate::review`.
+pub use crate::review::{
+    act as pull_act, age, candidates as pull_candidates, changes as pull_changes, details as pull_details, failing_part, job_log as pull_job_log,
+    list_open as list_open_pulls, review_branch, threads_text, Check as PullCheck, JobRef, MergeMethod, NewLineComment, OpenPull, Person, PickKind,
+    PullAction, PullChanges, PullDetails, ReviewerState, Side as LineSide, Thread as PullThread,
+};
+
 // Merge conflicts: what is in progress, its conflicted files, and resolving them. See
 // `crate::conflicts` and `crate::merge3`.
 pub use crate::conflicts::{

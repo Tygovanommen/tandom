@@ -21,8 +21,9 @@ pub(crate) fn encode(text: &str) -> String {
         .collect()
 }
 
-/// *blocking*. A GET of `url`, or a POST when there is a body.
-pub(crate) fn send(url: &str, headers: &[String], body: Option<&str>) -> Answer {
+/// *blocking*. A request with any method. Redirects are followed over HTTPS only (a build log is
+/// on another host; curl does not send the `Authorization` header along to that one).
+pub(crate) fn request(method: &str, url: &str, headers: &[String], body: Option<&str>) -> Answer {
     let failed = |body: String| Answer { status: 0, body };
     let Some(curl) = env::find("curl") else {
         return failed("curl is not installed.".into());
@@ -33,6 +34,7 @@ pub(crate) fn send(url: &str, headers: &[String], body: Option<&str>) -> Answer 
     line("url", url);
     // the tests talk to a server of their own on 127.0.0.1
     line("proto", if cfg!(test) { "=http,https" } else { "=https" });
+    line("proto-redir", "=https");
     line("user-agent", "Tandom");
     line("header", "Accept: application/json");
     for header in headers {
@@ -40,8 +42,14 @@ pub(crate) fn send(url: &str, headers: &[String], body: Option<&str>) -> Answer 
     }
     line("max-time", &TIMEOUT.as_secs().to_string());
     line("write-out", "\n%{http_code}");
+    if method != "GET" {
+        line("request", method);
+    } else {
+        // curl would repeat another method on the redirect's target
+        config.push_str("location\n");
+    }
+    let mut line = |key: &str, value: &str| config.push_str(&format!("{key} = \"{}\"\n", quote(value)));
     if let Some(body) = body {
-        line("request", "POST");
         line("header", "Content-Type: application/json");
         line("data-raw", body);
     }

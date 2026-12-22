@@ -350,6 +350,11 @@ impl Shell {
                             .child("New worktree…")
                             .on_click(cx.listener(|this, _, window, cx| this.open_new_ticket(window, cx))),
                     )
+                    .child(
+                        ui::menu_row("ticket-open-pulls", false)
+                            .child("Open pull requests…")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_pull_list(window, cx))),
+                    )
                     .children(ticket_actions)
                     .children(finish),
             ))

@@ -380,6 +380,11 @@ pub fn host_of(url: &str) -> String {
 
 /// Runs a CLI with `GITLAB_HOST` when given; (success, stdout, stderr).
 pub(crate) fn run_cli(cli: &Path, args: &[&str], gitlab_host: Option<&str>) -> (bool, String, String) {
+    run_cli_input(cli, args, gitlab_host, None)
+}
+
+/// [`run_cli`] with `input` on its stdin (the JSON body of an `api --input -` call).
+pub(crate) fn run_cli_input(cli: &Path, args: &[&str], gitlab_host: Option<&str>, input: Option<Vec<u8>>) -> (bool, String, String) {
     let mut cmd = env::command(cli);
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
@@ -388,7 +393,7 @@ pub(crate) fn run_cli(cli: &Path, args: &[&str], gitlab_host: Option<&str>) -> (
     if let Some(host) = gitlab_host {
         cmd.env("GITLAB_HOST", host);
     }
-    match crate::proc::run(cmd, None, CLI_TIMEOUT) {
+    match crate::proc::run(cmd, input, CLI_TIMEOUT) {
         Ok(done) => (done.ok(), done.out(), done.err()),
         Err(e) => (false, String::new(), format!("could not run {}: {e}", cli.display())),
     }

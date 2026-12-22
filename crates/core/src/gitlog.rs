@@ -414,7 +414,7 @@ pub fn containing_branches(repo: &Path, hash: &str) -> (Vec<String>, bool) {
 }
 
 /// The files `hash` changed compared with `parent` (its first parent; `None` for a first commit).
-fn commit_files(repo: &Path, hash: &str, parent: Option<&str>) -> Result<Vec<CommitFile>, GitError> {
+pub(crate) fn commit_files(repo: &Path, hash: &str, parent: Option<&str>) -> Result<Vec<CommitFile>, GitError> {
     let result = match parent {
         Some(parent) => git::run(repo, &["diff", "-M", "--name-status", "-z", parent, hash, "--"]),
         None => git::run(repo, &["diff-tree", "-r", "-M", "--name-status", "-z", "--no-commit-id", "--root", hash]),
@@ -730,7 +730,7 @@ fn parse_local(date: &str) -> Option<i64> {
 }
 
 /// Howard Hinnant's `days_from_civil`.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;

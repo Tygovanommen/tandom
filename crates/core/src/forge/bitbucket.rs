@@ -69,7 +69,7 @@ impl Answer {
 }
 
 /// A logged-in client for the API.
-struct Client {
+pub(crate) struct Client {
     credential: Credential,
 }
 
@@ -118,15 +118,38 @@ pub fn sign_out() -> Result<(), String> {
 }
 
 impl Client {
-    fn new() -> Result<Client, String> {
+    pub(crate) fn new() -> Result<Client, String> {
         Ok(Client { credential: login()? })
     }
 
     /// `path` below the API root (`/user`) or a full URL (the `next` page); `body` is sent as
     /// JSON with a POST.
     fn request(&self, path: &str, body: Option<&Value>) -> Answer {
+        self.request_with(if body.is_some() { "POST" } else { "GET" }, path, body)
+    }
+
+    /// [`Self::request`] with any method; the body of a good answer as it came.
+    pub(crate) fn answer(&self, method: &str, path: &str, body: Option<&Value>) -> Result<String, String> {
+        let answer = self.request_with(method, path, body);
+        if answer.ok() {
+            Ok(answer.body)
+        } else {
+            Err(answer.error())
+        }
+    }
+
+    /// [`Self::answer`] as JSON; null when it is empty.
+    pub(crate) fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let answer = self.answer(method, path, body)?;
+        if answer.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&answer).map_err(|e| format!("Unexpected answer from Bitbucket: {e}"))
+    }
+
+    fn request_with(&self, method: &str, path: &str, body: Option<&Value>) -> Answer {
         let url = if path.starts_with("https://") { path.to_string() } else { format!("{API}{path}") };
-        let bearer = self.send(&url, body, &format!("Authorization: Bearer {}", self.credential.secret));
+        let bearer = self.send(method, &url, body, &format!("Authorization: Bearer {}", self.credential.secret));
         let username = !self.credential.user.is_empty() && !self.credential.user.starts_with("x-");
         if bearer.status == 401 && username {
             // an app password: Basic auth with the Bitbucket username
@@ -134,18 +157,18 @@ impl Client {
                 &base64::engine::general_purpose::STANDARD,
                 format!("{}:{}", self.credential.user, self.credential.secret),
             );
-            return self.send(&url, body, &format!("Authorization: Basic {basic}"));
+            return self.send(method, &url, body, &format!("Authorization: Basic {basic}"));
         }
         bearer
     }
 
-    fn send(&self, url: &str, body: Option<&Value>, authorization: &str) -> Answer {
-        let answer = http::send(url, &[authorization.to_string()], body.map(Value::to_string).as_deref());
+    fn send(&self, method: &str, url: &str, body: Option<&Value>, authorization: &str) -> Answer {
+        let answer = http::request(method, url, &[authorization.to_string()], body.map(Value::to_string).as_deref());
         Answer { status: answer.status, body: answer.body }
     }
 
     /// Every item of a paged list, following `next`.
-    fn all_pages(&self, path: &str) -> Result<Vec<Value>, String> {
+    pub(crate) fn all_pages(&self, path: &str) -> Result<Vec<Value>, String> {
         let mut items = Vec::new();
         let mut next = Some(path.to_string());
         for _ in 0..MAX_PAGES {
@@ -165,7 +188,7 @@ impl Client {
 }
 
 /// `workspace/repo` for the API path, each part encoded.
-fn repo_path(path: &str) -> String {
+pub(crate) fn repo_path(path: &str) -> String {
     path.split('/').map(encode).collect::<Vec<_>>().join("/")
 }
 
@@ -296,7 +319,7 @@ pub fn create_pull(path: &str, new: &NewPull) -> Result<PullRequest, String> {
     Ok(parse_pull(&answer.json()?))
 }
 
-fn parse_pull(item: &Value) -> PullRequest {
+pub(crate) fn parse_pull(item: &Value) -> PullRequest {
     let draft = item.get("draft").and_then(Value::as_bool).unwrap_or(false);
     let state = match item.get("state").and_then(Value::as_str).unwrap_or_default() {
         "MERGED" => PrState::Merged,
@@ -415,7 +438,7 @@ mod tests {
         });
         let client = Client { credential: Credential { user: "x-bitbucket-api-token-auth".into(), secret: "tok\"en".into() } };
         let body = json!({ "title": "a \"quoted\"\nline \\ here" });
-        let answer = client.send(&format!("http://127.0.0.1:{port}/2.0/x?q=a%20b"), Some(&body), "Authorization: Bearer tok\"en");
+        let answer = client.send("POST", &format!("http://127.0.0.1:{port}/2.0/x?q=a%20b"), Some(&body), "Authorization: Bearer tok\"en");
         let (head, sent) = server.join().unwrap();
         assert!(head.starts_with("POST /2.0/x?q=a%20b HTTP/1.1"), "{head}");
         assert!(head.contains("Authorization: Bearer tok\"en"), "{head}");

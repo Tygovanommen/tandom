@@ -27,7 +27,7 @@ pub(super) fn badge(name: &str, accent: WorkspaceAccent, size: Pixels, radius: P
 }
 
 impl Shell {
-    pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.active_workspace().map(|(ix, ws)| (ws.name.clone(), WorkspaceAccent::for_index(ix)));
         // A plain folder that is no git checkout has no tickets: no ticket switcher, and its name
         // only once.
@@ -113,7 +113,7 @@ impl Shell {
                                         .child(chevron())
                                         .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Tickets, window, cx))),
                                     )
-                                    .when(self.menu == Some(Menu::Tickets), |anchor| anchor.child(self.render_ticket_menu(cx))),
+                                    .when(self.menu == Some(Menu::Tickets), |anchor| anchor.child(self.render_ticket_menu(window, cx))),
                                 )
                             })
                             // A collapsed Files panel comes back from the active workspace's
@@ -261,7 +261,7 @@ impl Shell {
         (anchor, surface)
     }
 
-    fn render_ticket_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_ticket_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (anchor, surface) = self.menu_surface(px(280.), cx);
         let Some((_, ws)) = self.active_workspace() else {
             return anchor;
@@ -343,7 +343,7 @@ impl Shell {
                 "ticket-menu",
                 surface
                     .child(ui::menu_title(format!("Worktrees in {}", ws.name)))
-                    .child(div().id("ticket-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll().children(rows))
+                    .child(div().id("ticket-list").flex().flex_col().max_h(ui::list_height(px(360.), px(290.), window)).overflow_y_scroll().children(rows))
                     .child(ui::menu_separator())
                     .child(
                         ui::menu_row("new-ticket", false)

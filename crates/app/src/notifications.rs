@@ -262,7 +262,7 @@ impl Render for Toast {
                     .gap(px(2.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(notice.title.clone()))
                     .child(
-                        div().text_size(theme::font_small()).text_color(theme::text_soft()).line_clamp(2).child(notice.body.clone()),
+                        div().text_size(theme::font_small()).text_color(theme::text_soft()).line_clamp(2).text_ellipsis().child(notice.body.clone()),
                     ),
             )
             .child(

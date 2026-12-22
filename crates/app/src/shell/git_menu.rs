@@ -202,7 +202,7 @@ impl Shell {
         }));
         let content = dialog.clone();
         window.open_dialog(cx, move |d, _, _| {
-            d.title(SharedString::from(title.clone())).w(px(440.))
+            d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(440.))
                 .overlay_closable(false)
                 // Enter belongs to the dialog's own field (and must not close it before git answered).
                 .on_ok(|_, _, _| false)

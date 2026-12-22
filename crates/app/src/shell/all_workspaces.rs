@@ -72,7 +72,7 @@ impl Shell {
         self.switch_workspace(ws_ix, window, cx);
     }
 
-    pub(super) fn render_all_workspaces(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_all_workspaces(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hits = self.all_workspaces_hits(cx);
         let on_rail = self.rail_workspaces();
         let active = self.active_workspace().map(|(ix, _)| ix);
@@ -121,7 +121,8 @@ impl Shell {
                 .collect::<Vec<_>>()
         })
         .track_scroll(&self.all_scroll)
-        .h(px(28.) * count.clamp(1, 12) as f32);
+        // The rest: the search field, the rows under the list and the title bar.
+        .h(ui::list_height(px(28.) * count.clamp(1, 12) as f32, px(222.), window));
 
         let surface = ui::popup()
             .w(px(300.))
@@ -205,7 +206,8 @@ impl Shell {
             div()
                 .absolute()
                 .left(theme::title_bar_left())
-                .top(theme::title_bar_height())
+                // level with the menus of the other switchers (`menu_surface`)
+                .top(theme::title_bar_height() - px(4.))
                 .child(ui::pop_in("all-workspaces-menu", surface)),
         )
         .with_priority(1)

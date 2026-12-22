@@ -304,7 +304,7 @@ impl Shell {
                     this.pulls_created(created, window, cx);
                 }));
                 let title = format!("Create pull request · {ticket_name}");
-                window.open_dialog(cx, move |d, _, _| d.title(SharedString::from(title.clone())).w(px(560.)).overlay_closable(false).child(dialog.clone()));
+                window.open_dialog(cx, move |d, _, _| d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(560.)).overlay_closable(false).child(dialog.clone()));
                 cx.notify();
             })
             .ok();
@@ -364,7 +364,7 @@ impl Shell {
                     this.update_from_base(with_bases.clone(), *method, window, cx);
                 }));
                 window.open_dialog(cx, move |d, _, _| {
-                    d.title("Update from base branch").w(px(480.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone())
+                    d.text_size(theme::font_size()).title("Update from base branch").w(px(480.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone())
                 });
                 cx.notify();
             })

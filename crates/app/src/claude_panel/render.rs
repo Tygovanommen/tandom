@@ -556,7 +556,7 @@ impl ClaudePanel {
             .gap(px(4.))
             // in line with the input above it, which keeps its own side margins
             .when(input.is_some(), |starters| starters.mx_2())
-            .child(div().px(px(8.)).text_size(theme::font_small()).text_color(theme::muted()).child("Start with"))
+            .child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Start with"))
             .child(v_flex().p(px(4.)).border_1().border_color(theme::border()).rounded(px(6.)).children(starters));
 
         v_flex()
@@ -1350,7 +1350,7 @@ impl ClaudePanel {
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()
-                    .child(div().line_clamp(2).child(queued.text.clone()))
+                    .child(div().line_clamp(2).text_ellipsis().child(queued.text.clone()))
                     .children(files)
                     .tooltip(tip("Click to edit"))
                     .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(key, id, window, cx)));

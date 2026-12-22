@@ -233,7 +233,7 @@ impl Shell {
                                 .text_color(theme::text_soft())
                                 // "workspace · ticket · session" is one line with an ellipsis; what
                                 // git said takes at most two (all of it is in the tooltip).
-                                .map(|body| if card.wrap { body.line_clamp(2) } else { body.truncate() })
+                                .map(|body| if card.wrap { body.line_clamp(2).text_ellipsis() } else { body.truncate() })
                                 .child(card.body.clone()),
                         )
                         .when_some(button, |col, label| {

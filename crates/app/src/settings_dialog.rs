@@ -365,7 +365,7 @@ impl SettingsDialog {
             })
         };
         let general_instructions = text_area(
-            "Always written out loud to every session, every project (e.g. house style, how to run tests).",
+            "For example your house style, or how to run the tests.",
             &claude.general_instructions,
             window,
             cx,
@@ -839,9 +839,10 @@ fn hint(text: impl Into<SharedString>, colour: Hsla) -> Div {
     div().text_size(theme::font_small()).text_color(colour).child(text.into())
 }
 
-/// The button of a choice on a page: the current value and a caret.
+/// The button of a choice on a page: the current value and a caret. As high and with the same
+/// text as [`ui::button`]; the library's own label is a size bigger.
 fn picker(id: impl Into<ElementId>, label: String) -> Button {
-    Button::new(id).small().label(label).dropdown_caret(true)
+    Button::new(id).small().h(px(28.)).child(div().text_size(theme::font_size()).child(label)).dropdown_caret(true)
 }
 
 /// The rounded box of a card, with a line between its rows.
@@ -881,7 +882,6 @@ fn card(title: &'static str, query: &str, accent: Hsla, rows: Vec<AnyElement>) -
         .gap(px(6.))
         .child(
             div()
-                .px(px(2.))
                 .text_size(theme::font_small())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_soft())
@@ -968,16 +968,17 @@ impl SettingsDialog {
             .rounded_l(theme::radius_panel())
             .border_r_1()
             .border_color(theme::border())
-            .child(div().px(px(6.)).pt(px(6.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
+            .child(div().px(px(8.)).pt(px(6.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
             .child(
                 Input::new(&self.search)
                     .id("settings-search")
                     .small()
+                    .text_size(theme::font_size())
                     .focus_ring(false)
                     .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted())),
             )
             .child(div().id("settings-pages").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
-            .child(div().px(px(6.)).text_size(theme::font_tiny()).text_color(theme::muted()).child(format!("Tandom {}", tandom_core::update::CURRENT)))
+            .child(div().px(px(8.)).text_size(theme::font_tiny()).text_color(theme::muted()).child(format!("Tandom {}", tandom_core::update::CURRENT)))
     }
 
     /// The page's title and what it is for, with the cross that closes the dialog.
@@ -1077,7 +1078,7 @@ impl SettingsDialog {
         let size = self.settings.font_size();
         let step = |id: &'static str, label: &'static str, delta: f32, enabled: bool, cx: &mut Context<Self>| {
             ui::small_button(id, label)
-                .w(px(28.))
+                .size(px(28.))
                 .px(px(0.))
                 .when(!enabled, |b| b.opacity(0.4))
                 .when(enabled, |b| {
@@ -1097,7 +1098,7 @@ impl SettingsDialog {
         let zoom = self.settings.zoom();
         let zoom_step = |id: &'static str, label: &'static str, up: bool, enabled: bool, cx: &mut Context<Self>| {
             ui::small_button(id, label)
-                .w(px(28.))
+                .size(px(28.))
                 .px(px(0.))
                 .when(!enabled, |b| b.opacity(0.4))
                 .when(enabled, |b| b.on_click(cx.listener(move |this, _, _, cx| this.change(|s| s.ui_zoom = s.zoom_step(up), cx))))
@@ -1109,6 +1110,7 @@ impl SettingsDialog {
             .when(zoom != UiSettings::DEFAULT_ZOOM, |row| {
                 row.child(
                     ui::small_button("settings-zoom-reset", "Reset")
+                        .h(px(28.))
                         .px(px(8.))
                         .on_click(cx.listener(|this, _, _, cx| this.change(|s| s.ui_zoom = UiSettings::DEFAULT_ZOOM, cx))),
                 )
@@ -1121,7 +1123,7 @@ impl SettingsDialog {
                 "Interface",
                 vec![self.row("Zoom", "Makes all text, icons and spacing bigger or smaller. Also Cmd+= and Cmd+−, Cmd+0 for 100%.", zoom_stepper, cx)],
             ),
-            card("Editor", vec![self.row("Font size", "Used by every editor tab; changes show right away.", stepper, cx)]),
+            card("Editor", vec![self.row("Font size", "Used by editor tabs, diffs and the terminal; changes show right away.", stepper, cx)]),
             card(
                 "Motion",
                 vec![self.ui_switch(
@@ -1190,7 +1192,7 @@ impl SettingsDialog {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.dir_input).id("settings-dir").prefix(ui::glyph(assets::ICON_FOLDER, px(13.), theme::muted()))))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.dir_input).id("settings-dir").small().h(px(28.)).text_size(theme::font_size()).prefix(ui::glyph(assets::ICON_FOLDER, px(13.), theme::muted()))))
                     .child(ui::button("settings-browse", "Browse…", ui::ButtonKind::Secondary, false).on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))))
                     .child(
                         ui::button("settings-apply-dir", "Switch", ui::ButtonKind::Primary(accent), !dir_changed)
@@ -1494,9 +1496,7 @@ impl SettingsDialog {
             accent,
             vec![self.row("Start with", "The agent a new session talks to. A session can switch with the agent button under its input.", start_with, cx)],
         )
-        .child(
-            div().px(px(2.)).child(hint("Each session can still pick its own agent, model, effort and permissions under its input.", theme::muted())),
-        )];
+        .child(hint("Each session can still pick its own agent, model, effort and permissions under its input.", theme::muted()))];
         for provider in Provider::ALL {
             cards.push(self.agent_card(provider, accent, cx));
         }
@@ -1665,7 +1665,6 @@ impl SettingsDialog {
             .flex()
             .items_center()
             .gap(px(7.))
-            .px(px(2.))
             .child(provider_mark(provider, px(14.)))
             .child(
                 div()
@@ -1686,10 +1685,7 @@ impl SettingsDialog {
             .gap(px(6.))
             .child(title)
             .child(rows_box(rows))
-            .child(div().px(px(2.)).child(hint(
-                format!("{} {}", provider.about(), provider.sign_in_hint()),
-                theme::muted(),
-            )))
+            .child(hint(format!("{} {}", provider.about(), provider.sign_in_hint()), theme::muted()))
     }
 
     /// Claude Code's sign-in: its own login or an API key.
@@ -1748,7 +1744,7 @@ impl SettingsDialog {
             .px(px(14.))
             .py(px(12.))
             .child(self.label("General", "Told to every session, in every workspace, whichever agent runs it.", cx))
-            .child(Textarea::new(&self.general_instructions));
+            .child(Textarea::new(&self.general_instructions).text_size(theme::font_size()));
 
         let workspace_card = match &self.workspace {
             Some((_, name)) => {
@@ -1769,7 +1765,7 @@ impl SettingsDialog {
                             .child(marked("This workspace", &self.query, accent))
                             .child(hint(note, theme::muted())),
                     )
-                    .child(Textarea::new(&self.project_instructions));
+                    .child(Textarea::new(&self.project_instructions).text_size(theme::font_size()));
                 card("This workspace", vec![project.into_any_element()])
             }
             None => card(
@@ -1805,7 +1801,7 @@ impl SettingsDialog {
                     ))
                     .child(reset),
             )
-            .child(Textarea::new(&self.commit_message_instructions));
+            .child(Textarea::new(&self.commit_message_instructions).text_size(theme::font_size()));
 
         vec![card("Every session", vec![general.into_any_element()]), workspace_card, card("Commit messages", vec![commit.into_any_element()])]
     }
@@ -1838,15 +1834,15 @@ impl SettingsDialog {
                                 ui::toggle(ui::eid("settings-mcp-on", ix), row.enabled, accent)
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_mcp_row(id, cx))),
                             )
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.name).id(ui::eid("settings-mcp-name", ix)).small()))
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.command).id(ui::eid("settings-mcp-command", ix)).small()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.name).id(ui::eid("settings-mcp-name", ix)).small().text_size(theme::font_size())))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.command).id(ui::eid("settings-mcp-command", ix)).small().text_size(theme::font_size())))
                             .child(
                                 ui::icon_button(ui::eid("settings-mcp-remove", ix), assets::ICON_TRASH, false)
                                     .on_click(cx.listener(move |this, _, _, cx| this.remove_mcp_row(id, cx))),
                             ),
                     )
-                    .child(Input::new(&row.args).id(ui::eid("settings-mcp-args", ix)).small())
-                    .child(Textarea::new(&row.env))
+                    .child(Input::new(&row.args).id(ui::eid("settings-mcp-args", ix)).small().text_size(theme::font_size()))
+                    .child(Textarea::new(&row.env).text_size(theme::font_size()))
                     .into_any_element()
             })
             .collect();
@@ -1909,7 +1905,7 @@ impl SettingsDialog {
                 .gap(px(8.))
                 .px(px(14.))
                 .py(px(10.))
-                .child(div().flex_1().min_w_0().child(Input::new(&self.new_skill_name).id("settings-skill-name")))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.new_skill_name).id("settings-skill-name").small().h(px(28.)).text_size(theme::font_size())))
                 .child(
                     ui::button("settings-skill-create", "Create", ui::ButtonKind::Secondary, false)
                         .on_click(cx.listener(|this, _, window, cx| this.create_skill(window, cx))),

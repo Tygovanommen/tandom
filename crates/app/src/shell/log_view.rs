@@ -202,7 +202,7 @@ impl Shell {
             );
         })
         .detach();
-        window.open_dialog(cx, move |d, _, _| d.title("Reset Current Branch to Here").w(px(500.)).overlay_closable(false).child(dialog.clone()));
+        window.open_dialog(cx, move |d, _, _| d.text_size(crate::theme::font_size()).title("Reset Current Branch to Here").w(px(500.)).overlay_closable(false).child(dialog.clone()));
         cx.notify();
     }
 

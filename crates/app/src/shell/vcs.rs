@@ -323,7 +323,7 @@ impl Shell {
                     this.update_project(repos.clone(), *method, window, cx);
                 }));
                 window.open_dialog(cx, move |d, _, _| {
-                    d.title("Update Project").w(px(460.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone())
+                    d.text_size(theme::font_size()).title("Update Project").w(px(460.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone())
                 });
                 cx.notify();
             })
@@ -381,7 +381,7 @@ impl Shell {
                 }
             }
         }));
-        window.open_dialog(cx, move |d, _, _| d.title("Push Commits").w(px(520.)).on_ok(|_, _, _| false).child(dialog.clone()));
+        window.open_dialog(cx, move |d, _, _| d.text_size(theme::font_size()).title("Push Commits").w(px(520.)).on_ok(|_, _, _| false).child(dialog.clone()));
         cx.notify();
     }
 
@@ -550,7 +550,7 @@ impl Shell {
             } else {
                 "Your changes to these files are lost: they go back to the last commit. This can not be undone."
             };
-            dialog.title(SharedString::from(title.clone())).w(px(500.)).overlay_closable(false).child(
+            dialog.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(500.)).overlay_closable(false).child(
                 div()
                     .flex()
                     .flex_col()
@@ -796,7 +796,7 @@ impl Shell {
             };
             this.open_diff(source, window, cx);
         }));
-        window.open_dialog(cx, move |d, _, _| d.title(SharedString::from(title.clone())).w(px(520.)).child(dialog.clone()));
+        window.open_dialog(cx, move |d, _, _| d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(520.)).child(dialog.clone()));
         cx.notify();
     }
 

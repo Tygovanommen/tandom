@@ -262,6 +262,12 @@ pub fn popup() -> Div {
     popup_surface().occlude()
 }
 
+/// How high the list in a popup may get: `most`, or less in a low window (or at a high zoom),
+/// where `rest` is what must stay free for all above and below the list. The list scrolls.
+pub fn list_height(most: Pixels, rest: Pixels, window: &Window) -> Pixels {
+    (window.viewport_size().height - rest).max(px(84.)).min(most)
+}
+
 /// The small heading at the top of a menu.
 pub fn menu_title(text: impl Into<SharedString>) -> Div {
     div().px(px(8.)).pt(px(4.)).pb(px(6.)).text_size(theme::font_small()).text_color(theme::muted()).child(text.into())
@@ -485,7 +491,7 @@ impl Confirm {
                     run(window, cx);
                 })
             });
-            dialog.title(this.title.clone()).w(this.width).overlay_closable(false).child(
+            dialog.text_size(theme::font_size()).title(this.title.clone()).w(this.width).overlay_closable(false).child(
                 div()
                     .flex()
                     .flex_col()

@@ -1090,7 +1090,7 @@ impl Render for CommitPanel {
                 .justify_center()
                 .px(px(16.))
                 .text_color(theme::muted())
-                .child(div().text_center().child(if loaded { "No local changes. Edited files show up here." } else { "Reading git…" }))
+                .child(div().w_full().min_w_0().text_center().child(if loaded { "No local changes. Edited files show up here." } else { "Reading git…" }))
                 .into_any_element()
         } else {
             self.render_list(window, cx).into_any_element()

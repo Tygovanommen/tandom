@@ -20,7 +20,7 @@
 //! was chosen ([`BranchPopupEvent::Action`]); the shell runs it. Favourites are stored in
 //! [`GitPrefs`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -248,6 +248,8 @@ pub struct BranchPopup {
     fetching: bool,
     /// A folder sliding open or shut.
     disclosure: Disclosure<Item>,
+    /// Where the popup is in the window, as last drawn: its submenu stays inside the window.
+    origin: Rc<Cell<Point<Pixels>>>,
     scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -285,6 +287,7 @@ impl BranchPopup {
             submenu: None,
             fetching: false,
             disclosure: Disclosure::default(),
+            origin: Rc::default(),
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -849,10 +852,19 @@ impl BranchPopup {
         }
     }
 
-    fn render_submenu(&self, item: usize, sub: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_submenu(&self, item: usize, sub: usize, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut ix = 0;
-        let rows: Vec<AnyElement> = self
-            .sub_items(item)
+        let entries = self.sub_items(item);
+        // It opens to the right, level with its row; near the window's edges it moves left (over
+        // the popup) and up as far as it has to.
+        let width = px(320.);
+        let height = entries.iter().map(|e| if e.is_some() { row_height() } else { separator_height() }).fold(px(14.), |a, b| a + b);
+        let edge = window.viewport_size();
+        let origin = self.origin.get();
+        let over = (origin.x + popup_width() - px(4.) + width + px(8.) - edge.width).max(px(0.));
+        let lowest = (edge.height - origin.y - height - px(8.)).max(px(0.));
+        let top = self.submenu_top(item).max(px(0.)).min(lowest);
+        let rows: Vec<AnyElement> = entries
             .into_iter()
             .map(|entry| {
                 let Some(entry) = entry else {
@@ -871,7 +883,7 @@ impl BranchPopup {
                     .into_any_element()
             })
             .collect();
-        div().ml(px(-4.)).mt(self.submenu_top(item).max(px(0.))).child(ui::popup().id("branch-submenu").w(px(320.)).children(rows))
+        div().flex_none().ml(px(-4.) - over).mt(top).child(ui::popup().id("branch-submenu").w(width).children(rows))
     }
 }
 
@@ -891,6 +903,7 @@ fn count(icon: &'static str, n: u32, colour: Hsla) -> Div {
 impl Render for BranchPopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::active_accent(cx).color();
+        let origin = self.origin.clone();
         let items = self.items.clone();
         let mut rows: Vec<AnyElement> = items.iter().enumerate().map(|(ix, item)| self.render_item(ix, item, accent, cx)).collect();
         if let Some(frame) = self.disclosure.frame(window, cx) {
@@ -908,7 +921,7 @@ impl Render for BranchPopup {
                     .flex()
                     .flex_col()
                     .pr(px(8.))
-                    .max_h(px(480.))
+                    .max_h(ui::list_height(px(480.), px(36.) + list_top() + px(16.), window))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(rows),
@@ -935,7 +948,9 @@ impl Render for BranchPopup {
             .child(
                 ui::popup()
                     .id("branch-popup")
+                    .flex_none()
                     .w(popup_width())
+                    .child(canvas(move |bounds, _, _| origin.set(bounds.origin), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                     .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                         this.move_selection(false, cx);
                         cx.stop_propagation();
@@ -989,6 +1004,6 @@ impl Render for BranchPopup {
                     )
                     .child(list),
             )
-            .when_some(self.submenu, |el, (item, sub)| el.child(self.render_submenu(item, sub, cx)))
+            .when_some(self.submenu, |el, (item, sub)| el.child(self.render_submenu(item, sub, window, cx)))
     }
 }

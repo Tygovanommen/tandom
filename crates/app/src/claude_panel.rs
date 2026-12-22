@@ -74,9 +74,10 @@ use session::*;
 use text_menu::TextMenu;
 use transcript::*;
 
-/// The placeholder of a session's input.
+/// The placeholder of a session's input. It is cut, not wrapped, so it has to fit the panel at
+/// its narrowest.
 fn input_placeholder(provider: Provider) -> String {
-    format!("Ask {}. Paste or drop files and images here", provider.name())
+    format!("Ask {}, or drop files here", provider.name())
 }
 
 /// How often a dev server Claude named is tried before its tab opens, how long apart, and how
@@ -762,7 +763,7 @@ impl ClaudePanel {
         let height = (viewport.height * 0.72).max(px(240.));
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
-                .title(name.clone())
+                .text_size(theme::font_size()).title(name.clone())
                 .w(width)
                 .overlay_closable(true)
                 .child(div().id("claude-image-preview").test_support().h(height).min_h_0().child(view.clone()))

@@ -192,6 +192,9 @@ fn find_workspaces(projects_dir: &Path, folders: &[PathBuf]) -> Vec<Workspace> {
     workspaces
 }
 
+/// The size a zoom asked for a panel, and the size it got once that was laid out.
+type ZoomSize = (Pixels, Option<Pixels>);
+
 pub struct Shell {
     state: AppState,
     ui_state: UiState,
@@ -217,6 +220,9 @@ pub struct Shell {
     rows: Entity<ResizableState>,
     /// Agentic mode: the editor (a browser tab, a diff under review) | the conversation.
     agentic_columns: Entity<ResizableState>,
+    /// For the files, Claude and terminal panels: the size the last zoom asked for and the size
+    /// it got, `None` until that is laid out (see `rescale_side_panels`).
+    zoom_sizes: std::rc::Rc<std::cell::Cell<[Option<ZoomSize>; 3]>>,
     /// The Files, Claude and terminal panels sliding in and out.
     files_slide: SidePanel,
     claude_slide: SidePanel,
@@ -360,6 +366,7 @@ impl Shell {
             work_columns: cx.new(|_| ResizableState::default()),
             agentic_columns: cx.new(|_| ResizableState::default()),
             rows,
+            zoom_sizes: Default::default(),
             files_slide: SidePanel::default(),
             claude_slide: SidePanel::default(),
             terminal_slide: SidePanel::default(),
@@ -1566,7 +1573,7 @@ impl Shell {
         self.state.ui = settings;
         self.apply_ui_settings(cx);
         if zoom_ratio != 1. {
-            self.rescale_side_panels(zoom_ratio, window);
+            self.rescale_side_panels(zoom_ratio, window, cx);
         }
         self.save_state(cx);
         cx.notify();
@@ -2087,7 +2094,7 @@ impl Shell {
         }));
         let content = dialog.clone();
         window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title(SharedString::from(title.clone())).w(px(480.)).overlay_closable(false).child(content.clone())
+            dialog.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(480.)).overlay_closable(false).child(content.clone())
         });
         dialog.update(cx, |dialog, cx| dialog.focus_key(window, cx));
         cx.notify();
@@ -2113,7 +2120,7 @@ impl Shell {
         window.open_dialog(cx, move |d, _, cx| {
             // Closing while it clones would leave the clone running unseen.
             let busy = content.read(cx).is_busy();
-            d.title("New workspace")
+            d.text_size(theme::font_size()).title("New workspace")
                 .w(px(600.))
                 .overlay_closable(false)
                 .keyboard(!busy)
@@ -2161,7 +2168,7 @@ impl Shell {
         window.open_dialog(cx, move |d, _, cx| {
             // Closing while it clones or moves would leave that running unseen.
             let busy = content.read(cx).is_busy();
-            d.title(SharedString::from(title.clone()))
+            d.text_size(theme::font_size()).title(SharedString::from(title.clone()))
                 .w(px(600.))
                 .overlay_closable(false)
                 .keyboard(!busy)
@@ -2241,7 +2248,7 @@ impl Shell {
         window.open_dialog(cx, move |d, _, cx| {
             // Closing while it clones would leave the clone running unseen.
             let busy = content.read(cx).is_busy();
-            d.title("Clone repository")
+            d.text_size(theme::font_size()).title("Clone repository")
                 .w(px(760.))
                 .overlay_closable(false)
                 .keyboard(!busy)
@@ -2332,7 +2339,7 @@ impl Shell {
             this.on_finished(ticket, *removed, window, cx);
         }));
         window.open_dialog(cx, move |d, _, _| {
-            d.title(SharedString::from(title.clone())).w(px(500.)).overlay_closable(false).child(dialog.clone())
+            d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(500.)).overlay_closable(false).child(dialog.clone())
         });
         cx.notify();
     }
@@ -2366,12 +2373,12 @@ enum Side {
 }
 
 /// A side panel of a split as it slides: hidden once it is out, held at its full size while it
-/// moves, with the usual minimum (and no maximum) otherwise. The caller adds the margin on the
+/// moves, between `min` and `max` otherwise. The caller adds the margin on the
 /// panel's outer edge (`PanelSlide::margin`).
-fn slid(panel: ResizablePanel, slide: &PanelSlide, min: Pixels) -> ResizablePanel {
+fn slid(panel: ResizablePanel, slide: &PanelSlide, min: Pixels, max: Pixels) -> ResizablePanel {
     panel
         .visible(slide.visible())
-        .size_range(if slide.hold { slide.full..slide.full } else { min..Pixels::MAX })
+        .size_range(if slide.hold { slide.full..slide.full } else { min..max.max(min) })
 }
 
 /// A ticket's panel, drawn again only when it (or something it reads) changes, or its size does.
@@ -2380,6 +2387,13 @@ fn slid(panel: ResizablePanel, slide: &PanelSlide, min: Pixels) -> ResizablePane
 /// something the shell sets must notify itself when that changes (`ClaudePanel::set_wide` does).
 fn cached<V: Render>(view: &Entity<V>) -> impl IntoElement {
     view.clone().cached(StyleRefinement::default().size_full())
+}
+
+/// What the minimum sizes of panels that need `needed` together are multiplied with to fit in
+/// `room`: 1 when they fit. A high zoom or a small window leaves less than that, and a split
+/// does not go below its minimums: the last panel would stick out of the window.
+fn fit(room: Pixels, needed: Pixels) -> f32 {
+    (room / needed).clamp(0.1, 1.)
 }
 
 impl Shell {
@@ -2392,18 +2406,54 @@ impl Shell {
     }
 
     /// The zoom changed by `ratio`: the files, Claude and terminal panels grow or shrink along
-    /// with their contents (the splits keep pixel sizes, which do not follow the zoom).
-    fn rescale_side_panels(&self, ratio: f32, window: &Window) {
+    /// with their contents (the splits keep pixel sizes, which do not follow the zoom). A window
+    /// without room for that gives them less; what they should have had is kept in
+    /// `zoom_sizes`, so that zooming back out gives them the size they started with.
+    fn rescale_side_panels(&self, ratio: f32, window: &Window, cx: &App) {
         let splits = [(self.work_columns.clone(), 0), (self.columns.clone(), 1), (self.rows.clone(), 1)];
-        window.on_next_frame(move |window, cx| {
-            for (split, ix) in splits {
-                split.update(cx, |split, cx| {
-                    if let Some(&size) = split.sizes().get(ix) {
-                        split.resize_panel(ix, size * ratio, window, cx);
-                    }
-                });
+        let mut zoomed = self.zoom_sizes.get();
+        // Read before the new zoom is laid out: its limits already change the sizes.
+        for ((split, ix), kept) in splits.iter().zip(&mut zoomed) {
+            let Some(&size) = split.read(cx).sizes().get(*ix) else { continue };
+            let wanted = match *kept {
+                // Still on its way to the size of the previous zoom step.
+                Some((wanted, None)) => wanted,
+                Some((wanted, Some(got))) if (got - size).abs() < px(1.) => wanted,
+                // Resized by hand since the last zoom: that is the size to go by.
+                _ => size,
+            };
+            *kept = Some((wanted * ratio, None));
+        }
+        self.zoom_sizes.set(zoomed);
+
+        let kept = self.zoom_sizes.clone();
+        let resize = move |window: &mut Window, cx: &mut App| {
+            // Another zoom step came after this one, and does the work.
+            if kept.get() != zoomed {
+                return;
             }
-        });
+            for ((split, ix), size) in splits.iter().zip(&zoomed) {
+                if let Some((wanted, _)) = *size {
+                    split.update(cx, |split, cx| split.resize_panel(*ix, wanted, window, cx));
+                }
+            }
+            let measure = move |_: &mut Window, cx: &mut App| {
+                if kept.get() != zoomed {
+                    return;
+                }
+                let mut measured = zoomed;
+                for ((split, ix), size) in splits.iter().zip(&mut measured) {
+                    if let Some((_, got)) = size {
+                        *got = split.read(cx).sizes().get(*ix).copied();
+                    }
+                }
+                kept.set(measured);
+            };
+            window.on_next_frame(move |window, _| window.on_next_frame(measure));
+        };
+        // The splits hold a panel to the limits of their last layout. The next frame lays them
+        // out with those of the new zoom, so the panels get their size in the one after it.
+        window.on_next_frame(move |window, _| window.on_next_frame(resize));
     }
 
     /// Tells a split the size of a panel that has just slid fully open, on the next frame (when
@@ -2436,6 +2486,18 @@ impl Render for Shell {
         // The panels sit 6 px apart; each half of a gap belongs to a panel so the
         // (invisible) resize handle is in the middle of it.
         let half = theme::gap() / 2.;
+        // The minimum sizes, smaller when the window has no room for them (see `fit`).
+        let room = window.viewport_size();
+        let across = fit(room.width - theme::rail_width() - theme::gap() * 3., px(800.));
+        let (files_min, editor_min, claude_min) = (px(180.) * across, px(320.) * across, px(280.) * across);
+        let down = fit(
+            room.height - theme::title_bar_height() - theme::status_bar_height(),
+            px(160.) + px(AppState::MIN_TERMINAL_HEIGHT) + half,
+        );
+        // Files keeps its width when the column it shares with the editor gets narrower, but
+        // never at the cost of the editor's minimum.
+        let work_width = self.work_columns.read(cx).container_size();
+        let files_max = if work_width > px(0.) { work_width - editor_min } else { Pixels::MAX };
         // How far each side panel is open; they slide in and out (`collapse.rs`).
         let slides = if self.active_view().is_some() {
             let files = self.files_slide.frame("files-panel-slide", !self.state.files_collapsed, px(270.) + half, window, cx);
@@ -2480,12 +2542,12 @@ impl Render for Shell {
                         .with_handle_appearance(no_handle)
                         .child(
                             resizable_panel()
-                                .size_range(px(360.)..Pixels::MAX)
+                                .size_range(px(360.) * across..Pixels::MAX)
                                 .child(div().size_full().pr(half).child(island.child(cached(&view.editor)))),
                         )
                         .child(
                             resizable_panel()
-                                .size_range(px(320.) + half..Pixels::MAX)
+                                .size_range(px(320.) * across + half..Pixels::MAX)
                                 .child(div().size_full().pl(half).child(cached(&view.claude))),
                         );
                     div().flex_1().min_w_0().h_full().overflow_hidden().child(columns).into_any_element()
@@ -2506,22 +2568,22 @@ impl Render for Shell {
                     .with_state(&self.work_columns)
                     .with_handle_appearance(no_handle())
                     .child(
-                        slid(resizable_panel().size(px(270.) + half).fixed(), &files, px(180.))
+                        slid(resizable_panel().size(px(270.) + half).fixed(), &files, files_min, files_max)
                             .ml(files.margin())
                             .child(div().relative().size_full().pr(half).child(island().child(cached(&view.files))).child(files.measure(false))),
                     )
                     .child(
                         resizable_panel()
-                            .size_range(px(320.)..Pixels::MAX)
+                            .size_range(editor_min..Pixels::MAX)
                             .child(div().size_full().pl(half).child(island().child(cached(&view.editor)))),
                     );
                 // The containers of the splits clip: a sliding panel moves out over their edge.
                 let columns = h_resizable("columns")
                     .with_state(&self.columns)
                     .with_handle_appearance(no_handle())
-                    .child(resizable_panel().size_range(px(520.)..Pixels::MAX).child(div().size_full().pr(half).overflow_hidden().child(work_columns)))
+                    .child(resizable_panel().size_range(px(520.) * across..Pixels::MAX).child(div().size_full().pr(half).overflow_hidden().child(work_columns)))
                     .child(
-                        slid(resizable_panel().size(px(380.) + half), &claude, px(280.))
+                        slid(resizable_panel().size(px(380.) + half), &claude, claude_min, Pixels::MAX)
                             .mr(claude.margin())
                             .child(div().relative().size_full().pl(half).child(island().child(cached(&view.claude))).child(claude.measure(false))),
                     );
@@ -2530,11 +2592,11 @@ impl Render for Shell {
                     .with_handle_appearance(no_handle())
                     .child(
                         resizable_panel()
-                            .size_range(px(160.)..Pixels::MAX)
+                            .size_range(px(160.) * down..Pixels::MAX)
                             .child(div().size_full().overflow_hidden().when(terminal.visible(), |top| top.pb(half)).child(columns)),
                     )
                     .child(
-                        slid(resizable_panel().size(px(self.state.terminal_height()) + half), &terminal, px(AppState::MIN_TERMINAL_HEIGHT) + half)
+                        slid(resizable_panel().size(px(self.state.terminal_height()) + half), &terminal, (px(AppState::MIN_TERMINAL_HEIGHT) + half) * down, Pixels::MAX)
                             .mb(terminal.margin())
                             .child(
                                 div()
@@ -2581,7 +2643,7 @@ impl Render for Shell {
                     cx.stop_propagation();
                 }
             }))
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -2594,7 +2656,7 @@ impl Render for Shell {
             )
             .child(self.render_status_bar(cx))
             .children(self.render_rail_card(cx))
-            .when(self.menu == Some(Menu::AllWorkspaces), |shell| shell.child(self.render_all_workspaces(cx)))
+            .when(self.menu == Some(Menu::AllWorkspaces), |shell| shell.child(self.render_all_workspaces(window, cx)))
             .when_some(self.menu, |shell, menu| match menu {
                 Menu::RailContext { rail, at } => shell.children(self.render_rail_menu(rail, at, cx)),
                 _ => shell,

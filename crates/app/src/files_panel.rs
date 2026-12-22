@@ -651,7 +651,7 @@ impl FilesPanel {
         }));
         let content = dialog.clone();
         window.open_dialog(cx, move |d, _, _| {
-            d.title(SharedString::from(kind.title()))
+            d.text_size(theme::font_size()).title(SharedString::from(kind.title()))
                 .w(px(440.))
                 .overlay_closable(false)
                 // Enter belongs to the dialog's own field.

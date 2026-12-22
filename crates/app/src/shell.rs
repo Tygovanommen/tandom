@@ -3,6 +3,7 @@
 //! background executor and comes back as plain data.
 
 mod all_workspaces;
+mod background_tasks;
 mod cards;
 mod conflicts;
 mod git_menu;
@@ -10,7 +11,6 @@ mod log_view;
 mod pulls;
 mod rail;
 pub(crate) use rail::small_badge;
-mod status_bar;
 mod title_bar;
 mod vcs;
 mod welcome;
@@ -115,13 +115,9 @@ enum Menu {
     Tickets,
     /// The workspace switcher's menu: every workspace, searchable, and the workspace actions.
     AllWorkspaces,
-    /// The git menu of a repo of the active ticket (index into its repos).
-    Git(usize),
-    /// "Show changes" of that repo.
-    Changes(usize),
     /// The right-click menu of a rail badge.
     RailContext { rail: usize, at: Point<Pixels> },
-    /// The background tasks dropdown in the status bar.
+    /// The background tasks dropdown in the title bar.
     Background,
     /// The Git branches popup under the title bar's branch widget.
     Branches,
@@ -129,7 +125,7 @@ enum Menu {
     Pulls,
 }
 
-/// A subagent still running, for the status bar's background tasks dropdown.
+/// A subagent still running, for the title bar's background tasks dropdown.
 struct BackgroundTask {
     ticket_dir: PathBuf,
     ticket_name: String,
@@ -1165,7 +1161,7 @@ impl Shell {
         match event {
             EditorEvent::Changed => {
                 if let Some(view) = self.views.get(dir) {
-                    let active = view.editor.read(cx).active_file().map(|file| file.path);
+                    let active = view.editor.read(cx).active_file();
                     view.files.update(cx, |files, cx| files.set_active_file(active, cx));
                 }
                 self.remember_ui(dir, cx);
@@ -1748,7 +1744,7 @@ impl Shell {
         let editor = view.editor.read(cx);
         let ui = TicketUi {
             files: editor.open_paths(),
-            active: editor.active_file().map(|file| file.path),
+            active: editor.active_file(),
             dirs: view.files.read(cx).expanded_dirs(),
         };
         if self.ui_state.get(dir) == Some(&ui) {
@@ -1889,7 +1885,6 @@ impl Shell {
         match self.menu {
             Some(Menu::Tickets) => self.refresh_workspace_git(window, cx),
             Some(Menu::AllWorkspaces) => self.open_all_workspaces(window, cx),
-            Some(Menu::Git(_)) => self.refresh_git(window, cx),
             _ => {}
         }
         cx.notify();
@@ -2077,7 +2072,7 @@ impl Shell {
         let dir = editor
             .read(cx)
             .active_file()
-            .and_then(|file| file.path.parent().map(Path::to_path_buf))
+            .and_then(|path| path.parent().map(Path::to_path_buf))
             .or_else(|| Self::repo_roots(&view.ticket).first().map(|repo| repo.dir.clone()))
             .unwrap_or_else(|| view.ticket.dir.clone());
         files.update(cx, |files, cx| files.new_entry(crate::file_menu::NewKind::File, dir, window, cx));
@@ -2495,7 +2490,7 @@ impl Render for Shell {
         let across = fit(room.width - theme::rail_width() - theme::gap() * 3., px(800.));
         let (files_min, editor_min, claude_min) = (px(180.) * across, px(320.) * across, px(280.) * across);
         let down = fit(
-            room.height - theme::title_bar_height() - theme::status_bar_height(),
+            room.height - theme::title_bar_height() - theme::gap(),
             px(160.) + px(AppState::MIN_TERMINAL_HEIGHT) + half,
         );
         // Files keeps its width when the column it shares with the editor gets narrower, but
@@ -2655,10 +2650,10 @@ impl Render for Shell {
                     .flex()
                     .gap(theme::gap())
                     .px(theme::gap())
+                    .pb(theme::gap())
                     .child(self.render_rail(cx))
                     .child(body),
             )
-            .child(self.render_status_bar(cx))
             .children(self.render_rail_card(cx))
             .when(self.menu == Some(Menu::AllWorkspaces), |shell| shell.child(self.render_all_workspaces(window, cx)))
             .when_some(self.menu, |shell, menu| match menu {

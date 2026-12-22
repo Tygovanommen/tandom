@@ -91,7 +91,7 @@ impl Shell {
     /// The log of the repo of the file in the editor, else of the first repo.
     pub(super) fn open_default_git_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repos = self.active_repos();
-        let file = self.active_view().and_then(|view| view.editor.read(cx).active_file()).map(|f| f.path);
+        let file = self.active_view().and_then(|view| view.editor.read(cx).active_file());
         let repo = file
             .and_then(|path| repos.iter().filter(|r| path.starts_with(&r.dir)).max_by_key(|r| r.dir.as_os_str().len()).cloned())
             .or_else(|| repos.first().cloned());

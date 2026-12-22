@@ -41,8 +41,6 @@ pub(super) enum CardAction {
     Session(u64),
     /// Clicking the card shows the Commit view of the card's ticket.
     Commit,
-    /// A "Pull with rebase" button, for a repo that could not be fast-forwarded.
-    PullRebase(RepoRoot),
     /// A "Resolve…" button that opens the Conflicts dialog.
     Conflicts,
     /// An "Open" button for a web page (a pull request just made), shown in a browser tab of
@@ -179,7 +177,7 @@ impl Shell {
         }
     }
 
-    /// The button on a card (Pull with rebase, Resolve…).
+    /// The button on a card (Resolve…, Open, Finish…).
     fn card_button(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(card) = self.cards.iter().find(|card| card.id == id).cloned() else {
             return;
@@ -189,7 +187,6 @@ impl Shell {
         };
         self.dismiss_card(id, cx);
         match action {
-            CardAction::PullRebase(repo) => self.run_git(super::git_menu::GitOp::PullRebase, vec![repo], window, cx),
             CardAction::Conflicts => self.open_conflicts(window, cx),
             CardAction::OpenUrl(url) => match card.dir.or_else(|| self.active.clone()) {
                 Some(dir) => self.open_link(&dir, &url, window, cx),
@@ -219,7 +216,6 @@ impl Shell {
         let cards = self.cards.iter().enumerate().map(|(ix, card)| {
             let id = card.id;
             let button = match &card.action {
-                Some(CardAction::PullRebase(_)) => Some("Pull with rebase"),
                 Some(CardAction::Conflicts) => Some("Resolve…"),
                 Some(CardAction::OpenUrl(_) | CardAction::Pull(..)) => Some("Open"),
                 Some(CardAction::Finish) => Some("Finish…"),

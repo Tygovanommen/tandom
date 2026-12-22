@@ -60,7 +60,6 @@ pub fn font_small() -> Pixels { px(12.) }
 pub fn font_tiny() -> Pixels { px(11.) }
 pub fn mono_font_size() -> Pixels { px(13.) }
 pub fn title_bar_height() -> Pixels { px(40.) }
-pub fn status_bar_height() -> Pixels { px(26.) }
 pub fn tab_bar_height() -> Pixels { px(36.) }
 pub fn tab_height() -> Pixels { px(26.) }
 pub fn row_height() -> Pixels { px(26.) }

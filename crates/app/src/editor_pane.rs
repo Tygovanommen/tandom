@@ -134,18 +134,6 @@ impl FileStamp {
     }
 }
 
-/// What the status bar and title bar show about the active tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActiveFile {
-    pub path: PathBuf,
-    pub name: String,
-    pub repo: String,
-    /// Path inside the repo, with `/`.
-    pub rel: String,
-    pub language: &'static str,
-    pub modified: bool,
-}
-
 /// The file of a tab with unsaved text was changed by another program: the tab keeps its text
 /// and a bar above it asks what to do.
 struct DiskChange {
@@ -314,17 +302,10 @@ impl EditorPane {
         self.repos = repos;
     }
 
-    pub fn active_file(&self) -> Option<ActiveFile> {
+    /// The file of the active tab; `None` when it shows something else.
+    pub fn active_file(&self) -> Option<PathBuf> {
         let Some(Tab::File(ix)) = self.active else { return None };
-        let tab = self.tabs.get(ix)?;
-        Some(ActiveFile {
-            path: tab.path.clone(),
-            name: tab.name.to_string(),
-            repo: tab.repo.to_string(),
-            rel: tab.rel.clone(),
-            language: api::language_for(&tab.path),
-            modified: tab.modified,
-        })
+        self.tabs.get(ix).map(|tab| tab.path.clone())
     }
 
     pub fn open_paths(&self) -> Vec<PathBuf> {

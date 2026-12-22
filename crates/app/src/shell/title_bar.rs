@@ -119,13 +119,25 @@ impl Shell {
                             // A collapsed Files panel comes back from the active workspace's
                             // badge on the rail.
                             .when_some(self.vcs_branch_label(), |bar, label| bar.child(self.render_vcs_widget(label, cx)))
-                            .children(self.render_pull_chip(cx)),
+                            .children(self.render_pull_chip(cx))
+                            .when_some(self.git_running.clone(), |bar, running| {
+                                bar.child(
+                                    div()
+                                        .id("git-running")
+                                        .test_support()
+                                        .max_w(px(260.))
+                                        .truncate()
+                                        .text_size(theme::font_small())
+                                        .text_color(theme::amber_text())
+                                        .child(running),
+                                )
+                            }),
                     )
                     // The empty stretch between the two groups: a double
                     // click zooms the window, and on macOS it moves it.
                     .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::gap()).h_full())
                     .child({
-                        let right = div().flex().flex_none().items_center().gap(theme::gap());
+                        let right = div().flex().flex_none().items_center().gap(theme::gap()).children(self.render_background_tasks(cx));
                         let right = right.when(self.active_view().is_some(), |right| {
                             right.child(
                                 toggle("toggle-agentic-mode", assets::ICON_SPARKLES)

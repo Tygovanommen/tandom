@@ -1518,27 +1518,58 @@ pub(super) fn status_of(session: &Session) -> ui::Status {
     }
 }
 
-/// The usage limits, one under the other: how much of each is used and when it starts over.
+/// The two circles of the usage limits: the 5 hours around the week. The week's circle shows the
+/// fullest one, as a model can have a weekly limit of its own.
+pub(crate) fn limit_rings(limits: &[RateWindow], size: Pixels) -> ui::Rings {
+    let part = |prefix: &str| {
+        let used = limits.iter().filter(|w| w.kind.starts_with(prefix)).filter_map(|w| w.utilization).reduce(f64::max).unwrap_or(0.);
+        (used, level_color(used, theme::text()))
+    };
+    ui::rings("limit-rings", [part("five_hour"), part("seven_day")], size)
+}
+
+/// The usage limits, one under the other: which circle it is, how much is used and left, and
+/// when it starts over.
 pub(crate) fn limit_rows(limits: &[RateWindow]) -> Vec<Div> {
     let now = now_unix();
-    let row = |window: &RateWindow| {
+    let row = |(ix, window): (usize, &RateWindow)| {
         let used = window.utilization;
-        let detail = [used.map(logic::percent), window.resets_at.map(|at| logic::resets_in(now, at))];
-        let detail = detail.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let (on, off) = ((1., theme::text()), (0., theme::muted()));
+        let circle = match window.kind.as_str() {
+            "five_hour" => Some([on, off]),
+            kind if kind.starts_with("seven_day") => Some([off, on]),
+            _ => None,
+        };
+        let left = match window.status.as_deref() {
+            Some("rejected") => Some("Limit reached".to_string()),
+            _ => used.map(|u| format!("{} left", logic::percent_left(u))),
+        };
         v_flex()
-            .px_2()
-            .pb(px(10.))
-            .gap(px(5.))
+            .px(px(8.))
+            .py(px(8.))
+            .gap(px(6.))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .children(circle.map(|parts| ui::rings(ui::eid("limit-mark", ix), parts, px(14.))))
+                    .child(div().flex_1().min_w_0().truncate().child(logic::limit_label(&window.kind)))
+                    .children(used.map(|u| {
+                        let color = level_color(u, theme::text());
+                        div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(color).child(format!("{} used", logic::percent(u)))
+                    })),
+            )
+            .children(used.map(|u| meter(u, relative(1.))))
             .child(
                 h_flex()
                     .justify_between()
-                    .gap_2()
-                    .child(logic::limit_label(&window.kind))
-                    .child(div().text_size(theme::font_small()).text_color(level_color(used.unwrap_or(0.), theme::muted())).child(detail)),
+                    .gap(px(8.))
+                    .text_size(theme::font_small())
+                    .text_color(theme::muted())
+                    .children(left)
+                    .children(window.resets_at.map(|at| logic::resets_line(now, at))),
             )
-            .children(used.map(|u| meter(u, relative(1.))))
     };
-    limits.iter().map(row).collect()
+    limits.iter().enumerate().map(row).collect()
 }
 
 /// A picker under the input as a popover above its button.

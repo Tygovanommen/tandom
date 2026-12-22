@@ -468,8 +468,10 @@ pub fn history_when(now_unix: u64, then_unix: u64) -> String {
     }
 }
 
+/// The days of the week from 1 January 1970, a Thursday.
+const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+
 fn moment_label(now: LocalMoment, then: LocalMoment) -> String {
-    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let clock = format!("{:02}:{:02}", then.hour, then.minute);
     let month = MONTHS[(then.month as usize).clamp(1, 12) - 1];
@@ -797,6 +799,12 @@ pub fn percent(fraction: f64) -> String {
     format!("{}%", if value == 0 && fraction > 0. { 1 } else { value })
 }
 
+/// What is left of a limit of which `used` is used; adds up to 100% with [`percent`].
+pub fn percent_left(used: f64) -> String {
+    let used: u64 = percent(used).trim_end_matches('%').parse().unwrap_or(0);
+    format!("{}%", 100 - used)
+}
+
 /// How worrying a filled fraction is: the meters turn amber, then red.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -856,6 +864,22 @@ pub fn resets_in(now_unix: u64, at_unix: u64) -> String {
             }
         }
     }
+}
+
+/// [`resets_in`] with the time on the user's clock: "resets in 2 h 15 min (18:30)", "resets in 3
+/// days 4 h (Fri 09:00)".
+pub fn resets_line(now_unix: u64, at_unix: u64) -> String {
+    let line = resets_in(now_unix, at_unix);
+    if at_unix <= now_unix {
+        return line;
+    }
+    format!("{line} ({})", coming_label(local_moment(now_unix), local_moment(at_unix)))
+}
+
+/// A moment still to come: "18:30" today, "Fri 09:00" on another day.
+fn coming_label(now: LocalMoment, at: LocalMoment) -> String {
+    let clock = format!("{:02}:{:02}", at.hour, at.minute);
+    if at.day == now.day { clock } else { format!("{} {clock}", DAYS[at.day.rem_euclid(7) as usize]) }
 }
 
 /// What the popup above the input completes.
@@ -1030,7 +1054,7 @@ mod tests {
         sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
         CODEX_DEFAULT_MODEL_HINT, prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
     };
-    use super::{compact_tokens, context_window, fraction, level, limit_label, percent, resets_in, Level};
+    use super::{coming_label, compact_tokens, context_window, fraction, level, limit_label, percent, percent_left, resets_in, resets_line, Level};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
     use super::{completion_trigger, matching_agents, matching_commands, PanelCommand, mention_path, mention_text, CompletionKind, Trigger};
     use tandom_core::api::{AgentEntry, SlashCommand};
@@ -1197,6 +1221,10 @@ mod tests {
         assert_eq!(percent(0.001), "1%");
         assert_eq!(percent(0.384), "38%");
         assert_eq!(percent(1.7), "100%");
+        assert_eq!(percent_left(0.0), "100%");
+        assert_eq!(percent_left(0.001), "99%");
+        assert_eq!(percent_left(0.384), "62%");
+        assert_eq!(percent_left(1.7), "0%");
         assert_eq!(level(0.5), Level::Normal);
         assert_eq!(level(0.8), Level::Warning);
         assert_eq!(level(0.95), Level::Critical);
@@ -1220,6 +1248,10 @@ mod tests {
         assert_eq!(resets_in(0, 2 * 3_600 + 15 * 60), "resets in 2 h 15 min");
         assert_eq!(resets_in(0, 24 * 3_600), "resets in 1 day");
         assert_eq!(resets_in(0, 3 * 86_400 + 4 * 3_600), "resets in 3 days 4 h");
+        assert_eq!(resets_line(1_000, 900), "resets now");
+        let at = |day, hour| LocalMoment { day, year: 1970, month: 1, date: 1, hour, minute: 5 };
+        assert_eq!(coming_label(at(0, 9), at(0, 18)), "18:05");
+        assert_eq!(coming_label(at(0, 22), at(1, 1)), "Fri 01:05");
     }
 
     #[test]

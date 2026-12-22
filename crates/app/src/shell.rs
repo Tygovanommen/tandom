@@ -125,7 +125,7 @@ enum Menu {
     Branches,
     /// The pull requests of the active ticket, under their chip in the title bar.
     Pulls,
-    /// The usage limits, under the two circles in the title bar.
+    /// The usage limits, under their two circles in the title bar.
     Limits,
 }
 
@@ -256,6 +256,10 @@ pub struct Shell {
     rail_scroll: ScrollHandle,
     /// The rail position of the badge under the mouse.
     rail_hover: Option<usize>,
+    /// The mouse rests on the circles of the usage limits: their card shows.
+    limits_hover: bool,
+    /// Waits until the mouse has rested there long enough.
+    limits_wait: Option<Task<()>>,
     /// Badges of workspaces just closed, shrinking away where they were on the rail.
     rail_closing: Vec<ClosingBadge>,
     /// Counts closes, so that each closing badge plays its own animation.
@@ -396,6 +400,8 @@ impl Shell {
             sessions_folded: HashSet::new(),
             rail_scroll: ScrollHandle::new(),
             rail_hover: None,
+            limits_hover: false,
+            limits_wait: None,
             rail_closing: Vec::new(),
             rail_closes: 0,
             all_search,

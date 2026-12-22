@@ -73,7 +73,7 @@ use logic::{HistoryRow, ToolKind, ToolLine, NEW_SESSION_TITLE};
 use tokens::*;
 use render::*;
 pub(crate) use transcript::line_counts;
-pub(crate) use render::{limit_rows, meter, provider_mark, provider_mark_path, CLAUDE_MARK};
+pub(crate) use render::{limit_rings, limit_rows, meter, provider_mark, provider_mark_path, CLAUDE_MARK};
 use session::*;
 use text_menu::TextMenu;
 use transcript::*;

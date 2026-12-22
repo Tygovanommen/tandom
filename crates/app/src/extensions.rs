@@ -16,14 +16,14 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use gpui_kit::{App, AppContext as _, AsyncApp, BorrowAppContext as _, Global, SharedString};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSArray, NSError, NSOperatingSystemVersion, NSProcessInfo, NSRectEdge, NSString, NSURL};
+use objc2_foundation::{NSArray, NSError, NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSRectEdge, NSString, NSURLRequest, NSURL};
 use objc2_web_kit::{
     WKUserScript, WKUserScriptInjectionTime, WKWebExtension, WKWebExtensionAction, WKWebExtensionContext, WKWebExtensionContextPermissionStatus, WKWebExtensionController,
     WKWebExtensionControllerConfiguration, WKWebExtensionControllerDelegate, WKWebExtensionMatchPattern, WKWebExtensionTab, WKWebExtensionTabConfiguration,
-    WKWebExtensionWindow, WKWebViewConfiguration,
+    WKWebExtensionWindow, WKWebView, WKWebViewConfiguration,
 };
 
 use tandom_core::extensions::{Extension, CATALOG};
@@ -38,11 +38,17 @@ const USER_AGENT: &str = "Firefox/140.0";
 /// stays empty on WebKit's own `webkit-extension`, which it does not know.
 const SCHEME: &str = "moz-extension";
 
-/// What the extensions' pages use and WebKit does not have yet. Without `Symbol.dispose`,
-/// Bitwarden's login stops halfway.
-const POLYFILL: &str = "for (const name of ['dispose', 'asyncDispose']) {
-    if (!Symbol[name]) Object.defineProperty(Symbol, name, { value: Symbol('Symbol.' + name) });
-}";
+/// What the extensions' pages use and WebKit does not have yet.
+const POLYFILL: &str = include_str!("extension_polyfill.js");
+
+/// How long after launch updates are looked for, and how often after that.
+const FIRST_CHECK: Duration = Duration::from_secs(60);
+const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What a trial watches ([`trial`]), how long at least, and how long it waits for an answer.
+const TRIAL_SCRIPT: &str = include_str!("extension_trial.js");
+const TRIAL: Duration = Duration::from_secs(10);
+const TRIAL_LIMIT: Duration = Duration::from_secs(40);
 
 /// WebKit takes what is loaded in a controller's first five seconds for part of a browser that
 /// starts, and does not tell an extension then that it was just installed. Bitwarden turns on
@@ -54,6 +60,11 @@ type ExtensionWindow = ProtocolObject<dyn WKWebExtensionWindow>;
 
 thread_local! {
     static HOST: RefCell<Option<Retained<Host>>> = const { RefCell::new(None) };
+}
+
+/// Whether `url` is a page of an extension, which may show what is in a vault.
+pub fn is_own_page(url: &str) -> bool {
+    url.starts_with(SCHEME) && url[SCHEME.len()..].starts_with(':')
 }
 
 pub fn supported() -> bool {
@@ -77,6 +88,9 @@ pub fn init(cx: &mut App) {
         return;
     }
     for extension in CATALOG {
+        if let Err(e) = extension.use_update() {
+            tandom_core::log::warn(&format!("The {} extension: {e}", extension.name));
+        }
         if extension.installed().is_some_and(|installed| installed.enabled) {
             cx.spawn(async move |cx| {
                 let result = run(extension, cx).await;
@@ -85,6 +99,21 @@ pub fn init(cx: &mut App) {
             .detach();
         }
     }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(FIRST_CHECK).await;
+        loop {
+            for extension in CATALOG {
+                if extension.installed().is_some_and(|installed| installed.enabled) {
+                    if let Err(e) = stage(extension, cx).await {
+                        tandom_core::log::warn(&format!("The {} extension: {e}", extension.name));
+                    }
+                    cx.update(|cx| cx.refresh_windows());
+                }
+            }
+            cx.background_executor().timer(CHECK_EVERY).await;
+        }
+    })
+    .detach();
 }
 
 pub fn busy(extension: &Extension, cx: &App) -> bool {
@@ -101,29 +130,130 @@ fn finished(extension: &'static Extension, result: Result<(), String>, cx: &mut 
         jobs.busy.remove(extension.id);
         jobs.errors.remove(extension.id);
         if let Err(e) = result {
-            tandom_core::log::warn(&format!("Extension {}: {e}", extension.name));
+            tandom_core::log::warn(&format!("The {} extension: {e}", extension.name));
             jobs.errors.insert(extension.id, e.into());
         }
     });
     cx.refresh_windows();
 }
 
-/// Downloads and starts it, or updates it (it keeps what it stored).
+/// Downloads and starts it: the version tried by hand, or the newest when that works too.
 pub fn install(extension: &'static Extension, cx: &mut App) {
+    job(extension, cx, async move |cx| {
+        host(); // `STARTING` passes during the download
+        cx.background_spawn(async move {
+            // gone from the store: the newest is all there is
+            let file = extension.download(&extension.tried()).or_else(|_| extension.download(&extension.latest()?))?;
+            extension.keep(&file)
+        })
+        .await?;
+        // nobody is logged in yet, so the update need not wait
+        if let Err(e) = stage(extension, cx).await {
+            tandom_core::log::warn(&format!("The {} extension: {e}", extension.name));
+        }
+        extension.use_update()?;
+        run(extension, cx).await
+    });
+}
+
+/// Starts the update that waits now, not at the next launch (a password manager may lock).
+pub fn update(extension: &'static Extension, cx: &mut App) {
+    job(extension, cx, async move |cx| {
+        unload(extension, false)?;
+        let updated = extension.use_update();
+        run(extension, cx).await.and(updated)
+    });
+}
+
+/// Does something to an extension, one at a time.
+fn job(extension: &'static Extension, cx: &mut App, work: impl AsyncFnOnce(&mut AsyncApp) -> Result<(), String> + 'static) {
     if !cx.update_global::<Jobs, _>(|jobs, _| jobs.busy.insert(extension.id)) {
         return;
     }
     cx.refresh_windows();
-    host(); // `STARTING` passes during the download
     cx.spawn(async move |cx| {
-        let downloaded = cx.background_spawn(async move { extension.install() }).await;
-        let result = match downloaded.and_then(|_| unload(extension, false)) {
-            Ok(()) => run(extension, cx).await,
-            failed => failed,
-        };
+        let result = work(cx).await;
         cx.update(|cx| finished(extension, result, cx));
     })
     .detach();
+}
+
+/// Looks for a newer version, and lets it wait for the next launch when it works at least as well
+/// as the installed one. One that does not is skipped.
+async fn stage(extension: &'static Extension, cx: &AsyncApp) -> Result<(), String> {
+    let found = cx.background_spawn(async move {
+        let release = extension.latest()?;
+        if !extension.wants(&release) {
+            return Ok(None);
+        }
+        let file = extension.download(&release)?;
+        Ok::<_, String>(Some((release, file)))
+    });
+    let Some((release, file)) = found.await? else { return Ok(()) };
+    let installed = extension.installed().ok_or("it was removed")?;
+    let (new, old) = (trial(extension, &file, cx).await, trial(extension, &installed.file, cx).await);
+    let problem = match (new, old) {
+        (Err(e), Ok(_)) => Some(e),
+        (Ok(new), Ok(old)) if new > old => Some(format!("{new} errors while starting, {old} before")),
+        // the trial itself does not work now: look again tomorrow
+        (_, Err(e)) => return Err(format!("could not try version {}: {e}", release.version)),
+        _ => None,
+    };
+    match problem {
+        Some(problem) => {
+            extension.skip(&release);
+            Err(format!("version {} is skipped: {problem}", release.version))
+        }
+        None => extension.stage(&file),
+    }
+}
+
+/// Runs the extension in `file` apart from everything, with nothing stored and no tabs, and gives
+/// how many errors in its code that shows (WebKit lacking something it uses is one). Fails when it
+/// does not start, or its pages can not reach its background.
+async fn trial(extension: &'static Extension, file: &Path, cx: &AsyncApp) -> Result<usize, String> {
+    let loaded = open(file).await?;
+    let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
+    // SAFETY: on the main thread, with live objects.
+    let (controller, context, page) = unsafe {
+        let controller = controller(&WKWebExtensionControllerConfiguration::nonPersistentConfiguration(mtm), &[POLYFILL, TRIAL_SCRIPT], mtm);
+        let context = context(extension.id, &loaded)?;
+        controller.loadExtensionContext_error(&context).map_err(|e| message(&e))?;
+        let configuration = context.webViewConfiguration().ok_or("WebKit gave it no pages")?;
+        let page = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), CGRect::default(), &configuration);
+        let address = context.baseURL().URLByAppendingPathComponent(&NSString::from_str("manifest.json")).ok_or("WebKit gave it no address")?;
+        page.loadRequest(&NSURLRequest::requestWithURL(&address));
+        // its popup starts too
+        context.actionForTab(None).and_then(|action| action.popupWebView());
+        (controller, context, page)
+    };
+    let began = Instant::now();
+    let mut answered = false;
+    while began.elapsed() < TRIAL || (!answered && began.elapsed() < TRIAL_LIMIT) {
+        cx.background_executor().timer(Duration::from_secs(1)).await;
+        if !answered {
+            answered = is_true(&page, "globalThis.tandomTrial === true").await;
+        }
+    }
+    // SAFETY: as above.
+    let errors = unsafe { context.errors() }.iter().map(|e| message(&e)).filter(|e| ["TypeError", "ReferenceError", "SyntaxError"].iter().any(|kind| e.contains(kind))).count();
+    unsafe { controller.unloadExtensionContext_error(&context).ok() };
+    if answered { Ok(errors) } else { Err("its pages can not reach its background".into()) }
+}
+
+async fn is_true(page: &WKWebView, script: &str) -> bool {
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    let sender = Cell::new(Some(sender));
+    let done = RcBlock::new(move |result: *mut AnyObject, _: *mut NSError| {
+        // SAFETY: WebKit passes a live object or null.
+        let yes = unsafe { result.as_ref() }.and_then(|result| result.downcast_ref::<NSNumber>()).is_some_and(|result| result.boolValue());
+        if let Some(sender) = sender.take() {
+            sender.send(yes).ok();
+        }
+    });
+    // SAFETY: on the main thread, with a live webview.
+    unsafe { page.evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&done)) };
+    receiver.await.unwrap_or(false)
 }
 
 /// Turns an installed extension on or off; off, it keeps what it stored.
@@ -221,7 +351,7 @@ async fn run(extension: &'static Extension, cx: &AsyncApp) -> Result<(), String>
     }
     let enabled = || extension.installed().filter(|installed| installed.enabled);
     let Some(installed) = enabled() else { return Ok(()) };
-    load(extension, &installed.file).await?;
+    start(extension.id, &*open(&installed.file).await?)?;
     // turned off or removed while it was loading
     if enabled().is_none() {
         return unload(extension, false);
@@ -229,8 +359,8 @@ async fn run(extension: &'static Extension, cx: &AsyncApp) -> Result<(), String>
     extension.set_started()
 }
 
-/// Runs the extension in `file`, in the tabs that are open too.
-async fn load(extension: &'static Extension, file: &Path) -> Result<(), String> {
+/// Reads the extension in `file`.
+async fn open(file: &Path) -> Result<Retained<WKWebExtension>, String> {
     let (sender, receiver) = futures::channel::oneshot::channel();
     {
         let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
@@ -238,7 +368,7 @@ async fn load(extension: &'static Extension, file: &Path) -> Result<(), String> 
         let done = RcBlock::new(move |loaded: *mut WKWebExtension, error: *mut NSError| {
             // SAFETY: WebKit passes a live extension or a live error (or null).
             let result = match unsafe { (Retained::retain(loaded), error.as_ref()) } {
-                (Some(loaded), _) => start(extension.id, &loaded),
+                (Some(loaded), _) => Ok(loaded),
                 (None, Some(error)) => Err(message(error)),
                 (None, None) => Err("WebKit gave no reason".to_string()),
             };
@@ -261,12 +391,22 @@ fn message(error: &NSError) -> String {
     text.to_string()
 }
 
+/// Runs an extension, in the tabs that are open too.
 fn start(id: &'static str, extension: &WKWebExtension) -> Result<(), String> {
     let host = host().ok_or("it needs macOS 15.4 or later")?;
     if host.ivars().contexts.borrow().contains_key(id) {
         return Ok(());
     }
-    // SAFETY: on the main thread (WebKit's completion handler), with live objects.
+    let context = context(id, extension)?;
+    // SAFETY: on the main thread, with live objects.
+    unsafe { host.ivars().controller.loadExtensionContext_error(&context) }.map_err(|e| message(&e))?;
+    host.ivars().contexts.borrow_mut().insert(id, context);
+    Ok(())
+}
+
+/// An extension with its address and permissions, ready to load.
+fn context(id: &str, extension: &WKWebExtension) -> Result<Retained<WKWebExtensionContext>, String> {
+    // SAFETY: on the main thread (extensions only live there), with live objects.
     unsafe {
         let context = WKWebExtensionContext::contextForExtension(extension);
         // its storage is kept under this name
@@ -282,10 +422,26 @@ fn start(id: &'static str, extension: &WKWebExtension) -> Result<(), String> {
         for pattern in extension.allRequestedMatchPatterns().iter() {
             context.setPermissionStatus_forMatchPattern(granted, &pattern);
         }
-        host.ivars().controller.loadExtensionContext_error(&context).map_err(|e| message(&e))?;
-        host.ivars().contexts.borrow_mut().insert(id, context);
+        Ok(context)
     }
-    Ok(())
+}
+
+/// A controller whose extension pages run `scripts` first.
+fn controller(configuration: &WKWebExtensionControllerConfiguration, scripts: &[&str], mtm: MainThreadMarker) -> Retained<WKWebExtensionController> {
+    // SAFETY: on the main thread, with a fresh configuration.
+    unsafe {
+        let pages = configuration.webViewConfiguration();
+        pages.setApplicationNameForUserAgent(Some(&NSString::from_str(USER_AGENT)));
+        for script in scripts {
+            let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                WKUserScript::alloc(mtm), &NSString::from_str(script), WKUserScriptInjectionTime::AtDocumentStart, false,
+            );
+            pages.userContentController().addUserScript(&script);
+        }
+        configuration.setWebViewConfiguration(Some(&pages));
+        WKWebExtensionMatchPattern::registerCustomURLScheme(&NSString::from_str(SCHEME), mtm);
+        WKWebExtensionController::initWithConfiguration(WKWebExtensionController::alloc(mtm), configuration)
+    }
 }
 
 /// Stops an extension. With `forget`, what it stored is deleted too.
@@ -352,23 +508,29 @@ define_class!(
             window()
         }
 
-        /// A link in the popup (help, the web vault, signing in with SSO).
+        /// A page of the extension itself (1Password's welcome) or a site (help, signing in). The
+        /// extension gets the tab back: 1Password stops when it doesn't.
         #[unsafe(method(webExtensionController:openNewTabUsingConfiguration:forExtensionContext:completionHandler:))]
         fn open_tab(
             &self,
             _controller: &WKWebExtensionController,
             configuration: &WKWebExtensionTabConfiguration,
-            _context: &WKWebExtensionContext,
+            context: &WKWebExtensionContext,
             done: &block2::DynBlock<dyn Fn(*mut Tab, *mut NSError)>,
         ) {
             // SAFETY: the configuration is live; the handler takes nulls for "no tab, no error".
             unsafe {
-                let url = configuration.url().and_then(|url| url.absoluteString()).map(|url| url.to_string());
                 let shown = self.live_tabs().into_iter().find(|tab| !tab.isHiddenOrHasHiddenAncestor());
-                if let (Some(url), Some(tab)) = (url.filter(|url| url.starts_with("https://")), shown) {
-                    tab.open_in_new_tab(url);
-                }
-                done.call((std::ptr::null_mut(), std::ptr::null_mut()));
+                let opened = configuration.url().zip(shown).and_then(|(url, tab)| {
+                    let scheme = url.scheme().map(|scheme| scheme.to_string()).unwrap_or_default();
+                    match scheme.as_str() {
+                        SCHEME => Some(tab.open_in_new_tab(&url, &*context.webViewConfiguration()?)),
+                        "https" => Some(tab.open_in_new_tab(&url, &tab.configuration())),
+                        _ => None,
+                    }
+                });
+                let opened = opened.map(ProtocolObject::from_retained);
+                done.call((opened.as_ref().map_or(std::ptr::null_mut(), |tab: &Retained<Tab>| Retained::as_ptr(tab).cast_mut()), std::ptr::null_mut()));
             }
         }
 
@@ -399,16 +561,7 @@ impl Host {
         // SAFETY: fresh objects, set up before use; the delegate and the window are the host,
         // which lives as long as the app.
         unsafe {
-            let configuration = WKWebExtensionControllerConfiguration::defaultConfiguration(mtm);
-            let pages = configuration.webViewConfiguration();
-            pages.setApplicationNameForUserAgent(Some(&NSString::from_str(USER_AGENT)));
-            let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
-                WKUserScript::alloc(mtm), &NSString::from_str(POLYFILL), WKUserScriptInjectionTime::AtDocumentStart, false,
-            );
-            pages.userContentController().addUserScript(&script);
-            configuration.setWebViewConfiguration(Some(&pages));
-            WKWebExtensionMatchPattern::registerCustomURLScheme(&NSString::from_str(SCHEME), mtm);
-            let controller = WKWebExtensionController::initWithConfiguration(WKWebExtensionController::alloc(mtm), &configuration);
+            let controller = controller(&WKWebExtensionControllerConfiguration::defaultConfiguration(mtm), &[POLYFILL], mtm);
             let this = Self::alloc(mtm).set_ivars(HostIvars { controller, created: Instant::now(), contexts: RefCell::default(), popup_x: Cell::new(0.), tabs: RefCell::new(Vec::new()) });
             let this: Retained<Self> = msg_send![super(this), init];
             this.ivars().controller.setDelegate(Some(ProtocolObject::from_ref(&*this)));
@@ -418,5 +571,17 @@ impl Host {
 
     fn live_tabs(&self) -> Vec<Retained<TandomWebView>> {
         self.ivars().tabs.borrow().iter().filter_map(Weak::load).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_are_kept_off_extension_pages_only() {
+        assert!(is_own_page("moz-extension://f52b60ac/app/app.html"));
+        assert!(!is_own_page("https://moz-extension.test/"));
+        assert!(!is_own_page("moz-extensions://x"));
     }
 }

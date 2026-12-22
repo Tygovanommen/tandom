@@ -91,15 +91,12 @@ impl GitPanel {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
-                .h(px(24.))
-                .pl(px(8.))
-                .pr(px(4.))
-                .rounded(theme::radius_row())
+                .gap(px(7.))
+                .h_full()
+                .px(px(10.))
                 .cursor_pointer()
                 .whitespace_nowrap()
-                .text_size(theme::font_small())
-                .map(|el| if active { el.bg(theme::raised()).text_color(theme::text()) } else { el.text_color(theme::text_soft()).hover(|s| s.bg(theme::hover())) })
+                .map(|el| if active { el.text_color(theme::text()).font_weight(FontWeight::MEDIUM) } else { el.text_color(theme::muted()).hover(|s| s.text_color(theme::text())) })
                 .child(div().max_w(px(260.)).truncate().child(tab.view.read(cx).tab_title()))
                 .child(
                     ui::clickable(ui::eid("close-git-log-tab", ix))
@@ -108,19 +105,20 @@ impl GitPanel {
                         .items_center()
                         .justify_center()
                         .size(px(16.))
+                        .mx(px(-3.))
                         .rounded(px(4.))
+                        // over the end of another tab's name while the pointer is on it
+                        .when(!active, |close| {
+                            close.absolute().right(px(8.)).bg(theme::panel()).invisible().group_hover("git-log-tab", |s| s.visible())
+                        })
                         .hover(|s| s.bg(theme::border_input()))
-                        .child(
-                            ui::glyph(assets::ICON_CLOSE, px(10.), theme::muted())
-                                .when(!active, |x| x.invisible())
-                                .group_hover("git-log-tab", |s| s.visible()),
-                        )
+                        .child(ui::glyph(assets::ICON_CLOSE, px(10.), theme::muted()))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.close(ix, window, cx);
                         })),
                 )
-                .when(active, |el| el.child(div().absolute().left(px(4.)).right(px(4.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent)))
+                .when(active, |el| el.child(div().absolute().left(px(8.)).right(px(8.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.active = ix;
                     this.focus_active(window, cx);
@@ -128,12 +126,13 @@ impl GitPanel {
                 }))
         });
         div()
-            .h(px(32.))
+            .h(theme::tab_bar_height())
             .flex_none()
             .flex()
             .items_center()
             .gap(px(4.))
-            .px(px(8.))
+            .pl(px(14.))
+            .pr(px(6.))
             .border_b_1()
             .border_color(theme::border())
             .child(
@@ -141,27 +140,17 @@ impl GitPanel {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(6.))
-                    .pr(px(6.))
-                    .text_size(theme::font_small())
+                    .gap(px(8.))
+                    .pr(px(8.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_soft())
                     .child(ui::glyph(assets::ICON_GIT_BRANCH, px(14.), theme::muted()))
-                    .child("Git"),
+                    .child("Git log"),
             )
-            .child(div().id("git-log-tabs").flex().items_center().gap(px(2.)).min_w_0().overflow_x_scroll().track_scroll(&self.tab_scroll).children(tabs))
+            .child(div().id("git-log-tabs").h_full().flex().items_center().gap(px(2.)).min_w_0().overflow_x_scroll().track_scroll(&self.tab_scroll).children(tabs))
             .child(div().flex_1())
+            .children(self.logs.get(self.active).map(|tab| tab.view.update(cx, |log, cx| log.render_refresh(cx).into_any_element())))
             .child(
-                ui::clickable("git-panel-hide")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(22.))
-                    .rounded(theme::radius_row())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::raised()))
-                    .child(ui::glyph(assets::ICON_MINUS, px(14.), theme::muted()))
+                ui::tool_button("git-panel-hide", assets::ICON_MINUS)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(GitPanelEvent::Hide))),
             )
     }

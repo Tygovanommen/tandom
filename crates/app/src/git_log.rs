@@ -10,7 +10,7 @@
 //! shell confirms the risky ones and runs them (`shell/git_log_actions.rs`), then calls
 //! [`GitLogView::reload`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -32,13 +32,15 @@ const DETAILS_DELAY: Duration = Duration::from_millis(80);
 /// Commits read at first; "Load more" adds as many again.
 const PAGE: usize = 1000;
 /// Width of one lane of the graph.
-const LANE: f32 = 12.;
+const LANE: f32 = 16.;
 /// Room left of the first lane.
-const GRAPH_PAD: f32 = 6.;
-fn row_height() -> Pixels { px(24.) }
-fn author_width() -> Pixels { px(150.) }
+const GRAPH_PAD: f32 = 3.;
+/// The messages line up past this many lanes; only rows with more start further right.
+const GRAPH_LANES: usize = 6;
+fn row_height() -> Pixels { px(26.) }
+fn author_width() -> Pixels { px(110.) }
 fn date_width() -> Pixels { px(130.) }
-fn side_width() -> Pixels { px(440.) }
+fn side_width() -> Pixels { px(400.) }
 
 /// What a log tab shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,16 +126,12 @@ pub struct GitLogView {
     /// The selected commit, by hash, so a reload keeps it.
     selected: Option<String>,
     details: Option<Result<CommitDetails, SharedString>>,
-    /// The changed-files tree of `details`, as folded now.
-    file_rows: Rc<Vec<FileRow>>,
     files_scroll: UniformListScrollHandle,
     /// The read of `details` that is under way; replacing it drops the one before.
     details_read: Option<Task<()>>,
     details_generation: usize,
     /// The file of the selected commit whose diff the preview tab shows.
     selected_file: Option<String>,
-    /// Folders of the changed-files tree that are folded ("" is the root).
-    folded: HashSet<String>,
     menu: Option<LogMenu>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -150,7 +148,7 @@ impl ui::MenuOwner for GitLogView {
 
 impl GitLogView {
     pub fn new(target: LogTarget, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by message, author or hash"));
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Message, author or hash"));
         let subscriptions = vec![cx.subscribe(&filter_input, |this, input, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
                 this.filter = input.read(cx).value().trim().to_lowercase();
@@ -174,12 +172,10 @@ impl GitLogView {
             visible: Rc::default(),
             selected: None,
             details: None,
-            file_rows: Rc::default(),
             files_scroll: UniformListScrollHandle::new(),
             details_read: None,
             details_generation: 0,
             selected_file: None,
-            folded: HashSet::new(),
             menu: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -189,11 +185,11 @@ impl GitLogView {
         this
     }
 
-    /// The tab's name in the Git panel (which says "Git" already): "Log: backend",
+    /// The tab's name in the Git panel (which says "Git log" already): "backend",
     /// "History: notes.md".
     pub fn tab_title(&self) -> SharedString {
         match &self.target.path {
-            None => format!("Log: {}", self.target.repo.name).into(),
+            None => self.target.repo.name.clone().into(),
             Some(path) => format!("History: {}", path.rsplit('/').next().unwrap_or(path)).into(),
         }
     }
@@ -336,7 +332,6 @@ impl GitLogView {
                     }
                 }
                 this.details = Some(read.map_err(|e| e.message.into()));
-                this.update_file_rows();
                 // Keep the file that was shown when the new commit changed it too; in a file's
                 // history show the file itself; otherwise nothing until one is clicked.
                 let wanted = commit.path.clone().or_else(|| this.target.path.clone().filter(|_| this.target.is_file));
@@ -367,14 +362,6 @@ impl GitLogView {
             })
             .ok();
         }));
-    }
-
-    /// The rows of the changed-files tree again: another commit, or a folder folded or opened.
-    fn update_file_rows(&mut self) {
-        self.file_rows = match &self.details {
-            Some(Ok(details)) => Rc::new(file_tree(&details.files, &self.folded)),
-            _ => Rc::default(),
-        };
     }
 
     fn diff_source(&self, file: &CommitFile) -> Option<DiffSource> {
@@ -420,10 +407,8 @@ impl GitLogView {
     // ----- drawing ---------------------------------------------------------------------------------
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let place = match &self.target.path {
-            None => self.target.repo.name.clone(),
-            Some(path) => format!("{} · {path}", self.target.repo.name),
-        };
+        // the tab says which repo
+        let place = self.target.path.as_ref().map(|path| format!("{} / {}", self.target.repo.name, path.replace('/', " / "))).unwrap_or_default();
         let count = if self.loading && self.data.commits.is_empty() {
             "Reading…".to_string()
         } else if self.filter.is_empty() {
@@ -436,12 +421,13 @@ impl GitLogView {
             ui::clickable(id)
                 .flex()
                 .items_center()
-                .h(px(22.))
-                .px(px(8.))
-                .rounded(theme::radius_row())
+                .h(px(24.))
+                .px(px(12.))
+                .rounded(theme::radius())
                 .text_size(theme::font_small())
+                .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
-                .when(on, |s| s.bg(theme::raised()).text_color(theme::text()))
+                .when(on, |s| s.bg(theme::border_input()).text_color(theme::text()))
                 .when(!on, |s| s.text_color(theme::muted()).hover(|s| s.text_color(theme::text())))
                 .child(label)
         };
@@ -449,23 +435,21 @@ impl GitLogView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(10.))
-            .h(px(36.))
-            .px(px(8.))
-            .border_b_1()
-            .border_color(theme::border())
+            .gap(px(8.))
+            .h(px(42.))
+            .px(px(10.))
             .child(
                 ui::well()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .w(px(300.))
+                    .gap(px(8.))
+                    .w(px(320.))
                     .flex_shrink(1.)
                     .min_w(px(140.))
-                    .h(px(26.))
-                    .px(px(8.))
+                    .h(px(28.))
+                    .pl(px(10.))
                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).id("git-log-filter").appearance(false).bordered(false).focus_bordered(false))),
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).px_0().text_size(theme::font_size()).id("git-log-filter").appearance(false).bordered(false).focus_bordered(false))),
             )
             .child(
                 div()
@@ -481,48 +465,38 @@ impl GitLogView {
             )
             .child(div().flex_1().min_w_0().truncate().text_align(TextAlign::Right).text_size(theme::font_small()).text_color(theme::muted()).child(place))
             .child(div().flex_none().whitespace_nowrap().text_size(theme::font_small()).text_color(theme::muted()).child(count))
-            .child(
-                ui::clickable("git-log-refresh")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(26.))
-                    .rounded(theme::radius())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::raised()))
-                    .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
-                    .child(self.spin.icon("git-log-refresh-spin", ui::glyph(assets::ICON_RELOAD, px(14.), theme::text_soft()), cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-            )
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let header = div()
+    /// The button in the panel's bar that reads the log again.
+    pub fn render_refresh(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::fade_row("git-log-refresh", theme::raised())
             .flex()
             .flex_none()
             .items_center()
-            .h(px(24.))
-            .px(px(8.))
-            .border_b_1()
-            .border_color(theme::border())
-            .text_size(theme::font_tiny())
-            .text_color(theme::muted())
-            .child(div().flex_1().pl(px(4.)).child("Commit"))
-            .child(div().w(author_width()).flex_none().child("Author"))
-            .child(div().w(date_width()).flex_none().child("Date"));
+            .justify_center()
+            .size(theme::tool_size())
+            .rounded(theme::radius())
+            .cursor_pointer()
+            .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
+            .child(self.spin.icon("git-log-refresh-spin", ui::glyph(assets::ICON_RELOAD, theme::tool_icon(), theme::muted()), cx))
+            .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(error) = &self.error {
-            return div().flex_1().flex().flex_col().child(header).child(message(error.clone())).into_any_element();
+            return div().flex_1().flex().flex_col().child(message(error.clone())).into_any_element();
         }
         if !self.loading && self.data.commits.is_empty() {
             let text = if self.target.path.is_some() { "No commits touch this path yet." } else { "No commits yet." };
-            return div().flex_1().flex().flex_col().child(header).child(message(text.into())).into_any_element();
+            return div().flex_1().flex().flex_col().child(message(text.into())).into_any_element();
         }
         let data = self.data.clone();
         let visible = self.visible.clone();
         let show_graph = self.filter.is_empty() && !data.graph.is_empty();
+        let lanes = data.graph.iter().map(|row| row.lanes).max().unwrap_or(1).min(GRAPH_LANES);
         let selected = self.selected.clone();
         let view = cx.entity();
+        let mono = cx.theme().mono_font_family.clone();
         let more_row = data.more && self.filter.is_empty();
         let count = visible.len() + usize::from(more_row);
         div()
@@ -531,7 +505,7 @@ impl GitLogView {
             .key_context("GitLog")
             .relative()
             .flex_1()
-            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| match event.keystroke.key.as_str() {
@@ -545,7 +519,6 @@ impl GitLogView {
                 }
                 _ => {}
             }))
-            .child(header)
             .child(
                 div()
                     .relative()
@@ -575,7 +548,7 @@ impl GitLogView {
                                     let is_selected = selected.as_deref() == Some(commit.hash.as_str());
                                     let in_head = data.in_head.contains(&commit.hash);
                                     let is_head = data.head.as_deref() == Some(commit.hash.as_str());
-                                    commit_row(row, ix, commit, graph, is_selected, in_head, is_head, data.days.as_ref(), &view)
+                                    commit_row(row, ix, commit, graph, lanes, is_selected, in_head, is_head, data.days.as_ref(), &mono, &view)
                                 })
                                 .collect()
                         })
@@ -598,112 +571,120 @@ impl GitLogView {
             Some(Ok(details)) if details.hash == commit.hash => details,
             Some(Ok(_)) => return side.child(message("Reading…".into())),
         };
-        side.child(self.render_files(cx)).child(self.render_details(details, cx))
+        side.child(self.render_details(details, cx))
+            .child(div().h(px(1.)).mx(px(16.)).flex_none().bg(theme::border()))
+            .child(self.render_files(details, cx))
+            .child(self.render_actions(commit, cx))
     }
 
-    /// The changed files as PhpStorm shows them: "N files", then folders (chains of single
-    /// folders joined, "crates/app") with their file count, then the files, coloured by change.
-    fn render_files(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The changed files, coloured by change, each with the folder it is in.
+    fn render_files(&self, details: &CommitDetails, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
-        let rows = self.file_rows.clone();
+        let files = Rc::new(details.files.clone());
         let selected_file = self.selected_file.clone();
-        let draw = move |ix: usize, row: FileRow| {
-            let indent = px(4.) + theme::tree_indent() * row.depth as f32;
-            let base = |selected: bool| {
-                if selected { ui::fade(ui::eid("git-log-file", ix), theme::selected(), theme::selected()) } else { ui::fade_row(ui::eid("git-log-file", ix), theme::hover()) }
-                    .flex()
-                    .flex_none()
-                    .w_full()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(theme::tree_row_height())
-                    .pl(indent)
-                    .pr(px(8.))
-                    .rounded(theme::radius_row())
-                    .cursor_pointer()
-                    .whitespace_nowrap()
+        let draw = move |ix: usize, file: CommitFile| {
+            let (dir, name) = match file.path.rsplit_once('/') {
+                Some((dir, name)) => (dir.to_string(), name.to_string()),
+                None => (String::new(), file.path.clone()),
             };
-            match row.kind {
-                FileRowKind::Folder { key, label, count, open } => {
-                    let toggle_view = view.clone();
-                    base(false)
-                        .child(ui::glyph(if open { assets::ICON_CHEVRON_DOWN } else { assets::ICON_CHEVRON_RIGHT }, theme::chevron_size(), theme::muted()))
-                        .child(ui::glyph(file_icons::for_folder(open), theme::icon_size(), theme::muted()))
-                        .when(!label.is_empty(), |r| r.child(div().min_w_0().truncate().child(label)))
-                        .child(div().flex_none().text_color(theme::muted()).child(if count == 1 { "1 file".to_string() } else { format!("{count} files") }))
-                        .on_click(move |_, _, cx| {
-                            toggle_view.update(cx, |this, cx| {
-                                if !this.folded.remove(&key) {
-                                    this.folded.insert(key.clone());
-                                }
-                                this.update_file_rows();
-                                cx.notify();
-                            })
-                        })
-                        .into_any_element()
-                }
-                FileRowKind::File(file) => {
-                    let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_string();
-                    let selected = selected_file.as_deref() == Some(file.path.as_str());
-                    let colour = match file.kind.as_str() {
-                        "A" => theme::green_text(),
-                        "D" => theme::muted(),
-                        _ => theme::blue_text(),
-                    };
-                    let renamed = file.old_path.as_ref().map(|old| format!("← {}", old.rsplit('/').next().unwrap_or(old)));
-                    let (click_view, menu_view, click_file, menu_file) = (view.clone(), view.clone(), file.clone(), file.clone());
-                    base(selected)
-                        .child(div().w(theme::chevron_size()).flex_none())
-                        .child(ui::file_icon(file_icons::for_file(&name)))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(if selected { theme::white() } else { colour })
-                                .when(file.kind == "D", |d| d.line_through())
-                                .child(name),
-                        )
-                        .when_some(renamed, |r, renamed| r.child(div().flex_none().text_color(theme::muted()).child(renamed)))
-                        .on_click(move |event: &ClickEvent, window, cx| {
-                            click_view.update(cx, |this, cx| {
-                                this.menu = None;
-                                if event.click_count() == 2 {
-                                    if let Some(source) = this.diff_source(&click_file) {
-                                        cx.emit(GitLogEvent::OpenDiff(source));
-                                    }
-                                } else {
-                                    this.focus.focus(window, cx);
-                                    this.show_preview(&click_file, cx);
-                                }
-                            })
-                        })
-                        .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                            let at = event.position;
-                            menu_view.update(cx, |this, cx| {
-                                this.selected_file = Some(menu_file.path.clone());
-                                this.menu = Some(LogMenu::File { file: menu_file.clone(), at });
-                                cx.notify();
-                            })
-                        })
-                        .into_any_element()
-                }
-            }
+            let selected = selected_file.as_deref() == Some(file.path.as_str());
+            let colour = match file.kind.as_str() {
+                "A" => theme::green_text(),
+                "D" => theme::muted(),
+                _ => theme::blue_text(),
+            };
+            let renamed = file.old_path.as_ref().map(|old| format!("← {}", old.rsplit('/').next().unwrap_or(old)));
+            let (click_view, menu_view, click_file, menu_file) = (view.clone(), view.clone(), file.clone(), file.clone());
+            let id = ui::eid("git-log-file", ix);
+            let row = if selected { ui::fade(id, theme::selected(), theme::selected()) } else { ui::fade_row(id, theme::hover()) };
+            row.flex()
+                .flex_none()
+                .w_full()
+                .items_center()
+                .gap(px(7.))
+                .h(theme::tree_row_height())
+                .px(px(10.))
+                .rounded(theme::radius())
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .child(ui::file_icon(file_icons::for_file(&name)))
+                .child(div().flex_none().max_w(px(240.)).truncate().text_color(colour).when(file.kind == "D", |d| d.line_through()).child(name))
+                .when_some(renamed, |r, renamed| r.child(div().flex_none().text_color(theme::muted()).child(renamed)))
+                .child(div().flex_1().min_w_0().truncate().text_size(theme::font_tiny()).text_color(theme::muted()).child(dir))
+                .on_click(move |event: &ClickEvent, window, cx| {
+                    click_view.update(cx, |this, cx| {
+                        this.menu = None;
+                        if event.click_count() == 2 {
+                            if let Some(source) = this.diff_source(&click_file) {
+                                cx.emit(GitLogEvent::OpenDiff(source));
+                            }
+                        } else {
+                            this.focus.focus(window, cx);
+                            this.show_preview(&click_file, cx);
+                        }
+                    })
+                })
+                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                    let at = event.position;
+                    menu_view.update(cx, |this, cx| {
+                        this.selected_file = Some(menu_file.path.clone());
+                        this.menu = Some(LogMenu::File { file: menu_file.clone(), at });
+                        cx.notify();
+                    })
+                })
+                .into_any_element()
         };
         div()
             .id("git-log-files")
             .relative()
             .flex_1()
             .min_h(px(60.))
-            .p(px(4.))
+            .px(px(6.))
+            .py(px(8.))
             .child(
-                uniform_list("git-log-file-rows", rows.len(), move |range, _, _| range.map(|ix| draw(ix, rows[ix].clone())).collect::<Vec<_>>())
+                uniform_list("git-log-file-rows", files.len(), move |range, _, _| range.map(|ix| draw(ix, files[ix].clone())).collect::<Vec<_>>())
                     .track_scroll(&self.files_scroll)
                     .size_full(),
             )
             .child(ui::scrollbar(&self.files_scroll, true))
     }
 
-    /// The message and the facts of the commit, under the files.
+    /// The most used actions of the commit's right-click menu; one that can not run now is left
+    /// out (the menu says why).
+    fn render_actions(&self, commit: &LogCommit, cx: &mut Context<Self>) -> impl IntoElement {
+        let in_head = self.data.in_head.contains(&commit.hash);
+        let file = match &self.details {
+            Some(Ok(details)) => details.files.iter().find(|file| Some(&file.path) == self.selected_file.as_ref()).or(details.files.first()).cloned(),
+            _ => None,
+        };
+        let source = file.and_then(|file| self.diff_source(&file));
+        let (pick, revert) = (commit.hash.clone(), commit.hash.clone());
+        div()
+            .flex()
+            .flex_none()
+            .gap(px(8.))
+            .px(px(16.))
+            .pb(px(14.))
+            .pt(px(8.))
+            .children(source.map(|source| {
+                ui::button("git-log-show-diff", "Show diff", ui::ButtonKind::Secondary, false)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(GitLogEvent::OpenDiff(source.clone()))))
+            }))
+            .when(!in_head && !commit.is_merge(), |row| {
+                row.child(
+                    ui::ghost_button("git-log-cherry-pick", "Cherry-Pick")
+                        .on_click(cx.listener(move |this, _, _, cx| this.act(LogAction::CherryPick { hash: pick.clone() }, cx))),
+                )
+            })
+            .when(in_head && !commit.is_merge(), |row| {
+                row.child(
+                    ui::ghost_button("git-log-revert", "Revert Commit")
+                        .on_click(cx.listener(move |this, _, _, cx| this.act(LogAction::Revert { hash: revert.clone() }, cx))),
+                )
+            })
+    }
+
+    /// The message and the facts of the commit.
     fn render_details(&self, details: &CommitDetails, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let (subject, body) = match details.message.split_once('\n') {
@@ -718,7 +699,7 @@ impl GitLogView {
         }
         let in_branches = match details.branches.len() {
             0 => None,
-            1 => Some(format!("In 1 branch: {branches}")),
+            1 => Some(format!("In {branches}")),
             n => Some(format!("In {n}{} branches: {branches}", if details.more_branches { "+" } else { "" })),
         };
         let committed = (details.committer != details.author || details.committer_date != details.author_date)
@@ -726,24 +707,21 @@ impl GitLogView {
         let mono = cx.theme().mono_font_family.clone();
         div()
             .id("git-log-details")
-            .flex_1()
-            .min_h(px(60.))
+            .flex_none()
+            .max_h(relative(0.5))
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .px(px(12.))
-            .py(px(10.))
-            .border_t_1()
-            .border_color(theme::border())
+            .gap(px(12.))
+            .px(px(16.))
+            .py(px(14.))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .font_family(mono)
                     .whitespace_normal()
-                    .child(div().font_weight(FontWeight::BOLD).text_color(theme::text()).child(subject))
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(subject))
                     .when(!body.is_empty(), |d| d.child(div().text_color(theme::text_soft()).child(body))),
             )
             .child(
@@ -763,6 +741,7 @@ impl GitLogView {
                             .text_color(theme::text_soft())
                             .hover(|s| s.text_color(theme::text()))
                             .tooltip(|window, cx| Tooltip::new("Copy revision number").build(window, cx))
+                            .font_family(mono)
                             .child(gitlog::short(&hash).to_string())
                             .child(ui::glyph(assets::ICON_COPY, px(12.), theme::muted()))
                             .on_click(move |_, _, cx| {
@@ -770,9 +749,16 @@ impl GitLogView {
                                 view.update(cx, |_, cx| cx.emit(GitLogEvent::Info("Copied the revision number.".into())));
                             }),
                     )
-                    .child(div().text_color(theme::text_soft()).child(details.author.clone()))
-                    .child(format!("<{}>", details.email))
-                    .child(format!("on {}", date(&details.author_date))),
+                    .child(
+                        div()
+                            .id("git-log-author")
+                            .pl(px(4.))
+                            .tooltip({
+                                let email = SharedString::from(details.email.clone());
+                                move |window, cx| Tooltip::new(email.clone()).build(window, cx)
+                            })
+                            .child(format!("{}, {}", details.author, date(&details.author_date))),
+                    ),
             )
             .when_some(committed, |d, text| d.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(text)))
             .when_some(in_branches, |d, text| d.child(div().text_size(theme::font_small()).text_color(theme::muted()).whitespace_normal().child(text)))
@@ -931,73 +917,6 @@ impl GitLogView {
     }
 }
 
-/// A row of the changed-files tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileRow {
-    depth: usize,
-    kind: FileRowKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum FileRowKind {
-    /// `key` is the folder's path ("" for the root, whose `label` is empty).
-    Folder { key: String, label: String, count: usize, open: bool },
-    File(CommitFile),
-}
-
-#[derive(Default)]
-struct Folder {
-    folders: BTreeMap<String, Folder>,
-    files: Vec<CommitFile>,
-    count: usize,
-}
-
-/// The rows of the changed-files tree: the root ("N files"), then per folder its subfolders
-/// (folders first, by name) and files. A folder with only one subfolder and no files of its own
-/// is joined with it ("crates/app"). Folded folders hide what is in them.
-fn file_tree(files: &[CommitFile], folded: &HashSet<String>) -> Vec<FileRow> {
-    let mut root = Folder::default();
-    for file in files {
-        let mut node = &mut root;
-        node.count += 1;
-        let mut parts: Vec<&str> = file.path.split('/').collect();
-        parts.pop();
-        for part in parts {
-            node = node.folders.entry(part.to_string()).or_default();
-            node.count += 1;
-        }
-        node.files.push(file.clone());
-    }
-    let mut rows = Vec::new();
-    let open = !folded.contains("");
-    rows.push(FileRow { depth: 0, kind: FileRowKind::Folder { key: String::new(), label: String::new(), count: root.count, open } });
-    if open {
-        push_folder(&root, "", 1, folded, &mut rows);
-    }
-    rows
-}
-
-fn push_folder(folder: &Folder, prefix: &str, depth: usize, folded: &HashSet<String>, rows: &mut Vec<FileRow>) {
-    for (name, mut child) in folder.folders.iter().map(|(n, c)| (n.clone(), c)) {
-        let mut label = name.clone();
-        let mut key = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
-        while child.files.is_empty() && child.folders.len() == 1 {
-            let (next_name, next) = child.folders.iter().next().unwrap();
-            label = format!("{label}/{next_name}");
-            key = format!("{key}/{next_name}");
-            child = next;
-        }
-        let open = !folded.contains(&key);
-        rows.push(FileRow { depth, kind: FileRowKind::Folder { key: key.clone(), label, count: child.count, open } });
-        if open {
-            push_folder(child, &key, depth + 1, folded, rows);
-        }
-    }
-    let mut files = folder.files.clone();
-    files.sort_by_key(|a| a.path.to_lowercase());
-    rows.extend(files.into_iter().map(|file| FileRow { depth, kind: FileRowKind::File(file) }));
-}
-
 /// The labels of a commit as PhpStorm shows them: a local branch and the remote branch of the
 /// same name as one "origin & main", then the rest.
 fn ref_labels(refs: &[gitlog::RefLabel]) -> Vec<(String, RefKind)> {
@@ -1066,22 +985,22 @@ fn commit_row(
     ix: usize,
     commit: &LogCommit,
     graph: Option<GraphRow>,
+    lanes: usize,
     selected: bool,
     in_head: bool,
     is_head: bool,
     days: Option<&(String, String)>,
+    mono: &SharedString,
     view: &Entity<GitLogView>,
 ) -> AnyElement {
-    let text = if selected {
-        theme::white()
-    } else if in_head {
+    let text = if selected || in_head {
         theme::text()
     } else {
         theme::text_soft()
     };
     let graph_el = match graph {
         Some(graph) => {
-            let width = px(GRAPH_PAD * 2. + LANE * graph.lanes.max(1) as f32);
+            let width = px(GRAPH_PAD * 2. + LANE * graph.lanes.max(lanes) as f32);
             canvas(|_, _, _| {}, move |bounds, _, window, _| paint_graph(&graph, is_head, bounds, window)).w(width).h_full().flex_none().into_any_element()
         }
         None => div().w(px(6.)).flex_none().into_any_element(),
@@ -1090,11 +1009,11 @@ fn commit_row(
     let hidden = shown.len().saturating_sub(3);
     let labels = shown.into_iter().take(3).map(|(name, kind)| {
         let (fg, icon) = match kind {
-            RefKind::Local { current: true } => (theme::accent(), Some(assets::ICON_GIT_BRANCH)),
-            RefKind::Local { .. } => (theme::amber_text(), Some(assets::ICON_GIT_BRANCH)),
+            RefKind::Local { current: true } => (theme::text(), Some(assets::ICON_GIT_BRANCH)),
+            RefKind::Local { .. } => (theme::text_soft(), Some(assets::ICON_GIT_BRANCH)),
             RefKind::Head => (theme::text(), None),
-            RefKind::Tag => (theme::green_text(), Some(assets::ICON_TAG)),
-            RefKind::Remote => (theme::violet_text(), Some(assets::ICON_GIT_BRANCH)),
+            RefKind::Tag => (theme::text_soft(), Some(assets::ICON_TAG)),
+            RefKind::Remote => (theme::muted(), Some(assets::ICON_GIT_BRANCH)),
         };
         div()
             .flex()
@@ -1102,11 +1021,17 @@ fn commit_row(
             .min_w(px(30.))
             .max_w(px(200.))
             .items_center()
-            .gap(px(4.))
-            .text_size(theme::font_small())
-            .text_color(if selected { theme::white() } else { fg })
+            .gap(px(5.))
+            .h(px(18.))
+            .px(px(7.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(theme::border_input())
+            .font_family(mono.clone())
+            .text_size(theme::font_tiny())
+            .text_color(fg)
             .when(matches!(kind, RefKind::Local { current: true }), |d| d.font_weight(FontWeight::SEMIBOLD))
-            .when_some(icon, |d, icon| d.child(ui::glyph(icon, px(12.), if selected { theme::white() } else { fg }).flex_none()))
+            .when_some(icon, |d, icon| d.child(ui::glyph(icon, px(10.), fg).flex_none()))
             .child(div().min_w_0().truncate().child(name))
     });
     let (click_view, menu_view, hash, menu_hash) = (view.clone(), view.clone(), commit.hash.clone(), commit.hash.clone());
@@ -1127,15 +1052,14 @@ fn commit_row(
                 .overflow_hidden()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .child(div().flex_1().min_w(px(80.)).truncate().when(is_head, |d| d.font_weight(FontWeight::SEMIBOLD)).child(commit.subject.clone()))
+                .gap(px(8.))
+                .child(div().min_w(px(80.)).truncate().when(is_head, |d| d.font_weight(FontWeight::SEMIBOLD)).child(commit.subject.clone()))
                 .child(
                     div()
                         .flex()
                         .flex_shrink(1.)
-                        .justify_end()
                         .items_center()
-                        .gap(px(10.))
+                        .gap(px(8.))
                         .max_w(px(420.))
                         .min_w_0()
                         .overflow_hidden()
@@ -1143,14 +1067,14 @@ fn commit_row(
                         .when(hidden > 0, |d| d.child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(format!("+{hidden}")))),
                 ),
         )
-        .child(div().w(author_width()).flex_none().pl(px(10.)).truncate().text_color(if selected { text } else { theme::muted() }).child(commit.author.clone()))
+        .child(div().w(author_width()).flex_none().px(px(10.)).truncate().text_color(theme::text_soft()).child(commit.author.clone()))
         .child(
             div()
                 .w(date_width())
                 .flex_none()
                 .truncate()
                 .text_size(theme::font_small())
-                .text_color(if selected { text } else { theme::muted() })
+                .text_color(theme::muted())
                 .child(pretty_date(&commit.date, days)),
         )
         .on_click(move |_, window, cx| {
@@ -1210,8 +1134,14 @@ impl Render for GitLogView {
             .bg(theme::panel())
             .text_size(theme::font_size())
             .text_color(theme::text())
-            .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().flex().child(self.render_list(cx)).child(self.render_side(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(self.render_toolbar(cx)).child(self.render_list(cx)))
+                    .child(self.render_side(cx)),
+            )
             .when_some(self.menu.as_ref(), |d, menu| d.child(self.render_menu(menu, cx)))
     }
 }
@@ -1219,29 +1149,6 @@ impl Render for GitLogView {
 #[cfg(test)]
 mod tests {
     use super::pretty_date;
-
-    #[test]
-    fn changed_files_form_a_compact_tree() {
-        use super::{file_tree, FileRowKind};
-        use std::collections::HashSet;
-        use tandom_core::gitlog::CommitFile;
-        let f = |p: &str| CommitFile { path: p.into(), old_path: None, kind: "M".into() };
-        let files = vec![f("crates/app/src/shell/rail.rs"), f("crates/app/src/main.rs"), f("crates/app/assets/icons/git.svg"), f("README.md")];
-        let rows = file_tree(&files, &HashSet::new());
-        let text: Vec<String> = rows
-            .iter()
-            .map(|r| match &r.kind {
-                FileRowKind::Folder { label, count, .. } => format!("{}{label} ({count})", "  ".repeat(r.depth)),
-                FileRowKind::File(file) => format!("{}{}", "  ".repeat(r.depth), file.path.rsplit('/').next().unwrap()),
-            })
-            .collect();
-        assert_eq!(
-            text,
-            vec![" (4)", "  crates/app (3)", "    assets/icons (1)", "      git.svg", "    src (2)", "      shell (1)", "        rail.rs", "      main.rs", "  README.md"]
-        );
-        let folded: HashSet<String> = ["crates/app/src".to_string()].into();
-        assert_eq!(file_tree(&files, &folded).len(), 6);
-    }
 
     #[test]
     fn local_and_remote_branch_share_a_label() {

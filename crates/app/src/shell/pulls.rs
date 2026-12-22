@@ -19,7 +19,7 @@ use tandom_core::api::{self, OpenPull, PrState, PullAction, PullChecks, PullRequ
 use super::cards::{CardAction, Tone};
 use super::{Menu, Shell};
 use crate::file_tree::RepoRoot;
-use crate::editor_pane::TabIcon;
+use crate::editor_pane::{StartInfo, StartRepo, TabIcon};
 use crate::pull_dialog::{PullDialog, PullEvent};
 use crate::pull_dialogs::{make_worktree, MergeDialog, MergeEvent, OpenPullsDialog, OpenPullsEvent, PickDialog, PickEvent};
 use crate::pull_view::{PullView, PullViewEvent};
@@ -84,6 +84,34 @@ fn pull_color(pr: &PullRequest) -> Hsla {
             (PullChecks::Passing, _) => theme::green_text(),
             (PullChecks::None, _) => theme::text_soft(),
         },
+    }
+}
+
+/// The shape of a pull request's state: whether it waits for the user, for its checks, or for
+/// nothing.
+fn pull_status(pr: &PullRequest) -> ui::Status {
+    match (pr.state, pr.checks, pr.review) {
+        (PrState::Closed, ..) => ui::Status::Idle,
+        (PrState::Merged, ..) => ui::Status::Done,
+        (_, PullChecks::Failing, _) => ui::Status::Failed,
+        (_, _, Some(PullReview::ChangesRequested)) => ui::Status::NeedsYou,
+        (_, PullChecks::Pending, _) => ui::Status::Working,
+        (_, PullChecks::Passing, _) => ui::Status::Done,
+        (_, PullChecks::None, _) => ui::Status::Idle,
+    }
+}
+
+/// The same in words.
+fn pull_words(pr: &PullRequest) -> &'static str {
+    match (pr.state, pr.checks, pr.review) {
+        (PrState::Closed, ..) => "Closed",
+        (PrState::Merged, ..) => "Merged",
+        (_, PullChecks::Failing, _) => "Check failed",
+        (_, _, Some(PullReview::ChangesRequested)) => "Changes asked",
+        (_, PullChecks::Pending, _) => "Checks running",
+        (PrState::Draft, ..) => "Draft",
+        (_, PullChecks::Passing, _) => "Ready",
+        (_, PullChecks::None, _) => "Open",
     }
 }
 
@@ -160,6 +188,8 @@ impl Shell {
                     this.pulls.entries.insert(dir, PullEntry { branch, pr, at: Instant::now() });
                 }
                 this.offer_finish(cx);
+                // the start page of the editor names them
+                this.push_statuses(cx);
                 cx.notify();
             })
             .ok();
@@ -222,9 +252,38 @@ impl Shell {
             .collect()
     }
 
-    /// For a row of the ticket menu: the ticket's pull requests in a word, in their colour.
-    pub(super) fn ticket_pull_badge(&self, ticket: &Ticket) -> Option<(String, Hsla)> {
-        badge(&self.ticket_pulls(ticket))
+    /// For a row of the ticket menu: the ticket's open pull requests, each with the shape of
+    /// its state.
+    pub(super) fn ticket_pull_marks(&self, ticket: &Ticket) -> Vec<(String, ui::Status)> {
+        self.ticket_pulls(ticket).iter().filter(|(_, pr)| pr.is_open()).map(|(_, pr)| (pr.reference(), pull_status(pr))).collect()
+    }
+
+    /// The start page of the editor: the ticket's own checkouts with what changed in them and
+    /// their pull requests.
+    pub(super) fn start_info(&self, ticket: &Ticket) -> StartInfo {
+        let pulls = self.ticket_pulls(ticket);
+        let own = ticket.repos.iter().filter(|repo| matches!(repo.kind, RepoKind::Clone | RepoKind::Worktree));
+        let repos = own.filter_map(|repo| {
+            let status = self.statuses.get(&repo.dir)?;
+            let pull = pulls.iter().find(|(name, pr)| *name == repo.name && pr.is_open());
+            Some(StartRepo {
+                root: RepoRoot { name: repo.name.clone(), dir: repo.dir.clone() },
+                branch: status.branch.clone()?.into(),
+                changed: status.changed,
+                ahead: super::ahead_of(status),
+                behind: status.behind,
+                pull: pull.map(|(_, pr)| {
+                    // the page is about this worktree: its name in front of every title says nothing
+                    let title = pr.title.strip_prefix(ticket.name.as_str()).map_or(pr.title.as_str(), |rest| rest.trim_start_matches([' ', ':', '-']));
+                    (pr.number, format!("{} {title}", pr.reference()).into(), pull_status(pr), pull_words(pr))
+                }),
+            })
+        });
+        StartInfo {
+            ticket: ticket.name.clone().into(),
+            worktree: !ticket.is_main && ticket.repos.iter().any(|repo| repo.kind == RepoKind::Worktree),
+            repos: repos.collect(),
+        }
     }
 
     /// The checkouts of the active ticket that can have a pull request of their own.
@@ -263,7 +322,8 @@ impl Shell {
     /// Next to the VCS widget: the active ticket's pull requests, when it has any.
     pub(super) fn render_pull_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let pulls = self.ticket_pulls(self.active_ticket()?);
-        let (label, color) = badge(&pulls)?;
+        let (label, _) = badge(&pulls)?;
+        let shown: Vec<(String, ui::Status)> = pulls.iter().filter(|(_, pr)| pr.is_open()).map(|(_, pr)| (pr.reference(), pull_status(pr))).collect();
         let open = self.menu == Some(Menu::Pulls);
         let tip: String = pulls.iter().map(|(repo, pr)| format!("{repo} {}: {}", pr.reference(), pr.status_line())).collect::<Vec<_>>().join("\n");
         Some(
@@ -275,15 +335,25 @@ impl Shell {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(5.))
                         .h(px(28.))
                         .px(px(8.))
                         .rounded(theme::radius())
                         .cursor_pointer()
                         // Not over its own menu.
                         .when(!open, |chip| chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-                        .child(ui::glyph(assets::ICON_PULL_REQUEST, px(14.), color))
-                        .child(div().text_color(color).child(label))
+                        .gap(px(8.))
+                        .text_size(theme::font_small())
+                        .text_color(theme::text_soft())
+                        .child(ui::glyph(assets::ICON_PULL_REQUEST, px(13.), theme::muted()))
+                        // Up to three by number; more, or none open any more, in a word.
+                        .map(|chip| {
+                            if shown.is_empty() || shown.len() > 3 {
+                                return chip.child(label);
+                            }
+                            chip.children(shown.into_iter().map(|(number, status)| {
+                                div().flex().flex_none().items_center().gap(px(4.)).child(number).child(ui::status(status, px(11.)))
+                            }))
+                        })
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Pulls, window, cx))),
                 )
                 .when(open, |anchor| anchor.child(self.render_pulls_menu(pulls, cx))),
@@ -298,17 +368,24 @@ impl Shell {
             let root = self.own_repos().into_iter().find(|root| root.name == repo);
             ui::menu_row(ui::eid("pull-item", ix), false)
                 .h_auto()
-                .py(px(5.))
+                .py(px(8.))
                 .items_start()
-                .child(div().pt(px(5.)).child(ui::dot(pull_color(&pr))))
+                .child(div().pt(px(3.)).child(ui::status(pull_status(&pr), px(13.))))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().truncate().child(format!("{repo} {} {}", pr.reference(), pr.title)))
-                        .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!("{} → {}", pr.status_line(), pr.base))),
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(pr.title.clone()))
+                                .child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child(pr.reference())),
+                        )
+                        .child(div().truncate().text_size(theme::font_small()).text_color(theme::muted()).child(format!("{repo}, {}", pr.status_line().trim_start_matches("Open · ").to_lowercase().replace(" · ", ", ")))),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.menu = None;
@@ -322,27 +399,30 @@ impl Shell {
             deferred(ui::pop_in(
                 "pulls-menu",
                 surface
-                    .child(ui::menu_title("Pull requests"))
+                    .child(ui::menu_title(match self.active_ticket() {
+                        Some(ticket) => format!("Pull requests of {}", ticket.name),
+                        None => "Pull requests".to_string(),
+                    }))
                     .children(rows)
                     .child(ui::menu_separator())
                     .when(open > 0, |menu| {
                         menu.child(
-                            ui::menu_row("pull-merge-all", false)
+                            ui::menu_row("pull-merge-all", false).child(ui::glyph(assets::ICON_PULL_REQUEST, px(13.), theme::muted()))
                                 .child(if open == 1 { "Merge…".to_string() } else { format!("Merge {open} together…") })
                                 .on_click(cx.listener(|this, _, window, cx| this.open_merge_pulls(None, window, cx))),
                         )
                     })
                     .child(
-                        ui::menu_row("pull-list", false)
-                            .child("Open pull requests…")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_pull_list(window, cx))),
-                    )
-                    .child(
-                        ui::menu_row("pull-create", false)
+                        ui::menu_row("pull-create", false).child(ui::glyph(assets::ICON_PLUS, px(13.), theme::muted()))
                             .child("Create pull request…")
                             .on_click(cx.listener(|this, _, window, cx| this.open_create_pull(window, cx))),
                     )
-                    .child(ui::menu_row("pull-refresh", false).child("Refresh").on_click(cx.listener(|this, _, _, cx| {
+                    .child(
+                        ui::menu_row("pull-list", false).child(ui::glyph(assets::ICON_GRID, px(13.), theme::muted()))
+                            .child("All open pull requests…")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_pull_list(window, cx))),
+                    )
+                    .child(ui::menu_row("pull-refresh", false).child(ui::glyph(assets::ICON_RELOAD, px(13.), theme::muted())).child("Refresh").on_click(cx.listener(|this, _, _, cx| {
                         this.menu = None;
                         let dirs = this.own_repos().into_iter().map(|r| r.dir).collect();
                         this.refresh_pulls(dirs, true, cx);
@@ -420,7 +500,7 @@ impl Shell {
                     let action = PullAction::Pick { kind: *kind, chosen: chosen.clone() };
                     view.update(cx, |view, cx| view.run("Saving…", action, None, cx));
                 }));
-                window.open_dialog(cx, move |d, _, _| d.text_size(theme::font_size()).title(PickDialog::heading(kind)).w(px(380.)).overlay_closable(false).child(dialog.clone()));
+                window.open_dialog(cx, move |d, _, _| crate::ui::dialog(d).title(PickDialog::heading(kind)).w(px(380.)).overlay_closable(false).child(dialog.clone()));
             }
             PullViewEvent::CheckOut => self.check_out_pull(view, window, cx),
         }
@@ -489,7 +569,7 @@ impl Shell {
         }));
         window.open_dialog(cx, move |d, _, cx| {
             let busy = dialog.read(cx).is_busy();
-            d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(680.)).overlay_closable(false).keyboard(!busy).close_button(!busy).on_ok(|_, _, _| false).child(dialog.clone())
+            crate::ui::dialog(d).title(SharedString::from(title.clone())).w(px(680.)).overlay_closable(false).keyboard(!busy).close_button(!busy).on_ok(|_, _, _| false).child(dialog.clone())
         });
         cx.notify();
     }
@@ -533,7 +613,7 @@ impl Shell {
         }));
         window.open_dialog(cx, move |d, _, cx| {
             let busy = dialog.read(cx).is_busy();
-            d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(600.)).overlay_closable(false).keyboard(!busy).close_button(!busy).on_ok(|_, _, _| false).child(dialog.clone())
+            crate::ui::dialog(d).title(SharedString::from(title.clone())).w(px(670.)).overlay_closable(false).keyboard(!busy).close_button(!busy).on_ok(|_, _, _| false).child(dialog.clone())
         });
         cx.notify();
     }
@@ -585,8 +665,8 @@ impl Shell {
                     let PullEvent::Created(created) = event;
                     this.pulls_created(created, window, cx);
                 }));
-                let title = format!("Create pull request · {ticket_name}");
-                window.open_dialog(cx, move |d, _, _| d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(560.)).overlay_closable(false).child(dialog.clone()));
+                let title = "Create pull request".to_string();
+                window.open_dialog(cx, move |d, _, _| crate::ui::dialog(d).title(SharedString::from(title.clone())).w(px(670.)).overlay_closable(false).child(dialog.clone()));
                 cx.notify();
             })
             .ok();
@@ -646,7 +726,7 @@ impl Shell {
                     this.update_from_base(with_bases.clone(), *method, window, cx);
                 }));
                 window.open_dialog(cx, move |d, _, _| {
-                    d.text_size(theme::font_size()).title("Update from base branch").w(px(480.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone())
+                    crate::ui::dialog(d).title("Update from base branch").w(px(440.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone())
                 });
                 cx.notify();
             })

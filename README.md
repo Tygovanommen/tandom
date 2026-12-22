@@ -114,12 +114,12 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   (`claude update`, or npm's or Homebrew's for Codex) into a terminal tab, so you see what it
   does; sessions that are open use the new version from their next prompt. A Codex that came
   with the ChatGPT app updates with that app. *Copy diagnostics* includes both versions.
-- **Show Claude what you see.** *Add to Claude* in a browser tab attaches a screenshot of the
-  page and a report with its address, console messages and failed requests; in the terminal it
-  attaches the selected text, or the last 300 lines of output. Both only fill the input, so you
+- **Show Claude what you see.** *Add this page to Claude* in the ⋯ menu of a browser tab attaches
+  a screenshot of the page and a report with its address, console messages and failed requests;
+  the ⋯ menu of the terminal attaches the selected text, or the last 300 lines of output. Both only fill the input, so you
   can add more and say what to do with it before you send.
-- **Browser extensions.** *Settings → Extensions* has add-ons for the browser tabs, Bitwarden
-  first. An installed one has its icon next to the address bar; you can turn it off or remove it
+- **Browser extensions.** *Settings → Extensions* has add-ons for the browser tabs:
+  Bitwarden, 1Password and Proton Pass. An installed one has its icon next to the address bar; you can turn it off or remove it
   (macOS 15.4+).
 - **Works with the PhpStorm plugin.** Same folders and the same `.workspace.json` as
   [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so you can use both
@@ -142,7 +142,7 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 - **Commit part of a file.** A file's diff from the Commit view has a check box at every change;
   untick one and it stays out of the commit (the file then shows *partly*). Click a change to
   select it and **Revert change** (or the » between the two sides) puts just that one back.
-- **Commit view** next to *Project* in the left panel: changed files per repo with check boxes,
+- **Commit view** next to *Files* in the left panel: changed files per repo with check boxes,
   message, Amend, Commit and Commit and Push, Rollback. A changed file opens as a side-by-side or
   unified diff with syntax colours; `F7` / `Shift+F7` step through changes. Side by side, your
   version is an editor: type in it and the changes follow; it is saved a moment after you stop
@@ -156,7 +156,7 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 - **Resolve conflicts.** A merge, rebase, cherry-pick or revert that stops on conflicts opens the
   Conflicts dialog: per file Accept Yours, Accept Theirs or Merge…, which opens a merge tab with
   your version, the result and theirs side by side. Changes only one side made are in the result
-  already; take a side of a conflict with » or «, leave it out with ✕, or type in the result.
+  already; take a side of a conflict with → or ←, leave it out with ✕, or type in the result.
   Then Commit Merge (or Continue Rebase); Abort puts everything back. The Commit view shows what is
   in progress until it is done.
 - **Nothing is ever forced.** Merges and rebases do not start with uncommitted changes (so Abort

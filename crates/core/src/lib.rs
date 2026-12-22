@@ -14,6 +14,7 @@ pub mod review;
 pub mod model;
 pub mod notify;
 pub mod claude;
+pub mod claude_models;
 pub mod cli;
 pub mod commit_message;
 pub mod codex;

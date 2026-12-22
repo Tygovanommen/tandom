@@ -5,6 +5,8 @@
 #   acme/LOGIN-42   one of yours in backend (#12: an open thread, a failing check) and one in
 #                   frontend (#7: ready to merge)
 #   acme/main       #15 of a colleague in backend, waiting for your review
+#   acme/PROFILE-7  commits in both repos, not pushed and without a pull request: for
+#                   Create pull request…
 #
 # Usage: scripts/pulls-demo.sh [dir]   (default /tmp/ws-pulls; it is replaced), then run what it prints.
 set -euo pipefail
@@ -44,6 +46,19 @@ for repo in backend frontend; do
   git -C "$clone" config core.sshCommand "$dir/bin/fake-ssh"
   git -C "$clone" remote set-url origin "git@github.com:acme/$repo.git"
 done
+
+# a worktree that is ready for its pull requests
+t="$projects/acme/PROFILE-7"
+mkdir -p "$t"
+for repo in backend frontend; do
+  g -C "$projects/acme/main/$repo" worktree add -q -b feature/PROFILE-7 "$t/$repo" main
+done
+cp "$projects/acme/main/backend/.env" "$t/backend/.env"
+printf "\nRoute::get('/profile', fn () => auth()->user())->middleware('auth:sanctum');\n" >> "$t/backend/routes/api.php"
+g -C "$t/backend" commit -q -am "Add the profile endpoint"
+printf '<script setup lang="ts">\nconst { user } = useAuth()\n</script>\n\n<template>\n  <h1>{{ user?.name }}</h1>\n</template>\n' > "$t/frontend/pages/profile.vue"
+g -C "$t/frontend" add pages/profile.vue
+g -C "$t/frontend" commit -q -m "Add the profile page"
 
 ln -s "$here/scripts/fake-gh.py" "$dir/bin/gh"
 # the app asks a login shell for its PATH; the pretend gh has to come before a real one there too

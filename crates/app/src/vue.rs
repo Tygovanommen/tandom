@@ -39,9 +39,19 @@ const INJECTIONS: &str = r#"
  (#set! injection.language "javascript"))
 "#;
 
+/// `<?php` in the colour of a keyword instead of an HTML tag, as PhpStorm has it.
+fn php_tag_as_keyword(registry: &LanguageRegistry) {
+    let Some(mut php) = registry.language("php") else {
+        return;
+    };
+    php.highlights = php.highlights.replacen("] @tag", "] @keyword", 1).into();
+    registry.register("php", &php);
+}
+
 /// Adds "vue" to the editor's languages. Call once, after `gpui_kit::init`.
 pub fn register() {
     let registry = LanguageRegistry::singleton();
+    php_tag_as_keyword(registry);
     let Some(html) = registry.language("html") else {
         return;
     };

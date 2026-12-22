@@ -202,6 +202,7 @@ fn main() {
     }
     // Before anything reads the state: settings saved under the old name are moved over.
     tandom_core::api::AppState::move_old_folder();
+    tandom_core::api::restore_claude_models();
     // The log file and the crash report (`diagnostics.rs` shows it at the next start).
     tandom_core::log::init(&tandom_core::log::default_dir());
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {

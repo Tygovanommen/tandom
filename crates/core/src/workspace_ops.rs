@@ -1380,7 +1380,7 @@ mod tests {
         // work in the ticket blocks it, and nothing changes
         write(&t.join("frontend/new.txt"), "x");
         let err = edit(&root, &["frontend"], &[]).unwrap_err();
-        assert!(err.contains("frontend in LOGIN-42: 1 uncommitted change(s)"), "{err}");
+        assert!(err.contains("frontend in LOGIN-42: 1 file not committed"), "{err}");
         assert!(root.join("main/frontend/.git").is_dir() && t.join("frontend/new.txt").is_file());
         fs::remove_file(t.join("frontend/new.txt")).unwrap();
         // a commit only on the ticket branch goes with the clone

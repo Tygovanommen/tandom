@@ -235,62 +235,61 @@ impl Render for PullDialog {
                     None => {
                         let n = plan.commits.len();
                         let commits = if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
-                        (if plan.needs_push { format!("{commits} · pushed first") } else { commits }, theme::text_soft())
+                        (if plan.needs_push { format!("{commits}, pushed first") } else { commits }, theme::muted())
                     }
                 },
             };
             let can_pick = row.can_pick() && !busy;
-            div()
-                .flex()
-                .flex_col()
+            ui::box_row()
+                .child(
+                    ui::checkbox(ui::eid("pull-repo", ix), row.picked, div().font_weight(FontWeight::MEDIUM).child(row.repo.name.clone()))
+                        .flex_none()
+                        .when(!can_pick, |check| check.opacity(0.55))
+                        .when(can_pick, |check| {
+                            check.on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(row) = this.rows.get_mut(ix) {
+                                    row.picked = !row.picked;
+                                }
+                                this.fill_text(window, cx);
+                                cx.notify();
+                            }))
+                        }),
+                )
                 .child(
                     div()
                         .flex()
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
-                        .gap(px(10.))
-                        .child(
-                            ui::checkbox(ui::eid("pull-repo", ix), row.picked, accent, div().child(row.repo.name.clone()))
-                                .w(px(140.))
-                                .flex_none()
-                                .when(!can_pick, |check| check.opacity(0.55))
-                                .when(can_pick, |check| {
-                                    check.on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(row) = this.rows.get_mut(ix) {
-                                            row.picked = !row.picked;
-                                        }
-                                        this.fill_text(window, cx);
-                                        cx.notify();
-                                    }))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_size(theme::font_small())
-                                .text_color(theme::text_soft())
-                                .child(format!("{branch} → {}", row.base)),
-                        )
-                        .when_some(forge_icon, |r, icon| r.child(ui::glyph(icon, px(13.), theme::muted()))),
+                        .gap(px(8.))
+                        .font_family(mono.clone())
+                        .text_size(theme::font_small())
+                        .text_color(theme::muted())
+                        .child(div().min_w_0().truncate().child(branch))
+                        .child(ui::glyph(assets::ICON_ARROW_RIGHT, px(11.), theme::muted()))
+                        .child(div().flex_none().child(row.base.clone())),
                 )
-                .child(div().pl(px(24.)).text_size(theme::font_small()).text_color(tone).child(detail))
+                .child(div().max_w(px(260.)).truncate().text_size(theme::font_small()).text_color(tone).child(detail))
+                .when_some(forge_icon, |r, icon| r.child(ui::glyph(icon, px(13.), theme::muted())))
+                .into_any_element()
         });
 
         let problem = if reading { None } else { self.problem(cx) };
-        div()
+        let many = self.rows.len() > 1;
+        let repos = div()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(div().flex().flex_col().gap(px(6.)).child(ui::field_label("Repos")).children(rows))
+            .gap(px(6.))
+            .child(ui::field_label(if many { "Opens one in each repo" } else { "Repo" }))
+            .child(ui::rows_box(rows));
+        ui::dialog_body()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .child(ui::field_label("Title"))
-                    .child(Input::new(&self.title).id("pull-title").disabled(busy || reading)),
+                    .child(Input::new(&self.title).text_size(theme::font_size()).bg(theme::input_bg()).id("pull-title").disabled(busy || reading)),
             )
             .child(
                 div()
@@ -298,28 +297,37 @@ impl Render for PullDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(ui::field_label("Description"))
-                    .child(ui::clickable("pull-body").child(Textarea::new(&self.body).disabled(busy || reading))),
+                    .child(ui::clickable("pull-body").child(Textarea::new(&self.body).text_size(theme::font_size()).bg(theme::input_bg()).disabled(busy || reading))),
             )
-            .child(
-                ui::checkbox("pull-draft", self.draft, accent, div().child("Draft"))
-                    .when(!busy, |check| check.on_click(cx.listener(|this, _, _, cx| {
-                        this.draft = !this.draft;
-                        cx.notify();
-                    }))),
-            )
+            .child(repos)
             .child(match &self.phase {
                 Phase::Reading => div().text_size(theme::font_small()).text_color(theme::text_soft()).child("Reading the branches…"),
                 Phase::Creating => div().text_size(theme::font_small()).text_color(theme::text_soft()).child(format!("Pushing and opening the {noun}…")),
                 Phase::Failed(errors) => div().flex().flex_col().gap(px(4.)).children(errors.iter().map(|e| ui::error_text(e.clone()))),
                 Phase::Editing => match problem {
-                    Some(problem) => div().text_size(theme::font_small()).text_color(theme::muted()).child(problem),
-                    None => div(),
+                    Some(problem) if !problem.is_empty() => div().text_size(theme::font_small()).text_color(theme::muted()).child(problem),
+                    _ => div().hidden(),
                 },
             })
             .child(
-                ui::dialog_footer(ui::cancel_button("pull-cancel", "Cancel", busy)).child({
+                ui::dialog_footer(
+                    ui::checkbox("pull-draft", self.draft, div().child("Open as draft"))
+                        .h(px(28.))
+                        .when(!busy, |check| check.on_click(cx.listener(|this, _, _, cx| {
+                            this.draft = !this.draft;
+                            cx.notify();
+                        }))),
+                )
+                .child(div().flex_1())
+                .child(ui::cancel_button("pull-cancel", "Cancel", busy))
+                .child({
                     let disabled = busy || reading || problem.is_some();
-                    let label = if busy { "Creating…".to_string() } else { format!("Create {noun}") };
+                    let label = if busy { "Creating…".to_string() } else {
+                        match self.rows.iter().filter(|row| row.picked).count() {
+                            0 | 1 => format!("Create {noun}"),
+                            n => format!("Create {n} {noun}s"),
+                        }
+                    };
                     ui::button("pull-create", label, ui::ButtonKind::Primary(accent), disabled)
                         .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.create(window, cx))))
                 }),

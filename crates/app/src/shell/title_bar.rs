@@ -2,6 +2,7 @@
 //! under the switchers.
 
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -37,18 +38,18 @@ impl Shell {
         let switcher = |id: &'static str, rest: Hsla, hover: Hsla| {
             ui::fade(id, rest, hover).flex().flex_none().items_center().h(px(28.)).rounded(theme::radius()).cursor_pointer()
         };
-        let chevron = || ui::glyph(assets::ICON_CHEVRON_DOWN, theme::chevron_size(), theme::muted());
+        let chevron = || ui::glyph(assets::ICON_CHEVRON_DOWN, px(9.), theme::muted());
         let toggle = |id: &'static str, icon: &'static str| {
             ui::clickable(id)
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(26.))
+                .size(theme::tool_size())
                 .rounded(theme::radius())
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::raised()))
-                .child(ui::glyph(icon, theme::icon_size(), theme::muted()))
+                .child(ui::glyph(icon, theme::tool_icon(), theme::muted()))
         };
 
         div()
@@ -65,7 +66,7 @@ impl Shell {
                     .inset_0()
                     .flex()
                     .items_center()
-                    .pr(px(10.))
+                    .pr(px(8.))
                     // The room for the traffic lights on macOS; it drags and zooms like the rest.
                     .child(self.title_region("title-bar-left", cx).w(theme::title_bar_left()).h_full().flex_none())
                     .child(
@@ -81,8 +82,8 @@ impl Shell {
                                     .relative()
                                     .flex_none()
                                     .child(
-                                        switcher("workspace-switcher", theme::switcher_bg(), theme::raised())
-                                            .gap(px(8.))
+                                        switcher("workspace-switcher", theme::switcher_bg().opacity(0.), theme::switcher_bg())
+                                            .gap(px(7.))
                                             .pl(px(4.))
                                             .pr(px(8.))
                                             .map(|s| match workspace {
@@ -106,10 +107,10 @@ impl Shell {
                                             if self.menu == Some(Menu::Tickets) { theme::switcher_bg() } else { theme::switcher_bg().opacity(0.) },
                                             theme::switcher_bg(),
                                         )
-                                        .gap(px(6.))
+                                        .gap(px(7.))
                                         .px(px(8.))
-                                        .child(ui::glyph(assets::ICON_BRANCH, px(14.), theme::muted()))
-                                        .child(name)
+                                        .child(ui::glyph(assets::ICON_BRANCH, px(13.), theme::muted()))
+                                        .child(div().max_w(px(220.)).truncate().font_weight(FontWeight::MEDIUM).child(name))
                                         .child(chevron())
                                         .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::Tickets, window, cx))),
                                     )
@@ -137,13 +138,14 @@ impl Shell {
                     // click zooms the window, and on macOS it moves it.
                     .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::gap()).h_full())
                     .child({
-                        let right = div().flex().flex_none().items_center().gap(theme::gap()).children(self.render_background_tasks(cx));
+                        let right = div().flex().flex_none().items_center().gap(theme::gap()).children(self.render_background_tasks(cx)).children(self.render_limits(cx));
+                        let agentic = self.state.agentic_mode;
                         let right = right.when(self.active_view().is_some(), |right| {
                             right.child(
-                                toggle("toggle-agentic-mode", assets::ICON_SPARKLES)
-                                    .when(self.state.agentic_mode, |b| b.bg(theme::switcher_bg()))
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Agentic mode: just the conversation, no files or editor").build(window, cx)
+                                toggle("toggle-agentic-mode", if agentic { assets::ICON_CODE } else { assets::ICON_CHAT })
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if agentic { "Back to the editor" } else { "Agentic mode: sessions, conversation and changes" })
+                                            .build(window, cx)
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_agentic_mode(window, cx))),
                             )
@@ -190,14 +192,22 @@ impl Shell {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(7.))
                             .h(px(28.))
                             .px(px(8.))
                             .rounded(theme::radius())
                             .cursor_pointer()
                             .when_some(branch_tip, |b, tip| b.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-                            .child(ui::glyph(assets::ICON_GIT_BRANCH, px(14.), theme::muted()))
-                            .child(div().max_w(px(220.)).truncate().child(label))
+                            .child(ui::glyph(assets::ICON_GIT_BRANCH, px(12.), theme::muted()))
+                            .child(
+                                div()
+                                    .max_w(px(260.))
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(theme::font_small())
+                                    .text_color(theme::text_soft())
+                                    .child(label),
+                            )
                             .when(incoming > 0 || outgoing > 0, |b| {
                                 b.child(
                                     div()
@@ -209,7 +219,7 @@ impl Shell {
                                         .when(outgoing > 0, |d| d.child(ui::glyph(assets::ICON_PUSH, px(13.), theme::green_text()))),
                                 )
                             })
-                            .child(ui::glyph(assets::ICON_CHEVRON_DOWN, theme::chevron_size(), theme::muted()))
+                            .child(ui::glyph(assets::ICON_CHEVRON_DOWN, px(9.), theme::muted()))
                             .on_click(cx.listener(|this, _, window, cx| this.toggle_branch_popup(window, cx))),
                     )
                     .when_some(self.vcs.branch_popup.clone().filter(|_| open), |anchor, popup| {
@@ -274,7 +284,7 @@ impl Shell {
     }
 
     fn render_ticket_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (anchor, surface) = self.menu_surface(px(280.), cx);
+        let (anchor, surface) = self.menu_surface(px(330.), cx);
         let Some((_, ws)) = self.active_workspace() else {
             return anchor;
         };
@@ -286,41 +296,51 @@ impl Shell {
             // A ticket whose Claude is in the middle of a turn says so.
             let running = self.views.get(&ticket.dir).is_some_and(|view| view.claude.read(cx).is_running());
             ui::menu_row(ui::eid("ticket-item", ix), selected)
-                .child(ui::dot(match summary {
-                    Some(s) if s.is_clean() => theme::green(),
-                    Some(_) => theme::accent(),
-                    None => theme::border_popover(),
-                }))
-                .child(div().flex_1().min_w_0().truncate().when(selected, |d| d.font_weight(FontWeight::SEMIBOLD)).child(ticket.name.clone()))
-                .when_some(self.ticket_pull_badge(ticket), |row, (label, color)| {
-                    row.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(3.))
-                            .text_size(theme::font_small())
-                            .text_color(if selected { theme::white() } else { color })
-                            .child(ui::glyph(assets::ICON_PULL_REQUEST, px(11.), if selected { theme::white() } else { color }))
-                            .child(label),
-                    )
-                })
+                .h_auto()
+                .py(px(5.))
+                .child(ui::status(
+                    match (running, self.unread.contains(&ticket.dir)) {
+                        (true, _) => ui::Status::Working,
+                        (false, true) => ui::Status::Done,
+                        (false, false) => ui::Status::Idle,
+                    },
+                    px(13.),
+                ))
                 .child(
                     div()
-                        .flex_none()
-                        .text_size(theme::font_small())
-                        .text_color(if selected { theme::white() } else { theme::text_soft() })
-                        .child(match (running, summary) {
-                            _ if self.unread.contains(&ticket.dir) => "Claude finished".to_string(),
-                            (true, _) => "Claude is working".to_string(),
-                            (false, Some(summary)) => summary.label(),
-                            (false, None) => "…".to_string(),
-                        }),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(ticket.name.clone()))
+                        .child(div().truncate().text_size(theme::font_small()).text_color(theme::muted()).child({
+                            let git = summary.map(|summary| summary.words());
+                            match (running, self.unread.contains(&ticket.dir), git) {
+                                (true, _, Some(git)) => format!("Claude is working, {git}"),
+                                (true, _, None) => "Claude is working".to_string(),
+                                (_, true, Some(git)) => format!("Claude finished, {git}"),
+                                (_, true, None) => "Claude finished".to_string(),
+                                (_, _, Some(git)) if git == "nothing changed" => "Nothing changed".to_string(),
+                                (_, _, Some(git)) => git,
+                                (_, _, None) => "…".to_string(),
+                            }
+                        })),
                 )
+                .children(self.ticket_pull_marks(ticket).into_iter().map(|(number, status)| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(theme::font_small())
+                        .text_color(theme::text_soft())
+                        .child(number)
+                        .child(ui::status(status, px(11.)))
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(dir.clone(), window, cx)))
         });
         let finish = active.clone().filter(|ticket| !ticket.is_main).map(|ticket| {
-            ui::menu_row("finish-ticket", false)
+            ui::menu_row("finish-ticket", false).child(ui::glyph(assets::ICON_CHECK, px(13.), theme::muted()))
                 .child(format!("Finish {}…", ticket.name))
                 .on_click(cx.listener(|this, _, window, cx| this.open_finish(window, cx)))
         });
@@ -332,19 +352,19 @@ impl Shell {
                 .flex_col()
                 .when_some(self.active_issue(), |col, (key, _)| {
                     col.child(
-                        ui::menu_row("ticket-issue", false)
+                        ui::menu_row("ticket-issue", false).child(ui::glyph(assets::ICON_PUSH, px(13.), theme::muted()))
                             .child(format!("Open {key} in the tracker"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_issue(window, cx))),
                     )
                 })
                 .when(worktrees, |col| {
                     col.child(
-                        ui::menu_row("ticket-update-from-base", false)
+                        ui::menu_row("ticket-update-from-base", false).child(ui::glyph(assets::ICON_PULL, px(13.), theme::muted()))
                             .child("Update from base branch…")
                             .on_click(cx.listener(|this, _, window, cx| this.open_update_from_base(window, cx))),
                     )
                     .child(
-                        ui::menu_row("ticket-create-pull", false)
+                        ui::menu_row("ticket-create-pull", false).child(ui::glyph(assets::ICON_PULL_REQUEST, px(13.), theme::muted()))
                             .child("Create pull request…")
                             .on_click(cx.listener(|this, _, window, cx| this.open_create_pull(window, cx))),
                     )
@@ -355,18 +375,19 @@ impl Shell {
                 "ticket-menu",
                 surface
                     .child(ui::menu_title(format!("Worktrees in {}", ws.name)))
-                    .child(div().id("ticket-list").flex().flex_col().max_h(ui::list_height(px(360.), px(290.), window)).overflow_y_scroll().children(rows))
+                    .child(div().id("ticket-list").flex().flex_col().max_h(ui::list_height(px(360.), px(340.), window)).overflow_y_scroll().children(rows))
                     .child(ui::menu_separator())
                     .child(
-                        ui::menu_row("new-ticket", false)
+                        ui::menu_row("new-ticket", false).child(ui::glyph(assets::ICON_PLUS, px(13.), theme::muted()))
                             .child("New worktree…")
                             .on_click(cx.listener(|this, _, window, cx| this.open_new_ticket(window, cx))),
                     )
                     .child(
-                        ui::menu_row("ticket-open-pulls", false)
+                        ui::menu_row("ticket-open-pulls", false).child(ui::glyph(assets::ICON_PULL_REQUEST, px(13.), theme::muted()))
                             .child("Open pull requests…")
                             .on_click(cx.listener(|this, _, window, cx| this.open_pull_list(window, cx))),
                     )
+                    .when_some(active.clone().filter(|ticket| !ticket.is_main), |menu, ticket| menu.child(ui::menu_separator()).child(ui::menu_title(ticket.name)))
                     .children(ticket_actions)
                     .children(finish),
             ))

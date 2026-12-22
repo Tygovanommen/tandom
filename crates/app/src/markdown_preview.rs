@@ -137,22 +137,16 @@ pub fn toolbar(
     let runnable = doc.runnable().len();
     let segment = |mode: MdMode| {
         let active = doc.mode == mode;
-        let icon = match mode {
-            MdMode::Editor => assets::ICON_FILE_TEXT,
-            MdMode::Split => assets::ICON_PANEL_RIGHT_CLOSE,
-            MdMode::Preview => assets::ICON_EYE,
-        };
         ui::clickable(mode.id())
             .flex()
             .items_center()
-            .gap(px(5.))
-            .h(px(22.))
-            .px(px(8.))
+            .h(px(24.))
+            .px(px(12.))
             .rounded(theme::radius_row())
             .cursor_pointer()
+            .font_weight(FontWeight::MEDIUM)
             .text_size(theme::font_small())
             .map(|el| if active { el.bg(theme::raised()).text_color(theme::text()) } else { el.text_color(theme::muted()).hover(|s| s.text_color(theme::text())) })
-            .child(ui::glyph(icon, px(13.), if active { theme::text_soft() } else { theme::muted() }))
             .child(mode.label())
             .on_click({
                 let on_mode = on_mode.clone();
@@ -160,7 +154,7 @@ pub fn toolbar(
             })
     };
     div()
-        .h(px(32.))
+        .h(px(43.))
         .flex_none()
         .flex()
         .items_center()
@@ -168,25 +162,25 @@ pub fn toolbar(
         .px(px(10.))
         .border_b_1()
         .border_color(theme::border())
+        .child(div().flex_1())
         .when(runnable > 0 && doc.mode.shows_preview(), |row| {
             row.child(
                 ui::clickable("md-run-all")
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .h(px(22.))
-                    .px(px(8.))
+                    .h(px(26.))
+                    .px(px(10.))
                     .rounded(theme::radius_row())
                     .cursor_pointer()
-                    .text_size(theme::font_small())
-                    .text_color(theme::green_text())
-                    .hover(|s| s.bg(theme::raised()))
-                    .child(ui::glyph(assets::ICON_PLAY, px(12.), theme::green_text()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_soft())
+                    .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
+                    .child(ui::glyph(assets::ICON_PLAY, px(11.), theme::muted()))
                     .child(if runnable == 1 { "Run block".to_string() } else { format!("Run all {runnable} blocks") })
                     .on_click(move |_, window, cx| on_run_all(window, cx)),
             )
         })
-        .child(div().flex_1())
         .child(
             div()
                 .flex()
@@ -229,7 +223,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
     let image_base = base;
     // Room above the code for the language, Copy and Run, which otherwise cover the end of the
     // first line in a narrow preview.
-    let style = TextViewStyle { code_block: StyleRefinement::default().pt(px(34.)), ..TextViewStyle::default() };
+    let style = TextViewStyle { code_block: StyleRefinement::default().pt(px(34.)).bg(theme::input_bg()).border_1().border_color(theme::border()).rounded(px(7.)), ..TextViewStyle::default() };
     TextView::new(&doc.state)
         .style(style)
         .scrollable(true)
@@ -317,8 +311,12 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                     let commands = markdown::commands(&lang, &code);
                     row.child(
                         action_button(ui::eid("md-run", ix))
-                            .text_color(theme::green_text())
-                            .child(ui::glyph(assets::ICON_PLAY, px(12.), theme::green_text()))
+                            .px(px(10.))
+                            .bg(theme::border_input())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(theme::font_small())
+                            .text_color(theme::text())
+                            .child(ui::glyph(assets::ICON_PLAY, px(11.), theme::muted()))
                             .child("Run")
                             .on_click(move |_, _, _| {
                                 let _ = actions.try_send(PreviewAction::Run {

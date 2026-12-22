@@ -117,8 +117,6 @@ enum LeftView {
 
 pub struct FilesPanel {
     view: LeftView,
-    /// Whether the pointer is over the panel: its hide button fades in while it is.
-    hovered: bool,
     commit: Entity<CommitPanel>,
     tree: TreeModel,
     rows: Rc<Vec<Row>>,
@@ -182,7 +180,6 @@ impl FilesPanel {
         let statuses = vec![None; repos.len()];
         let mut this = FilesPanel {
             view: LeftView::Project,
-            hovered: false,
             commit,
             tree: TreeModel::new(repos, expanded),
             rows: Rc::new(Vec::new()),
@@ -651,7 +648,7 @@ impl FilesPanel {
         }));
         let content = dialog.clone();
         window.open_dialog(cx, move |d, _, _| {
-            d.text_size(theme::font_size()).title(SharedString::from(kind.title()))
+            crate::ui::dialog(d).title(SharedString::from(kind.title()))
                 .w(px(440.))
                 .overlay_closable(false)
                 // Enter belongs to the dialog's own field.
@@ -750,6 +747,11 @@ impl FilesPanel {
         cx.notify();
     }
 
+    /// The Commit view, which agentic mode shows in a panel of its own.
+    pub fn commit_panel(&self) -> Entity<CommitPanel> {
+        self.commit.clone()
+    }
+
     /// The Commit view is the one shown.
     pub fn showing_commit(&self) -> bool {
         self.view == LeftView::Commit
@@ -769,19 +771,16 @@ impl FilesPanel {
         }
     }
 
-    /// "Project | Commit (n)" at the top of the panel, with the collapse button on the right. As
-    /// in PhpStorm, that button only shows while the pointer is over the panel; it keeps its
-    /// place when hidden, so nothing moves when it appears.
-    fn render_switch(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reveal = collapse::reveal("files-hide-reveal", self.hovered, window, cx);
+    /// "Files | Commit n" at the top of the panel, with the collapse button on the right.
+    fn render_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.commit.read(cx).changed_count();
         let tab = |id: &'static str, label: &'static str, view: LeftView, cx: &mut Context<Self>| {
             let active = self.view == view;
             ui::clickable(id)
                 .flex()
                 .items_center()
-                .gap(px(5.))
-                .h(px(24.))
+                .gap(px(7.))
+                .h(px(26.))
                 .px(px(10.))
                 .rounded(theme::radius())
                 .cursor_pointer()
@@ -795,39 +794,24 @@ impl FilesPanel {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
-            .px(px(8.))
-            .pt(px(8.))
-            .text_size(theme::font_small())
-            .child(tab("left-view-project", "Project", LeftView::Project, cx))
+            .gap(px(4.))
+            .h(theme::tab_bar_height())
+            .px(px(6.))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(tab("left-view-project", "Files", LeftView::Project, cx))
             // Outside git there is nothing to commit: no Commit tab.
             .when(self.has_git(), |bar| bar.child(tab("left-view-commit", "Commit", LeftView::Commit, cx).when(count > 0, |t| {
                 t.child(
-                    div()
-                        .px(px(5.))
-                        .rounded(px(7.))
-                        .bg(theme::border_input())
-                        .text_size(theme::font_tiny())
-                        .text_color(theme::text_soft())
-                        .child(count.to_string()),
+                    div().text_size(theme::font_tiny()).font_weight(FontWeight::MEDIUM).text_color(theme::muted()).child(count.to_string()),
                 )
             })))
             .child(div().flex_1())
-            .child(collapse::revealed(
-                ui::clickable("files-hide")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(24.))
-                    .rounded(theme::radius())
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::hover()))
-                    .child(ui::glyph(assets::ICON_PANEL_LEFT_CLOSE, theme::icon_size(), theme::muted()))
+            .child(
+                ui::tool_button("files-hide", assets::ICON_PANEL_LEFT)
                     .tooltip(|window, cx| Tooltip::new("Hide").build(window, cx))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FilesEvent::Hide))),
-                reveal,
-            ))
+            )
     }
 
     // ----- rendering -----------------------------------------------------------------------
@@ -836,7 +820,6 @@ impl FilesPanel {
         let rows = self.rows.clone();
         let changes = self.changes.clone();
         let selection = self.selection.clone();
-        // Blue while the tree has the keyboard, grey while it is elsewhere, as in PhpStorm.
         let focused = self.tree_focus.contains_focused(window, cx);
         let branches: Vec<SharedString> = self
             .statuses
@@ -849,7 +832,6 @@ impl FilesPanel {
             .collect();
         let mono = cx.theme().mono_font_family.clone();
         let view = cx.entity();
-        let accent = theme::active_accent(cx).color();
         let disclosure = self.disclosure.frame(window, cx);
 
         div()
@@ -864,10 +846,9 @@ impl FilesPanel {
                     // Draws a row; `ix` is its number, which ids and clicks use.
                     let draw = |ix: usize, row: &Row| -> AnyElement {
                         let is_selected = selection.contains(&row.path);
-                        let is_active = is_selected && focused;
                         let name_colour = match row.kind {
                             RowKind::File => match changes.of(&row.path) {
-                                Some(Change::Modified) => Some(theme::amber_text()),
+                                Some(Change::Modified) => Some(theme::blue_text()),
                                 Some(Change::Added) => Some(theme::green_text()),
                                 None => None,
                             },
@@ -884,28 +865,20 @@ impl FilesPanel {
                             )
                             .into_any_element(),
                         };
-                        // Folders are thin outline glyphs (the root in the workspace colour),
+                        // Folders are thin outline glyphs,
                         // files get their type icon.
                         let icon = match row.kind {
-                            RowKind::Root(_) => {
-                                ui::glyph(file_icons::for_folder(row.expanded), theme::icon_size(), accent)
-                                    .into_any_element()
-                            }
-                            RowKind::Dir => {
-                                ui::glyph(file_icons::for_folder(row.expanded), theme::icon_size(), theme::muted())
-                                    .into_any_element()
-                            }
-                            RowKind::File => ui::file_icon(file_icons::for_file(&row.label)).into_any_element(),
+                            // the chevron and the bold name say enough
+                            RowKind::Root(_) => None,
+                            RowKind::Dir => Some(ui::glyph(file_icons::for_folder(false), px(14.), theme::muted()).into_any_element()),
+                            RowKind::File => Some(ui::file_icon(file_icons::for_file(&row.label)).into_any_element()),
                         };
-                        let icon = div().flex_none().flex().when(row.ignored, |icon| icon.opacity(0.5)).child(icon);
+                        let icon = icon.map(|icon| div().flex_none().flex().when(row.ignored, |i| i.opacity(0.5)).child(icon));
                         let path = row.path.clone();
                         let kind = row.kind;
                         let click_view = view.clone();
-                        let line = if is_active {
+                        let line = if is_selected {
                             ui::fade(ui::eid("tree-row", ix), theme::selected(), theme::selected())
-                                .text_color(theme::white())
-                        } else if is_selected {
-                            ui::fade(ui::eid("tree-row", ix), theme::raised(), theme::raised())
                         } else {
                             ui::fade_row(ui::eid("tree-row", ix), theme::hover())
                         }
@@ -913,16 +886,16 @@ impl FilesPanel {
                         .relative()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(7.))
                         .h(theme::tree_row_height())
                         .w_full()
                         .pl(px(6.) + theme::tree_indent() * row.depth as f32)
-                        .pr(px(8.))
-                        .rounded(theme::radius_row())
+                        .pr(px(10.))
+                        .rounded(theme::radius())
                         .whitespace_nowrap();
                         let line = line
                             .child(chevron)
-                            .child(icon)
+                            .children(icon)
                             .on_click({
                                 let path = path.clone();
                                 move |event, window, cx| {
@@ -1018,7 +991,7 @@ impl FilesPanel {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .when_some(name_colour.filter(|_| !is_active), |name, colour| {
+                                    .when_some(name_colour, |name, colour| {
                                         name.text_color(colour)
                                     })
                                     .child(SharedString::from(row.label.clone())),
@@ -1314,19 +1287,13 @@ impl Render for FilesPanel {
             .size_full()
             .flex()
             .flex_col()
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if this.hovered != *hovered {
-                    this.hovered = *hovered;
-                    cx.notify();
-                }
-            }))
-            .child(self.render_switch(window, cx));
+            .child(self.render_switch(cx));
         if self.view == LeftView::Commit {
             return panel.child(div().flex_1().min_h_0().child(self.commit.clone()));
         }
         panel
-            // The gap between the Project | Commit switch and the tree.
-            .child(div().flex_none().h(px(8.)))
+            // The gap between the Files | Commit switch and the tree.
+            .child(div().flex_none().h(px(6.)))
             .child(self.render_tree(window, cx))
             .when_some(self.menu.as_ref(), |panel, menu| panel.child(self.render_menu(menu, cx)))
     }

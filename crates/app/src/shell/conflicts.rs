@@ -36,7 +36,7 @@ impl Shell {
         self.vcs._conflicts_subscription =
             Some(cx.subscribe_in(&dialog, window, |this, _, action: &ConflictAction, window, cx| this.conflict_action(action.clone(), window, cx)));
         self.vcs.conflicts = Some(dialog.downgrade());
-        window.open_dialog(cx, move |d, _, _| d.text_size(crate::theme::font_size()).title("Conflicts").w(px(640.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone()));
+        window.open_dialog(cx, move |d, _, _| crate::ui::dialog(d).title("Conflicts").w(px(640.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone()));
         cx.notify();
     }
 
@@ -149,7 +149,7 @@ impl Shell {
         })
         .detach();
         let focus = view.read(cx).focus_handle();
-        editor.update(cx, |editor, cx| editor.open_view(key, TabIcon::Glyph(assets::ICON_DIFF), view, |view, _| view.title(), Some(focus), window, cx));
+        editor.update(cx, |editor, cx| editor.open_view(key, TabIcon::Glyph(assets::ICON_BRANCH), view, |view, _| view.title(), Some(focus), window, cx));
         cx.notify();
     }
 

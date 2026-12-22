@@ -85,9 +85,7 @@ impl Shell {
                 let ws = &self.workspaces[ws_ix];
                 let note = if self.workspace_unread(ws) {
                     "Claude finished".to_string()
-                } else if active == Some(ws_ix) {
-                    "current".to_string()
-                } else if on_rail.contains(&ws_ix) {
+                } else if active != Some(ws_ix) && on_rail.contains(&ws_ix) {
                     "open".to_string()
                 } else if ws.folder && ws.tickets.len() == 1 {
                     "folder".to_string()
@@ -112,17 +110,17 @@ impl Shell {
                         .w_full()
                         .child(badge(&name, accent, px(20.), px(5.), px(10.)))
                         .child(div().flex_1().min_w_0().truncate().when(is_active, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name))
-                        .child(ui::menu_hint(note).when(ix == selected, |hint| hint.text_color(theme::white())))
+                        .child(ui::menu_hint(note))
                         .on_click(move |_, window, cx| {
                             view.update(cx, |this, cx| this.all_workspaces_choose(ix, window, cx));
                         });
-                    div().w_full().h(px(28.)).pr(px(10.)).child(row)
+                    div().w_full().h(ui::menu_row_height()).pr(px(10.)).child(row)
                 })
                 .collect::<Vec<_>>()
         })
         .track_scroll(&self.all_scroll)
         // The rest: the search field, the rows under the list and the title bar.
-        .h(ui::list_height(px(28.) * count.clamp(1, 12) as f32, px(222.), window));
+        .h(ui::list_height(ui::menu_row_height() * count.clamp(1, 12) as f32, px(222.), window));
 
         let surface = ui::popup()
             .w(px(300.))
@@ -145,14 +143,14 @@ impl Shell {
                 ui::well()
                     .flex()
                     .items_center()
-                    .gap(px(2.))
-                    .h(px(28.))
+                    .gap(px(8.))
+                    .h(px(32.))
                     .mb(px(6.))
                     .px(px(8.))
                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.all_search).id("all-ws-search").appearance(false).bordered(false).focus_bordered(false),
+                            Input::new(&self.all_search).px_0().text_size(theme::font_size()).id("all-ws-search").appearance(false).bordered(false).focus_bordered(false),
                         ),
                     )
                     .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(
@@ -178,26 +176,26 @@ impl Shell {
             .when(editable, |menu| {
                 menu.child(
                     ui::menu_row("workspace-edit", false)
-                        .child(ui::glyph(assets::ICON_PENCIL, px(14.), theme::text_soft()))
-                        .child(div().flex_1().child("Edit workspace…"))
+                        .child(ui::glyph(assets::ICON_PENCIL, px(13.), theme::text_soft()))
+                        .child(div().flex_1().child(format!("Edit {}…", self.active_workspace().map(|(_, ws)| ws.name.as_str()).unwrap_or("workspace"))))
                         .on_click(cx.listener(|this, _, window, cx| this.open_edit_workspace(window, cx))),
                 )
             })
             .child(
                 ui::menu_row("all-ws-new", false)
-                    .child(ui::glyph("icons/plus.svg", px(14.), theme::text_soft()))
+                    .child(ui::glyph("icons/plus.svg", px(13.), theme::text_soft()))
                     .child(div().flex_1().child("New workspace…"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
             )
             .child(
                 ui::menu_row("all-ws-open-folder", false)
-                    .child(ui::glyph(assets::ICON_FOLDER_OPEN, px(14.), theme::text_soft()))
+                    .child(ui::glyph(assets::ICON_FOLDER_OPEN, px(13.), theme::text_soft()))
                     .child(div().flex_1().child("Open folder…"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
             )
             .child(
                 ui::menu_row("all-ws-clone-repo", false)
-                    .child(ui::glyph(assets::ICON_GIT, px(14.), theme::text_soft()))
+                    .child(ui::glyph(assets::ICON_GIT, px(13.), theme::text_soft()))
                     .child(div().flex_1().child("Clone repository…"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
             );

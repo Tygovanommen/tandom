@@ -6,7 +6,6 @@
 use std::path::Path;
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, FileChange, GitError, GitErrorKind, GitPrefs, UpdateMethod};
 
@@ -323,7 +322,7 @@ impl Shell {
                     this.update_project(repos.clone(), *method, window, cx);
                 }));
                 window.open_dialog(cx, move |d, _, _| {
-                    d.text_size(theme::font_size()).title("Update Project").w(px(460.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone())
+                    crate::ui::dialog(d).title("Update Project").w(px(460.)).overlay_closable(false).on_ok(|_, _, _| false).child(dialog.clone())
                 });
                 cx.notify();
             })
@@ -381,7 +380,7 @@ impl Shell {
                 }
             }
         }));
-        window.open_dialog(cx, move |d, _, _| d.text_size(theme::font_size()).title("Push Commits").w(px(520.)).on_ok(|_, _, _| false).child(dialog.clone()));
+        window.open_dialog(cx, move |d, _, _| crate::ui::dialog(d).title("Push commits").w(px(620.)).on_ok(|_, _, _| false).child(dialog.clone()));
         cx.notify();
     }
 
@@ -538,36 +537,28 @@ impl Shell {
             let view = view.clone();
             let files = files.clone();
             let rows = lines.iter().map(|(path, new)| {
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .text_size(theme::font_small())
-                    .child(div().flex_1().min_w_0().truncate().child(path.clone()))
-                    .when(*new, |row| row.child(div().flex_none().text_color(theme::red_text()).child("deleted from disk")))
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+                ui::box_row()
+                    .child(ui::file_icon(crate::file_icons::for_file(name)))
+                    .child(div().flex_none().text_color(if *new { theme::green_text() } else { theme::blue_text() }).child(name.to_string()))
+                    .child(div().flex_1().min_w_0().truncate().text_size(theme::font_small()).text_color(theme::muted()).child(dir.replace('/', " / ")))
+                    .child(if *new { ui::menu_hint("New file, will be deleted").text_color(theme::red_text()) } else { ui::menu_hint("Goes back") })
+                    .into_any_element()
             });
             let text = if deletes > 0 {
                 "Your changes to these files are lost: they go back to the last commit. New files are deleted. This can not be undone."
             } else {
                 "Your changes to these files are lost: they go back to the last commit. This can not be undone."
             };
-            dialog.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(500.)).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
+            crate::ui::dialog(dialog).title(SharedString::from(title.clone())).w(px(620.)).overlay_closable(false).child(
+                ui::dialog_body()
                     .child(div().text_color(theme::text_soft()).child(text))
                     .child(
                         div()
                             .id("rollback-files")
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .max_h(px(220.))
+                            .max_h(px(260.))
                             .overflow_y_scroll()
-                            .p(px(8.))
-                            .rounded(theme::radius())
-                            .bg(theme::input_bg())
-                            .children(rows),
+                            .child(ui::rows_box(rows)),
                     )
                     .child(
                         ui::dialog_footer(ui::cancel_button("rollback-cancel", "Cancel", false))
@@ -682,7 +673,7 @@ impl Shell {
         if file.path.ends_with('/') {
             // A new folder: its files are listed separately once git sees them one by one.
             let about = self.active.clone();
-            let text = format!("{} is a new folder; open its files from the Project view.", file.path);
+            let text = format!("{} is a new folder; open its files from the Files view.", file.path);
             self.push_card(about.as_deref(), "Diff", &text, Tone::Info, None, cx);
             return;
         }
@@ -700,6 +691,9 @@ impl Shell {
                 self.open_conflicts(window, cx);
             }
             return;
+        }
+        if self.state.agentic_mode {
+            self.agentic_review = true;
         }
         self.open_diff(DiffSource::local(repo, file.path), window, cx);
     }
@@ -796,7 +790,7 @@ impl Shell {
             };
             this.open_diff(source, window, cx);
         }));
-        window.open_dialog(cx, move |d, _, _| d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(520.)).child(dialog.clone()));
+        window.open_dialog(cx, move |d, _, _| crate::ui::dialog(d).title(SharedString::from(title.clone())).w(px(520.)).child(dialog.clone()));
         cx.notify();
     }
 

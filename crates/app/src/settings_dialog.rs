@@ -16,18 +16,16 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::base::Side;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::Icon;
 use gpui_kit::component::{FocusableExt as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, Account, Forge, ModelChoice, Provider, UiSettings};
 
 use crate::theme::px;
-use crate::claude_panel::{logic, provider_mark, provider_mark_colour, provider_mark_path};
+use crate::claude_panel::{logic, provider_mark};
 use crate::sign_in::{SignInEvent, SignInView};
 use crate::{assets, theme, ui};
 
@@ -62,9 +60,9 @@ pub struct OpenWorkspace {
 }
 
 /// The dialog's size; it shrinks with a small window.
-pub fn dialog_width() -> Pixels { px(800.) }
-fn dialog_height() -> Pixels { px(540.) }
-fn sidebar_width() -> Pixels { px(200.) }
+pub fn dialog_width() -> Pixels { px(960.) }
+fn dialog_height() -> Pixels { px(660.) }
+fn sidebar_width() -> Pixels { px(212.) }
 
 /// A page of the settings, in the order of the sidebar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,18 +116,18 @@ impl Page {
         }
     }
 
-    /// The line under the page's title.
+    /// The line under the page's title; empty where the title says enough.
     fn intro(self) -> SharedString {
         match self {
-            Page::Appearance => "How Tandom looks and moves.".into(),
-            Page::Workspaces => "Where Tandom finds your workspaces, and the git repos of the open one.".into(),
-            Page::GitAccounts => "Sign in to the hosts of your repositories: for your repository list, pull requests, and cloning, fetching and pushing over HTTPS.".into(),
-            Page::Notifications => "How you hear that a worktree is done or waiting for you.".into(),
-            Page::Extensions => "Add-ons for the browser tabs in Tandom.".into(),
-            Page::Agents => "The coding agents that work in your worktrees: which one a new session talks to, how each signs in, and what a new session of it starts with.".into(),
-            Page::Instructions => "What every session is told on top of what you type, and what \"Generate commit message\" asks for.".into(),
-            Page::Integrations => "MCP servers every session can use, and skills Claude can call on.".into(),
-            Page::Updates => "Your version, updates, and what to send when something goes wrong.".into(),
+            Page::Appearance => "".into(),
+            Page::Workspaces => "".into(),
+            Page::GitAccounts => "Used to clone, push and show pull requests.".into(),
+            Page::Notifications => "When an agent needs you or finishes while you look at something else.".into(),
+            Page::Extensions => "For the built-in browser, so you can sign in to the site you are building.".into(),
+            Page::Agents => "".into(),
+            Page::Instructions => "Sent along with what you type.".into(),
+            Page::Integrations => "Tools every session can use.".into(),
+            Page::Updates => "".into(),
         }
     }
 
@@ -197,6 +195,8 @@ impl Page {
                 "Sounds",
                 "Sound when done",
                 "Sound on a question",
+                "When it needs you",
+                "When it is done",
             ],
             // the agents' own names are found as well, see `matches`
             Page::Agents => &[
@@ -383,14 +383,14 @@ impl SettingsDialog {
         );
         let project_text = workspace.as_ref().map(|(_, _, text)| text.as_str()).unwrap_or_default();
         let project_instructions =
-            text_area("Added on top of the general instructions, only in this workspace.", project_text, window, cx);
+            text_area("For example which repo owns what.", project_text, window, cx);
         let commit_default = if claude.commit_message_instructions.is_empty() {
             tandom_core::commit_message::SYSTEM_PROMPT.to_string()
         } else {
             claude.commit_message_instructions.clone()
         };
         let commit_message_instructions = text_area("", &commit_default, window, cx);
-        let new_skill_name = cx.new(|cx| InputState::new(window, cx).placeholder("skill-name"));
+        let new_skill_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name of a new skill"));
         let sign_ins: Vec<Entity<SignInView>> = FORGES.into_iter().map(|forge| cx.new(|_| SignInView::new(forge))).collect();
         let mut subscriptions = vec![
             cx.subscribe_in(&dir_input, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -495,6 +495,22 @@ impl SettingsDialog {
     /// at once), then the latest release, which is one request per CLI that can be updated from
     /// here. A copy that comes with another app is not asked about: it updates with that app.
     fn check_clis(&mut self, cx: &mut Context<Self>) {
+        // and which models that copy of Claude Code lists
+        let options = api::ClaudeOptions { connection: self.claude.connection, ..Default::default() };
+        cx.spawn(async move |this, cx| {
+            let models = cx
+                .background_spawn(async move {
+                    api::refresh_claude_models(&options, false);
+                    Provider::ALL.into_iter().map(|p| (p, api::models_for(p))).collect()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.agent_models = models;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         for provider in Provider::ALL {
             cx.spawn(async move |this, cx| {
                 let installed = cx.background_spawn(async move { api::installed_cli(provider) }).await;
@@ -525,27 +541,32 @@ impl SettingsDialog {
     /// The "Version" row of an agent's card: the version and where the CLI is on the left, and
     /// on the right whether it is the latest, with an Update button when the way to update this
     /// copy is known.
-    fn cli_row(&self, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
+    fn agent_row(&self, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
         let name = provider.cli_name();
         let quiet = |text: SharedString| hint(text, theme::muted()).flex_none().into_any_element();
         let Some(cli) = self.clis.iter().find(|cli| cli.provider == provider).and_then(|cli| cli.installed.as_ref().map(|found| (found, &cli.latest)))
         else {
-            return self.cli_row_with("Looking for it on this computer…".into(), quiet("".into()), cx);
+            return self.cli_row_with(provider, "Looking for it on this computer…".into(), quiet("".into()), cx);
         };
         let (found, latest) = cli;
         let Some(program) = &found.program else {
-            return self.cli_row_with(format!("{name} is not installed.").into(), quiet("".into()), cx);
+            return self.cli_row_with(provider, format!("{name} is not installed.").into(), quiet("".into()), cx);
         };
         // the home folder as `~`: shorter, and the path is only there to tell two copies apart
         let place = dirs::home_dir()
             .and_then(|home| program.strip_prefix(home).ok().map(|rest| format!("~/{}", rest.display())))
             .unwrap_or_else(|| program.display().to_string());
         let Some(version) = &found.version else {
-            return self.cli_row_with(format!("It did not say its version. {place}").into(), quiet("".into()), cx);
+            return self.cli_row_with(provider, format!("It did not say its version. {place}").into(), quiet("".into()), cx);
         };
-        let about: SharedString = format!("{version} · {place}").into();
+        let latest_word = match (&found.update, latest) {
+            (api::UpdateWay::WithApp(app), _) => format!(", updates with the {app} app"),
+            (_, Some(Ok(latest))) if !api::cli_update_available(version, latest) => ", up to date".to_string(),
+            _ => String::new(),
+        };
+        let about: SharedString = format!("{version}{latest_word}, {place}").into();
         let state = match (&found.update, latest) {
-            (api::UpdateWay::WithApp(app), _) => quiet(format!("Updates with the {app} app").into()),
+            (api::UpdateWay::WithApp(_), _) => quiet("".into()),
             (_, None) => quiet("Checking…".into()),
             (_, Some(Err(why))) => {
                 let why: SharedString = why.clone().into();
@@ -556,7 +577,7 @@ impl SettingsDialog {
                     .child(hint("Could not check for a newer one", theme::muted()))
                     .into_any_element()
             }
-            (_, Some(Ok(latest))) if !api::cli_update_available(version, latest) => quiet("Up to date".into()),
+            (_, Some(Ok(latest))) if !api::cli_update_available(version, latest) => quiet("".into()),
             (api::UpdateWay::Command(command), Some(Ok(latest))) => {
                 let (command, version) = (command.clone(), version.clone());
                 let tip: SharedString = format!("Types \"{command}\" into a terminal tab").into();
@@ -574,28 +595,40 @@ impl SettingsDialog {
             }
             (_, Some(Ok(latest))) => quiet(format!("{latest} is out. Update it the way you installed it").into()),
         };
-        self.cli_row_with(about, state, cx)
+        self.cli_row_with(provider, about, state, cx)
     }
 
-    fn cli_row_with(&self, about: SharedString, state: AnyElement, cx: &App) -> AnyElement {
+    /// An agent of the Agents card: its mark, its version, and whether new sessions use it.
+    fn cli_row_with(&self, provider: Provider, about: SharedString, state: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let accent = theme::active_accent(cx).color();
+        let starts = self.claude.provider == provider;
+        let id = SharedString::from(format!("settings-{}-start", provider.name().to_ascii_lowercase()));
         div()
             .flex()
             .items_center()
-            .gap(px(16.))
+            .gap(px(12.))
+            .min_h(px(56.))
             .px(px(14.))
-            .py(px(10.))
+            .py(px(8.))
+            .child(provider_mark(provider, px(20.)))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
-                    .child(marked("Version", &self.query, accent))
+                    .gap(px(2.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(marked(provider.cli_name(), &self.query, accent)))
                     .child(hint(about, theme::muted()).truncate()),
             )
             .child(state)
+            .child(if starts {
+                hint("Starts new sessions", theme::text_soft()).flex_none().into_any_element()
+            } else {
+                ui::button(id, "Start new sessions with this", ui::ButtonKind::Secondary, false)
+                    .on_click(cx.listener(move |this, _, _, cx| this.change_claude(|s| s.provider = provider, cx)))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -855,36 +888,58 @@ fn hint(text: impl Into<SharedString>, colour: Hsla) -> Div {
 /// The button of a choice on a page: the current value and a caret. As high and with the same
 /// text as [`ui::button`]; the library's own label is a size bigger.
 fn picker(id: impl Into<ElementId>, label: String) -> Button {
-    Button::new(id).small().h(px(28.)).child(div().text_size(theme::font_size()).child(label)).dropdown_caret(true)
+    Button::new(id)
+        .small()
+        .h(px(30.))
+        .w(px(180.))
+        .bg(theme::input_bg())
+        .border_1()
+        .border_color(theme::border_input())
+        .rounded(theme::radius())
+        .child(div().flex_1().min_w_0().truncate().text_size(theme::font_size()).child(label))
+        .dropdown_caret(true)
 }
 
-/// The rounded box of a card, with a line between its rows.
 /// A row of a card: a title with a line under it on the left, `control` on the right.
 fn setting_row(title: &'static str, about: impl Into<SharedString>, control: impl IntoElement) -> AnyElement {
+    line(title, hint(about, theme::muted()), control)
+}
+
+/// [`setting_row`] with any title and line.
+fn line(title: impl Into<SharedString>, about: impl IntoElement, control: impl IntoElement) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .gap(px(16.))
+        .gap(px(12.))
+        .min_h(px(56.))
         .px(px(14.))
-        .py(px(10.))
-        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(title).child(hint(about, theme::muted())))
-        .child(control)
+        .py(px(8.))
+        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(div().truncate().font_weight(FontWeight::MEDIUM).child(title.into())).child(about))
+        .child(div().flex_none().child(control))
         .into_any_element()
 }
 
-fn rows_box(rows: Vec<AnyElement>) -> Div {
+/// A [`card`] whose title is made at run time.
+fn titled(title: impl Into<SharedString>, rows: Vec<AnyElement>) -> Div {
     div()
         .flex()
         .flex_col()
-        .rounded(theme::radius_panel())
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::hover())
-        .children(rows.into_iter().enumerate().map(|(ix, row)| {
-            div()
-                .when(ix > 0, |d| d.border_t_1().border_color(theme::border()))
-                .child(row)
-        }))
+        .gap(px(8.))
+        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme::text_soft()).child(title.into()))
+        .when(!rows.is_empty(), |card| card.child(ui::rows_box(rows)))
+}
+
+/// A row of the Git accounts page about a host instead of an account; its buttons come after.
+fn host_row(forge: Forge, about: Div) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .min_h(px(56.))
+        .px(px(14.))
+        .py(px(8.))
+        .child(ui::glyph(forge_icon(forge), px(18.), theme::text_soft()))
+        .child(div().flex_1().min_w_0().pl(px(4.)).flex().flex_col().gap(px(2.)).child(div().font_weight(FontWeight::MEDIUM).child(forge.label())).child(about))
 }
 
 /// A rounded card holding rows, with a line between the rows and `title` above it.
@@ -892,15 +947,14 @@ fn card(title: &'static str, query: &str, accent: Hsla, rows: Vec<AnyElement>) -
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(8.))
         .child(
             div()
-                .text_size(theme::font_small())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text_soft())
                 .child(marked(title, query, accent)),
         )
-        .child(rows_box(rows))
+        .child(ui::rows_box(rows))
 }
 
 impl Render for SettingsDialog {
@@ -933,8 +987,8 @@ impl Render for SettingsDialog {
                                     .size_full()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)
-                                    .px(px(24.))
-                                    .pb(px(24.))
+                                    .px(px(28.))
+                                    .pb(px(28.))
                                     .child(page),
                             )
                             .child(ui::scrollbar(&self.scroll, true)),
@@ -959,9 +1013,19 @@ impl SettingsDialog {
                     let selected = page == self.page;
                     // a subpage lines its icon up with its parent's title, while the parent is listed
                     let nested = page.parent().is_some_and(|parent| pages.contains(&parent));
-                    ui::menu_row(page.id(), selected)
-                        .when(nested, |row| row.pl(px(30.)))
-                        .child(ui::glyph(page.icon(), px(14.), if selected { theme::white() } else { theme::text_soft() }))
+                    let row = if selected { ui::fade(page.id(), theme::selected(), theme::selected()) } else { ui::fade_row(page.id(), theme::hover()) };
+                    row.flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(theme::radius())
+                        .cursor_pointer()
+                        .text_color(if selected { theme::text() } else { theme::text_soft() })
+                        .when(selected, |row| row.font_weight(FontWeight::SEMIBOLD))
+                        .when(nested, |row| row.pl(px(34.)))
+                        .child(ui::glyph(page.icon(), px(14.), if selected { theme::text() } else { theme::muted() }))
                         .child(div().truncate().child(marked(page.title(), &self.query, accent)))
                         .on_click(cx.listener(move |this, _, _, cx| this.select(page, cx)))
                         .into_any_element()
@@ -981,17 +1045,18 @@ impl SettingsDialog {
             .rounded_l(theme::radius_panel())
             .border_r_1()
             .border_color(theme::border())
-            .child(div().px(px(8.)).pt(px(6.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
+            .child(div().px(px(8.)).pt(px(8.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
             .child(
-                Input::new(&self.search)
+                Input::new(&self.search).bg(theme::input_bg())
                     .id("settings-search")
-                    .small()
+                    .h(px(32.))
+                    .px(px(10.))
                     .text_size(theme::font_size())
                     .focus_ring(false)
                     .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted())),
             )
             .child(div().id("settings-pages").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
-            .child(div().px(px(8.)).text_size(theme::font_tiny()).text_color(theme::muted()).child(format!("Tandom {}", tandom_core::update::CURRENT)))
+            .child(div().px(px(10.)).text_size(theme::font_small()).text_color(theme::muted()).child(format!("Tandom {}", tandom_core::update::CURRENT)))
     }
 
     /// The page's title and what it is for, with the cross that closes the dialog.
@@ -1001,9 +1066,9 @@ impl SettingsDialog {
             .flex()
             .items_start()
             .gap(px(12.))
-            .px(px(24.))
+            .px(px(28.))
             .pt(px(20.))
-            .pb(px(16.))
+            .pb(px(20.))
             .child(
                 div()
                     .flex_1()
@@ -1011,8 +1076,8 @@ impl SettingsDialog {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(self.page.title()))
-                    .child(hint(self.page.intro(), theme::muted())),
+                    .child(div().text_size(px(18.)).line_height(px(24.)).font_weight(FontWeight::SEMIBOLD).child(self.page.title()))
+                    .children(Some(self.page.intro()).filter(|text| !text.is_empty()).map(|text| div().pt(px(4.)).text_color(theme::muted()).child(text))),
             )
             .child(
                 ui::fade_row("settings-close", theme::border_input())
@@ -1040,13 +1105,20 @@ impl SettingsDialog {
             Page::Integrations => self.render_integrations(cx),
             Page::Updates => self.render_updates(cx),
         };
-        div().flex().flex_col().gap(px(20.)).children(cards).into_any_element()
+        div().flex().flex_col().gap(px(24.)).children(cards).into_any_element()
     }
 
     /// The title and the explanation of a setting.
     fn label(&self, title: &'static str, text: &'static str, cx: &App) -> Div {
         let accent = theme::active_accent(cx).color();
-        div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(marked(title, &self.query, accent)).child(hint(text, theme::muted()))
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().font_weight(FontWeight::MEDIUM).child(marked(title, &self.query, accent)))
+            .when(!text.is_empty(), |label| label.child(hint(text, theme::muted())))
     }
 
     /// A row with the setting on the left and its control on the right.
@@ -1060,8 +1132,9 @@ impl SettingsDialog {
             .flex()
             .items_center()
             .gap(px(16.))
+            .min_h(px(56.))
             .px(px(14.))
-            .py(px(10.))
+            .py(px(8.))
             .child(self.label(title, text, cx).children(note.map(|note| note.pt(px(4.)))))
             .child(div().flex_none().child(control))
             .into_any_element()
@@ -1069,10 +1142,11 @@ impl SettingsDialog {
 
     /// A row with a switch on the right; a click anywhere on it flips the setting.
     fn switch(&self, id: &'static str, on: bool, title: &'static str, text: &'static str, flip: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
-        ui::toggle(id, on, theme::active_accent(cx).color())
+        ui::toggle(id, on)
             .gap(px(16.))
+            .min_h(px(56.))
             .px(px(14.))
-            .py(px(10.))
+            .py(px(8.))
             .child(self.label(title, text, cx))
             .on_click(cx.listener(move |this, _, _, cx| flip(this, cx)))
             .into_any_element()
@@ -1091,9 +1165,15 @@ impl SettingsDialog {
         let card = |title, rows| card(title, &self.query, accent, rows);
         let size = self.settings.font_size();
         let step = |id: &'static str, label: &'static str, delta: f32, enabled: bool, cx: &mut Context<Self>| {
-            ui::small_button(id, label)
+            ui::fade_row(id, theme::raised())
+                .flex()
+                .items_center()
+                .justify_center()
                 .size(px(28.))
-                .px(px(0.))
+                .rounded(theme::radius_row())
+                .cursor_pointer()
+                .text_color(theme::text_soft())
+                .child(ui::glyph(if label == "+" { assets::ICON_PLUS } else { assets::ICON_MINUS }, px(12.), theme::text_soft()))
                 .when(!enabled, |b| b.opacity(0.4))
                 .when(enabled, |b| {
                     b.on_click(cx.listener(move |this, _, _, cx| {
@@ -1105,15 +1185,24 @@ impl SettingsDialog {
         let stepper = div()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .rounded(theme::radius())
+            .border_1()
+            .border_color(theme::border_input())
+            .bg(theme::input_bg())
             .child(step("settings-font-minus", "−", -1., size > UiSettings::MIN_FONT_SIZE, cx))
-            .child(div().id("settings-font-size").test_support().w(px(44.)).text_center().child(format!("{size:.0} px")))
+            .child(div().id("settings-font-size").test_support().w(px(52.)).text_center().child(format!("{size:.0} px")))
             .child(step("settings-font-plus", "+", 1., size < UiSettings::MAX_FONT_SIZE, cx));
         let zoom = self.settings.zoom();
         let zoom_step = |id: &'static str, label: &'static str, up: bool, enabled: bool, cx: &mut Context<Self>| {
-            ui::small_button(id, label)
+            ui::fade_row(id, theme::raised())
+                .flex()
+                .items_center()
+                .justify_center()
                 .size(px(28.))
-                .px(px(0.))
+                .rounded(theme::radius_row())
+                .cursor_pointer()
+                .text_color(theme::text_soft())
+                .child(ui::glyph(if label == "+" { assets::ICON_PLUS } else { assets::ICON_MINUS }, px(12.), theme::text_soft()))
                 .when(!enabled, |b| b.opacity(0.4))
                 .when(enabled, |b| b.on_click(cx.listener(move |this, _, _, cx| this.change(|s| s.ui_zoom = s.zoom_step(up), cx))))
         };
@@ -1129,53 +1218,55 @@ impl SettingsDialog {
                         .on_click(cx.listener(|this, _, _, cx| this.change(|s| s.ui_zoom = UiSettings::DEFAULT_ZOOM, cx))),
                 )
             })
-            .child(zoom_step("settings-zoom-minus", "−", false, zoom > UiSettings::MIN_ZOOM, cx))
-            .child(div().id("settings-zoom").test_support().w(px(44.)).text_center().child(format!("{zoom:.0}%")))
-            .child(zoom_step("settings-zoom-plus", "+", true, zoom < UiSettings::MAX_ZOOM, cx));
-        let mut cards = vec![
-            card(
-                "Interface",
-                vec![self.row("Zoom", "Makes all text, icons and spacing bigger or smaller. Also Cmd+= and Cmd+−, Cmd+0 for 100%.", zoom_stepper, cx)],
-            ),
-            card("Editor", vec![self.row("Font size", "Used by editor tabs, diffs and the terminal; changes show right away.", stepper, cx)]),
-            card(
-                "Motion",
-                vec![self.ui_switch(
-                    "settings-reduce-motion",
-                    self.settings.reduce_motion,
-                    "Reduce motion",
-                    "Skip fades and slides: menus, cards and colours switch instantly.",
-                    |s| s.reduce_motion = !s.reduce_motion,
-                    cx,
-                )],
-            ),
-            card(
-                "Layout",
-                vec![self.ui_switch(
-                    "settings-default-agentic-mode",
-                    self.settings.default_agentic_mode,
-                    "Agentic mode by default",
-                    "A worktree opens with just its conversation, centered, no files, editor or terminal. The sparkle button in the title bar still switches it either way.",
-                    |s| s.default_agentic_mode = !s.default_agentic_mode,
-                    cx,
-                )],
-            ),
-        ];
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded(theme::radius())
+                    .border_1()
+                    .border_color(theme::border_input())
+                    .bg(theme::input_bg())
+                    .child(zoom_step("settings-zoom-minus", "−", false, zoom > UiSettings::MIN_ZOOM, cx))
+                    .child(div().id("settings-zoom").test_support().w(px(52.)).text_center().child(format!("{zoom:.0}%")))
+                    .child(zoom_step("settings-zoom-plus", "+", true, zoom < UiSettings::MAX_ZOOM, cx)),
+            );
+        let mut behaviour = vec![self.ui_switch(
+            "settings-default-agentic-mode",
+            self.settings.default_agentic_mode,
+            "Open worktrees in agentic mode",
+            "New worktrees start with the conversation in the middle.",
+            |s| s.default_agentic_mode = !s.default_agentic_mode,
+            cx,
+        )];
         // elsewhere there is no browser of our own: links always open in the system's
         if cfg!(target_os = "macos") {
-            cards.push(card(
-                "Links",
-                vec![self.ui_switch(
-                    "settings-links-in-app-browser",
-                    self.settings.links_in_app_browser,
-                    "Open links in Tandom's browser",
-                    "Links clicked in a terminal, a conversation or a Markdown preview open in a browser tab of the worktree. Off, your default browser opens them.",
-                    |s| s.links_in_app_browser = !s.links_in_app_browser,
-                    cx,
-                )],
+            behaviour.push(self.ui_switch(
+                "settings-links-in-app-browser",
+                self.settings.links_in_app_browser,
+                "Open links in Tandom's browser",
+                "Off: links open in your default browser.",
+                |s| s.links_in_app_browser = !s.links_in_app_browser,
+                cx,
             ));
         }
-        cards
+        behaviour.push(self.ui_switch(
+            "settings-reduce-motion",
+            self.settings.reduce_motion,
+            "Reduce motion",
+            "Menus, cards and colours switch at once, without fades and slides.",
+            |s| s.reduce_motion = !s.reduce_motion,
+            cx,
+        ));
+        vec![
+            card(
+                "Size",
+                vec![
+                    self.row("Zoom", "Everything in the window. Also ⌘ + and ⌘ −.", zoom_stepper, cx),
+                    self.row("Code font size", "The editor, diffs and the terminal.", stepper, cx),
+                ],
+            ),
+            card("Behaviour", behaviour),
+        ]
     }
 
     fn render_workspaces(&self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -1194,76 +1285,64 @@ impl SettingsDialog {
             Some(error) => hint(error.clone(), theme::red_text()),
             None => hint(found, theme::muted()),
         };
+        // the folder is typed when the picker or the folder itself fails
+        let typing = self.error.is_some();
         let folder = div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .px(px(14.))
-            .py(px(12.))
-            .child(self.label("Projects folder", "Tandom looks here for workspaces: folders with a .workspace.json.", cx))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.dir_input).id("settings-dir").small().h(px(28.)).text_size(theme::font_size()).prefix(ui::glyph(assets::ICON_FOLDER, px(13.), theme::muted()))))
-                    .child(ui::button("settings-browse", "Browse…", ui::ButtonKind::Secondary, false).on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))))
-                    .child(
-                        ui::button("settings-apply-dir", "Switch", ui::ButtonKind::Primary(accent), !dir_changed)
-                            .when(dir_changed, |b| b.on_click(cx.listener(|this, _, window, cx| this.apply_dir(window, cx)))),
-                    ),
-            )
-            .child(status);
-        vec![card("Location", vec![folder.into_any_element()]), card("This workspace", vec![self.open_workspace_row(cx)])]
+            .child(line(
+                ui::short_path(&self.projects_dir),
+                status,
+                ui::button("settings-browse", "Change…", ui::ButtonKind::Secondary, false).on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
+            ))
+            .when(typing, |folder| {
+                folder.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(14.))
+                        .pb(px(12.))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.dir_input).bg(theme::input_bg()).id("settings-dir").text_size(theme::font_size())))
+                        .child(
+                            ui::button("settings-apply-dir", "Switch", ui::ButtonKind::Primary(accent), !dir_changed)
+                                .when(dir_changed, |b| b.on_click(cx.listener(|this, _, window, cx| this.apply_dir(window, cx)))),
+                        ),
+                )
+            });
+        let title: SharedString = match &self.open_workspace {
+            Some(open) => format!("This workspace, {}", open.name).into(),
+            None => "This workspace".into(),
+        };
+        vec![card("Projects folder", vec![folder.into_any_element()]), titled(title, self.open_workspace_rows(cx))]
     }
 
     /// The open workspace's git repos (and issue tracker link) with a button to the Edit
     /// workspace dialog, which is where they are changed: the same one as the workspace menu's.
-    fn open_workspace_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let accent = theme::active_accent(cx).color();
+    fn open_workspace_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(open) = &self.open_workspace else {
-            return div()
+            return vec![div()
                 .px(px(14.))
                 .py(px(12.))
-                .child(hint("Open a workspace (or a folder that is a git checkout) to edit its repos, their setup commands and its issue tracker link here.", theme::muted()))
-                .into_any_element();
+                .child(hint("Open a workspace to edit its repos, their setup commands and its issue tracker here.", theme::muted()))
+                .into_any_element()];
         };
-        let repos = match open.repos.as_slice() {
-            [] => "No repos yet.".to_string(),
-            [one] => format!("Repo: {one}"),
-            many => format!("Repos: {}", many.join(", ")),
+        let edit = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            ui::button(id, label, ui::ButtonKind::Secondary, false).on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::EditWorkspace)))
         };
-        let about = if open.folder {
-            "A git checkout opened as a folder: its setup command runs in each new worktree of it.".to_string()
-        } else {
-            "Add or remove git repos, set the setup command each new worktree runs, and the issue tracker link.".to_string()
+        if open.folder {
+            let about = hint("A git checkout opened as a folder. Its setup command runs in each new worktree.", theme::muted());
+            return vec![line("Setup command", about, edit("settings-edit-workspace", "Edit workspace…", cx))];
+        }
+        let repos = if open.repos.is_empty() { "None yet.".to_string() } else { open.repos.join(", ") };
+        let (issue, change) = match &open.issue_url {
+            Some(url) => (url.clone(), "Change…"),
+            None => ("Not set. Worktrees named after a ticket can link to it.".to_string(), "Add…"),
         };
-        let issue = open.issue_url.as_deref().map_or_else(|| "Issue tracker: not set".to_string(), |url| format!("Issue tracker: {url}"));
-        div()
-            .flex()
-            .items_center()
-            .gap(px(16.))
-            .px(px(14.))
-            .py(px(10.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(open.name.clone()))
-                    .child(hint(about, theme::muted()))
-                    .child(hint(repos, theme::text_soft()).pt(px(4.)).truncate())
-                    .when(!open.folder, |d| d.child(hint(issue, theme::text_soft()).truncate())),
-            )
-            .child(
-                div().flex_none().child(
-                    ui::button("settings-edit-workspace", "Edit workspace…", ui::ButtonKind::Primary(accent), false)
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::EditWorkspace))),
-                ),
-            )
-            .into_any_element()
+        vec![
+            line("Repos", hint(repos, theme::muted()).truncate(), edit("settings-edit-workspace", "Edit workspace…", cx)),
+            line("Issue tracker", hint(issue, theme::muted()).truncate(), edit("settings-edit-issue", change, cx)),
+        ]
     }
 
     // ----- git accounts -------------------------------------------------------------------------
@@ -1305,13 +1384,30 @@ impl SettingsDialog {
         let (switch_to, leave) = (user.to_string(), user.to_string());
         let name = if user.is_empty() { "Signed in".to_string() } else { user.to_string() };
         let id = |what: &str| SharedString::from(format!("settings-git-{what}-{}-{ix}", forge.label().to_ascii_lowercase()));
+        let badge = if forge == Forge::GitHub && !user.is_empty() {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(px(7.))
+                .bg(theme::border_input())
+                .text_size(theme::font_tiny())
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(ui::initials(user))
+                .into_any_element()
+        } else {
+            ui::glyph(forge_icon(forge), px(18.), theme::text_soft()).into_any_element()
+        };
         div()
             .flex()
             .items_center()
             .gap(px(8.))
+            .min_h(px(56.))
             .px(px(14.))
-            .py(px(10.))
-            .child(ui::glyph(forge_icon(forge), px(18.), if in_use { theme::text() } else { theme::muted() }))
+            .py(px(8.))
+            .child(badge)
             .child(
                 div()
                     .flex_1()
@@ -1319,9 +1415,9 @@ impl SettingsDialog {
                     .pl(px(4.))
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
-                    .child(div().truncate().child(name))
-                    .child(hint(about, theme::muted()).truncate()),
+                    .gap(px(2.))
+                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                    .child(hint(format!("{}, {about}", forge.default_host()), theme::muted()).truncate()),
             )
             .when(!in_use, |row| {
                 row.child(ui::button(id("use"), "Use", ui::ButtonKind::Secondary, false).on_click(cx.listener(move |this, _, _, cx| {
@@ -1329,7 +1425,7 @@ impl SettingsDialog {
                     this.change_git_account(move || api::forge_switch_account(forge, "", &user), cx)
                 })))
             })
-            .child(ui::button(id("sign-out"), "Sign out", ui::ButtonKind::Secondary, false).on_click(cx.listener(move |this, _, _, cx| {
+            .child(ui::ghost_button(id("sign-out"), "Sign out").on_click(cx.listener(move |this, _, _, cx| {
                 let user = leave.clone();
                 this.change_git_account(move || api::forge_sign_out(forge, "", &user), cx)
             })))
@@ -1342,48 +1438,44 @@ impl SettingsDialog {
         if let Some(error) = &self.git_error {
             cards.push(hint(error.clone(), theme::red_text()));
         }
+        let mut others_rows = Vec::new();
+        let mut add_account = None;
         for (at, forge) in FORGES.into_iter().enumerate() {
             let mut rows = Vec::new();
             let account = &self.git_accounts[at];
             // the name of the button, and what is said beside it
-            let mut offer: Option<(String, SharedString)> = None;
-            let sign_in = format!("Sign in with {}", forge.label());
+            let mut offer: Option<(&'static str, SharedString)> = None;
+            let sign_in = "Sign in";
             match account {
-                None => rows.push(div().px(px(14.)).py(px(12.)).child(hint("Looking who is signed in…", theme::muted())).into_any_element()),
+                None => rows.push(host_row(forge, hint("Looking who is signed in…", theme::muted())).into_any_element()),
                 Some(Account::NoCli) => {
                     let command = forge.install_hint();
-                    let about = format!("Signing in to {} goes through its {} tool, which is not installed. Run this in a terminal first: {command}", forge.label(), forge.cli());
+                    let about = format!("Needs the {} tool. Run this in a terminal first: {command}", forge.cli());
                     rows.push(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(14.))
-                            .py(px(10.))
-                            .child(hint(about, theme::muted()).flex_1().min_w_0())
+                        host_row(forge, hint(about, theme::muted()))
                             .child(
                                 ui::button(ui::eid("settings-git-copy", at), "Copy command", ui::ButtonKind::Secondary, false)
                                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.into()))),
                             )
                             .child(
-                                ui::button(ui::eid("settings-git-check", at), "Check again", ui::ButtonKind::Secondary, false)
+                                ui::ghost_button(ui::eid("settings-git-check", at), "Check again")
                                     .on_click(cx.listener(|this, _, _, cx| this.load_git_accounts(cx))),
                             )
                             .into_any_element(),
                     );
                 }
                 Some(Account::LoggedOut { why, others }) => {
-                    rows.extend(others.iter().enumerate().map(|(ix, user)| self.account_row(forge, ix + 1, user, "Not in use", false, cx)));
+                    rows.extend(others.iter().enumerate().map(|(ix, user)| self.account_row(forge, ix + 1, user, "not in use", false, cx)));
                     // the CLIs' "run auth login" is what the button is for
                     let plain = why.contains("auth login") || why.contains("Settings") || why.contains("401");
-                    offer = Some((sign_in, if plain { "Not signed in.".into() } else { why.clone().into() }));
+                    offer = Some((sign_in, if plain { "Not signed in".into() } else { why.clone().into() }));
                 }
                 Some(Account::LoggedIn { user, others, .. }) => {
-                    rows.push(self.account_row(forge, 0, user, if others.is_empty() { "Signed in" } else { "In use" }, true, cx));
-                    rows.extend(others.iter().enumerate().map(|(ix, user)| self.account_row(forge, ix + 1, user, "Not in use", false, cx)));
+                    rows.push(self.account_row(forge, 0, user, if others.is_empty() { "signed in" } else { "in use" }, true, cx));
+                    rows.extend(others.iter().enumerate().map(|(ix, user)| self.account_row(forge, ix + 1, user, "not in use", false, cx)));
                     offer = Some(match forge {
-                        Forge::GitHub => ("Add account".into(), "Add another account; you choose which one is in use.".into()),
-                        _ => ("Switch account".into(), format!("Sign in with another account in place of this one. {} keeps one.", if forge == Forge::GitLab { "glab" } else { "git" }).into()),
+                        Forge::GitHub => ("Add GitHub account", SharedString::default()),
+                        _ => ("Switch account", format!("Sign in with another account in place of this one. {} keeps one.", if forge == Forge::GitLab { "glab" } else { "git" }).into()),
                     });
                 }
             }
@@ -1391,25 +1483,27 @@ impl SettingsDialog {
             if !view.read(cx).is_idle() {
                 rows.push(div().px(px(14.)).py(px(12.)).child(view.clone()).into_any_element());
             } else if let Some((label, about)) = offer {
-                let kind = if matches!(account, Some(Account::LoggedIn { .. })) { ui::ButtonKind::Secondary } else { ui::ButtonKind::Primary(accent) };
                 let view = view.clone();
-                rows.push(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(16.))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .child(hint(about, theme::muted()).flex_1().min_w_0())
-                        .child(ui::button(ui::eid("settings-git-sign-in", at), label, kind, false).on_click(cx.listener(move |_, _, window, cx| {
-                            view.update(cx, |view, cx| view.start(String::new(), window, cx));
-                            cx.notify();
-                        })))
-                        .into_any_element(),
-                );
+                let start = cx.listener(move |_, _: &ClickEvent, window, cx| {
+                    view.update(cx, |view, cx| view.start(String::new(), window, cx));
+                    cx.notify();
+                });
+                let id = ui::eid("settings-git-sign-in", at);
+                if forge == Forge::GitHub && matches!(account, Some(Account::LoggedIn { .. })) {
+                    add_account = Some(ui::button_with_icon(id, assets::ICON_PLUS, label, ui::ButtonKind::Secondary).on_click(start));
+                } else {
+                    let row = host_row(forge, hint(about, theme::muted()));
+                    rows.push(row.child(ui::button(id, label, ui::ButtonKind::Secondary, false).on_click(start)).into_any_element());
+                }
             }
-            cards.push(card(forge.label(), &self.query, accent, rows));
+            if forge == Forge::GitHub {
+                cards.push(card(forge.label(), &self.query, accent, rows));
+            } else {
+                others_rows.append(&mut rows);
+            }
         }
+        cards.push(card("Other hosts", &self.query, accent, others_rows));
+        cards.extend(add_account.map(|button| div().flex().child(button)));
         cards.push(hint(
             "These are the accounts of gh, glab and git on this computer: signing in, out or switching here does the same in your terminal. For GitHub Enterprise or a self-hosted GitLab, enter the host under Clone repository.",
             theme::muted(),
@@ -1422,13 +1516,13 @@ impl SettingsDialog {
         let card = |title, rows| card(title, &self.query, accent, rows);
         vec![
             card(
-                "Alerts",
+                "Where",
                 vec![
                     self.ui_switch(
                         "settings-notify-in-app",
                         self.settings.notify_in_app,
                         "Cards in the window",
-                        "A card slides in at the top right when another worktree finishes or needs input.",
+                        "While Tandom is in front.",
                         |s| s.notify_in_app = !s.notify_in_app,
                         cx,
                     ),
@@ -1436,29 +1530,29 @@ impl SettingsDialog {
                         "settings-notify-native",
                         self.settings.notify_native,
                         "System notifications",
-                        "Pops up at the top right of the screen while Tandom is in the background.",
+                        "While you are in another app.",
                         |s| s.notify_native = !s.notify_native,
                         cx,
                     ),
                 ],
             ),
             card(
-                "Sounds",
+                "Sound",
                 vec![
-                    self.claude_switch(
-                        "settings-claude-sound-done",
-                        self.claude.sound_done,
-                        "Sound when done",
-                        "A chime when Claude finishes a turn.",
-                        |s| s.sound_done = !s.sound_done,
-                        cx,
-                    ),
                     self.claude_switch(
                         "settings-claude-sound-question",
                         self.claude.sound_question,
-                        "Sound on a question",
-                        "A chime when Claude waits for an answer or a permission.",
+                        "When it needs you",
+                        "A question, or a command to allow.",
                         |s| s.sound_question = !s.sound_question,
+                        cx,
+                    ),
+                    self.claude_switch(
+                        "settings-claude-sound-done",
+                        self.claude.sound_done,
+                        "When it is done",
+                        "",
+                        |s| s.sound_done = !s.sound_done,
                         cx,
                     ),
                 ],
@@ -1471,48 +1565,12 @@ impl SettingsDialog {
     /// [`Provider::ALL`] gets its card; the instructions and the integrations are subpages.
     fn render_agents(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let accent = theme::active_accent(cx).color();
-        let view = cx.entity();
         let claude = &self.claude;
 
-        let start_with = {
-            let view = view.clone();
-            let current = claude.provider;
-            picker("settings-provider", current.cli_name().to_string())
-                .icon(
-                    Icon::empty()
-                        .path(provider_mark_path(current))
-                        .text_color(provider_mark_colour(current)),
-                )
-                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
-                    Provider::ALL
-                        .into_iter()
-                        .fold(menu.check_side(Side::Right), |menu, value| {
-                            let icon = Icon::empty()
-                                .path(provider_mark_path(value))
-                                .text_color(provider_mark_colour(value));
-                            menu.item(
-                                PopupMenuItem::new(value.cli_name())
-                                    .icon(icon)
-                                    .checked(current == value)
-                                    .on_click(window.listener_for(
-                                        &view,
-                                        move |this: &mut SettingsDialog, _, _, cx| {
-                                            this.change_claude(|s| s.provider = value, cx)
-                                        },
-                                    )),
-                            )
-                        })
-                })
-        };
-        let mut cards = vec![card(
-            "New sessions",
-            &self.query,
-            accent,
-            vec![self.row("Start with", "The agent a new session talks to. A session can switch with the agent button under its input.", start_with, cx)],
-        )
-        .child(hint("Each session can still pick its own agent, model, effort and permissions under its input.", theme::muted()))];
+        let agents = Provider::ALL.into_iter().map(|provider| self.agent_row(provider, cx)).collect();
+        let mut cards = vec![card("Agents", &self.query, accent, agents)];
         for provider in Provider::ALL {
-            cards.push(self.agent_card(provider, accent, cx));
+            cards.push(self.agent_card(provider, cx));
         }
         cards.push(card(
             "Dev servers",
@@ -1522,7 +1580,7 @@ impl SettingsDialog {
                 "settings-claude-open-dev-servers",
                 claude.open_dev_servers,
                 "Open in a browser tab",
-                "When an agent starts a dev server (npm run dev, php artisan serve, …) its page opens next to your files.",
+                "When an agent starts a dev server, its page opens next to your files.",
                 |s| s.open_dev_servers = !s.open_dev_servers,
                 cx,
             )],
@@ -1532,7 +1590,7 @@ impl SettingsDialog {
 
     /// One agent's card: its mark and name above, then how it signs in and what a new session
     /// of it starts with.
-    fn agent_card(&self, provider: Provider, accent: Hsla, cx: &mut Context<Self>) -> Div {
+    fn agent_card(&self, provider: Provider, cx: &mut Context<Self>) -> Div {
         let view = cx.entity();
         let defaults = self.claude.defaults_for(provider);
         let models = self
@@ -1552,12 +1610,12 @@ impl SettingsDialog {
         let model = {
             let view = view.clone();
             let current = defaults.default_model.clone();
-            // Claude has no stored default when it is on the latest; Codex names its own default
-            let label = match (current.as_deref(), provider) {
-                (None, Provider::Claude) => "Latest".to_string(),
-                _ => logic::model_label(&models, current.as_deref()),
-            };
-            picker(id("model"), label).dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+            // Without a stored default Claude is on the one its CLI recommends, named here; Codex
+            // does not say what its own default is
+            let named = logic::picker_label(provider, &models, current.as_deref(), None).main;
+            let recommended = format!("Default ({})", logic::picker_label(provider, &models, None, None).main);
+            let label = if current.is_none() && provider == Provider::Claude { recommended.clone() } else { named };
+            picker(id("model"), label).dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 // the on-click that stores `chosen` as this provider's default model
                 macro_rules! store {
                     ($chosen:expr) => {{
@@ -1569,18 +1627,46 @@ impl SettingsDialog {
                     }};
                 }
                 match provider {
-                    // Claude: "Latest" (no stored default) then a concrete version per family
+                    // Claude: its default (nothing stored) then a concrete version per family, the
+                    // older ones in a menu of their own
                     Provider::Claude => {
-                        let menu = menu
-                            .item(PopupMenuItem::new("Latest").checked(current.is_none()).on_click(store!(None)));
-                        api::claude_model_families().into_iter().fold(menu, |menu, family| {
-                            family.models.into_iter().fold(menu.separator().label(family.label), |menu, version| {
-                                let chosen = version.id.clone();
-                                menu.item(
-                                    PopupMenuItem::new(version.label)
-                                        .checked(current == version.id)
-                                        .on_click(store!(chosen)),
-                                )
+                        let menu = menu.item(
+                            PopupMenuItem::new(recommended.clone()).checked(current.is_none()).on_click(store!(None)),
+                        );
+                        let menu = api::claude_model_families().into_iter().filter(|family| !family.models.is_empty()).fold(
+                            menu,
+                            |menu, family| {
+                                let name = family.label;
+                                family.models.into_iter().fold(menu.separator().label(name.clone()), |menu, version| {
+                                    let chosen = version.id.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(format!("{name} {}", version.label))
+                                            .checked(current == version.id)
+                                            .on_click(store!(chosen)),
+                                    )
+                                })
+                            },
+                        );
+                        if api::claude_model_families().iter().all(|family| family.older.is_empty()) {
+                            return menu;
+                        }
+                        let (view, current) = (view.clone(), current.clone());
+                        menu.separator().submenu("Older models", window, cx, move |menu, window, _| {
+                            let families = api::claude_model_families().into_iter().filter(|family| !family.older.is_empty());
+                            families.enumerate().fold(menu, |menu, (i, family)| {
+                                let name = family.label;
+                                let menu = if i == 0 { menu } else { menu.separator() }.label(name.clone());
+                                family.older.into_iter().fold(menu, |menu, version| {
+                                    let chosen = version.id.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(format!("{name} {}", version.label))
+                                            .checked(current == version.id)
+                                            .on_click(window.listener_for(&view, move |this: &mut SettingsDialog, _, _, cx| {
+                                                let chosen = chosen.clone();
+                                                this.change_claude(|s| s.set_default_model(provider, chosen), cx)
+                                            })),
+                                    )
+                                })
                             })
                         })
                     }
@@ -1661,45 +1747,21 @@ impl SettingsDialog {
         };
         let permission_note = (!hint_text.is_empty()).then(|| hint(hint_text, colour));
 
-        let mut rows = vec![self.cli_row(provider, cx)];
+        let mut rows = Vec::new();
         if provider == Provider::Claude {
             rows.push(self.claude_sign_in(cx));
         }
-        rows.push(self.row("Model", "The model a new session starts on.", model, cx));
-        rows.push(self.row("Effort", provider.effort_about(), effort, cx));
+        rows.push(self.row("Model", "", model, cx));
+        rows.push(self.row("Effort", "", effort, cx));
         rows.push(self.row_with_note(
             provider.permission_title(),
-            provider.permission_about(),
+            "",
             permission_note,
             permissions,
             cx,
         ));
 
-        let title = div()
-            .flex()
-            .items_center()
-            .gap(px(7.))
-            .child(provider_mark(provider, px(14.)))
-            .child(
-                div()
-                    .text_size(theme::font_small())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_soft())
-                    .child(marked(provider.cli_name(), &self.query, accent)),
-            )
-            .child(
-                div()
-                    .text_size(theme::font_small())
-                    .text_color(theme::muted())
-                    .child(provider.vendor()),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(title)
-            .child(rows_box(rows))
-            .child(hint(format!("{} {}", provider.about(), provider.sign_in_hint()), theme::muted()))
+        titled(format!("New {} sessions start with", provider.cli_name()), rows)
     }
 
     /// Claude Code's sign-in: its own login or an API key.
@@ -1748,86 +1810,44 @@ impl SettingsDialog {
     /// Instructions sent along with every session's prompt: "General" (every workspace, every
     /// agent), "This workspace" (only while a workspace is open) and the commit-message prompt.
     fn render_instructions(&self, cx: &mut Context<Self>) -> Vec<Div> {
-        let accent = theme::active_accent(cx).color();
-        let card = |title, rows| card(title, &self.query, accent, rows);
-
-        let general = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .px(px(14.))
-            .py(px(12.))
-            .child(self.label("General", "Told to every session, in every workspace, whichever agent runs it.", cx))
-            .child(Textarea::new(&self.general_instructions).text_size(theme::font_size()));
-
-        let workspace_card = match &self.workspace {
-            Some((_, name)) => {
-                let note: SharedString = format!("Added on top of \"General\", only in {name}.").into();
-                let project = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(marked("This workspace", &self.query, accent))
-                            .child(hint(note, theme::muted())),
-                    )
-                    .child(Textarea::new(&self.project_instructions).text_size(theme::font_size()));
-                card("This workspace", vec![project.into_any_element()])
-            }
-            None => card(
-                "This workspace",
-                vec![
+        // a title with a note beside it, and the text under it
+        let part = |title: SharedString, note: &'static str, control: Option<AnyElement>, text: AnyElement| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
                     div()
-                        .px(px(14.))
-                        .py(px(12.))
-                        .child(hint("Open a workspace to give it its own instructions.", theme::muted()))
-                        .into_any_element(),
-                ],
-            ),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_h(px(28.))
+                        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(hint(note, theme::muted()).flex_1().min_w_0().truncate())
+                        .children(control),
+                )
+                .child(text)
         };
-
-        let reset = ui::button("settings-reset-commit-prompt", "Reset to default", ui::ButtonKind::Secondary, false)
-            .on_click(cx.listener(|this, _, window, cx| this.reset_commit_message_instructions(window, cx)));
-        let commit = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .px(px(14.))
-            .py(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(self.label(
-                        "Commit messages",
-                        "Fully replaces the instructions \"Generate commit message\" sends; not added on top of them.",
-                        cx,
-                    ))
-                    .child(reset),
-            )
-            .child(Textarea::new(&self.commit_message_instructions).text_size(theme::font_size()));
-
-        vec![card("Every session", vec![general.into_any_element()]), workspace_card, card("Commit messages", vec![commit.into_any_element()])]
+        let area = |state: &Entity<TextareaState>| Textarea::new(state).bg(theme::input_bg()).text_size(theme::font_size()).into_any_element();
+        let workspace = match &self.workspace {
+            Some((_, name)) => part(format!("Only {name}").into(), "Added to the text above", None, area(&self.project_instructions)),
+            None => part("This workspace".into(), "Open a workspace to give it its own instructions", None, div().into_any_element()),
+        };
+        let reset = ui::ghost_button("settings-reset-commit-prompt", "Reset to default")
+            .on_click(cx.listener(|this, _, window, cx| this.reset_commit_message_instructions(window, cx)))
+            .into_any_element();
+        vec![
+            part("Every workspace".into(), "Whichever agent runs it", None, area(&self.general_instructions)),
+            workspace,
+            part("Commit messages".into(), "Used by Write the message in the commit panel", Some(reset), area(&self.commit_message_instructions)),
+        ]
     }
 
     /// MCP servers (sent in every Claude session's `--mcp-config`, and as Codex's `-c
     /// mcp_servers.*` overrides) and Claude Code skills (read and written directly under
     /// `~/.claude/skills`; Codex has no skills equivalent, so that card only affects Claude).
     fn render_integrations(&self, cx: &mut Context<Self>) -> Vec<Div> {
-        let accent = theme::active_accent(cx).color();
-        let card = |title, rows| card(title, &self.query, accent, rows);
-
-        let mut mcp_rows: Vec<AnyElement> = self
+        let mcp_rows: Vec<AnyElement> = self
             .mcp_rows
             .iter()
             .enumerate()
@@ -1845,32 +1865,23 @@ impl SettingsDialog {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                ui::toggle(ui::eid("settings-mcp-on", ix), row.enabled, accent)
+                                ui::toggle(ui::eid("settings-mcp-on", ix), row.enabled)
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_mcp_row(id, cx))),
                             )
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.name).id(ui::eid("settings-mcp-name", ix)).small().text_size(theme::font_size())))
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.command).id(ui::eid("settings-mcp-command", ix)).small().text_size(theme::font_size())))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.name).bg(theme::input_bg()).id(ui::eid("settings-mcp-name", ix)).small().text_size(theme::font_size())))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.command).bg(theme::input_bg()).id(ui::eid("settings-mcp-command", ix)).small().text_size(theme::font_size())))
                             .child(
                                 ui::icon_button(ui::eid("settings-mcp-remove", ix), assets::ICON_TRASH, false)
                                     .on_click(cx.listener(move |this, _, _, cx| this.remove_mcp_row(id, cx))),
                             ),
                     )
-                    .child(Input::new(&row.args).id(ui::eid("settings-mcp-args", ix)).small().text_size(theme::font_size()))
-                    .child(Textarea::new(&row.env).text_size(theme::font_size()))
+                    .child(Input::new(&row.args).bg(theme::input_bg()).id(ui::eid("settings-mcp-args", ix)).small().text_size(theme::font_size()))
+                    .child(Textarea::new(&row.env).bg(theme::input_bg()).text_size(theme::font_size()))
                     .into_any_element()
             })
             .collect();
-        mcp_rows.push(
-            div()
-                .px(px(14.))
-                .py(px(10.))
-                .child(
-                    ui::button("settings-mcp-add", "Add server", ui::ButtonKind::Secondary, false).on_click(cx.listener(|this, _, window, cx| {
-                        this.add_mcp_row(McpServerConfig { enabled: true, ..Default::default() }, window, cx)
-                    })),
-                )
-                .into_any_element(),
-        );
+        let add = ui::button_with_icon("settings-mcp-add", assets::ICON_PLUS, "Add server", ui::ButtonKind::Secondary)
+            .on_click(cx.listener(|this, _, window, cx| this.add_mcp_row(McpServerConfig { enabled: true, ..Default::default() }, window, cx)));
 
         let mut skill_rows: Vec<AnyElement> = self
             .skills
@@ -1892,11 +1903,11 @@ impl SettingsDialog {
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(skill.name.clone()))
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(skill.name.clone()))
                             .child(hint(skill.description.clone(), theme::muted())),
                     )
                     .child(
-                        ui::button(ui::eid("settings-skill-open", ix), "Open folder", ui::ButtonKind::Secondary, false)
+                        ui::ghost_button(ui::eid("settings-skill-open", ix), "Open folder")
                             .on_click(move |_, _, cx| cx.reveal_path(&open_dir)),
                     )
                     .child(
@@ -1906,28 +1917,20 @@ impl SettingsDialog {
                     .into_any_element()
             })
             .collect();
-        if self.skills.is_empty() {
-            skill_rows.push(div().px(px(14.)).py(px(10.)).child(hint("No skills yet.", theme::muted())).into_any_element());
-        }
         if let Some(error) = &self.skills_error {
             skill_rows.push(div().px(px(14.)).py(px(10.)).child(hint(error.clone(), theme::red_text())).into_any_element());
         }
-        skill_rows.push(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(14.))
-                .py(px(10.))
-                .child(div().flex_1().min_w_0().child(Input::new(&self.new_skill_name).id("settings-skill-name").small().h(px(28.)).text_size(theme::font_size())))
-                .child(
-                    ui::button("settings-skill-create", "Create", ui::ButtonKind::Secondary, false)
-                        .on_click(cx.listener(|this, _, window, cx| this.create_skill(window, cx))),
-                )
-                .into_any_element(),
-        );
+        let create = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().w(px(240.)).child(Input::new(&self.new_skill_name).bg(theme::input_bg()).id("settings-skill-name").h(px(30.)).text_size(theme::font_size())))
+            .child(
+                ui::button("settings-skill-create", "Create skill", ui::ButtonKind::Secondary, false)
+                    .on_click(cx.listener(|this, _, window, cx| this.create_skill(window, cx))),
+            );
 
-        vec![card("MCP servers", mcp_rows), card("Skills", skill_rows)]
+        vec![titled("MCP servers", mcp_rows).child(div().flex().child(add)), titled("Skills", skill_rows).child(create)]
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1956,7 +1959,7 @@ impl SettingsDialog {
                     .flex()
                     .flex_col()
                     .gap(px(1.))
-                    .child(format!("Tandom {}", tandom_core::update::CURRENT))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(format!("Tandom {}", tandom_core::update::CURRENT)))
                     .child(hint("The version you're running.", theme::muted())),
             )
             .child(ui::button("settings-check-now", "Check now", ui::ButtonKind::Secondary, false).on_click(|_, _, cx| crate::updater::check_now(cx)))
@@ -1966,19 +1969,19 @@ impl SettingsDialog {
             setting_row(
                 "Report a problem",
                 "Opens a new issue on GitHub. Paste the diagnostics into it.",
-                ui::button("settings-report-problem", "Open GitHub", ui::ButtonKind::Secondary, false)
+                ui::button_with_icon("settings-report-problem", assets::ICON_EXTERNAL, "Open GitHub", ui::ButtonKind::Secondary)
                     .on_click(|_, _, cx| crate::diagnostics::open_issue(cx)),
             ),
             setting_row(
-                "Copy diagnostics",
-                "Your version, system, which tools Tandom found, the last crash and the end of the log.",
-                ui::button("settings-copy-diagnostics", "Copy", ui::ButtonKind::Secondary, false)
+                "Diagnostics",
+                "Your version, which tools were found, and the end of the log.",
+                ui::button_with_icon("settings-copy-diagnostics", assets::ICON_COPY, "Copy", ui::ButtonKind::Secondary)
                     .on_click(|_, _, cx| crate::diagnostics::copy(cx)),
             ),
             setting_row(
                 "Log",
-                tandom_core::log::file().display().to_string(),
-                ui::button("settings-open-log", "Show in folder", ui::ButtonKind::Secondary, false)
+                ui::short_path(&tandom_core::log::file()),
+                ui::button("settings-open-log", if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in folder" }, ui::ButtonKind::Secondary, false)
                     .on_click(move |_, _, cx| cx.reveal_path(&log_dir.join("tandom.log"))),
             ),
         ];
@@ -1991,13 +1994,13 @@ impl SettingsDialog {
                         "settings-check-updates",
                         self.settings.check_updates,
                         "Check automatically",
-                        "Looks on GitHub at launch and every few hours.",
+                        "On launch and every few hours.",
                         |s| s.check_updates = !s.check_updates,
                         cx,
                     ),
                 ],
             ),
-            card("Diagnostics", diagnostics),
+            card("When something goes wrong", diagnostics),
         ]
     }
 }

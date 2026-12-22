@@ -12,7 +12,7 @@
 use gpui_kit::component::{
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
-    v_flex, Icon, IconName, Sizable as _,
+    v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde_json::Value;
@@ -20,7 +20,9 @@ use tandom_core::api::{Provider, Question};
 
 use super::tokens::*;
 use super::{motion, on_raised, tip, ClaudePanel, Item};
+use crate::assets;
 use crate::theme::{self, px};
+use crate::ui;
 
 /// The questions Claude is waiting on, kept on the session until they are answered.
 pub(super) struct Asking {
@@ -272,7 +274,7 @@ impl ClaudePanel {
             h_flex().id(SharedString::from(fold_id.clone())).size(px(22.)).justify_center().rounded(px(5.)).cursor_pointer(),
             &fold_id,
         )
-        .child(Icon::new(if asking.folded { IconName::ChevronUp } else { IconName::ChevronDown }).xsmall())
+        .child(ui::glyph(if asking.folded { assets::ICON_CHEVRON_RIGHT } else { assets::ICON_CHEVRON_DOWN }, px(10.), theme::muted()))
         .tooltip(tip(if asking.folded { "Show the question" } else { "Fold away to read the conversation" }))
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(asking) = this.asking_mut(key) {
@@ -281,19 +283,18 @@ impl ClaudePanel {
             }
         }));
         let header = h_flex()
-            .gap_2()
+            .gap(px(9.))
             .min_w_0()
-            .child(motion::pulse_dot(px(6.), theme::amber_text()))
+            .items_start()
+            .child(div().flex_none().pt(px(2.)).child(ui::status(ui::Status::NeedsYou, px(15.))))
             .child(
                 div()
-                    .flex_none()
+                    .flex_1()
+                    .min_w_0()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{} needs your answer", provider.name())),
+                    .when(asking.folded, |title| title.truncate())
+                    .child(question.question.clone()),
             )
-            .when(asking.folded, |row| {
-                row.child(div().flex_1().min_w_0().truncate().text_color(theme::muted()).child(question.question.clone()))
-            })
-            .when(!asking.folded, |row| row.child(div().flex_1()))
             .when(count > 1, |row| {
                 row.child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child(format!("{} of {count}", page + 1)))
             })
@@ -315,14 +316,14 @@ impl ClaudePanel {
             .track_focus(&asking.focus)
             // gives way when the panel is too low for it: the question and options then scroll
             .min_h_0()
-            .mx_2()
+            .mx(self.side())
             .mb_2()
-            .p(px(10.))
-            .gap(px(8.))
-            .rounded(px(8.))
+            .p(px(14.))
+            .gap(px(12.))
+            .rounded(px(10.))
             .border_1()
-            .border_color(theme::amber_text().opacity(0.55))
-            .bg(theme::raised())
+            .border_color(theme::amber_text().opacity(0.45))
+            .bg(theme::panel())
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let pressed = event.keystroke.key.as_str();
                 // typing the own words: the text field has the keys
@@ -363,63 +364,32 @@ impl ClaudePanel {
             .gap(px(8.))
             .overflow_y_scroll()
             .track_scroll(&asking.scroll);
-        body = body.child(
-            v_flex()
-                .flex_none()
-                .gap(px(4.))
-                .when(!question.header.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .flex_none()
-                            .self_start()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(accent.opacity(0.16))
-                            .text_color(accent)
-                            .text_size(theme::font_small())
-                            .child(question.header.clone()),
-                    )
-                })
-                .child(div().font_weight(FontWeight::MEDIUM).child(question.question.clone()))
-                .when(question.multi_select, |col| {
-                    col.child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Pick as many as you like"))
-                }),
-        );
+        if question.multi_select {
+            body = body.child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child("Pick as many as you like"));
+        }
 
         // -- the options, then the own-words row
         let multi = question.multi_select;
-        let marker = move |on: bool| {
-            let shape = div().flex_none().size(px(14.)).mt(px(2.)).border_1().flex().items_center().justify_center();
-            let shape = if multi { shape.rounded(px(3.)) } else { shape.rounded_full() };
-            if on {
-                shape.border_color(accent).bg(accent).child(if multi {
-                    Icon::new(IconName::Check).xsmall().text_color(theme::on_accent()).into_any_element()
-                } else {
-                    div().size(px(6.)).rounded_full().bg(theme::on_accent()).into_any_element()
-                })
-            } else {
-                shape.border_color(theme::border_popover())
-            }
-        };
+        let marker = move |on: bool| if multi { ui::checkbox_mark(on).mt(px(1.)) } else { ui::radio_mark(on).mt(px(1.)) };
         let row = |id: String, number: usize, on: bool, label: SharedString, description: Option<SharedString>| {
             let base = h_flex()
                 .id(SharedString::from(id.clone()))
                 .items_start()
-                .gap(px(8.))
-                .px(px(8.))
-                .py(px(6.))
-                .rounded(px(6.))
+                .gap(px(11.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(theme::radius_panel())
                 .border_1()
-                .border_color(if on { accent.opacity(0.7) } else { gpui_kit::transparent_black() })
+                .border_color(if on { theme::text() } else { theme::border_input() })
                 .cursor_pointer();
-            let base = if on { crate::ui::fade_on(base, id, accent.opacity(0.10), accent.opacity(0.10)) } else { on_raised(base, &id) };
+            let base = ui::fade_on(base, SharedString::from(id.clone()), if on { theme::hover() } else { motion::clear(theme::hover()) }, theme::hover());
             base.child(marker(on))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().child(label))
+                        .gap(px(2.))
+                        .child(div().font_weight(FontWeight::MEDIUM).child(label))
                         .children(description.map(|d| div().text_size(theme::font_small()).text_color(theme::muted()).child(d))),
                 )
                 .when(number <= 9, |row| {
@@ -427,7 +397,7 @@ impl ClaudePanel {
                 })
         };
         let picks = &asking.picks[page];
-        let mut options = v_flex().flex_none().gap(px(2.));
+        let mut options = v_flex().flex_none().gap(px(6.));
         for (ix, option) in question.options.iter().enumerate() {
             let description = Some(option.description.clone()).filter(|d| !d.is_empty()).map(SharedString::from);
             let element = row(format!("claude-ask-option-{key}-{page}-{ix}"), ix + 1, picks.contains(&ix), option.label.clone().into(), description)
@@ -458,7 +428,7 @@ impl ClaudePanel {
                     .border_1()
                     .border_color(theme::border_input())
                     .bg(theme::input_bg())
-                    .child(Textarea::new(&asking.texts[page]).appearance(false).bordered(false)),
+                    .child(Textarea::new(&asking.texts[page]).text_size(theme::font_size()).appearance(false).bordered(false)),
             );
         }
 
@@ -466,50 +436,22 @@ impl ClaudePanel {
         card = card.child(v_flex().relative().min_h_0().mr(px(-10.)).child(body).child(crate::ui::scrollbar(&asking.scroll, true)));
 
         // -- Skip, Back, Next / Send
-        let skip_id = format!("claude-ask-skip-{key}");
-        let skip = on_raised(
-            h_flex().id(SharedString::from(skip_id.clone())).h(control_size()).px_2().rounded(px(5.)).cursor_pointer(),
-            &skip_id,
-        )
-        .text_color(theme::muted())
-        .child("Skip")
-        .tooltip(tip(format!("Don't answer: {} goes on without it", provider.name())))
-        .on_click(cx.listener(move |this, _, window, cx| this.answer_questions(key, false, window, cx)));
+        let skip = ui::ghost_button(SharedString::from(format!("claude-ask-skip-{key}")), "Skip")
+            .tooltip(tip(format!("Don't answer: {} goes on without it", provider.name())))
+            .on_click(cx.listener(move |this, _, window, cx| this.answer_questions(key, false, window, cx)));
         let back = (page > 0).then(|| {
-            crate::ui::small_button(SharedString::from(format!("claude-ask-back-{key}")), "Back")
+            ui::button(SharedString::from(format!("claude-ask-back-{key}")), "Back", ui::ButtonKind::Secondary, false)
                 .on_click(cx.listener(move |this, _, window, cx| this.question_back(key, window, cx)))
         });
-        let next_id = format!("claude-ask-next-{key}");
-        let next = h_flex()
-            .id(SharedString::from(next_id.clone()))
-            .h(control_size())
-            .px_3()
-            .rounded(px(5.))
-            .text_color(theme::on_accent())
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(match () {
-                _ if !last => "Next",
-                _ if count > 1 => "Send answers",
-                _ => "Send answer",
-            });
-        let next = if answered {
-            let lit = |by: f32| Hsla { l: (accent.l + by).clamp(0., 1.), ..accent };
-            crate::ui::fade_on(next.cursor_pointer(), next_id.clone(), accent, lit(0.06)).pressed(lit(-0.05))
-                .on_click(cx.listener(move |this, _, window, cx| this.question_next(key, window, cx)))
-                .into_any_element()
-        } else {
-            next.bg(accent).opacity(0.45).tooltip(tip("Pick an answer first")).into_any_element()
+        let label = match () {
+            _ if !last => "Next",
+            _ if count > 1 => "Send answers",
+            _ => "Send answer",
         };
-        card = card.child(
-            h_flex()
-                .flex_none()
-                .gap(px(6.))
-                .text_size(theme::font_small())
-                .child(skip)
-                .child(div().flex_1())
-                .children(back)
-                .child(next),
-        );
+        let next = ui::button(SharedString::from(format!("claude-ask-next-{key}")), label, ui::ButtonKind::Primary(accent), !answered).map(|next| {
+            if answered { next.on_click(cx.listener(move |this, _, window, cx| this.question_next(key, window, cx))) } else { next.tooltip(tip("Pick an answer first")) }
+        });
+        card = card.child(h_flex().flex_none().gap(px(8.)).child(skip).child(div().flex_1()).children(back).child(next));
         Some(motion::enter(card, SharedString::from(format!("claude-ask-card-{key}")), item_rise(), cx))
     }
 }

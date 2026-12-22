@@ -84,6 +84,12 @@ pub fn load_folder(dir: &Path) -> Option<Workspace> {
     crate::model::load_folder(dir)
 }
 
+/// The lines each of `files` gained and lost since the last commit, by path; a new file gained
+/// all of its lines. Pictures and other binary files are left out.
+pub fn changed_lines(repo_dir: &Path, files: &[FileChange]) -> std::collections::HashMap<String, (u32, u32)> {
+    crate::git::changed_lines(repo_dir, files)
+}
+
 /// Branch, ahead/behind and changed files of one checkout. Runs git; takes tens of milliseconds.
 /// On failure the result has `error` set instead of panicking.
 pub fn repo_status(repo_dir: &Path) -> RepoStatus {
@@ -364,6 +370,9 @@ pub use crate::workspace_ops::{expand_tilde, NewRepo, RepoSource, SuggestedNames
 pub use crate::model::{check_repo_name, check_workspace_name};
 pub use crate::todos::{is_todo_tool, Todo, TodoList, TodoStatus, TodoStep};
 pub use crate::claude::{read_catalog, tool_detail};
+pub use crate::claude_models::{
+    claude_model_families, claude_models, default_claude_model, refresh as refresh_claude_models, restore as restore_claude_models,
+};
 pub use crate::skills::{AgentEntry, Catalog};
 pub use crate::skills::{claude_skills_dir, delete_skill, is_command_name, list_skills, slash_commands, write_new_skill, SkillEntry, SlashCommand};
 
@@ -712,11 +721,11 @@ pub use crate::cli::{
     update_available as cli_update_available, InstalledCli, UpdateWay,
 };
 pub use crate::agent::{
-    claude_efforts, claude_model_families, claude_models, claude_permission_modes, cli_too_old_for, codex_permission_modes,
+    claude_efforts, claude_permission_modes, cli_too_old_for, codex_permission_modes,
     efforts_for, is_full_access, min_cli_version, models_for, note_cli_refused, permission_modes_for, api_key_in_env,
     AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions,
     ClaudeSession, EffortChoice, ModelChoice, ModelFamily, PastSession, PermissionChoice, Provider, Question, QuestionOption,
-    RateWindow, TranscriptItem, LATEST_CLAUDE_MODEL,
+    RateWindow, TranscriptItem,
 };
 
 /// The [`Attachment`] for a file the user picked or dropped: an `Image` for `.png`, `.jpg`,
@@ -900,9 +909,9 @@ mod tests {
 
     #[test]
     fn claude_surface() {
-        // every Claude row is a concrete model+version; the newest one leads and is the fallback
+        // every Claude row is a concrete model+version, and so is the fallback
         let models = claude_models();
-        assert_eq!(models[0], ModelChoice { id: Some(LATEST_CLAUDE_MODEL.into()), label: "Opus 5.6".into() });
+        assert!(models.contains(&ModelChoice { id: Some(default_claude_model()), label: "Opus 5.6".into() }));
         assert!(models.iter().all(|m| m.id.is_some() && !m.label.is_empty()));
         let families = claude_model_families();
         assert_eq!(families[0].label, "Opus");
@@ -936,9 +945,7 @@ mod tests {
 
     #[test]
     fn a_model_the_installed_cli_is_too_old_for_is_known_before_it_is_picked() {
-        // the listed requirement is keyed on a model that is really offered
         let listed = "claude-opus-5-5";
-        assert!(claude_models().iter().any(|m| m.id.as_deref() == Some(listed)));
         let needed = min_cli_version(listed).expect("its requirement is listed");
         assert_eq!(cli_too_old_for(listed, Some("2.1.159")).as_deref(), Some(needed.as_str()));
         assert_eq!(cli_too_old_for(listed, Some(&needed)), None, "exactly the version asked for is enough");

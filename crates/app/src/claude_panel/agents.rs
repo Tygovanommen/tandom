@@ -23,8 +23,9 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use tandom_core::api::AgentOutcome;
 
 use super::tokens::*;
-use super::{logic, motion, popover_surface, ClaudePanel};
+use super::{logic, popover_surface, ClaudePanel};
 use crate::theme::{self, px};
+use crate::ui;
 
 /// How long a finished subagent stays in the card, with its outcome, before it leaves.
 pub const LINGER: Duration = Duration::from_secs(4);
@@ -303,7 +304,7 @@ const ROW_HEIGHT: f32 = 42.;
 impl ClaudePanel {
     /// The card of the session `key`, at the bottom right of its conversation; `None` while it
     /// has no subagents.
-    pub(super) fn render_agents_card(&self, key: u64, rows: Vec<CardRow>, accent: Hsla, mono: &SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_agents_card(&self, key: u64, rows: Vec<CardRow>, mono: &SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
         if rows.is_empty() {
             return None;
         }
@@ -311,11 +312,11 @@ impl ClaudePanel {
         let running = rows.iter().any(|row| row.ended.is_none());
         let failed = rows.iter().any(|row| row.ended == Some(AgentOutcome::Failed));
         let marker: AnyElement = if running {
-            motion::pulse_dot(px(6.), accent).into_any_element()
+            ui::status(ui::Status::Working, px(12.)).into_any_element()
         } else if failed {
-            Icon::new(IconName::Close).xsmall().flex_none().text_color(theme::red_text()).into_any_element()
+            ui::status(ui::Status::Failed, px(12.)).into_any_element()
         } else {
-            Icon::new(IconName::Check).xsmall().flex_none().text_color(theme::green_text()).into_any_element()
+            ui::status(ui::Status::Done, px(12.)).into_any_element()
         };
         let header = h_flex()
             .id(SharedString::from(format!("claude-agents-header-{key}")))
@@ -362,11 +363,11 @@ impl ClaudePanel {
     }
 }
 
-fn render_row(key: u64, ix: usize, row: &CardRow, mono: &SharedString) -> AnyElement {
+pub(super) fn render_row(key: u64, ix: usize, row: &CardRow, mono: &SharedString) -> AnyElement {
     let status: AnyElement = match row.ended {
-        None => motion::pulse_dot(px(6.), theme::muted()).into_any_element(),
-        Some(AgentOutcome::Completed) => Icon::new(IconName::Check).xsmall().text_color(theme::green_text()).into_any_element(),
-        Some(AgentOutcome::Failed) => Icon::new(IconName::Close).xsmall().text_color(theme::red_text()).into_any_element(),
+        None => ui::status(ui::Status::Working, px(12.)).into_any_element(),
+        Some(AgentOutcome::Completed) => ui::status(ui::Status::Done, px(12.)).into_any_element(),
+        Some(AgentOutcome::Failed) => ui::status(ui::Status::Failed, px(12.)).into_any_element(),
         Some(AgentOutcome::Stopped) => Icon::new(IconName::Close).xsmall().text_color(theme::muted()).into_any_element(),
     };
     let detail = row_detail(row);
@@ -379,9 +380,9 @@ fn render_row(key: u64, ix: usize, row: &CardRow, mono: &SharedString) -> AnyEle
         .id(SharedString::from(format!("claude-agent-{key}-{ix}")))
         .flex_none()
         .items_start()
-        .gap_2()
+        .gap(px(9.))
         .h(px(ROW_HEIGHT))
-        .px(px(8.))
+        .px(px(10.))
         .py(px(5.))
         .when(row.ended.is_some(), |el| el.opacity(0.65))
         .child(div().w(px(12.)).mt(px(2.)).flex_none().flex().justify_center().child(status))
@@ -395,7 +396,7 @@ fn render_row(key: u64, ix: usize, row: &CardRow, mono: &SharedString) -> AnyEle
                     col.child(div().truncate().text_size(theme::font_small()).text_color(theme::muted()).child(detail))
                 }),
         )
-        .child(div().flex_none().mt(px(1.)).font_family(mono.clone()).text_size(theme::font_small()).text_color(theme::muted()).child(stats))
+        .child(div().flex_none().mt(px(1.)).font_family(mono.clone()).text_size(theme::font_tiny()).text_color(theme::muted()).child(stats))
         .into_any_element()
 }
 

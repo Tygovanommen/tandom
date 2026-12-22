@@ -107,7 +107,8 @@
 //! 2026-12-22 (v2.1.355): the answer comes in about 0.1 s without a model call, and the CLI exits
 //! when stdin closes after it. `response.response` holds `commands` (`name`, `description`,
 //! `argumentHint`, and for some `aliases` and a shorter `menuDescription`) and `agents` (`name`,
-//! `description`). Its commands were those of `init`, the terminal-only ones included.
+//! `description`). Its commands were those of `init`, the terminal-only ones included. It also
+//! holds `models`, which [`crate::claude_models`] describes.
 //!
 //! # Model
 //!
@@ -369,6 +370,17 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
 /// their descriptions (see "Slash commands" in the module docs). Runs a process of its own that
 /// starts no hooks and no MCP servers, saves no session and calls no model.
 pub fn read_catalog(cwd: &Path, options: &ClaudeOptions) -> Result<Catalog, String> {
+    initialize(cwd, options, parse_catalog)
+}
+
+/// *blocking*. The `models` list of the same answer, as the CLI gives it
+/// (see [`crate::claude_models`]).
+pub(crate) fn read_models(cwd: &Path, options: &ClaudeOptions) -> Result<Value, String> {
+    initialize(cwd, options, |line| Some(initialize_answer(line)?.get("models")?.clone()))
+}
+
+/// Sends `initialize` to a CLI started for it, and gives the first line `parse` makes something of.
+fn initialize<T>(cwd: &Path, options: &ClaudeOptions, parse: impl Fn(&str) -> Option<T>) -> Result<T, String> {
     let program = match &options.program {
         Some(program) => program.clone(),
         None => crate::env::find("claude").ok_or_else(|| NOT_FOUND.to_string())?,
@@ -385,16 +397,21 @@ pub fn read_catalog(cwd: &Path, options: &ClaudeOptions) -> Result<Catalog, Stri
     let request = json!({ "type": "control_request", "request_id": "catalog", "request": { "subtype": "initialize" } });
     let done = crate::proc::run(command, Some(format!("{request}\n").into_bytes()), CATALOG_TIMEOUT)
         .map_err(|e| format!("Could not start Claude ({}): {e}", program.display()))?;
-    done.out().lines().find_map(parse_catalog).ok_or_else(|| format!("Claude did not list its commands: {}", capped(&done.err(), 300).unwrap_or_default()))
+    done.out().lines().find_map(parse).ok_or_else(|| format!("Claude did not say what it offers: {}", capped(&done.err(), 300).unwrap_or_default()))
+}
+
+/// The CLI's answer to `initialize`; `None` for any other line.
+fn initialize_answer(line: &str) -> Option<Value> {
+    let mut value: Value = serde_json::from_str(line).ok()?;
+    if value.get("type")?.as_str()? != "control_response" {
+        return None;
+    }
+    Some(value.get_mut("response")?.get_mut("response")?.take())
 }
 
 /// The [`Catalog`] in the CLI's answer to `initialize`; `None` for any other line.
 fn parse_catalog(line: &str) -> Option<Catalog> {
-    let value: Value = serde_json::from_str(line).ok()?;
-    if value.get("type")?.as_str()? != "control_response" {
-        return None;
-    }
-    let answer = value.get("response")?.get("response")?;
+    let answer = initialize_answer(line)?;
     let entries = |field: &str| answer.get(field).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let text = |entry: &Value, field: &str| {
         let text = entry.get(field).and_then(Value::as_str).unwrap_or_default();

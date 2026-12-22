@@ -832,7 +832,7 @@ pub(crate) fn worktree_problems(name: &str, wt: &Path, main_repo: &Path) -> Vec<
         problems.push(problem(ProblemKind::Error, message));
     }
     if st.changed > 0 {
-        problems.push(problem(ProblemKind::Uncommitted, format!("{} uncommitted change(s)", st.changed)));
+        problems.push(problem(ProblemKind::Uncommitted, not_committed(st.changed)));
     }
     if has_shelf(wt) {
         problems.push(problem(ProblemKind::Uncommitted, SHELF_MESSAGE.into()));
@@ -1011,7 +1011,7 @@ pub fn finish_ticket_logged(
             if let Some(e) = &st.error {
                 report.keep(format!("{repo}: git error: {e}"));
             } else if st.changed > 0 {
-                report.keep(format!("{repo}: {} uncommitted change(s)", st.changed));
+                report.keep(format!("{repo}: {}", not_committed(st.changed)));
             } else if has_shelf(wt) {
                 report.keep(format!("{repo}: {SHELF_MESSAGE}"));
             }
@@ -1106,6 +1106,11 @@ pub fn finish_ticket_logged(
     Ok(report)
 }
 
+
+/// "1 file not committed", "3 files not committed".
+fn not_committed(changed: u32) -> String {
+    format!("{changed} {} not committed", if changed == 1 { "file" } else { "files" })
+}
 
 #[cfg(test)]
 mod tests {
@@ -1686,7 +1691,7 @@ mod tests {
             lines,
             vec![
                 ("backend", ProblemKind::Unpushed, "1 commit(s) not pushed to any remote"),
-                ("frontend", ProblemKind::Uncommitted, "2 uncommitted change(s)"),
+                ("frontend", ProblemKind::Uncommitted, "2 files not committed"),
                 ("", ProblemKind::Leftover, "also contains NOTES.txt, scratch (the folder will be kept)"),
             ]
         );
@@ -1711,10 +1716,10 @@ mod tests {
 
         let report = finish_ticket_logged(&t, false, true, &mut NoLog).unwrap();
         assert!(report.refused && !report.removed, "{report:?}");
-        assert_eq!(report.messages, vec!["frontend: 1 uncommitted change(s)"]);
+        assert_eq!(report.messages, vec!["frontend: 1 file not committed"]);
         assert!(report.deleted_branches.is_empty());
         let err = finish_ticket(&t, false, true).unwrap_err();
-        assert!(err.contains("frontend: 1 uncommitted change(s)"), "{err}");
+        assert!(err.contains("frontend: 1 file not committed"), "{err}");
 
         // all or nothing: the clean backend worktree is kept too
         assert!(t.dir.join("backend/.git").is_file() && t.dir.join("backend/new.txt").is_file());

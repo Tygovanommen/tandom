@@ -21,7 +21,7 @@ use tandom_core::api::{self, Provider};
 use tandom_core::search;
 
 use super::logic::{self, CompletionKind, PanelCommand, Trigger};
-use super::render::{popover_surface, popover_title};
+use super::render::popover_surface;
 use super::ClaudePanel;
 use crate::theme::px;
 use crate::{assets, file_icons, theme, ui};
@@ -34,7 +34,7 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(60);
 const CATALOG_AGE: Duration = Duration::from_secs(60);
 /// The popup shows this many rows; the rest scroll.
 const VISIBLE_ROWS: f32 = 8.;
-const ROW_HEIGHT: f32 = 28.;
+const ROW_HEIGHT: f32 = 30.;
 
 /// The popup of one input, while it is open.
 pub(super) struct Completion {
@@ -103,7 +103,7 @@ impl Row {
         Row {
             name: agent.name.clone().into(),
             hint: SharedString::default(),
-            detail: format!("Subagent · {}", agent.description).into(),
+            detail: agent.description.clone().into(),
             insert: format!("@agent-{} ", agent.name),
             exact: None,
             into: None,
@@ -483,13 +483,17 @@ impl ClaudePanel {
         }
         let rows = open.rows.iter().enumerate().map(|(ix, row)| {
             let selected = ix == open.selected;
-            ui::menu_row(("claude-complete-row", ix), selected)
+            // the subagents under a title of their own; in one child with the first of them, as
+            // the list scrolls to a row by its place
+            let agent = |row: &Row| matches!(row.icon, Some(RowIcon::Glyph(assets::ICON_SPARKLES)));
+            let title = (ix > 0 && agent(row) && !agent(&open.rows[ix - 1])).then(|| ui::menu_title("Agents"));
+            let line = ui::menu_row(("claude-complete-row", ix), selected)
                 .h(px(ROW_HEIGHT))
                 .children(row.icon.map(|icon| match icon {
                     RowIcon::File(path) => ui::file_icon(path).into_any_element(),
                     RowIcon::Glyph(path) => ui::glyph(path, theme::icon_size(), theme::text_soft()).into_any_element(),
                 }))
-                .child(div().flex_none().max_w_full().truncate().child(row.name.clone()))
+                .child(div().flex_none().max_w_full().truncate().font_weight(FontWeight::MEDIUM).when(!files, |name| name.font_family(theme::MONO_FONT)).child(row.name.clone()))
                 .when(selected && !row.hint.is_empty(), |line| {
                     line.child(
                         div()
@@ -505,12 +509,14 @@ impl ClaudePanel {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .text_right()
                         .truncate()
                         .text_size(theme::font_small())
                         .text_color(if selected { theme::text_soft() } else { theme::muted() })
                         .child(row.detail.clone()),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| this.accept_completion(ix, false, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.accept_completion(ix, false, window, cx)));
+            v_flex().flex_none().children(title).child(line)
         });
         let note = |text: &'static str| div().px_2().pb(px(6.)).text_color(theme::muted()).child(text);
         let body = if !open.rows.is_empty() {
@@ -526,8 +532,15 @@ impl ClaudePanel {
         } else {
             note("No file matches").into_any_element()
         };
-        let title = if files { "Files and folders" } else { "Skills and commands" };
-        let content = v_flex().w_full().child(popover_title(title)).child(body);
+        let title = match open.rows.first() {
+            Some(first) if files && matches!(first.icon, Some(RowIcon::Glyph(assets::ICON_SPARKLES))) => "Agents",
+            _ if files => "Files",
+            _ => "Commands",
+        };
+        let keys = (files && !open.rows.is_empty()).then(|| {
+            div().px(px(10.)).pt(px(8.)).pb(px(4.)).text_size(theme::font_small()).text_color(theme::muted()).child("↩ adds the path    ⇥ opens a folder")
+        });
+        let content = v_flex().w_full().child(ui::menu_title(title)).child(body).children(keys);
         let surface = div()
             .id("claude-complete")
             .occlude()

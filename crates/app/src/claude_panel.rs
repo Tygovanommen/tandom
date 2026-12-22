@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::base::{SelectableText, Side};
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     h_flex,
     input::{self, InputEvent, Textarea, TextareaState},
@@ -72,15 +72,20 @@ use history::HistoryList;
 use logic::{HistoryRow, ToolKind, ToolLine, NEW_SESSION_TITLE};
 use tokens::*;
 use render::*;
-pub(crate) use render::{provider_mark, provider_mark_colour, provider_mark_path};
+pub(crate) use transcript::line_counts;
+pub(crate) use render::{limit_rows, meter, provider_mark, provider_mark_path, CLAUDE_MARK};
 use session::*;
 use text_menu::TextMenu;
 use transcript::*;
 
 /// The placeholder of a session's input. It is cut, not wrapped, so it has to fit the panel at
 /// its narrowest.
-fn input_placeholder(provider: Provider) -> String {
-    format!("Ask {}, or drop files here", provider.name())
+fn input_placeholder(provider: Provider, begun: bool, running: bool) -> String {
+    match (running, begun) {
+        (true, _) => "Add to the queue".to_string(),
+        (_, true) => "Ask for a change".to_string(),
+        _ => format!("Ask {}, or drop files here", provider.name()),
+    }
 }
 
 /// How often a dev server Claude named is tried before its tab opens, how long apart, and how
@@ -89,14 +94,16 @@ const SERVER_PROBES: u32 = 10;
 const SERVER_PROBE_EVERY: Duration = Duration::from_millis(500);
 const SERVER_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
-/// The paperclip of the Attach button. Drawn as an image, so that the panel needs no entry in
-/// the shell's icon assets; the stroke colour is `TEXT_SOFT`.
-const PAPERCLIP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 16 16" fill="none" stroke="#b4b8bf" stroke-width="1.4" stroke-linecap="round"><path d="M13 7.5l-5 5a3 3 0 01-4.2-4.2l5.5-5.5a2 2 0 012.8 2.8L6.7 11a1 1 0 01-1.4-1.4l4.5-4.5"/></svg>"##;
-
-/// The shield of the permissions button (Lucide "shield"), in `TEXT_SOFT`, and with an
-/// exclamation mark in `theme::RED_TEXT` for "Full access".
-const SHIELD_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#b4b8bf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>"##;
-const SHIELD_WARNING_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="#f08a80" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>"##;
+/// What agentic mode shows next to the conversation, so the panel does not show it as well.
+#[derive(Default, Clone, PartialEq)]
+pub struct Beside {
+    /// The list of sessions, with the earlier ones.
+    pub sessions: bool,
+    /// The changed files, with the tasks and subagents of the shown session.
+    pub changes: bool,
+    /// Each repo of the worktree with its branch.
+    pub branches: Vec<(SharedString, SharedString)>,
+}
 
 /// What every Claude panel knows about the account and the models, whichever session told it:
 /// the latest usage limits and the context window of each model. A global, so that a panel
@@ -112,6 +119,30 @@ struct ClaudeUsage {
 }
 
 impl Global for ClaudeUsage {}
+
+/// The latest usage limits of the Claude account, shortest window first, and when they were heard
+/// of; `None` until a session reported them. Codex does not report any.
+pub fn usage_limits(cx: &App) -> Option<(Vec<RateWindow>, u64)> {
+    cx.try_global::<ClaudeUsage>().filter(|usage| !usage.limits.is_empty()).map(|usage| (usage.limits.clone(), usage.limits_at))
+}
+
+/// Calls `changed` when a session reported new limits.
+pub fn observe_usage<T: 'static>(cx: &mut Context<T>, mut changed: impl FnMut(&mut T, &mut Context<T>) + 'static) -> Subscription {
+    cx.observe_global::<ClaudeUsage>(move |this, cx| changed(this, cx))
+}
+
+/// One session in the shell's list of them.
+pub struct SessionRow {
+    pub key: u64,
+    pub title: SharedString,
+    pub status: ui::Status,
+    /// What it does now, or when it was last used.
+    pub line: SharedString,
+    /// How long its turn has run.
+    pub clock: Option<String>,
+    pub active: bool,
+    pub provider: Provider,
+}
 
 /// How full a conversation's context was after Claude's latest message.
 #[derive(Clone)]
@@ -149,6 +180,8 @@ pub struct ClaudePanel {
     hovered: bool,
     /// The model popover, which also holds the effort.
     model_open: bool,
+    /// The older models are unfolded in that menu.
+    older_models: bool,
     /// The provider dropdown is open.
     provider_open: bool,
     permission_open: bool,
@@ -162,9 +195,6 @@ pub struct ClaudePanel {
     /// A line above the input: why something was not attached.
     notice: Option<SharedString>,
     pasted_images: usize,
-    paperclip: Arc<Image>,
-    shield: Arc<Image>,
-    shield_warning: Arc<Image>,
     tabs_scroll: ScrollHandle,
     /// The session whose tab was last scrolled into view.
     tabs_scrolled_to: Option<u64>,
@@ -174,6 +204,7 @@ pub struct ClaudePanel {
     /// sidebar. It drops its own card (background, rounding) so it blends with the app behind it,
     /// and centres the conversation and input in a readable column, like a regular chat screen.
     wide: bool,
+    beside: Beside,
     /// The ticket has a git repo (a plain folder may not): only then is there a branch to review.
     has_git: bool,
     /// A task redraws the panel every second while a turn runs, so that its clocks move.
@@ -228,6 +259,7 @@ impl ClaudePanel {
             history_list: HistoryList::new(window, cx),
             hovered: false,
             model_open: false,
+            older_models: false,
             provider_open: false,
             permission_open: false,
             send_hover: false,
@@ -235,13 +267,11 @@ impl ClaudePanel {
             opened: 0,
             notice: None,
             pasted_images: 0,
-            paperclip: Arc::new(Image::from_bytes(ImageFormat::Svg, PAPERCLIP_SVG.to_vec())),
-            shield: Arc::new(Image::from_bytes(ImageFormat::Svg, SHIELD_SVG.to_vec())),
-            shield_warning: Arc::new(Image::from_bytes(ImageFormat::Svg, SHIELD_WARNING_SVG.to_vec())),
             tabs_scroll: ScrollHandle::new(),
             tabs_scrolled_to: None,
             composer_width: Rc::new(Cell::new(px(0.))),
             wide: false,
+            beside: Beside::default(),
             has_git: true,
             ticking: false,
             agents_folded: false,
@@ -265,31 +295,40 @@ impl ClaudePanel {
         }
         panel.active = panel.ctx.active_session.filter(|ix| *ix < panel.sessions.len()).unwrap_or(0);
         panel.load_transcript_of_active(cx);
-        panel.refresh_models(cx);
+        panel.refresh_models(false, cx);
         panel.read_commands(cx);
         panel
     }
 
     /// Reads every agent's model list again, off the UI thread, with the version of the Claude
-    /// Code that would have to run them: a model that one is too old for is not offered.
-    fn refresh_models(&mut self, cx: &mut Context<Self>) {
+    /// Code that would have to run them: a model that one is too old for is not offered. First
+    /// what is known, then what the CLI lists when it is asked again (`updated`: it is a new one,
+    /// so ask it in any case).
+    fn refresh_models(&mut self, updated: bool, cx: &mut Context<Self>) {
+        let options = ClaudeOptions { connection: self.settings.connection, program: self.program.clone(), ..Default::default() };
         cx.spawn(async move |this, cx| {
-            let (models, claude) = cx
-                .background_spawn(async move {
-                    let models = Provider::ALL.into_iter().map(|p| (p, api::models_for(p))).collect::<Vec<_>>();
-                    (models, api::installed_cli_once(Provider::Claude).version)
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                if this.agent_models != models || this.claude_cli_version != claude {
-                    this.agent_models = models;
-                    this.claude_cli_version = claude;
-                    cx.notify();
-                }
-            })
-            .ok();
+            Self::show_models(&this, cx).await;
+            cx.background_spawn(async move { api::refresh_claude_models(&options, updated) }).await;
+            Self::show_models(&this, cx).await;
         })
         .detach();
+    }
+
+    async fn show_models(this: &WeakEntity<Self>, cx: &mut AsyncApp) {
+        let (models, claude) = cx
+            .background_spawn(async move {
+                let models = Provider::ALL.into_iter().map(|p| (p, api::models_for(p))).collect::<Vec<_>>();
+                (models, api::installed_cli_once(Provider::Claude).version)
+            })
+            .await;
+        this.update(cx, |this, cx| {
+            if this.agent_models != models || this.claude_cli_version != claude {
+                this.agent_models = models;
+                this.claude_cli_version = claude;
+                cx.notify();
+            }
+        })
+        .ok();
     }
 
     /// The models offered for `provider`; only "Default" until they were read.
@@ -299,11 +338,6 @@ impl ClaudePanel {
             .find(|(p, _)| *p == provider)
             .map(|(_, models)| models.clone())
             .unwrap_or_else(|| vec![ModelChoice { id: None, label: "Default".to_string() }])
-    }
-
-    /// The provider of the session that is shown.
-    fn active_provider(&self) -> Provider {
-        self.sessions.get(self.active).map(|session| session.info.provider).unwrap_or(self.settings.provider)
     }
 
     /// The shell calls this on every other open panel when one panel changed the settings.
@@ -326,18 +360,94 @@ impl ClaudePanel {
         }
     }
 
-    /// The shell calls this every render with whether agentic mode is on, so the panel always
-    /// matches regardless of when the mode was toggled or the ticket switched.
-    pub fn set_wide(&mut self, wide: bool, cx: &mut Context<Self>) {
-        if self.wide != wide {
+    /// The shell calls this every render with whether agentic mode is on and what shows next to
+    /// the conversation there, so the panel always draws for the layout it is in.
+    pub fn set_layout(&mut self, wide: bool, beside: Beside, cx: &mut Context<Self>) {
+        if self.wide != wide || self.beside != beside {
             self.wide = wide;
+            self.beside = beside;
             cx.notify();
+        }
+    }
+
+    /// Focuses the message box of the shown session.
+    pub fn focus_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get(self.active) {
+            session.input.update(cx, |input, cx| input.focus(window, cx));
         }
     }
 
     /// A turn is in progress in one of the sessions.
     pub fn is_running(&self) -> bool {
         self.sessions.iter().any(|session| session.running)
+    }
+
+    /// Every session of this ticket, in the order of the tabs.
+    pub fn session_rows(&self) -> Vec<SessionRow> {
+        let now = now_unix();
+        let row = |(ix, session): (usize, &Session)| {
+            let status = render::status_of(session);
+            let working = session.items.iter().rev().find_map(|item| match item {
+                Item::Tools(group) => group.rows.iter().rev().find(|row| row.ok.is_none()),
+                _ => None,
+            });
+            let last_used = || {
+                let id = session.info.id.as_deref()?;
+                self.history.iter().find(|past| past.id == id).map(|past| logic::ago(now, past.modified_unix))
+            };
+            let line = match status {
+                ui::Status::NeedsYou => session.waits_for().unwrap_or("Needs you").to_string(),
+                ui::Status::Working => match working {
+                    Some(row) => format!("{} {}", logic::doing(&row.line.verb), row.line.detail),
+                    None => "Working".to_string(),
+                },
+                ui::Status::Failed => "Stopped with an error".to_string(),
+                ui::Status::Done => session.ended.map_or("Finished".to_string(), |at| format!("Finished {}", logic::ago(now, at))),
+                ui::Status::Idle if session.items.is_empty() && session.info.id.is_none() => "Not started".to_string(),
+                ui::Status::Idle => match session.ended {
+                    Some(at) => format!("Finished {}", logic::ago(now, at)),
+                    None => last_used().map_or("Finished".to_string(), |ago| format!("Last used {ago}")),
+                },
+            };
+            SessionRow {
+                key: session.key,
+                title: tab_title(&session.info),
+                status,
+                line: line.into(),
+                clock: session.turn_started.filter(|_| session.running).map(|at| logic::clock(at.elapsed())),
+                active: ix == self.active,
+                provider: session.info.provider,
+            }
+        };
+        self.sessions.iter().enumerate().map(row).collect()
+    }
+
+    /// The latest earlier sessions that are not open, for the end of the shell's list; read from
+    /// disk the first time.
+    pub fn earlier_sessions(&mut self, count: usize, cx: &mut Context<Self>) -> Vec<PastSession> {
+        if !self.history_loaded && !self.history_loading {
+            self.read_history(cx);
+        }
+        let open = |past: &PastSession| self.sessions.iter().any(|session| session.info.id.as_deref() == Some(past.id.as_str()));
+        self.history.iter().filter(|past| !open(past)).take(count).cloned().collect()
+    }
+
+    /// Something was said in the shown session: there can be changes to look at.
+    pub fn started(&self) -> bool {
+        self.sessions.get(self.active).is_some_and(|session| session.running || session.info.id.is_some() || !session.items.is_empty())
+    }
+
+    /// Something was asked in one of the sessions.
+    pub fn started_any(&self) -> bool {
+        self.sessions.iter().any(|session| session.running || session.info.id.is_some() || !session.items.is_empty())
+    }
+
+    /// How full the shown session's context is, and that in words.
+    pub fn context_fill(&self, cx: &App) -> Option<(f64, String)> {
+        let context = self.sessions.get(self.active)?.context.as_ref()?;
+        let window = logic::context_window(context.model.as_deref(), &cx.try_global::<ClaudeUsage>()?.windows);
+        let fraction = logic::fraction(context.tokens, window)?;
+        Some((fraction, render::context_line(context, window, Some(fraction))))
     }
 
     /// The key of the session whose tab is shown.
@@ -354,6 +464,11 @@ impl ClaudePanel {
         self.history_open = false;
         self.select(ix, window, cx);
         true
+    }
+
+    /// The same for a place in the row of tabs, as the saved sessions of a ticket have.
+    pub fn show_session_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(ix, window, cx);
     }
 
     /// The shown session is in view (the shell shows this panel in the active window): its tab
@@ -518,8 +633,8 @@ impl ClaudePanel {
         self.next_key += 1;
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder(input_placeholder(info.provider))
-                .auto_grow(3, 10)
+                .placeholder(input_placeholder(info.provider, false, false))
+                .auto_grow(2, 10)
                 .submit_on_enter(true)
         });
         let input_events = cx.subscribe_in(&input, window, move |this, _input, event: &InputEvent, window, cx| {
@@ -550,6 +665,7 @@ impl ClaudePanel {
             running: false,
             turn: 0,
             turn_started: None,
+            ended: None,
             quiet_since: None,
             turn_tokens: (0, 0),
             message_tokens: HashMap::new(),
@@ -559,6 +675,7 @@ impl ClaudePanel {
             unsent: None,
             queue: Vec::new(),
             queue_paused: false,
+            placeholder: String::new(),
             send_next: false,
             queue_scroll: ScrollHandle::new(),
             attention: None,
@@ -596,11 +713,11 @@ impl ClaudePanel {
         };
         let resolved_model =
             self.sessions.get(self.active).and_then(known).or_else(|| self.sessions.iter().rev().find_map(known));
-        // Claude always starts on a concrete model: the settings' default, else the latest.
+        // Claude always starts on a concrete model: the settings' default, else the CLI's.
         let model = self
             .settings
             .default_model_for(provider)
-            .or_else(|| (provider == Provider::Claude).then(|| api::LATEST_CLAUDE_MODEL.to_string()));
+            .or_else(|| (provider == Provider::Claude).then(|| api::default_claude_model()));
         SessionInfo {
             provider,
             model,
@@ -622,7 +739,7 @@ impl ClaudePanel {
     }
 
     /// The plus: a new session in a new tab.
-    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let info = self.new_info();
         let session = self.make_session(info, window, cx);
         self.sessions.push(session);
@@ -672,7 +789,7 @@ impl ClaudePanel {
     }
 
     /// Opens a conversation from Claude Code's history as a tab, or shows its tab when it is open.
-    fn open_past(&mut self, past: PastSession, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_past(&mut self, past: PastSession, window: &mut Window, cx: &mut Context<Self>) {
         self.history_open = false;
         if let Some(ix) = self.sessions.iter().position(|s| s.info.id.as_deref() == Some(past.id.as_str())) {
             self.select(ix, window, cx);
@@ -685,7 +802,7 @@ impl ClaudePanel {
         self.select(self.sessions.len() - 1, window, cx);
     }
 
-    fn request_close(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn request_close(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.request_end(key, End::Close, window, cx);
     }
 
@@ -773,8 +890,8 @@ impl ClaudePanel {
         let width = (viewport.width * 0.8).min(px(1200.)).max(px(320.));
         let height = (viewport.height * 0.72).max(px(240.));
         window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .text_size(theme::font_size()).title(name.clone())
+            ui::dialog(dialog)
+                .title(name.clone())
                 .w(width)
                 .overlay_closable(true)
                 .child(div().id("claude-image-preview").test_support().h(height).min_h_0().child(view.clone()))
@@ -1418,7 +1535,10 @@ impl ClaudePanel {
     /// The CLI of `provider` was updated: its sessions that have a process run the old program,
     /// so they start the new one (and resume) before their next turn. Returns whether there was
     /// such a session.
-    pub fn cli_updated(&mut self, provider: Provider) -> bool {
+    pub fn cli_updated(&mut self, provider: Provider, cx: &mut Context<Self>) -> bool {
+        if provider == Provider::Claude {
+            self.refresh_models(true, cx);
+        }
         let mut any = false;
         for session in self.sessions.iter_mut().filter(|session| session.info.provider == provider && session.claude.is_some()) {
             session.stale = true;
@@ -1520,7 +1640,7 @@ impl ClaudePanel {
             let session = &mut self.sessions[ix];
             session.info = info;
             session.stale = false;
-            session.input.update(cx, |input, cx| input.set_placeholder(input_placeholder(provider), window, cx));
+            session.input.update(cx, |input, cx| input.set_placeholder(input_placeholder(provider, false, false), window, cx));
             self.emit_sessions(cx);
             cx.notify();
             return;
@@ -1689,8 +1809,18 @@ impl ClaudePanel {
         if open {
             self.permission_open = false;
             self.usage_open = false;
+            self.provider_open = false;
+            self.model_open = false;
+            self.older_models = false;
         }
         match picker {
+            Picker::Provider => self.provider_open = open,
+            Picker::Model => {
+                self.model_open = open;
+                if open {
+                    self.refresh_models(false, cx);
+                }
+            }
             Picker::Permissions => self.permission_open = open,
             Picker::Usage => self.usage_open = open,
         }
@@ -1699,10 +1829,11 @@ impl ClaudePanel {
     }
 }
 
-/// The popover pickers under the input. Provider, model and effort are chosen in a popup menu
-/// of their own.
+/// The popover pickers under the input.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Picker {
+    Provider,
+    Model,
     Permissions,
     Usage,
 }
@@ -1741,7 +1872,7 @@ fn image_format(media_type: &str) -> Option<ImageFormat> {
     }
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 

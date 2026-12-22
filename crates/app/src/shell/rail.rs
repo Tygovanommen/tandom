@@ -19,7 +19,7 @@ use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
 
 /// Room above the first badge and below the last one (the bottom fade covers it).
-fn rail_pad_top() -> Pixels { px(6.) }
+fn rail_pad_top() -> Pixels { px(8.) }
 fn rail_pad_bottom() -> Pixels { px(28.) }
 /// How many tickets a hover card lists before it says "+N more".
 const CARD_TICKETS: usize = 8;
@@ -96,13 +96,12 @@ impl Shell {
                             .id(ui::eid("rail-dot", rail))
                             .test_support()
                             .absolute()
-                            .top(px(-2.))
-                            .right(px(-2.))
-                            .size(px(10.))
+                            .top(px(-4.))
+                            .right(px(-4.))
+                            .p(px(1.))
                             .rounded_full()
-                            .bg(theme::accent())
-                            .border(px(2.))
-                            .border_color(theme::ground()),
+                            .bg(theme::ground())
+                            .child(ui::status(ui::Status::Done, px(11.))),
                     )
                 })
                 .on_hover_change(move |hovered, window, cx| {
@@ -182,11 +181,11 @@ impl Shell {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(theme::rail_badge())
-                .rounded(px(7.))
+                .size(theme::tool_size())
+                .rounded(theme::radius())
                 .cursor_pointer()
                 .active(|s| s.opacity(0.8))
-                .child(ui::glyph(icon, px(14.), theme::text_soft()))
+                .child(ui::glyph(icon, theme::tool_icon(), theme::muted()))
         };
 
         div()
@@ -197,7 +196,7 @@ impl Shell {
             .flex_none()
             .flex_col()
             .items_center()
-            .pb(px(6.))
+            .pb(px(4.))
             .child(
                 div()
                     .relative()
@@ -221,7 +220,14 @@ impl Shell {
                                 this.rail_hover = None;
                                 cx.notify();
                             }))
-                            .children(badges),
+                            .children(badges)
+                            // The switcher's menu: every workspace, New workspace, Open folder
+                            // and Clone repository.
+                            .child(
+                                tool("rail-add", assets::ICON_PLUS)
+                                    .tooltip(|window, cx| Tooltip::new("Open a workspace").build(window, cx))
+                                    .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::AllWorkspaces, window, cx))),
+                            ),
                     )
                     .when(offset < px(-1.), |list| list.child(fade(true, px(24.))))
                     .when(max > px(0.) && offset > -max + px(1.), |list| list.child(fade(false, px(36.)))),
@@ -239,14 +245,14 @@ impl Shell {
             // PhpStorm's Git tool window, in the same place at the bottom: one of the two shows.
             .when(has_ticket && self.has_git_repo(), |rail| rail.child(
                 tool("toggle-git-panel", assets::ICON_GIT_BRANCH)
-                    .mt(px(2.))
+                    .mt(px(10.))
                     .when(!self.state.agentic_mode && self.state.terminal_open && self.bottom == BottomTool::Git, |b| b.bg(theme::raised()))
                     .tooltip(|window, cx| Tooltip::new("Git").build(window, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_git_panel(window, cx))),
             ))
             .child(
                 tool("settings", assets::ICON_GEAR)
-                    .mt(px(if has_ticket { 2. } else { 4. }))
+                    .mt(px(if has_ticket { 10. } else { 4. })).mb(px(6.))
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
     }
@@ -263,18 +269,14 @@ impl Shell {
 
         let shown = ws.tickets.iter().take(CARD_TICKETS);
         let rows = shown.map(|ticket| {
-            let (label, colour) = match self.summary(ticket) {
-                Some(summary) if summary.is_clean() && summary.ahead == 0 => (summary.label(), theme::text_soft()),
-                Some(summary) => (summary.label(), theme::amber_text()),
-                None => ("…".to_string(), theme::text_soft()),
-            };
+            let label = self.summary(ticket).map_or("…".to_string(), |summary| summary.label());
             div()
                 .flex()
                 .justify_between()
                 .gap(px(12.))
                 .text_size(theme::font_small())
                 .child(div().min_w_0().truncate().child(ticket.name.clone()))
-                .child(div().flex_none().text_color(colour).child(label))
+                .child(div().flex_none().text_color(theme::text_soft()).child(label))
         });
         let more = ws.tickets.len().saturating_sub(CARD_TICKETS);
         let repos: Vec<&str> = ws.tickets.first().map(|main| main.repos.iter().map(|r| r.name.as_str()).collect()).unwrap_or_default();

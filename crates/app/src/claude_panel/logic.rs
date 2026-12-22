@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tandom_core::api::{
     is_command_name, local_moment, AgentEntry, ClaudeSettings, LocalMoment, ModelChoice, PastSession, Provider, SlashCommand, Sound,
-    LATEST_CLAUDE_MODEL,
+    default_claude_model,
 };
 
 /// The tab title of a session nothing was sent in yet.
@@ -238,6 +238,24 @@ pub fn line_totals(files: &[ChangedFile]) -> (u32, u32) {
     files.iter().fold((0, 0), |(added, removed), file| (added + file.added, removed + file.removed))
 }
 
+/// What a call that waits for permission wants: "Claude wants to run a command in backend".
+pub fn permission_title(provider: &str, tool: &str, line: &ToolLine) -> String {
+    let what = match tool {
+        "Bash" => "run a command".to_string(),
+        "Edit" | "MultiEdit" | "NotebookEdit" => "edit a file".to_string(),
+        "Write" => "write a file".to_string(),
+        "Read" => "read a file".to_string(),
+        "WebFetch" => "read a web page".to_string(),
+        "WebSearch" => "search the web".to_string(),
+        "" => "go on".to_string(),
+        other => format!("use {other}"),
+    };
+    match line.repo.as_str() {
+        "" => format!("{provider} wants to {what}"),
+        repo => format!("{provider} wants to {what} in {repo}"),
+    }
+}
+
 /// The title of the Changes card: "3 files changed in 2 repos".
 pub fn changes_title(files: &[ChangedFile]) -> String {
     let count = if files.len() == 1 { "1 file changed".to_string() } else { format!("{} files changed", files.len()) };
@@ -463,6 +481,19 @@ fn moment_label(now: LocalMoment, then: LocalMoment) -> String {
     }
 }
 
+/// The verb of a call that still runs: "Editing" for "Edit".
+pub fn doing(verb: &str) -> &str {
+    match verb {
+        "Read" => "Reading",
+        "Edit" => "Editing",
+        "Create" => "Creating",
+        "Run" => "Running",
+        "Search" | "Find" => "Searching",
+        "Agent" => "Subagent:",
+        other => other,
+    }
+}
+
 /// "5 min ago", "3 h ago", "2 days ago" for the resume starter and the usage limits.
 pub fn ago(now_unix: u64, then_unix: u64) -> String {
     let seconds = now_unix.saturating_sub(then_unix);
@@ -479,16 +510,6 @@ pub fn ago(now_unix: u64, then_unix: u64) -> String {
         3600..=86_399 => format!("{} h ago", seconds / 3600),
         _ => plural(seconds / 86_400, "day"),
     }
-}
-
-/// The label of a model id among `models` (a provider's picker list); an id that is not listed
-/// is shown as it is.
-pub fn model_label(models: &[ModelChoice], id: Option<&str>) -> String {
-    models
-        .iter()
-        .find(|choice| choice.id.as_deref() == id)
-        .map(|choice| choice.label.clone())
-        .unwrap_or_else(|| id.unwrap_or("Default").to_string())
 }
 
 /// A short name for the model id the CLI reports: `claude-opus-5-5` gives "Opus 5.5",
@@ -571,7 +592,7 @@ pub const CODEX_DEFAULT_MODEL_HINT: &str = "Codex's own default model";
 
 /// The label of the model button: `chosen` is the session's model, `resolved` the model id the
 /// CLI last reported, `models` the provider's picker list. A Claude session always runs on a
-/// concrete model: with none chosen it is the latest ([`LATEST_CLAUDE_MODEL`]). Only Codex keeps
+/// concrete model: with none chosen it is the CLI's default ([`default_claude_model`]). Only Codex keeps
 /// a "Default", named once the CLI reports what it stands for.
 pub fn picker_label(
     provider: Provider,
@@ -580,10 +601,10 @@ pub fn picker_label(
     resolved: Option<&str>,
 ) -> PickerLabel {
     let chosen = match (chosen, provider) {
-        (None, Provider::Claude) => Some(LATEST_CLAUDE_MODEL),
-        (chosen, _) => chosen,
+        (None, Provider::Claude) => Some(default_claude_model()),
+        (chosen, _) => chosen.map(String::from),
     };
-    match chosen {
+    match chosen.as_deref() {
         Some(id) => {
             let listed = models.iter().find(|choice| choice.id.as_deref() == Some(id));
             let main = listed.map(|choice| choice.label.clone()).unwrap_or_else(|| friendly_model(id));
@@ -691,6 +712,17 @@ pub fn session_permission_mode(provider: Provider, own: Option<&str>, settings: 
         .unwrap_or_else(|| settings.permission_mode_for(provider))
 }
 
+/// What a family of Claude models is for, in the model picker; empty for one we do not know.
+pub fn model_hint(family: &str) -> &'static str {
+    match family {
+        "Fable" => "For the hardest work",
+        "Opus" => "For complex work",
+        "Sonnet" => "Faster, for everyday work",
+        "Haiku" => "Quickest answers",
+        _ => "",
+    }
+}
+
 /// The label of an effort level in the pickers ("Default" for none); an unknown one is shown as
 /// it is.
 pub fn effort_label(id: Option<&str>) -> String {
@@ -790,18 +822,6 @@ pub fn limit_label(kind: &str) -> String {
         "seven_day" => "Weekly limit".to_string(),
         other => match other.strip_prefix("seven_day_") {
             Some(model) => format!("Weekly limit ({})", capitalized(model)),
-            None => capitalized(&other.replace('_', " ")),
-        },
-    }
-}
-
-/// The name of a usage limit on the input box's button: "5h", "Week", "Week Opus".
-pub fn limit_short(kind: &str) -> String {
-    match kind {
-        "five_hour" => "5h".to_string(),
-        "seven_day" => "Week".to_string(),
-        other => match other.strip_prefix("seven_day_") {
-            Some(model) => format!("Week {}", capitalized(model)),
             None => capitalized(&other.replace('_', " ")),
         },
     }
@@ -1002,15 +1022,15 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use tandom_core::api::{self, claude_models, ClaudeSettings, LocalMoment, ModelChoice, PastSession, Provider, Sound};
+    use tandom_core::api::{claude_models, ClaudeSettings, LocalMoment, ModelChoice, PastSession, Provider, Sound};
 
     use super::{
-        history_day, history_rows, history_when, moment_label, HistoryRow, link_file, split_line, ago, denied_reason, effort_hint, effort_label, friendly_model, login_needed, model_label,
+        history_day, history_rows, history_when, moment_label, HistoryRow, link_file, split_line, ago, denied_reason, effort_hint, effort_label, friendly_model, login_needed,
         pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
         sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
         CODEX_DEFAULT_MODEL_HINT, prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
     };
-    use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
+    use super::{compact_tokens, context_window, fraction, level, limit_label, percent, resets_in, Level};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
     use super::{completion_trigger, matching_agents, matching_commands, PanelCommand, mention_path, mention_text, CompletionKind, Trigger};
     use tandom_core::api::{AgentEntry, SlashCommand};
@@ -1188,9 +1208,6 @@ mod tests {
         assert_eq!(limit_label("seven_day"), "Weekly limit");
         assert_eq!(limit_label("seven_day_opus"), "Weekly limit (Opus)");
         assert_eq!(limit_label("overage"), "Overage");
-        assert_eq!(limit_short("five_hour"), "5h");
-        assert_eq!(limit_short("seven_day"), "Week");
-        assert_eq!(limit_short("seven_day_sonnet"), "Week Sonnet");
     }
 
     #[test]
@@ -1360,10 +1377,9 @@ mod tests {
 
     #[test]
     fn model_button() {
-        // Claude always shows a concrete model+version; with none chosen it is the latest
+        // Claude always shows a concrete model+version; with none chosen it is the default
         let latest = picker_label(Provider::Claude, &claude_models(), None, None);
         assert_eq!((latest.main.as_str(), latest.detail.as_deref()), ("Opus 5.6", None));
-        assert_eq!(latest.main, model_label(&claude_models(), Some(api::LATEST_CLAUDE_MODEL)));
         assert_eq!(latest.hint, "Model for this session");
 
         // a chosen version shows by its family-and-version label; a full id outside the list is
@@ -1426,8 +1442,6 @@ mod tests {
         assert_eq!(ago(1_000_000, 1_000_000 - 86_400), "1 day ago");
         assert_eq!(ago(1_000_000, 1_000_000 - 3 * 86_400), "3 days ago");
         assert_eq!(ago(5, 10), "just now");
-        assert_eq!(model_label(&claude_models(), Some("claude-opus-5-5")), "Opus 5.5");
-        assert_eq!(model_label(&claude_models(), Some("claude-x-1")), "claude-x-1");
         assert_eq!(permission_label("acceptEdits"), "Accept edits");
         assert_eq!(permission_label("bypassPermissions"), "Full access");
         assert_eq!(permission_label("odd"), "odd");

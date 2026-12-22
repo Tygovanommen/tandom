@@ -1219,7 +1219,8 @@ clones the dialog can not be closed (`keyboard(false)`, no close button; the bui
 | `claude_permission_modes() -> Vec<PermissionChoice { id, label, hint }>` | *instant*. `acceptEdits`, `plan`, `manual`, `auto`, `bypassPermissions` ("Full access"). Checked with a real CLI: `--permission-mode bypassPermissions` alone is enough in `-p` mode (no `--dangerously-skip-permissions`); `init` reports it and a Bash call `acceptEdits` denied runs. `dontAsk` is not offered (in `-p` it is `manual`). |
 | `is_full_access(mode) -> bool` | *instant*. True for `bypassPermissions`; the panel shows that mode in red. |
 | `session.session_id() -> Option<String>` | *instant*. `None` until the CLI reported it; prefer the `SessionStarted` event. |
-| `claude_models() -> Vec<ModelChoice>` | *instant*. For the picker: Default (`id: None`), `fable`, `opus`, `sonnet`, `haiku`. |
+| `claude_models() -> Vec<ModelChoice>` | *instant*. For the picker: the models the installed Claude Code lists ("Opus 5.6"), by full id; a short built-in list until it answered. |
+| `refresh_claude_models(&options, force)` | *blocking*, ~0.1 s, no model call. Asks the CLI for that list (at most every 10 min unless `force`) and keeps it in `claude-models.json` for `restore_claude_models()` at the next start. |
 | `ModelChoice { id, label }` | `id` goes into `ClaudeOptions::model` / `set_model`. |
 | `Attachment::File(path)` | Not inlined: the absolute path is appended to the prompt under "Attached files:". |
 | `Attachment::Image { media_type, data, name }` | Sent as a base64 image block. PNG, JPEG, GIF, WebP; at most 5 MB, else `send` errors. |

@@ -23,7 +23,12 @@ pub const GROUND: u32 = 0x131416;
 pub const PANEL: u32 = 0x1e1f22;
 pub const RAISED: u32 = 0x2b2d30;
 pub const HOVER: u32 = 0x26282c;
-pub const SELECTED: u32 = 0x2e436e;
+/// Selected rows on a panel: neutral, so that the workspace accent stays the only colour with a meaning.
+pub const SELECTED: u32 = 0x33363b;
+/// The same on a raised surface (menus, popovers, segmented switches).
+pub const SELECTED_RAISED: u32 = 0x3b3e44;
+/// Selected text, in editors, inputs and the terminal.
+pub const TEXT_SELECTION: u32 = 0x2e436e;
 pub const BORDER: u32 = 0x2b2d30;
 pub const BORDER_INPUT: u32 = 0x393b40;
 pub const BORDER_POPOVER: u32 = 0x43454a;
@@ -43,7 +48,7 @@ pub const WHITE: u32 = 0xffffff;
 pub const SCROLL_THUMB: u32 = 0x43454a;
 pub const SCROLL_THUMB_HOVER: u32 = 0x55585e;
 pub const CODE_PLAIN: u32 = 0xbcbec4;
-pub const LINE_NUMBER: u32 = 0x6f737a;
+pub const LINE_NUMBER: u32 = 0x868a92;
 
 // Kept for code written against the first version of this file.
 pub const BACKGROUND: u32 = GROUND;
@@ -60,23 +65,26 @@ pub fn font_small() -> Pixels { px(12.) }
 pub fn font_tiny() -> Pixels { px(11.) }
 pub fn mono_font_size() -> Pixels { px(13.) }
 pub fn title_bar_height() -> Pixels { px(40.) }
-pub fn tab_bar_height() -> Pixels { px(36.) }
+pub fn tab_bar_height() -> Pixels { px(40.) }
 pub fn tab_height() -> Pixels { px(26.) }
 pub fn row_height() -> Pixels { px(26.) }
 /// Rows of the file tree and the search results (round 2: tighter than list rows elsewhere).
-pub fn tree_row_height() -> Pixels { px(24.) }
+pub fn tree_row_height() -> Pixels { px(25.) }
 pub fn tree_indent() -> Pixels { px(16.) }
 /// The least room a branch name needs next to a repo name; with less it is not shown.
 pub fn branch_min_width() -> Pixels { px(44.) }
 pub fn icon_size() -> Pixels { px(16.) }
+/// The glyph of an icon button in a bar, and the button around it.
+pub fn tool_icon() -> Pixels { px(15.) }
+pub fn tool_size() -> Pixels { px(28.) }
 pub fn chevron_size() -> Pixels { px(10.) }
 pub fn rail_width() -> Pixels { px(34.) }
 pub fn rail_badge() -> Pixels { px(24.) }
-pub fn rail_gap() -> Pixels { px(7.) }
+pub fn rail_gap() -> Pixels { px(10.) }
 pub fn bar_height() -> Pixels { title_bar_height() }
 /// Room for the traffic lights on macOS.
 #[cfg(target_os = "macos")]
-pub fn title_bar_left() -> Pixels { px(84.) }
+pub fn title_bar_left() -> Pixels { px(94.) }
 #[cfg(not(target_os = "macos"))]
 pub fn title_bar_left() -> Pixels { px(10.) }
 
@@ -153,6 +161,26 @@ pub fn hover() -> Hsla {
 }
 pub fn selected() -> Hsla {
     hsla(SELECTED)
+}
+/// A button that deletes something.
+pub fn danger_bg() -> Hsla {
+    hsla(0x4a2a28)
+}
+
+/// What was searched for, marked in a line of text.
+pub fn match_bg() -> Hsla {
+    hsla(0x54452a)
+}
+
+pub fn match_text() -> Hsla {
+    hsla(0xffe2ae)
+}
+
+pub fn selected_raised() -> Hsla {
+    hsla(SELECTED_RAISED)
+}
+pub fn text_selection() -> Hsla {
+    hsla(TEXT_SELECTION)
 }
 pub fn border() -> Hsla {
     hsla(BORDER)
@@ -298,7 +326,7 @@ const SYNTAX_THEME: &str = r##"{
         "boolean": {"color": "#cf8e6d"},
         "constant": {"color": "#c77dbb"},
         "function": {"color": "#56a8f5"},
-        "constructor": {"color": "#dfe1e5"},
+        "constructor": {"color": "#bcbec4"},
         "string": {"color": "#6aab73"},
         "string.escape": {"color": "#cf8e6d"},
         "string.regex": {"color": "#6aab73"},
@@ -308,11 +336,11 @@ const SYNTAX_THEME: &str = r##"{
         "variable": {"color": "#c77dbb"},
         "variable.special": {"color": "#cf8e6d"},
         "property": {"color": "#c77dbb"},
-        "comment": {"color": "#7a7e85"},
-        "comment.doc": {"color": "#7a7e85"},
-        "type": {"color": "#dfe1e5"},
-        "enum": {"color": "#dfe1e5"},
-        "variant": {"color": "#dfe1e5"},
+        "comment": {"color": "#8b9098"},
+        "comment.doc": {"color": "#8b9098"},
+        "type": {"color": "#bcbec4"},
+        "enum": {"color": "#bcbec4"},
+        "variant": {"color": "#bcbec4"},
         "tag": {"color": "#d5b778"},
         "tag.doctype": {"color": "#d5b778"},
         "attribute": {"color": "#bcbec4"},
@@ -369,7 +397,7 @@ pub fn apply(cx: &mut App) {
         t.input = border_input(); // border colour of inputs
         t.ring = accent(); // focus ring
         t.caret = text();
-        t.selection = selected();
+        t.selection = text_selection();
         t.muted = raised();
         t.muted_foreground = muted();
         t.accent = hover(); // hover background of ghost buttons, menu items
@@ -382,7 +410,7 @@ pub fn apply(cx: &mut App) {
         t.secondary = raised();
         t.secondary_hover = border_input();
         t.secondary_active = border_input();
-        t.secondary_foreground = text();
+        t.secondary_foreground = muted(); // the close button of a dialog
         t.link = accent();
         // Buttons have their own colour slots; they do not follow primary/secondary.
         t.button = hsla(BORDER_INPUT);
@@ -400,6 +428,7 @@ pub fn apply(cx: &mut App) {
         t.success = green();
         t.warning = amber_text();
 
+        t.overlay = hsla(0x0c0d0e).opacity(0.55); // behind a dialog
         t.popover = raised(); // dialogs, menus, tooltips
         t.popover_foreground = text();
 

@@ -5,9 +5,11 @@ GitHub would; every call is logged in $FAKE_GH_STATE.log. Nothing goes over the 
 
 Set up by scripts/pulls-demo.sh, which puts it on the PATH as `gh`.
 """
-import json, os, re, sys
+import fcntl, json, os, re, subprocess, sys
 
 STATE = os.environ["FAKE_GH_STATE"]
+lock = open(STATE + ".lock", "w")  # until this exits: the app asks several things at once
+fcntl.flock(lock, fcntl.LOCK_EX)
 state = json.load(open(STATE))
 args = sys.argv[1:]
 body = json.loads(sys.stdin.read() or "{}") if "--input" in args else {}
@@ -44,6 +46,45 @@ def comment(text):
     return {"id": f"c{state['next']}", "databaseId": state["next"], "body": text, "createdAt": "2026-12-22T09:00:00Z", "submittedAt": "2026-12-22T09:00:00Z", "author": {"login": state["me"]}}
 
 
+def git(repo, *args):
+    """git in the bare repo that stands in for github.com/acme/<repo> (see pulls-demo.sh)."""
+    remote = os.path.join(os.path.dirname(os.path.abspath(STATE)), "projects", ".remotes", repo.split("/")[1] + ".git")
+    out = subprocess.run(["git", "-C", remote, *args], capture_output=True, text=True)
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def follow_pushes(repo):
+    """An open pull request has what was pushed to its branch since."""
+    for pr in state["repos"].get(repo, []):
+        head = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + pr["headRefName"]) if pr["state"] == "OPEN" else ""
+        if head and head != pr["headRefOid"]:
+            pr["headRefOid"] = head
+            git(repo, "update-ref", f"refs/pull/{pr['number']}/head", head)
+
+
+def open_pull(repo, new):
+    prs, head, base = state["repos"][repo], new["head"], new["base"]
+    oid, base_oid = (git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + b) for b in (head, base))
+    if not oid or not base_oid:
+        fail(f"Validation Failed: {'base' if oid else 'head'} invalid")
+    if any(p["state"] == "OPEN" and p["headRefName"] == head for p in prs):
+        fail(f"Validation Failed: A pull request already exists for {repo.split('/')[0]}:{head}.")
+    if git(repo, "rev-list", "--count", f"{base_oid}..{oid}") == "0":
+        fail(f"Validation Failed: No commits between {base} and {head}")
+    number = max([p["number"] for p in prs], default=0) + 1
+    name = repo.split("/")[1]
+    check = {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": f"https://github.com/{repo}/actions/job/{number + 800}", "databaseId": number + 800, "checkSuite": {"app": {"slug": "github-actions"}, "workflowRun": {"workflow": {"name": "CI"}}}}
+    pr = {"id": f"PR_{name}_{number}", "number": number, "title": new["title"], "url": f"https://github.com/{repo}/pull/{number}", "state": "OPEN", "isDraft": new.get("draft") == "true",
+        "baseRefName": base, "headRefName": head, "baseRefOid": base_oid, "headRefOid": oid, "body": new.get("body", ""), "isCrossRepository": False, "mergeable": "MERGEABLE",
+        "author": {"login": state["me"]}, "autoMergeRequest": None, **{k: {"nodes": []} for k in ("assignees", "labels", "reviewRequests", "latestReviews", "reviews", "comments")},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": [check]}}}}]},
+        "reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []}}
+    refresh(pr)
+    git(repo, "update-ref", f"refs/pull/{number}/head", oid)
+    prs.append(pr)
+    done({"number": number, "title": pr["title"], "html_url": pr["url"], "base": {"ref": base}, "draft": pr["isDraft"]})
+
+
 if args[:2] == ["auth", "status"]:
     print(f"github.com\n  ✓ Logged in to github.com account {state['me']} (keyring)\n  - Active account: true")
     sys.exit(0)
@@ -73,6 +114,7 @@ if "graphql" in args:
         elif name == "disablePullRequestAutoMerge":
             by_id(var["id"])["autoMergeRequest"] = None
         done({"data": {name: {"clientMutationId": None}}})
+    follow_pushes(f"{var['owner']}/{var['name']}")
     prs = state["repos"][f"{var['owner']}/{var['name']}"]
     data = {"viewer": {"login": state["me"]}}
     if "asked" in var:
@@ -99,6 +141,9 @@ if re.match(r"actions/jobs/\d+/logs", path):
     done(raw="\n".join(lines))
 if path.startswith("git/refs/heads/"):
     done()
+if path == "pulls" and method == "POST":
+    open_pull(repo, dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a in ("-f", "-F")))
+follow_pushes(repo)
 kind, number, rest = re.match(r"(pulls|issues)/(\d+)/?(.*)", path).groups()
 pr = next(p for p in state["repos"][repo] if p["number"] == int(number))
 if rest == "":

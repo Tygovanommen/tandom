@@ -7,9 +7,11 @@ mod background_tasks;
 mod cards;
 mod conflicts;
 mod git_menu;
+mod limits;
 mod log_view;
 mod pulls;
 mod rail;
+mod sessions;
 pub(crate) use rail::small_badge;
 mod title_bar;
 mod vcs;
@@ -34,7 +36,7 @@ use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Set
 use crate::theme::px;
 use crate::claude_contract::{Capture, ClaudePanelEvent, PanelContext};
 use crate::collapse::{PanelSlide, SidePanel};
-use crate::claude_panel::ClaudePanel;
+use crate::claude_panel::{Beside, ClaudePanel};
 use crate::diff_view::DiffView;
 use crate::editor_pane::{EditorEvent, EditorPane};
 use crate::file_tree::RepoRoot;
@@ -123,6 +125,8 @@ enum Menu {
     Branches,
     /// The pull requests of the active ticket, under their chip in the title bar.
     Pulls,
+    /// The usage limits, under the two circles in the title bar.
+    Limits,
 }
 
 /// A subagent still running, for the title bar's background tasks dropdown.
@@ -141,6 +145,16 @@ struct Summary {
 }
 
 impl Summary {
+    /// The same in full, for the worktree menu.
+    fn words(&self) -> String {
+        match (self.changed, self.ahead) {
+            (0, 0) => "nothing changed".to_string(),
+            (0, ahead) => format!("{ahead} to push"),
+            (changed, 0) => format!("{changed} changed"),
+            (changed, ahead) => format!("{changed} changed, {ahead} to push"),
+        }
+    }
+
     /// Empty when there is nothing to commit or push.
     fn label(&self) -> String {
         match (self.changed, self.ahead) {
@@ -149,10 +163,6 @@ impl Summary {
             (changed, 0) => format!("{changed} changed"),
             (changed, ahead) => format!("{changed} changed ↑{ahead}"),
         }
-    }
-
-    fn is_clean(&self) -> bool {
-        self.changed == 0
     }
 }
 
@@ -241,6 +251,8 @@ pub struct Shell {
     pending_pull: Option<(PathBuf, String, u64)>,
     /// Ticket folders in which Claude finished (or needs the user) and that were not shown since.
     unread: HashSet<PathBuf>,
+    /// Worktrees folded shut in agentic mode's list of sessions.
+    sessions_folded: HashSet<PathBuf>,
     rail_scroll: ScrollHandle,
     /// The rail position of the badge under the mouse.
     rail_hover: Option<usize>,
@@ -290,6 +302,8 @@ impl Shell {
         let subscriptions = vec![
             // The terminal's height is remembered when the user drags it.
             cx.subscribe(&rows, |this, rows, _: &ResizablePanelEvent, cx| this.terminal_resized(&rows, cx)),
+            // The circles of the usage limits in the title bar.
+            crate::claude_panel::observe_usage(cx, |_, cx| cx.notify()),
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     // Autosave on leaving the app, as PhpStorm does.
@@ -379,6 +393,7 @@ impl Shell {
             pending_setup: None,
             pending_pull: None,
             unread: HashSet::new(),
+            sessions_folded: HashSet::new(),
             rail_scroll: ScrollHandle::new(),
             rail_hover: None,
             rail_closing: Vec::new(),
@@ -668,6 +683,7 @@ impl Shell {
         let claude = cx.new(|cx| {
             ClaudePanel::new(
                 PanelContext {
+                    ticket_name: ticket.name.clone(),
                     ticket_dir: dir.clone(),
                     add_dirs: roots.iter().map(|r| r.dir.clone()).collect(),
                     repo_names: roots.iter().map(|r| r.name.clone()).collect(),
@@ -717,6 +733,16 @@ impl Shell {
             cx.subscribe_in(&editor, window, {
                 let dir = dir.clone();
                 move |this, _, event: &EditorEvent, window, cx| this.on_editor_event(&dir, event, window, cx)
+            }),
+            // The list of sessions shows those of every open worktree, also of one that is not
+            // on screen (the shown one draws the shell along with itself).
+            cx.observe(&claude, {
+                let dir = dir.clone();
+                move |this, _, cx| {
+                    if this.state.agentic_mode && this.active.as_deref() != Some(dir.as_path()) {
+                        cx.notify();
+                    }
+                }
             }),
             cx.subscribe_in(&claude, window, {
                 let dir = dir.clone();
@@ -1066,7 +1092,11 @@ impl Shell {
         let statuses: Vec<Option<RepoStatus>> =
             Self::repo_roots(&view.ticket).iter().map(|root| self.statuses.get(&root.dir).cloned()).collect();
         let has_git = self.has_git_repo();
-        view.editor.update(cx, |editor, cx| editor.set_has_git(has_git, cx));
+        let start = self.start_info(&view.ticket);
+        view.editor.update(cx, |editor, cx| {
+            editor.set_has_git(has_git, cx);
+            editor.set_start(start, cx);
+        });
         view.claude.update(cx, |claude, cx| claude.set_has_git(has_git, cx));
         view.files.update(cx, |files, cx| files.set_statuses(statuses, cx));
     }
@@ -1176,6 +1206,9 @@ impl Shell {
                 self.run_in_repo_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
             }
             EditorEvent::AddToClaude(captures) => self.add_to_claude(dir, captures.clone(), window, cx),
+            EditorEvent::OpenPull(repo, number) => self.open_pull(repo.clone(), *number, window, cx),
+            EditorEvent::UpdateFromBase => self.open_update_from_base(window, cx),
+            EditorEvent::MergePulls => self.open_merge_pulls(None, window, cx),
         }
     }
 
@@ -1617,7 +1650,7 @@ impl Shell {
                 this.update_in(cx, |this, window, cx| {
                     let mut running = false;
                     for view in this.views.values() {
-                        running |= view.claude.update(cx, |panel, _| panel.cli_updated(provider));
+                        running |= view.claude.update(cx, |panel, cx| panel.cli_updated(provider, cx));
                     }
                     let note = if running {
                         format!("{name} is now {now}. Open sessions use it from their next prompt.")
@@ -1869,7 +1902,7 @@ impl Shell {
             SearchModalEvent::Close => window.close_dialog(cx),
         }));
         let content = modal.clone();
-        window.open_dialog(cx, move |dialog, _, _| dialog.w(px(560.)).close_button(false).child(content.clone()));
+        window.open_dialog(cx, move |dialog, _, _| dialog.w(px(680.)).p_0().rounded(px(12.)).bg(theme::panel()).close_button(false).child(content.clone()));
         modal.update(cx, |modal, cx| modal.focus(window, cx));
         self.search_modal = Some(modal.downgrade());
     }
@@ -1922,6 +1955,12 @@ impl Shell {
         self.state.agentic_mode = !self.state.agentic_mode;
         self.agentic_review = false;
         self.claude_session_seen(window, cx);
+        // agentic mode is for asking: type at once
+        if self.state.agentic_mode {
+            if let Some(view) = self.active_view() {
+                view.claude.update(cx, |panel, cx| panel.focus_input(window, cx));
+            }
+        }
         self.save_state(cx);
         cx.notify();
     }
@@ -2093,7 +2132,7 @@ impl Shell {
         }));
         let content = dialog.clone();
         window.open_dialog(cx, move |dialog, _, _| {
-            dialog.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(480.)).overlay_closable(false).child(content.clone())
+            crate::ui::dialog(dialog).title(SharedString::from(title.clone())).w(px(440.)).overlay_closable(false).child(content.clone())
         });
         dialog.update(cx, |dialog, cx| dialog.focus_key(window, cx));
         cx.notify();
@@ -2119,8 +2158,8 @@ impl Shell {
         window.open_dialog(cx, move |d, _, cx| {
             // Closing while it clones would leave the clone running unseen.
             let busy = content.read(cx).is_busy();
-            d.text_size(theme::font_size()).title("New workspace")
-                .w(px(600.))
+            crate::ui::dialog(d).title("New workspace")
+                .w(px(670.))
                 .overlay_closable(false)
                 .keyboard(!busy)
                 .close_button(!busy)
@@ -2167,8 +2206,8 @@ impl Shell {
         window.open_dialog(cx, move |d, _, cx| {
             // Closing while it clones or moves would leave that running unseen.
             let busy = content.read(cx).is_busy();
-            d.text_size(theme::font_size()).title(SharedString::from(title.clone()))
-                .w(px(600.))
+            crate::ui::dialog(d).title(SharedString::from(title.clone()))
+                .w(px(670.))
                 .overlay_closable(false)
                 .keyboard(!busy)
                 .close_button(!busy)
@@ -2247,8 +2286,8 @@ impl Shell {
         window.open_dialog(cx, move |d, _, cx| {
             // Closing while it clones would leave the clone running unseen.
             let busy = content.read(cx).is_busy();
-            d.text_size(theme::font_size()).title("Clone repository")
-                .w(px(760.))
+            crate::ui::dialog(d).title("Clone repository")
+                .w(px(670.))
                 .overlay_closable(false)
                 .keyboard(!busy)
                 .close_button(!busy)
@@ -2338,7 +2377,7 @@ impl Shell {
             this.on_finished(ticket, *removed, window, cx);
         }));
         window.open_dialog(cx, move |d, _, _| {
-            d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(500.)).overlay_closable(false).child(dialog.clone())
+            crate::ui::dialog(d).title(SharedString::from(title.clone())).w(px(460.)).overlay_closable(false).child(dialog.clone())
         });
         cx.notify();
     }
@@ -2383,7 +2422,7 @@ fn slid(panel: ResizablePanel, slide: &PanelSlide, min: Pixels, max: Pixels) -> 
 /// A ticket's panel, drawn again only when it (or something it reads) changes, or its size does.
 /// Without this every notify anywhere in the window (a toast's countdown, a terminal's output)
 /// rebuilds every panel, the whole Claude conversation included. A panel whose look depends on
-/// something the shell sets must notify itself when that changes (`ClaudePanel::set_wide` does).
+/// something the shell sets must notify itself when that changes (`ClaudePanel::set_layout` does).
 fn cached<V: Render>(view: &Entity<V>) -> impl IntoElement {
     view.clone().cached(StyleRefinement::default().size_full())
 }
@@ -2513,9 +2552,8 @@ impl Render for Shell {
             None
         };
         let body = match self.active_view().zip(slides) {
-            // Agentic mode: just the active ticket's conversation, full-bleed like a regular chat
-            // screen (the panel itself centres and narrows its content; see `ClaudePanel::wide`).
-            // No files or terminal; a browser tab Claude or the user opened still shows, to the
+            // Agentic mode: the sessions, the conversation (the panel itself centres and narrows
+            // its content; see `ClaudePanel::wide`) and the changes. No files or terminal; a browser tab Claude or the user opened still shows, to the
             // conversation's left as it would in the normal layout. The slides above still
             // animate (unused here) so the panels are back at the right width the moment agentic
             // mode is turned off.
@@ -2523,14 +2561,30 @@ impl Render for Shell {
             // The conversation always shows here, also when its panel is hidden in the normal
             // layout: there is nothing else to show in its place (so no Hide button either).
             Some((view, _)) if self.state.agentic_mode => {
-                view.claude.update(cx, |panel, cx| panel.set_wide(true, cx));
                 #[cfg(target_os = "macos")]
                 let browser_open = view.editor.read(cx).browser_tab_open();
                 #[cfg(not(target_os = "macos"))]
                 let browser_open = false;
                 // A diff opened from the Changes card shows there too, until its tab is closed.
                 let reviewing = self.agentic_review && view.editor.read(cx).diff_tab_open();
-                if browser_open || reviewing {
+                // The side panels go when the window has no room for them next to a readable
+                // conversation: first the changes, which also make way for the editor.
+                let beside = browser_open || reviewing;
+                let room = room.width - theme::rail_width() - theme::gap() * 3.;
+                let needed = if beside { px(700.) } else { px(420.) } + sessions::sessions_width() + theme::gap();
+                let show_sessions = room >= needed;
+                let show_changes = !beside
+                    && self.has_git_repo()
+                    && view.claude.read(cx).started()
+                    && room >= needed + sessions::changes_width() + theme::gap();
+                let branches = self
+                    .active_ticket()
+                    .map(|ticket| ticket.repos.iter().filter_map(|repo| Some((repo.name.clone().into(), self.statuses.get(&repo.dir)?.branch.clone()?.into()))).collect())
+                    .unwrap_or_default();
+                let layout = Beside { sessions: show_sessions, changes: show_changes, branches };
+                view.claude.update(cx, |panel, cx| panel.set_layout(true, layout, cx));
+                view.files.read(cx).commit_panel().update(cx, |commit, cx| commit.set_beside(Some(view.claude.clone()), cx));
+                let content = if beside {
                     // Editor | conversation, half each until the (invisible) handle in the gap
                     // between them is dragged; the split then keeps its proportions as the
                     // window resizes, and for the next time the editor shows here.
@@ -2549,13 +2603,24 @@ impl Render for Shell {
                                 .size_range(px(320.) * across + half..Pixels::MAX)
                                 .child(div().size_full().pl(half).child(cached(&view.claude))),
                         );
-                    div().flex_1().min_w_0().h_full().overflow_hidden().child(columns).into_any_element()
+                    div().flex_1().min_w_0().h_full().overflow_hidden().child(columns)
                 } else {
-                    div().flex_1().min_w_0().h_full().child(cached(&view.claude)).into_any_element()
-                }
+                    div().flex_1().min_w_0().h_full().child(cached(&view.claude))
+                };
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .gap(theme::gap())
+                    .when(show_sessions, |row| row.child(self.render_sessions(window, cx)))
+                    .child(content)
+                    .when(show_changes, |row| row.children(self.render_changes(cx)))
+                    .into_any_element()
             }
             Some((view, (files, claude, terminal))) => {
-                view.claude.update(cx, |panel, cx| panel.set_wide(false, cx));
+                view.claude.update(cx, |panel, cx| panel.set_layout(false, Beside::default(), cx));
+                view.files.read(cx).commit_panel().update(cx, |commit, cx| commit.set_beside(None, cx));
                 let island = || div().size_full().bg(theme::panel()).rounded(theme::radius_panel()).overflow_hidden();
                 // The appearance paints an empty element: returning `None` would fall back to
                 // base's built-in hairline. The drag band itself stays.

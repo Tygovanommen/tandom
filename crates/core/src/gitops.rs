@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::git::{self, current_branch, GitResult, FETCH_TIMEOUT};
 
 /// Hooks (formatters, tests) can make a commit slow.
-const COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
+const COMMIT_TIMEOUT: Duration = git::CHANGE_TIMEOUT;
 
 /// Why a git menu action did not work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,7 +185,7 @@ pub fn pull(repo: &Path, rebase: bool) -> GitDone {
     let args: &[&str] = if rebase { &["pull", "--rebase"] } else { &["pull", "--ff-only"] };
     // without --rebase nothing can stop half-way
     let stopped: fn(&Path) -> bool = if rebase { rebase_in_progress } else { |_| false };
-    let (before, after) = match run_undoable(repo, FETCH_TIMEOUT, args, "rebase", stopped) {
+    let (before, after) = match run_undoable(repo, COMMIT_TIMEOUT, args, "rebase", stopped) {
         Undoable::Done { before, after } if before == after => return Ok("Already up to date.".to_string()),
         Undoable::Done { before, after } => (before.unwrap_or_default(), after.unwrap_or_default()),
         Undoable::Conflicts => return Err(GitError::new(GitErrorKind::Conflict, crate::conflicts::stopped_message(repo, "The rebase"))),
@@ -611,9 +611,13 @@ fn staged_renames(repo: &Path) -> Vec<(String, String)> {
     let mut entries = status.stdout.split('\0');
     while let Some(entry) = entries.next() {
         if entry.starts_with("2 ") {
-            let new = entry.splitn(10, ' ').last().unwrap_or_default().to_string();
+            let fields: Vec<&str> = entry.splitn(10, ' ').collect();
+            let new = fields.last().copied().unwrap_or_default().to_string();
             if let Some(old) = entries.next() {
-                renames.push((new, old.to_string()));
+                // a copy (`C75`) leaves the other file where it was
+                if fields.get(8).is_some_and(|score| score.starts_with('R')) {
+                    renames.push((new, old.to_string()));
+                }
             }
         }
     }
@@ -1418,6 +1422,12 @@ fn read_version(repo: &Path, path: &str, version: &Version, max_bytes: u64, too_
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(GitError::new(GitErrorKind::Other, format!("Could not read {path}: {e}"))),
                 Ok(meta) if meta.is_dir() => return Err(GitError::new(GitErrorKind::Invalid, format!("{path} is a folder."))),
+                // what git keeps of a link is where it points, not the file there
+                Ok(meta) if meta.is_symlink() => {
+                    use std::os::unix::ffi::OsStringExt as _;
+                    let to = std::fs::read_link(&full).map_err(|e| GitError::new(GitErrorKind::Other, format!("Could not read {path}: {e}")))?;
+                    return Ok(Some(to.into_os_string().into_vec()));
+                }
                 Ok(meta) if meta.len() > max_bytes => {
                     return Err(GitError::new(GitErrorKind::Invalid, format!("{path} {too_large}")))
                 }
@@ -1439,13 +1449,7 @@ fn read_version(repo: &Path, path: &str, version: &Version, max_bytes: u64, too_
             if size.out().parse::<u64>().unwrap_or(0) > max_bytes {
                 return Err(GitError::new(GitErrorKind::Invalid, format!("{path} {too_large}")));
             }
-            let mut cmd = crate::env::command(git::git_program());
-            cmd.current_dir(repo).args(["cat-file", "blob", &object]).env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
-            let output = cmd.output().map_err(|e| GitError::new(GitErrorKind::Other, format!("could not run git: {e}")))?;
-            if !output.status.success() {
-                return Err(GitError::new(GitErrorKind::Other, String::from_utf8_lossy(&output.stderr).trim().to_string()));
-            }
-            Ok(Some(output.stdout))
+            git::blob(repo, &object).map(Some).map_err(|e| GitError::new(GitErrorKind::Other, e))
         }
         Version::Snapshot { file, .. } => match std::fs::read(file) {
             Ok(bytes) if bytes.len() as u64 > max_bytes => Err(GitError::new(GitErrorKind::Invalid, format!("{path} {too_large}"))),
@@ -1521,6 +1525,12 @@ pub fn rollback(repo: &Path, paths: &[String]) -> GitDone {
         if change.kind == "U" {
             return Err(GitError::new(GitErrorKind::Invalid, format!("{path} has a merge conflict. Solve it first; nothing was rolled back.")));
         }
+        if change.kind == "?" && holds_repository(&repo.join(path.trim_end_matches('/'))) {
+            return Err(GitError::new(
+                GitErrorKind::Invalid,
+                format!("{path} has a git repository of its own in it, with commits that would be gone. Remove it by hand; nothing was rolled back."),
+            ));
+        }
         changes.push(change.clone());
     }
     let renames = staged_renames(repo);
@@ -1556,10 +1566,9 @@ pub fn rollback(repo: &Path, paths: &[String]) -> GitDone {
         let path = change.path.as_str();
         if change.kind == "?" {
             remove_new(path)?;
-        } else if change.kind == "R" {
-            if let Some((_, old)) = renames.iter().find(|(new, _)| new == path) {
-                restore(old)?;
-            }
+        } else if let Some((_, old)) = renames.iter().find(|(new, _)| new == path) {
+            // whatever its kind: a renamed file that was edited afterwards counts as modified
+            restore(old)?;
             if in_head(path) {
                 restore(path)?;
             } else {
@@ -1575,6 +1584,14 @@ pub fn rollback(repo: &Path, paths: &[String]) -> GitDone {
         1 => format!("Rolled back {}.", changes[0].path),
         n => format!("Rolled back {n} files."),
     })
+}
+
+/// Whether folder `dir` is, or has somewhere in it, a clone or worktree. Links are not followed.
+fn holds_repository(dir: &Path) -> bool {
+    let is_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    is_dir(dir)
+        && (dir.join(".git").symlink_metadata().is_ok()
+            || std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| holds_repository(&entry.path())))
 }
 
 // ----- remembered choices ----------------------------------------------------------------------
@@ -2247,6 +2264,13 @@ mod tests {
         assert!(work.join("a.txt").exists() && !work.join("renamed.txt").exists());
         assert_eq!(git(&work, &["status", "--porcelain"]), "");
 
+        // edited after the rename: git lists it as modified, the old name still comes back
+        git(&work, &["mv", "a.txt", "renamed.txt"]);
+        fs::write(work.join("renamed.txt"), "edited\n").unwrap();
+        rollback(&work, &["renamed.txt".to_string()]).unwrap();
+        assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "a\n");
+        assert_eq!(git(&work, &["status", "--porcelain"]), "");
+
         // Guards: nothing is touched when one path is wrong.
         fs::write(work.join("a.txt"), "edit\n").unwrap();
         for bad in ["../outside", "/abs", "", "b.txt"] {
@@ -2265,6 +2289,13 @@ mod tests {
         fs::write(outside.join("precious.txt"), "keep me\n").unwrap();
         fs::create_dir_all(work.join("linkdir")).unwrap();
         std::os::unix::fs::symlink(&outside, work.join("linkdir/to-outside")).unwrap();
+        // a clone somewhere in an untracked folder is not thrown away with it
+        std::fs::create_dir_all(work.join("nested/deep/clone/.git")).unwrap();
+        std::fs::write(work.join("nested/a.txt"), "a").unwrap();
+        let error = rollback(&work, &["nested/".to_string()]).unwrap_err();
+        assert!(error.message.contains("a git repository of its own"), "{}", error.message);
+        assert!(work.join("nested/a.txt").exists());
+        std::fs::remove_dir_all(work.join("nested")).unwrap();
         rollback(&work, &["linkdir/".to_string()]).unwrap();
         assert!(!work.join("linkdir").exists());
         assert_eq!(fs::read_to_string(outside.join("precious.txt")).unwrap(), "keep me\n");

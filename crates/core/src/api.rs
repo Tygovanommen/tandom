@@ -507,6 +507,30 @@ pub fn suggest_names(source: &str) -> SuggestedNames {
 
 pub use crate::forge::{Account, Forge, Protocol, RemoteInfo, RemoteRepo};
 
+/// *instant*. Whether [`start_sign_in`] (for Bitbucket [`save_bitbucket_token`]) works for `host`
+/// (empty: the public one).
+pub fn can_sign_in(forge: Forge, host: &str) -> bool {
+    crate::forge::login::can_sign_in(forge, host)
+}
+
+pub use crate::forge::login::SignIn;
+
+/// *blocking* (a second or two). Starts the browser login of `gh` or `glab`; [`SignIn::finish`]
+/// waits for the user there.
+pub fn start_sign_in(forge: Forge, host: &str) -> Result<SignIn, String> {
+    crate::forge::login::start(forge, host)
+}
+
+/// *blocking* (a request, git). Checks a Bitbucket API token and hands it to git's credential helper.
+pub fn save_bitbucket_token(token: &str) -> Result<(), String> {
+    crate::forge::bitbucket::sign_in(token)
+}
+
+/// *blocking* (runs `gh`, `glab` or git). Signs `user` out, for the terminal too.
+pub fn forge_sign_out(forge: Forge, host: &str, user: &str) -> Result<(), String> {
+    crate::forge::login::sign_out(forge, host, user)
+}
+
 /// *blocking* (runs `gh` or `glab`, a second or two). Who is logged in to `host` (empty: the
 /// public host) in the host's CLI, and the protocol chosen there.
 pub fn forge_account(forge: Forge, host: &str) -> Account {

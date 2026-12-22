@@ -90,8 +90,8 @@ pub enum ClaudePanelEvent {
     /// why Claude cannot continue without the user (a tool was denied for lack of permission, or
     /// the CLI needs a login), in one short line. `provider` is the session's (Claude or Codex),
     /// for the texts that name it. `tasks_running`: subagents or background commands of the turn
-    /// run on, and Claude goes on by itself when they end; the shell stays quiet and a second
-    /// `TurnFinished` follows once all of it is done.
+    /// run on, and Claude goes on by itself when they end, or the next queued prompt is sent at
+    /// once; the shell stays quiet and another `TurnFinished` follows once all of it is done.
     ///
     /// [`ClaudePanel::active_session_key`]: crate::claude_panel::ClaudePanel::active_session_key
     TurnFinished {
@@ -114,6 +114,15 @@ pub enum ClaudePanelEvent {
         session_title: String,
         provider: Provider,
         summary: String,
+    },
+    /// Claude asks the user something, mid-turn, and waits for the answer (the questions card
+    /// above the input). The shell notifies as for [`Self::NeedsPermission`]; `question` is the
+    /// first question.
+    AsksQuestion {
+        session: u64,
+        session_title: String,
+        provider: Provider,
+        question: String,
     },
     /// Claude started a dev server (its output or Claude's answer named its local address):
     /// show it in a browser tab of the ticket, unless one already shows that server.

@@ -1,20 +1,26 @@
 //! Running git and reading a checkout's state (ported from the plugin's GitRunner and RepoStatus).
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
-use wait_timeout::ChildExt;
 
 use crate::env;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 pub const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
+/// For a command that changes files or the index. Stopping one half-way does harm, and a big
+/// checkout, a smudge filter (LFS) or a hook can take minutes.
+pub const CHANGE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The git commands that get [`CHANGE_TIMEOUT`] from [`run`].
+const CHANGING: &[&str] = &[
+    "add", "am", "apply", "checkout", "cherry-pick", "clean", "commit", "merge", "rebase", "reset", "restore", "revert", "rm", "stash",
+    "switch", "worktree",
+];
 
 #[derive(Debug, Clone)]
 pub struct GitResult {
@@ -174,47 +180,46 @@ pub fn run_with_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str,
 fn run_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) -> GitResult {
     let mut cmd = env::command(git_program());
     cmd.current_dir(dir)
+        // With `no` in the user's config, new files would not count as work: finishing a ticket
+        // would call the worktree clean and delete them.
+        .args(["-c", "status.showUntrackedFiles=normal"])
         .args(args)
+        .envs(crate::forge::login::git_env(dir, args))
         .envs(envs.iter().copied())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        .env("LC_ALL", "C");
+    match crate::proc::run(cmd, None, timeout) {
+        Ok(done) => {
+            if done.status.is_none() {
+                crate::log::warn(&format!("git {} timed out after {} s in {}", args.join(" "), timeout.as_secs(), dir.display()));
+            }
+            GitResult { code: done.status.map(|status| status.code().unwrap_or(-1)), stdout: done.out(), stderr: done.err() }
+        }
         Err(e) => {
             crate::log::error(&format!("could not run git {}: {e}", args.join(" ")));
-            return GitResult { code: Some(-1), stdout: String::new(), stderr: format!("could not run git: {e}") }
+            GitResult { code: Some(-1), stdout: String::new(), stderr: format!("could not run git: {e}") }
         }
-    };
-    let mut so = child.stdout.take().unwrap();
-    let mut se = child.stderr.take().unwrap();
-    let t_out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = so.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = se.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let code = match child.wait_timeout(timeout) {
-        Ok(Some(status)) => status.code(),
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            crate::log::warn(&format!("git {} timed out after {} s in {}", args.join(" "), timeout.as_secs(), dir.display()));
-            None
-        }
-    };
-    GitResult { code, stdout: t_out.join().unwrap_or_default(), stderr: t_err.join().unwrap_or_default() }
+    }
+}
+
+/// The contents of `object` (`<rev>:<path>`) as they are, for a file that need not be text.
+pub fn blob(dir: &Path, object: &str) -> Result<Vec<u8>, String> {
+    let mut cmd = env::command(git_program());
+    cmd.current_dir(dir).args(["cat-file", "blob", object]).env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+    match crate::proc::run(cmd, None, DEFAULT_TIMEOUT) {
+        Ok(done) if done.ok() => Ok(done.stdout),
+        Ok(done) if done.status.is_none() => Err("git timed out".into()),
+        Ok(done) => Err(done.err().trim().to_string()),
+        Err(e) => Err(format!("could not run git: {e}")),
+    }
 }
 
 pub fn run(dir: &Path, args: &[&str]) -> GitResult {
-    run_timeout(dir, DEFAULT_TIMEOUT, args)
+    // `-c name=value` can come before the command
+    let command = args.iter().enumerate().find(|(ix, arg)| !arg.starts_with('-') && (*ix == 0 || args[ix - 1] != "-c"));
+    let changes = command.is_some_and(|(_, command)| CHANGING.contains(command));
+    run_timeout(dir, if changes { CHANGE_TIMEOUT } else { DEFAULT_TIMEOUT }, args)
 }
 
 /// Which of `paths` (relative to `dir`, as given) git ignores; a path inside an ignored folder

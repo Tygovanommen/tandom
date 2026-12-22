@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::config::{WorkspaceConfig, FILE_NAME};
 use crate::forge::{first_line, run_cli, Forge};
+use crate::http::encode;
 use crate::{env, git, gitops};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,7 +144,7 @@ pub fn remote_of(repo: &Path) -> Result<Remote, String> {
     } else if logged_in(Forge::GitLab, &host) {
         Forge::GitLab
     } else {
-        return Err(format!("{host} is not GitHub, GitLab or Bitbucket, or gh / glab is not logged in to it."));
+        return Err(format!("{host} is not GitHub, GitLab or Bitbucket, or you are not signed in to it (Settings → Git accounts)."));
     };
     Ok(Remote { forge, host, path })
 }
@@ -183,7 +184,7 @@ fn parse_remote_url(url: &str) -> Option<(String, String)> {
 
 fn cli(forge: Forge) -> Result<PathBuf, String> {
     env::find(forge.cli()).ok_or_else(|| {
-        format!("{} is not installed. Install it with `{}`, then log in with `{} auth login`.", forge.cli(), forge.install_hint(), forge.cli())
+        format!("{} is not installed. Install it with `{}`, then sign in in Settings → Git accounts.", forge.cli(), forge.install_hint())
     })
 }
 
@@ -213,13 +214,6 @@ fn cli_error(forge: Forge, out: &str, err: &str) -> String {
     } else {
         message
     }
-}
-
-/// `text` for a URL path or query: everything but unreserved characters is percent-encoded.
-fn encode(text: &str) -> String {
-    text.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
 }
 
 // ----- finding -------------------------------------------------------------------------------------

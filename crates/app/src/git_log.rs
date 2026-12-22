@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
@@ -26,6 +27,8 @@ use crate::diff_view::DiffSource;
 use crate::file_tree::RepoRoot;
 use crate::{assets, file_icons, theme, ui};
 
+/// How long the selection rests before the next commit is read while one is still being read.
+const DETAILS_DELAY: Duration = Duration::from_millis(80);
 /// Commits read at first; "Load more" adds as many again.
 const PAGE: usize = 1000;
 /// Width of one lane of the graph.
@@ -121,6 +124,11 @@ pub struct GitLogView {
     /// The selected commit, by hash, so a reload keeps it.
     selected: Option<String>,
     details: Option<Result<CommitDetails, SharedString>>,
+    /// The changed-files tree of `details`, as folded now.
+    file_rows: Rc<Vec<FileRow>>,
+    files_scroll: UniformListScrollHandle,
+    /// The read of `details` that is under way; replacing it drops the one before.
+    details_read: Option<Task<()>>,
     details_generation: usize,
     /// The file of the selected commit whose diff the preview tab shows.
     selected_file: Option<String>,
@@ -166,6 +174,9 @@ impl GitLogView {
             visible: Rc::default(),
             selected: None,
             details: None,
+            file_rows: Rc::default(),
+            files_scroll: UniformListScrollHandle::new(),
+            details_read: None,
             details_generation: 0,
             selected_file: None,
             folded: HashSet::new(),
@@ -300,14 +311,32 @@ impl GitLogView {
         let generation = self.details_generation;
         let dir = self.target.repo.dir.clone();
         let hash = commit.hash.clone();
-        cx.spawn(async move |this, cx| {
-            let read = cx.background_spawn(async move { gitlog::commit_details(&dir, &hash) }).await;
-            this.update(cx, |this, cx| {
+        // Going through the list with a key held down: only read where it comes to rest.
+        let wait = self.details_read.is_some().then_some(DETAILS_DELAY);
+        self.details_read = Some(cx.spawn(async move |this, cx| {
+            if let Some(wait) = wait {
+                cx.background_executor().timer(wait).await;
+            }
+            let read = cx
+                .background_spawn({
+                    let (dir, hash) = (dir.clone(), hash.clone());
+                    async move { gitlog::commit_details(&dir, &hash) }
+                })
+                .await;
+            let current = this.update(cx, |this, cx| {
                 if this.details_generation != generation {
-                    return;
+                    return false;
                 }
                 let files = read.as_ref().map(|d| d.files.clone()).unwrap_or_default();
+                let mut read = read;
+                // Read again (Refresh): the branches stay up until they are read again too.
+                if let (Ok(new), Some(Ok(old))) = (&mut read, this.details.as_mut()) {
+                    if new.hash == old.hash {
+                        (new.branches, new.more_branches) = (std::mem::take(&mut old.branches), old.more_branches);
+                    }
+                }
                 this.details = Some(read.map_err(|e| e.message.into()));
+                this.update_file_rows();
                 // Keep the file that was shown when the new commit changed it too; in a file's
                 // history show the file itself; otherwise nothing until one is clicked.
                 let wanted = commit.path.clone().or_else(|| this.target.path.clone().filter(|_| this.target.is_file));
@@ -318,10 +347,34 @@ impl GitLogView {
                     None => this.selected_file = None,
                 }
                 cx.notify();
+                true
+            });
+            // Slow in a repo with many branches or a long history, so the files do not wait for it.
+            if current.unwrap_or(false) {
+                let (branches, more) = cx.background_spawn(async move { gitlog::containing_branches(&dir, &hash) }).await;
+                this.update(cx, |this, cx| {
+                    if let (true, Some(Ok(details))) = (this.details_generation == generation, this.details.as_mut()) {
+                        (details.branches, details.more_branches) = (branches, more);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+            this.update(cx, |this, _| {
+                if this.details_generation == generation {
+                    this.details_read = None;
+                }
             })
             .ok();
-        })
-        .detach();
+        }));
+    }
+
+    /// The rows of the changed-files tree again: another commit, or a folder folded or opened.
+    fn update_file_rows(&mut self) {
+        self.file_rows = match &self.details {
+            Some(Ok(details)) => Rc::new(file_tree(&details.files, &self.folded)),
+            _ => Rc::default(),
+        };
     }
 
     fn diff_source(&self, file: &CommitFile) -> Option<DiffSource> {
@@ -536,30 +589,31 @@ impl GitLogView {
 
     fn render_side(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let side = div().id("git-log-side").w(side_width()).flex_none().flex().flex_col().border_l_1().border_color(theme::border());
-        let Some(commit) = self.selected_commit().cloned() else {
+        let Some(commit) = self.selected_commit() else {
             return side.child(message("Select a commit to see its changes.".into()));
         };
         let details = match &self.details {
             None => return side.child(message("Reading…".into())),
             Some(Err(error)) => return side.child(message(error.clone())),
-            Some(Ok(details)) if details.hash == commit.hash => details.clone(),
+            Some(Ok(details)) if details.hash == commit.hash => details,
             Some(Ok(_)) => return side.child(message("Reading…".into())),
         };
-        side.child(self.render_files(&details.files, cx)).child(self.render_details(&details, cx))
+        side.child(self.render_files(cx)).child(self.render_details(details, cx))
     }
 
     /// The changed files as PhpStorm shows them: "N files", then folders (chains of single
     /// folders joined, "crates/app") with their file count, then the files, coloured by change.
-    fn render_files(&self, files: &[CommitFile], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_files(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
-        let rows = file_tree(files, &self.folded);
+        let rows = self.file_rows.clone();
         let selected_file = self.selected_file.clone();
-        let rendered = rows.into_iter().enumerate().map(|(ix, row)| {
+        let draw = move |ix: usize, row: FileRow| {
             let indent = px(4.) + theme::tree_indent() * row.depth as f32;
             let base = |selected: bool| {
                 if selected { ui::fade(ui::eid("git-log-file", ix), theme::selected(), theme::selected()) } else { ui::fade_row(ui::eid("git-log-file", ix), theme::hover()) }
                     .flex()
                     .flex_none()
+                    .w_full()
                     .items_center()
                     .gap(px(6.))
                     .h(theme::tree_row_height())
@@ -582,6 +636,7 @@ impl GitLogView {
                                 if !this.folded.remove(&key) {
                                     this.folded.insert(key.clone());
                                 }
+                                this.update_file_rows();
                                 cx.notify();
                             })
                         })
@@ -633,16 +688,19 @@ impl GitLogView {
                         .into_any_element()
                 }
             }
-        });
+        };
         div()
             .id("git-log-files")
+            .relative()
             .flex_1()
             .min_h(px(60.))
-            .overflow_y_scroll()
             .p(px(4.))
-            .flex()
-            .flex_col()
-            .children(rendered)
+            .child(
+                uniform_list("git-log-file-rows", rows.len(), move |range, _, _| range.map(|ix| draw(ix, rows[ix].clone())).collect::<Vec<_>>())
+                    .track_scroll(&self.files_scroll)
+                    .size_full(),
+            )
+            .child(ui::scrollbar(&self.files_scroll, true))
     }
 
     /// The message and the facts of the commit, under the files.

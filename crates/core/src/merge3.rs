@@ -373,11 +373,14 @@ impl Merge {
         }
     }
 
-    /// The row (counting the blank rows that keep the panes level) where chunk `ix` starts; the
+    /// The row (counting the blank rows that keep the panes level) where each chunk starts; the
     /// same in all three panes.
-    pub fn aligned_row(&self, ix: usize) -> usize {
-        let padded: usize = self.chunks[..ix].iter().map(|c| c.rows() - c.result.len()).sum();
-        self.chunks[ix].result.start + padded
+    pub fn aligned_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.chunks.iter().scan(0, |padded, chunk| {
+            let row = chunk.result.start + *padded;
+            *padded += chunk.rows() - chunk.result.len();
+            Some(row)
+        })
     }
 }
 
@@ -507,8 +510,7 @@ mod tests {
         assert_eq!(merge.chunks[1].theirs, 3..4);
         assert_eq!(merge.chunks[2].result, 7..8);
         // the rows still line up: the first chunk has 2 result lines against 1 on each side
-        assert_eq!(merge.aligned_row(1), 4);
-        assert_eq!(merge.aligned_row(2), 7);
+        assert_eq!(merge.aligned_rows().skip(1).take(2).collect::<Vec<_>>(), [4, 7]);
     }
 
     #[test]

@@ -24,7 +24,6 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
-use wait_timeout::ChildExt;
 
 use crate::env;
 
@@ -196,7 +195,9 @@ pub fn download(release: &Release) -> Result<PathBuf, String> {
             return Err(format!("Not downloading from {url}: updates only come from GitHub's releases of {REPO}."));
         }
     }
-    let dir = cache_dir().join(&release.version);
+    // the numbers only: whatever else is in the tag must not end up in a path
+    let version = parse_version(&release.version).ok_or_else(|| format!("\"{}\" is not a version.", release.version))?;
+    let dir = cache_dir().join(format!("{}.{}.{}", version.0, version.1, version.2));
     // A half-finished earlier attempt.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
@@ -215,7 +216,31 @@ pub fn download(release: &Release) -> Result<PathBuf, String> {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(format!("The download of {} is not signed by Tandom's release key, so it is not installed.", asset.name));
     }
-    unpack(&file, &dir)
+    let prepared = unpack(&file, &dir)?;
+    #[cfg(target_os = "macos")]
+    if let Err(e) = check_version(&prepared, version) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok(prepared)
+}
+
+/// The signature says a file came from us, not which release it is: an older, signed one with a
+/// known hole could be offered as the newest. So the app itself has to be the version offered.
+#[cfg(target_os = "macos")]
+fn check_version(app: &Path, offered: (u64, u64, u64)) -> Result<(), String> {
+    let plist = app.join("Contents/Info.plist");
+    let (ok, out, _) = run(
+        Path::new("/usr/bin/plutil"),
+        [OsStr::new("-extract"), OsStr::new("CFBundleShortVersionString"), OsStr::new("raw"), OsStr::new("-o"), OsStr::new("-"), plist.as_os_str()],
+        LOCAL_TIMEOUT,
+    );
+    let found = out.trim();
+    if ok && parse_version(found) == Some(offered) {
+        return Ok(());
+    }
+    let found = if ok && !found.is_empty() { found } else { "an unknown version" };
+    Err(format!("The download holds Tandom {found} instead of {}.{}.{}, so it is not installed.", offered.0, offered.1, offered.2))
 }
 
 /// Whether `signature` (base64, as `release_key sign` writes it) is `key`'s signature of `data`.
@@ -406,36 +431,18 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let child = env::command(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(e) => return (false, String::new(), format!("could not run {}: {e}", program.display())),
-    };
-    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_string(&mut text);
+    let mut command = env::command(program);
+    command.args(args);
+    match crate::proc::run(command, None, timeout) {
+        Ok(done) => {
+            let (ok, out, mut err) = (done.ok(), done.out(), done.err());
+            if !ok && err.trim().is_empty() && out.trim().is_empty() {
+                err = format!("{} did not finish", program.display());
             }
-            text
-        })
-    };
-    let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>));
-    let ok = match child.wait_timeout(timeout) {
-        Ok(Some(status)) => status.success(),
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            false
+            (ok, out, err)
         }
-    };
-    let out = stdout.join().unwrap_or_default();
-    let mut err = stderr.join().unwrap_or_default();
-    if !ok && err.trim().is_empty() && out.trim().is_empty() {
-        err = format!("{} did not finish", program.display());
+        Err(e) => (false, String::new(), format!("could not run {}: {e}", program.display())),
     }
-    (ok, out, err)
 }
 
 pub(crate) fn first_line(text: &str) -> String {
@@ -458,6 +465,19 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("v0.0.9", "0.1.0"));
         assert!(!is_newer("nonsense", "0.1.0"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_app_has_to_be_the_version_that_was_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Tandom.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        assert!(check_version(&app, (1, 2, 3)).is_err());
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>1.2.3</string></dict></plist>"#;
+        std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        assert_eq!(check_version(&app, (1, 2, 3)), Ok(()));
+        assert!(check_version(&app, (1, 3, 0)).unwrap_err().contains("holds Tandom 1.2.3 instead of 1.3.0"));
     }
 
     #[test]

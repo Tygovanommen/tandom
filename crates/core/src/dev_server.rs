@@ -115,10 +115,18 @@ pub fn answers(url: &str, timeout: std::time::Duration) -> bool {
     addrs.into_iter().any(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok())
 }
 
+/// The scheme of `url`, when it has one, and the rest. In `localhost:5173/login?next=http://…`
+/// the `://` is not the address's own.
+pub fn split_scheme(url: &str) -> Option<(&str, &str)> {
+    url.split_once("://").filter(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    })
+}
+
 /// `(host, port)` of an address, with the loopback names as `localhost` and the scheme's
 /// default port filled in.
 fn origin(url: &str) -> Option<(String, u16)> {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let (scheme, rest) = split_scheme(url).unwrap_or(("http", url));
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let (host, port) = split_host_port(authority)?;
     let host = host.to_lowercase();
@@ -352,6 +360,7 @@ mod tests {
         assert!(same_server("http://0.0.0.0:8000", "localhost:8000"));
         assert!(same_server("http://klant-x.test", "http://KLANT-X.test:80/x"));
         assert!(!same_server("http://localhost:5173", "http://localhost:3000"));
+        assert!(same_server("localhost:5173/login?next=http://a.test/", "http://localhost:5173"));
         assert!(!same_server("http://a.test", "https://a.test"));
         assert!(!same_server("", "http://localhost"));
     }
@@ -363,7 +372,12 @@ mod tests {
         let timeout = std::time::Duration::from_millis(300);
         assert!(answers(&format!("http://127.0.0.1:{port}/"), timeout));
         drop(listener);
-        assert!(!answers(&format!("http://127.0.0.1:{port}/"), timeout));
+        // a program another test starts right now can hold on to the socket for a moment
+        let closed = (0..20).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            !answers(&format!("http://127.0.0.1:{port}/"), timeout)
+        });
+        assert!(closed);
         assert!(!answers("not an address", timeout));
     }
 }

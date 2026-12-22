@@ -5,7 +5,8 @@
 //! its explanation on the left and its control on the right.
 //!
 //! The pages: Appearance (font size, reduced motion, where links open), Workspaces (the projects folder, and the
-//! open workspace's repos with a button to the Edit workspace dialog),
+//! open workspace's repos with a button to the Edit workspace dialog), Git accounts (signing in to
+//! GitHub, GitLab and Bitbucket),
 //! Notifications (cards, system notifications, sounds), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: its CLI's version with an Update
 //! button, sign-in and what a new session starts with; dev servers) with its subpages indented below it: Instructions (sent along with
@@ -23,10 +24,11 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{FocusableExt as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, ModelChoice, Provider, UiSettings};
+use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, Account, Forge, ModelChoice, Provider, UiSettings};
 
 use crate::theme::px;
 use crate::claude_panel::{logic, provider_mark, provider_mark_colour, provider_mark_path};
+use crate::sign_in::{SignInEvent, SignInView};
 use crate::{assets, theme, ui};
 
 pub enum SettingsEvent {
@@ -45,6 +47,8 @@ pub enum SettingsEvent {
     /// "Edit workspace…" was clicked: close Settings and open the Edit workspace dialog of the
     /// open workspace (its repos, their setup commands, the issue tracker link).
     EditWorkspace,
+    /// Signed in, out or to another git account: ask about pull requests again.
+    GitAccounts,
 }
 
 /// The open workspace as the Workspaces page shows it, with the Edit workspace button.
@@ -67,6 +71,7 @@ fn sidebar_width() -> Pixels { px(200.) }
 enum Page {
     Appearance,
     Workspaces,
+    GitAccounts,
     Notifications,
     /// AI agents: which agent new sessions use, a card per agent, and dev servers. Its
     /// subpages follow it.
@@ -77,9 +82,10 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 8] = [
         Page::Appearance,
         Page::Workspaces,
+        Page::GitAccounts,
         Page::Notifications,
         Page::Agents,
         Page::Instructions,
@@ -99,6 +105,7 @@ impl Page {
         match self {
             Page::Appearance => "Appearance",
             Page::Workspaces => "Workspaces",
+            Page::GitAccounts => "Git accounts",
             Page::Notifications => "Notifications",
             Page::Agents => "AI agents",
             Page::Instructions => "Instructions",
@@ -112,6 +119,7 @@ impl Page {
         match self {
             Page::Appearance => "How Tandom looks and moves.".into(),
             Page::Workspaces => "Where Tandom finds your workspaces, and the git repos of the open one.".into(),
+            Page::GitAccounts => "Sign in to the hosts of your repositories: for your repository list, pull requests, and cloning, fetching and pushing over HTTPS.".into(),
             Page::Notifications => "How you hear that a worktree is done or waiting for you.".into(),
             Page::Agents => "The coding agents that work in your worktrees: which one a new session talks to, how each signs in, and what a new session of it starts with.".into(),
             Page::Instructions => "What every session is told on top of what you type, and what \"Generate commit message\" asks for.".into(),
@@ -124,6 +132,7 @@ impl Page {
         match self {
             Page::Appearance => "icons/palette.svg",
             Page::Workspaces => assets::ICON_FOLDER,
+            Page::GitAccounts => assets::ICON_GIT,
             Page::Notifications => "icons/bell.svg",
             Page::Agents => assets::ICON_SPARKLES,
             Page::Instructions => "icons/pencil.svg",
@@ -137,6 +146,7 @@ impl Page {
         match self {
             Page::Appearance => "settings-page-appearance",
             Page::Workspaces => "settings-page-workspaces",
+            Page::GitAccounts => "settings-page-git-accounts",
             Page::Notifications => "settings-page-notifications",
             Page::Agents => "settings-page-agents",
             Page::Instructions => "settings-page-instructions",
@@ -162,6 +172,16 @@ impl Page {
                 "Remote",
                 "Setup command",
                 "Issue tracker",
+            ],
+            Page::GitAccounts => &[
+                "GitHub",
+                "GitLab",
+                "Bitbucket",
+                "Sign in",
+                "Sign out",
+                "login",
+                "API token",
+                "Pull requests",
             ],
             Page::Notifications => &[
                 "Cards in the window",
@@ -217,6 +237,9 @@ impl Page {
     }
 }
 
+/// The hosts with a card on the Git accounts page.
+const FORGES: [Forge; 3] = [Forge::GitHub, Forge::GitLab, Forge::Bitbucket];
+
 /// The page that was open last, so the dialog opens there again.
 struct LastPage(Page);
 
@@ -266,6 +289,13 @@ pub struct SettingsDialog {
     skills: Vec<api::SkillEntry>,
     skills_error: Option<SharedString>,
     new_skill_name: Entity<InputState>,
+    /// Who is signed in on each of [`FORGES`]; `None` while that is asked. Asked when the page is
+    /// first shown, as it runs the hosts' CLIs.
+    git_accounts: [Option<Account>; 3],
+    git_asked: bool,
+    git_error: Option<SharedString>,
+    /// The sign-in to each of [`FORGES`].
+    sign_ins: Vec<Entity<SignInView>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -350,7 +380,8 @@ impl SettingsDialog {
         };
         let commit_message_instructions = text_area("", &commit_default, window, cx);
         let new_skill_name = cx.new(|cx| InputState::new(window, cx).placeholder("skill-name"));
-        let subscriptions = vec![
+        let sign_ins: Vec<Entity<SignInView>> = FORGES.into_iter().map(|forge| cx.new(|_| SignInView::new(forge))).collect();
+        let mut subscriptions = vec![
             cx.subscribe_in(&dir_input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.error = None;
@@ -394,6 +425,14 @@ impl SettingsDialog {
                 }
             }),
         ];
+        for sign_in in &sign_ins {
+            subscriptions.push(cx.subscribe(sign_in, |this, _, event: &SignInEvent, cx| {
+                if let SignInEvent::SignedIn = event {
+                    this.git_accounts_changed(Ok(()), cx);
+                }
+                cx.notify();
+            }));
+        }
         let page = cx.try_global::<LastPage>().map_or(Page::Appearance, |last| last.0);
         let mut this = SettingsDialog {
             settings,
@@ -422,6 +461,10 @@ impl SettingsDialog {
             skills: Vec::new(),
             skills_error: None,
             new_skill_name,
+            git_accounts: [None, None, None],
+            git_asked: false,
+            git_error: None,
+            sign_ins,
             _subscriptions: subscriptions,
         };
         for server in claude.mcp_servers {
@@ -429,6 +472,9 @@ impl SettingsDialog {
         }
         this.reload_skills(window, cx);
         this.check_clis(cx);
+        if this.page == Page::GitAccounts {
+            this.load_git_accounts(cx);
+        }
         this
     }
 
@@ -558,6 +604,9 @@ impl SettingsDialog {
             self.scroll = ScrollHandle::new();
         }
         self.page = page;
+        if page == Page::GitAccounts && !self.git_asked {
+            self.load_git_accounts(cx);
+        }
         cx.set_global(LastPage(page));
         cx.notify();
     }
@@ -777,6 +826,14 @@ fn marked(text: &'static str, query: &str, accent: Hsla) -> StyledText {
     StyledText::new(text).with_highlights(ranges)
 }
 
+fn forge_icon(forge: Forge) -> &'static str {
+    match forge {
+        Forge::GitHub => assets::ICON_GITHUB,
+        Forge::GitLab => assets::ICON_GITLAB,
+        Forge::Bitbucket => assets::ICON_BITBUCKET,
+    }
+}
+
 /// Small text under a setting.
 fn hint(text: impl Into<SharedString>, colour: Hsla) -> Div {
     div().text_size(theme::font_small()).text_color(colour).child(text.into())
@@ -961,6 +1018,7 @@ impl SettingsDialog {
         let cards = match self.page {
             Page::Appearance => self.render_appearance(cx),
             Page::Workspaces => self.render_workspaces(cx),
+            Page::GitAccounts => self.render_git_accounts(cx),
             Page::Notifications => self.render_notifications(cx),
             Page::Agents => self.render_agents(cx),
             Page::Instructions => self.render_instructions(cx),
@@ -1190,6 +1248,157 @@ impl SettingsDialog {
                 ),
             )
             .into_any_element()
+    }
+
+    // ----- git accounts -------------------------------------------------------------------------
+
+    /// Asks each host's CLI (git for Bitbucket) who is signed in.
+    fn load_git_accounts(&mut self, cx: &mut Context<Self>) {
+        self.git_asked = true;
+        for (at, forge) in FORGES.into_iter().enumerate() {
+            cx.spawn(async move |this, cx| {
+                let account = cx.background_spawn(async move { api::forge_account(forge, "") }).await;
+                this.update(cx, |this, cx| {
+                    this.git_accounts[at] = Some(account);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn git_accounts_changed(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
+        self.git_error = result.err().map(SharedString::from);
+        self.load_git_accounts(cx);
+        cx.emit(SettingsEvent::GitAccounts);
+        cx.notify();
+    }
+
+    /// Runs a change of the accounts off the UI thread, then looks who is signed in now.
+    fn change_git_account(&mut self, change: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { change() }).await;
+            this.update(cx, |this, cx| this.git_accounts_changed(result, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// An account: its name, whether it is the one in use, and what can be done with it.
+    fn account_row(&self, forge: Forge, ix: usize, user: &str, about: &'static str, in_use: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (switch_to, leave) = (user.to_string(), user.to_string());
+        let name = if user.is_empty() { "Signed in".to_string() } else { user.to_string() };
+        let id = |what: &str| SharedString::from(format!("settings-git-{what}-{}-{ix}", forge.label().to_ascii_lowercase()));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(10.))
+            .child(ui::glyph(forge_icon(forge), px(18.), if in_use { theme::text() } else { theme::muted() }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .pl(px(4.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(div().truncate().child(name))
+                    .child(hint(about, theme::muted()).truncate()),
+            )
+            .when(!in_use, |row| {
+                row.child(ui::button(id("use"), "Use", ui::ButtonKind::Secondary, false).on_click(cx.listener(move |this, _, _, cx| {
+                    let user = switch_to.clone();
+                    this.change_git_account(move || api::forge_switch_account(forge, "", &user), cx)
+                })))
+            })
+            .child(ui::button(id("sign-out"), "Sign out", ui::ButtonKind::Secondary, false).on_click(cx.listener(move |this, _, _, cx| {
+                let user = leave.clone();
+                this.change_git_account(move || api::forge_sign_out(forge, "", &user), cx)
+            })))
+            .into_any_element()
+    }
+
+    fn render_git_accounts(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let accent = theme::active_accent(cx).color();
+        let mut cards = Vec::new();
+        if let Some(error) = &self.git_error {
+            cards.push(hint(error.clone(), theme::red_text()));
+        }
+        for (at, forge) in FORGES.into_iter().enumerate() {
+            let mut rows = Vec::new();
+            let account = &self.git_accounts[at];
+            // the name of the button, and what is said beside it
+            let mut offer: Option<(String, SharedString)> = None;
+            let sign_in = format!("Sign in with {}", forge.label());
+            match account {
+                None => rows.push(div().px(px(14.)).py(px(12.)).child(hint("Looking who is signed in…", theme::muted())).into_any_element()),
+                Some(Account::NoCli) => {
+                    let command = forge.install_hint();
+                    let about = format!("Signing in to {} goes through its {} tool, which is not installed. Run this in a terminal first: {command}", forge.label(), forge.cli());
+                    rows.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(14.))
+                            .py(px(10.))
+                            .child(hint(about, theme::muted()).flex_1().min_w_0())
+                            .child(
+                                ui::button(ui::eid("settings-git-copy", at), "Copy command", ui::ButtonKind::Secondary, false)
+                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.into()))),
+                            )
+                            .child(
+                                ui::button(ui::eid("settings-git-check", at), "Check again", ui::ButtonKind::Secondary, false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_git_accounts(cx))),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                Some(Account::LoggedOut { why, others }) => {
+                    rows.extend(others.iter().enumerate().map(|(ix, user)| self.account_row(forge, ix + 1, user, "Not in use", false, cx)));
+                    // the CLIs' "run auth login" is what the button is for
+                    let plain = why.contains("auth login") || why.contains("Settings") || why.contains("401");
+                    offer = Some((sign_in, if plain { "Not signed in.".into() } else { why.clone().into() }));
+                }
+                Some(Account::LoggedIn { user, others, .. }) => {
+                    rows.push(self.account_row(forge, 0, user, if others.is_empty() { "Signed in" } else { "In use" }, true, cx));
+                    rows.extend(others.iter().enumerate().map(|(ix, user)| self.account_row(forge, ix + 1, user, "Not in use", false, cx)));
+                    offer = Some(match forge {
+                        Forge::GitHub => ("Add account".into(), "Add another account; you choose which one is in use.".into()),
+                        _ => ("Switch account".into(), format!("Sign in with another account in place of this one. {} keeps one.", if forge == Forge::GitLab { "glab" } else { "git" }).into()),
+                    });
+                }
+            }
+            let view = &self.sign_ins[at];
+            if !view.read(cx).is_idle() {
+                rows.push(div().px(px(14.)).py(px(12.)).child(view.clone()).into_any_element());
+            } else if let Some((label, about)) = offer {
+                let kind = if matches!(account, Some(Account::LoggedIn { .. })) { ui::ButtonKind::Secondary } else { ui::ButtonKind::Primary(accent) };
+                let view = view.clone();
+                rows.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .child(hint(about, theme::muted()).flex_1().min_w_0())
+                        .child(ui::button(ui::eid("settings-git-sign-in", at), label, kind, false).on_click(cx.listener(move |_, _, window, cx| {
+                            view.update(cx, |view, cx| view.start(String::new(), window, cx));
+                            cx.notify();
+                        })))
+                        .into_any_element(),
+                );
+            }
+            cards.push(card(forge.label(), &self.query, accent, rows));
+        }
+        cards.push(hint(
+            "These are the accounts of gh, glab and git on this computer: signing in, out or switching here does the same in your terminal. For GitHub Enterprise or a self-hosted GitLab, enter the host under Clone repository.",
+            theme::muted(),
+        ));
+        cards
     }
 
     fn render_notifications(&self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -1782,6 +1991,7 @@ mod tests {
         let found = |query: &str| Page::ALL.into_iter().filter(|page| page.matches(query)).collect::<Vec<_>>();
         assert_eq!(found("font"), vec![Page::Appearance]);
         assert_eq!(found("sound"), vec![Page::Notifications]);
+        assert_eq!(found("bitbucket"), vec![Page::GitAccounts]);
         assert_eq!(found("projects"), vec![Page::Workspaces]);
         assert_eq!(found("setup command"), vec![Page::Workspaces]);
         assert_eq!(found("repos"), vec![Page::Workspaces]);

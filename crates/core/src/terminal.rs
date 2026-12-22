@@ -546,8 +546,23 @@ impl Terminal {
     /// the empty lines under the prompt are left out. Empty when nothing was printed yet.
     pub fn recent_text(&self, max_lines: usize) -> String {
         let term = self.term.lock();
-        let end = Point::new(term.bottommost_line(), term.last_column());
-        let text = term.bounds_to_string(Point::new(term.topmost_line(), Column(0)), end);
+        let last = term.last_column();
+        let end = Point::new(term.bottommost_line(), last);
+        // Only the rows that are needed: a full history is megabytes, and this holds up the
+        // terminal. From the bottom up: past the empty rows, then to the start of enough lines.
+        let mut first = term.bottommost_line();
+        let mut lines = 0;
+        while first > term.topmost_line() {
+            // blank as `trim_end` below sees it: a row of coloured spaces is not a line either
+            if lines > 0 || !(0..=last.0).all(|column| term.grid()[first][Column(column)].c.is_whitespace()) {
+                lines += usize::from(!term.grid()[first - 1i32][last].flags.contains(Flags::WRAPLINE));
+            }
+            if lines >= max_lines {
+                break;
+            }
+            first -= 1i32;
+        }
+        let text = term.bounds_to_string(Point::new(first, Column(0)), end);
         let lines: Vec<&str> = text.trim_end().lines().map(str::trim_end).collect();
         lines[lines.len().saturating_sub(max_lines)..].join("\n")
     }
@@ -1144,6 +1159,29 @@ mod tests {
         assert_eq!(wrapped.url, "https://example.com/abcdef");
         assert_eq!(wrapped.spans, vec![(1, 4, 20), (2, 0, 6)]);
         assert_eq!(terminal.link_at(1, 6), Some(wrapped));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bar_of_coloured_spaces_is_not_a_line_of_output() {
+        let terminal = Terminal::start(
+            TerminalOptions {
+                cwd: std::env::temp_dir(),
+                program: Some(("/bin/sh".into(), vec!["-c".into(), r"printf 'one\ntwo\n\033[41m     \033[0m'; sleep 20".into()])),
+                columns: 40,
+                lines: 5,
+                palette: Palette::default(),
+            },
+            |_| {},
+        )
+        .unwrap();
+        wait_for(&terminal, |_| {
+            let term = terminal.term.lock();
+            let bg = |line: i32| term.grid()[alacritty_terminal::index::Line(line)][Column(4)].bg;
+            bg(2) != bg(4)
+        });
+        assert_eq!(terminal.recent_text(1), "two");
+        assert_eq!(terminal.recent_text(2), "one\ntwo");
     }
 
     #[test]

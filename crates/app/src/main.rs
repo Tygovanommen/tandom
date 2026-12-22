@@ -38,6 +38,7 @@ mod search_modal;
 mod search_view;
 mod settings_dialog;
 mod shell;
+mod sign_in;
 mod terminal_panel;
 mod terminal_view;
 mod theme;

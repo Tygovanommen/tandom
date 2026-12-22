@@ -436,7 +436,7 @@ impl MergeView {
             return;
         };
         let line_height = editors.result.read(cx).line_height().unwrap_or(px(18.));
-        let top = merge.aligned_row(ix).saturating_sub(4);
+        let top = merge.aligned_rows().nth(ix).unwrap_or_default().saturating_sub(4);
         let line = chunk.result.start.min(editors.result.read(cx).text().lines_len().saturating_sub(1));
         editors.cursor_line = Some(line as u32);
         editors.result.update(cx, |editor, cx| editor.set_cursor_position(Position::new(line as u32, 0), window, cx));
@@ -649,10 +649,15 @@ impl MergeView {
         let bands: Vec<AnyElement> = merge
             .chunks
             .iter()
+            .zip(merge.aligned_rows())
             .enumerate()
-            .map(|(ix, chunk)| {
-                let top = scroll_y + line_height * merge.aligned_row(ix) as f32;
+            .filter_map(|(ix, (chunk, row))| {
+                let top = scroll_y + line_height * row as f32;
                 let rows = chunk.rows().max(1);
+                // out of view: the strip is never higher than the window
+                if top > window.viewport_size().height || top + line_height * rows as f32 <= px(0.) {
+                    return None;
+                }
                 let hex = colour(chunk, Pane::Result).unwrap_or(MODIFIED);
                 let open = chunk.taken(side) == MergeTaken::Open;
                 let (take_icon, take_tip, ignore_tip) = if left {
@@ -680,7 +685,7 @@ impl MergeView {
                             this.ignore(ix, side, cx);
                         })),
                     );
-                div()
+                Some(div()
                     .id(id("band"))
                     .absolute()
                     .top(top)
@@ -690,7 +695,7 @@ impl MergeView {
                     .bg(theme::hsla(hex).opacity(fill_of(chunk, ix, self.current)))
                     .on_click(cx.listener(move |this, _, window, cx| this.reveal(ix, window, cx)))
                     .when(open, |band| band.child(buttons))
-                    .into_any_element()
+                    .into_any_element())
             })
             .collect();
         let result = editors.result.clone();

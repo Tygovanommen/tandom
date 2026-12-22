@@ -5,26 +5,19 @@
 //! `https://bitbucket.org`: `git credential fill` hands it over, and this app stores nothing. That
 //! is a Bitbucket API token (git user `x-bitbucket-api-token-auth`, or the Bitbucket username),
 //! sent as `Authorization: Bearer`; an old app password only works as Basic auth with the
-//! username, so that is tried when Bearer is refused. [`LOGIN_COMMAND`] stores a token for git.
+//! username, so that is tried when Bearer is refused. [`sign_in`] gives a token to git.
 //!
-//! Requests go through `curl` with the token in a config read from stdin, never on the command
-//! line where `ps` would show it. All functions block (network).
-
-use std::io::{Read, Write};
-use std::process::Stdio;
-use std::time::Duration;
+//! All functions block (network).
 
 use serde_json::{json, Value};
-use wait_timeout::ChildExt;
 
+use crate::forge::login::{credential, git_credential, Credential};
 use crate::forge::{first_line, Account, Protocol, RemoteRepo};
-use crate::{env, git};
+use crate::http::{self, encode};
 
 /// The only host: self-hosted Bitbucket Data Center has another API.
 pub const HOST: &str = "bitbucket.org";
 const API: &str = "https://api.bitbucket.org/2.0";
-const TIMEOUT: Duration = Duration::from_secs(30);
-const CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// At most this many pages of 100 repos.
 const MAX_PAGES: usize = 30;
 
@@ -34,55 +27,6 @@ pub const TOKEN_PAGE: &str = "https://id.atlassian.com/manage-profile/security/a
 /// A terminal command that asks for an API token and hands it to git's credential helper for
 /// `https://bitbucket.org`, so `git push` over HTTPS and this app both use it.
 pub const LOGIN_COMMAND: &str = "printf 'Bitbucket API token: ' && read -rs t && echo && printf 'protocol=https\\nhost=bitbucket.org\\nusername=x-bitbucket-api-token-auth\\npassword=%s\\n\\n' \"$t\" | git credential approve && echo 'Saved for git. Refresh in Tandom.'";
-
-/// The login git has for bitbucket.org.
-struct Credential {
-    user: String,
-    secret: String,
-}
-
-/// *blocking* (git's credential helper). `None` when git has no login for the host. Never
-/// prompts: no terminal, no askpass program, no Git Credential Manager window.
-fn credential() -> Option<Credential> {
-    let mut cmd = env::command(git::git_program());
-    cmd.args(["-c", "core.askPass=", "credential", "fill"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(format!("protocol=https\nhost={HOST}\n\n").as_bytes());
-    }
-    let mut so = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = so.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let ok = match child.wait_timeout(CREDENTIAL_TIMEOUT) {
-        Ok(Some(status)) => status.success(),
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            false
-        }
-    };
-    let out = reader.join().unwrap_or_default();
-    if !ok {
-        return None;
-    }
-    parse_credential(&out)
-}
-
-fn parse_credential(out: &str) -> Option<Credential> {
-    let field = |key: &str| out.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("").to_string();
-    let secret = field("password");
-    (!secret.is_empty()).then(|| Credential { user: field("username"), secret })
-}
 
 /// An answer of the API: its HTTP status and body.
 struct Answer {
@@ -114,9 +58,9 @@ impl Answer {
             (!all.is_empty()).then_some(all)
         });
         match (self.status, detail) {
-            (401, _) => format!("Bitbucket did not accept the login git has for {HOST}: store a new API token (Clone repository → Bitbucket)."),
-            (403, Some(d)) => format!("Bitbucket refused: {d} (does the API token have the scope for this?)"),
-            (403, None) => "Bitbucket refused: the API token lacks a scope for this.".into(),
+            (401, _) => format!("Bitbucket does not accept the login for {HOST} any more. Sign in again in Settings → Git accounts."),
+            (403, Some(d)) => format!("Bitbucket refused: {d} (does the login have the scope for this?)"),
+            (403, None) => "Bitbucket refused: the login lacks a scope for this.".into(),
             (0, _) => first_line(&self.body),
             (_, Some(d)) => d,
             (status, None) => format!("Bitbucket answered HTTP {status}."),
@@ -127,24 +71,55 @@ impl Answer {
 /// A logged-in client for the API.
 struct Client {
     credential: Credential,
-    curl: std::path::PathBuf,
 }
 
 fn no_login() -> String {
-    format!("git has no login for https://{HOST}. Store a Bitbucket API token for git (Clone repository → Bitbucket shows how).")
+    format!("Not signed in to {HOST}. Sign in in Settings → Git accounts.")
 }
 
-/// *blocking* (git's credential helper). Whether git has a login for bitbucket.org, said as an
+/// *blocking* (git's credential helper). Whether there is a login for bitbucket.org, said as an
 /// error when not.
 pub fn check_login() -> Result<(), String> {
-    credential().map(|_| ()).ok_or_else(no_login)
+    login().map(|_| ())
+}
+
+fn login() -> Result<Credential, String> {
+    credential(HOST).ok_or_else(no_login)
+}
+
+/// *blocking*. Checks an API token with Bitbucket and hands it to git's credential helper, in place
+/// of the login it had.
+pub fn sign_in(token: &str) -> Result<(), String> {
+    let token = token.trim();
+    if token.is_empty() || token.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err("That is not an API token.".into());
+    }
+    let client = Client { credential: Credential { user: "x-bitbucket-api-token-auth".into(), secret: token.to_string() } };
+    let answer = client.request("/user", None);
+    // 403: a token that may not read the user can still be fine for repos
+    if !answer.ok() && answer.status != 403 {
+        return Err(if answer.status == 401 { "Bitbucket does not accept this token.".into() } else { answer.error() });
+    }
+    git_credential("reject", HOST, None);
+    git_credential("approve", HOST, Some(&client.credential));
+    match credential(HOST) {
+        Some(kept) if kept.secret == token => Ok(()),
+        _ => Err("git did not keep the token: it has no credential helper (git config --global credential.helper osxkeychain).".into()),
+    }
+}
+
+/// *blocking*. Makes git's credential helper forget its login for bitbucket.org.
+pub fn sign_out() -> Result<(), String> {
+    git_credential("reject", HOST, None);
+    match credential(HOST) {
+        None => Ok(()),
+        Some(_) => Err("git still has a login for bitbucket.org. Remove it from its credential helper.".into()),
+    }
 }
 
 impl Client {
     fn new() -> Result<Client, String> {
-        let curl = env::find("curl").ok_or("curl is not installed.")?;
-        let credential = credential().ok_or_else(no_login)?;
-        Ok(Client { credential, curl })
+        Ok(Client { credential: login()? })
     }
 
     /// `path` below the API root (`/user`) or a full URL (the `next` page); `body` is sent as
@@ -165,58 +140,8 @@ impl Client {
     }
 
     fn send(&self, url: &str, body: Option<&Value>, authorization: &str) -> Answer {
-        let mut config = String::new();
-        let mut line = |key: &str, value: &str| config.push_str(&format!("{key} = \"{}\"\n", curl_quote(value)));
-        line("url", url);
-        line("header", authorization);
-        line("header", "Accept: application/json");
-        line("max-time", &TIMEOUT.as_secs().to_string());
-        line("write-out", "\n%{http_code}");
-        if let Some(body) = body {
-            line("request", "POST");
-            line("header", "Content-Type: application/json");
-            line("data-binary", &body.to_string());
-        }
-        let mut cmd = env::command(&self.curl);
-        cmd.args(["--silent", "--show-error", "--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => return Answer { status: 0, body: format!("could not run curl: {e}") },
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(config.as_bytes());
-        }
-        let mut so = child.stdout.take().unwrap();
-        let mut se = child.stderr.take().unwrap();
-        let t_out = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = so.read_to_end(&mut b);
-            String::from_utf8_lossy(&b).into_owned()
-        });
-        let t_err = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = se.read_to_end(&mut b);
-            String::from_utf8_lossy(&b).into_owned()
-        });
-        let done = match child.wait_timeout(TIMEOUT + Duration::from_secs(5)) {
-            Ok(Some(_)) => true,
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                false
-            }
-        };
-        let out = t_out.join().unwrap_or_default();
-        let err = t_err.join().unwrap_or_default();
-        let (body, code) = out.rsplit_once('\n').unwrap_or(("", out.as_str()));
-        match code.trim().parse::<u16>() {
-            Ok(status) if done && status != 0 => Answer { status, body: body.to_string() },
-            _ if !done => Answer { status: 0, body: format!("No answer from {HOST} within {} seconds", TIMEOUT.as_secs()) },
-            _ => {
-                let why = first_line(&err);
-                Answer { status: 0, body: if why.is_empty() { format!("Could not reach {HOST}.") } else { format!("Could not reach {HOST}: {why}") } }
-            }
-        }
+        let answer = http::send(url, &[authorization.to_string()], body.map(Value::to_string).as_deref());
+        Answer { status: answer.status, body: answer.body }
     }
 
     /// Every item of a paged list, following `next`.
@@ -239,18 +164,6 @@ impl Client {
     }
 }
 
-/// A value inside a double-quoted string of a curl config file.
-fn curl_quote(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t")
-}
-
-/// `text` for a URL path or query: everything but unreserved characters is percent-encoded.
-fn encode(text: &str) -> String {
-    text.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
-}
-
 /// `workspace/repo` for the API path, each part encoded.
 fn repo_path(path: &str) -> String {
     path.split('/').map(encode).collect::<Vec<_>>().join("/")
@@ -263,7 +176,6 @@ fn repo_path(path: &str) -> String {
 pub fn account() -> Account {
     let client = match Client::new() {
         Ok(client) => client,
-        Err(_) if credential().is_none() => return Account::LoggedOut { why: format!("git has no login for https://{HOST} yet."), others: Vec::new() },
         Err(why) => return Account::LoggedOut { why, others: Vec::new() },
     };
     let answer = client.request("/user", None);
@@ -434,16 +346,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn credentials_are_read() {
-        let c = parse_credential("protocol=https\nhost=bitbucket.org\nusername=x-bitbucket-api-token-auth\npassword=ATBB=x\n").unwrap();
-        assert_eq!(c.user, "x-bitbucket-api-token-auth");
-        assert_eq!(c.secret, "ATBB=x");
-        assert!(parse_credential("protocol=https\nhost=bitbucket.org\n").is_none());
-    }
-
-    #[test]
     fn curl_values_are_quoted() {
-        assert_eq!(curl_quote(r#"{"a":"b\nc"}"#), r#"{\"a\":\"b\\nc\"}"#);
+        assert_eq!(http::quote(r#"{"a":"b\nc"}"#), r#"{\"a\":\"b\\nc\"}"#);
     }
 
     #[test]
@@ -483,7 +387,7 @@ mod tests {
     /// One request to a local server: what curl sent, and what `send` made of the answer.
     #[test]
     fn requests_go_through_curl() {
-        use std::io::{BufRead, BufReader};
+        use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -509,10 +413,7 @@ mod tests {
             write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
             (head, String::from_utf8(body).unwrap())
         });
-        let Some(curl) = env::find("curl") else {
-            return;
-        };
-        let client = Client { credential: Credential { user: "x-bitbucket-api-token-auth".into(), secret: "tok\"en".into() }, curl };
+        let client = Client { credential: Credential { user: "x-bitbucket-api-token-auth".into(), secret: "tok\"en".into() } };
         let body = json!({ "title": "a \"quoted\"\nline \\ here" });
         let answer = client.send(&format!("http://127.0.0.1:{port}/2.0/x?q=a%20b"), Some(&body), "Authorization: Bearer tok\"en");
         let (head, sent) = server.join().unwrap();

@@ -7,11 +7,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-
-use wait_timeout::ChildExt;
 
 static PATH: OnceLock<OsString> = OnceLock::new();
 
@@ -52,28 +49,10 @@ fn shell_path() -> Option<OsString> {
     // not `command`: that one asks for the PATH this is working out
     let mut cmd = Command::new(shell);
     unblock_signals(&mut cmd);
-    let mut child = cmd
-        .args(["-ilc", "printf '__WS_PATH__%s__WS_PATH__' \"$PATH\""])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
-        s
-    });
-    match child.wait_timeout(Duration::from_secs(5)).ok()? {
-        Some(_) => {}
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-    }
-    let out = reader.join().ok()?;
+    cmd.args(["-ilc", "printf '__WS_PATH__%s__WS_PATH__' \"$PATH\""]);
+    let done = crate::proc::run(cmd, None, Duration::from_secs(5)).ok()?;
+    done.status?;
+    let out = done.out();
     let start = out.find("__WS_PATH__")? + "__WS_PATH__".len();
     let end = out[start..].find("__WS_PATH__")? + start;
     Some(OsString::from(&out[start..end]))

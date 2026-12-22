@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -183,13 +183,18 @@ pub enum ClaudeEvent {
     /// as [`ToolUse`]'s; `input` is the tool's raw input, sent back unchanged on allow. Only sent
     /// for Claude Code: Codex always runs non-interactively (`approval_policy="never"`, see the
     /// `codex` module docs) and never asks.
-    PermissionRequest { request_id: String, tool_name: String, summary: String, input: Value },
+    /// `tool_use_id` is the id of the call it is about ([`ClaudeEvent::ToolUse`]): of calls made
+    /// side by side any may be the one that asks.
+    PermissionRequest { request_id: String, tool_use_id: Option<String>, tool_name: String, summary: String, input: Value },
     /// Claude asks the user questions (its `AskUserQuestion` tool, which arrives as a
     /// `can_use_tool` request like [`PermissionRequest`](ClaudeEvent::PermissionRequest)) and
     /// waits for the answers. Answer with [`ClaudeSession::answer_questions`]; `input` is the
     /// tool's raw input, sent back with the answers. `questions` is never empty. Only sent for
     /// Claude Code.
-    Questions { request_id: String, questions: Vec<Question>, input: Value },
+    Questions { request_id: String, tool_use_id: Option<String>, questions: Vec<Question>, input: Value },
+    /// The CLI process was replaced by a new one that resumes the conversation (other settings
+    /// were chosen, or a stop had to kill it): what the old one ran in the background is gone.
+    ProcessReplaced,
     /// A tool call finished. `ok` false: it failed or was not allowed. `server_url`:
     /// a local address its output announces a server on ("Local: http://localhost:5173/", see
     /// [`crate::dev_server::announced_url`]); only meaningful for tools that show a command's
@@ -451,7 +456,7 @@ pub enum Attachment {
     /// An image, sent inside the message as base64. `media_type` is one of `image/png`,
     /// `image/jpeg`, `image/gif`, `image/webp`; `data` is the file's bytes, at most 5 MB;
     /// `name` is only used in error messages.
-    Image { media_type: String, data: Vec<u8>, name: String },
+    Image { media_type: String, data: Arc<[u8]>, name: String },
 }
 
 /// One entry of the model picker.

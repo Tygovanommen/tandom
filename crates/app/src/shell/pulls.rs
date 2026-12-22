@@ -134,6 +134,12 @@ impl Shell {
         .detach();
     }
 
+    /// Another account may see other pull requests: asks about all the known ones again.
+    pub(super) fn git_account_changed(&mut self, cx: &mut Context<Self>) {
+        let dirs = self.pulls.entries.keys().cloned().collect();
+        self.refresh_pulls(dirs, true, cx);
+    }
+
     /// The pull requests of the branches `ticket`'s own checkouts are on now, by repo name.
     fn ticket_pulls(&self, ticket: &Ticket) -> Vec<(String, PullRequest)> {
         ticket

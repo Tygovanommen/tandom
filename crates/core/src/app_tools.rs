@@ -206,7 +206,7 @@ pub fn allowed_tools_arg() -> String {
     AUTO_ALLOWED.iter().map(|tool| format!("mcp__{SERVER_NAME}__{tool}")).collect::<Vec<_>>().join(",")
 }
 
-fn random_token() -> Option<String> {
+pub(crate) fn random_token() -> Option<String> {
     let mut bytes = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
     Some(bytes.iter().map(|b| format!("{b:02x}")).collect())

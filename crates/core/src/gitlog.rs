@@ -23,7 +23,7 @@ use crate::git;
 use crate::gitops::{self, GitDone, GitError, GitErrorKind, Undoable};
 
 /// Hooks can make a commit (revert, cherry-pick) slow.
-const COMMIT_TIMEOUT: Duration = Duration::from_secs(120);
+const COMMIT_TIMEOUT: Duration = git::CHANGE_TIMEOUT;
 
 /// How dates come out of git: in the local time zone.
 const DATE_FORMAT: &str = "--date=format-local:%Y-%m-%d %H:%M";
@@ -346,7 +346,7 @@ pub struct CommitDetails {
     /// The full message.
     pub message: String,
     pub files: Vec<CommitFile>,
-    /// Local and remote branches that contain it (at most 30).
+    /// Local and remote branches that contain it (at most 30); see [`containing_branches`].
     pub branches: Vec<String>,
     /// More branches contain it than are listed.
     pub more_branches: bool,
@@ -367,7 +367,8 @@ fn commit_exists(repo: &Path, rev: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-/// The message, people, dates, changed files and branches of one commit.
+/// The message, people, dates and changed files of one commit; which branches it is in takes
+/// longer to find out: [`containing_branches`].
 pub fn commit_details(repo: &Path, hash: &str) -> Result<CommitDetails, GitError> {
     commit_exists(repo, hash)?;
     let shown = git::run(repo, &["show", "-s", DATE_FORMAT, "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ad%x1f%cn%x1f%cd%x1f%B", hash]);
@@ -380,14 +381,6 @@ pub fn commit_details(repo: &Path, hash: &str) -> Result<CommitDetails, GitError
     };
     let parents: Vec<String> = parents.split_whitespace().map(str::to_string).collect();
     let files = commit_files(repo, full, parents.first().map(String::as_str))?;
-    let contains = git::run(repo, &["branch", "-a", "--contains", full, "--format=%(refname:short)"]);
-    let mut branches: Vec<String> = if contains.ok() {
-        contains.stdout.lines().map(str::trim).filter(|b| !b.is_empty() && !b.ends_with("/HEAD") && *b != "origin").map(str::to_string).collect()
-    } else {
-        Vec::new()
-    };
-    let more_branches = branches.len() > MAX_CONTAINING;
-    branches.truncate(MAX_CONTAINING);
     Ok(CommitDetails {
         hash: full.to_string(),
         parents,
@@ -398,9 +391,26 @@ pub fn commit_details(repo: &Path, hash: &str) -> Result<CommitDetails, GitError
         committer_date: committer_date.to_string(),
         message: message.trim_end().to_string(),
         files,
-        branches,
-        more_branches,
+        branches: Vec::new(),
+        more_branches: false,
     })
+}
+
+/// The local and remote branches commit `hash` is in, at most [`MAX_CONTAINING`], and whether
+/// there are more. Walks the history of every branch.
+pub fn containing_branches(repo: &Path, hash: &str) -> (Vec<String>, bool) {
+    if valid_rev(hash).is_err() {
+        return (Vec::new(), false);
+    }
+    let contains = git::run(repo, &["branch", "-a", "--contains", hash, "--format=%(refname:short)"]);
+    if !contains.ok() {
+        return (Vec::new(), false);
+    }
+    let mut branches: Vec<String> =
+        contains.stdout.lines().map(str::trim).filter(|b| !b.is_empty() && !b.ends_with("/HEAD") && *b != "origin").map(str::to_string).collect();
+    let more = branches.len() > MAX_CONTAINING;
+    branches.truncate(MAX_CONTAINING);
+    (branches, more)
 }
 
 /// The files `hash` changed compared with `parent` (its first parent; `None` for a first commit).
@@ -689,17 +699,12 @@ pub fn get_revision(repo: &Path, rev: &str, rev_path: &str, target: &str) -> Git
     if !git::run(repo, &["cat-file", "-e", &object]).ok() {
         return Err(GitError::new(GitErrorKind::Invalid, format!("{rev_path} does not exist in {}; nothing was changed.", short(rev))));
     }
-    let mut cmd = crate::env::command(git::git_program());
-    cmd.current_dir(repo).args(["cat-file", "blob", &object]).env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
-    let output = cmd.output().map_err(|e| GitError::new(GitErrorKind::Other, format!("could not run git: {e}")))?;
-    if !output.status.success() {
-        return Err(GitError::new(GitErrorKind::Other, String::from_utf8_lossy(&output.stderr).trim().to_string()));
-    }
+    let contents = git::blob(repo, &object).map_err(|e| GitError::new(GitErrorKind::Other, e))?;
     let full = repo.join(target);
     if let Some(parent) = full.parent() {
         std::fs::create_dir_all(parent).map_err(|e| GitError::new(GitErrorKind::Other, format!("Could not create {}: {e}", parent.display())))?;
     }
-    std::fs::write(&full, output.stdout).map_err(|e| GitError::new(GitErrorKind::Other, format!("Could not write {target}: {e}")))?;
+    crate::files::write_bytes(&full, &contents).map_err(|e| GitError::new(GitErrorKind::Other, e))?;
     Ok(format!("{target} is now as in {}.", short(rev)))
 }
 
@@ -837,7 +842,7 @@ mod tests {
         let details = commit_details(&dir, &b).unwrap();
         assert_eq!(details.message, "second");
         assert_eq!(details.files, vec![CommitFile { path: "a.txt".into(), old_path: None, kind: "M".into() }]);
-        assert_eq!(details.branches, vec!["main".to_string()]);
+        assert_eq!(containing_branches(&dir, &b), (vec!["main".to_string()], false));
         let first = commit_details(&dir, &a).unwrap();
         assert_eq!(first.files[0].kind, "A");
         assert!(head_commits(&dir, 10).contains(&a));

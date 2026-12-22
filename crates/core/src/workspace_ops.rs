@@ -29,7 +29,7 @@ use crate::fsutil::{exists_other_case, is_empty_dir, is_real_dir};
 use crate::links::{self, normalize, LinkScope};
 use crate::model::{is_valid_name, MAIN};
 use crate::model::RepoKind;
-use crate::ops::Log;
+use crate::ops::{Log, ProblemKind};
 
 /// One repo for a new workspace (or for [`add_repos`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -602,7 +602,7 @@ pub fn edit_workspace_logged(root: &Path, remove: &[String], add: &[NewRepo], lo
         }
         for ticket in ws.tickets.iter().filter(|t| !t.is_main) {
             for repo in ticket.repos.iter().filter(|r| r.name == *name && r.kind == RepoKind::Worktree) {
-                for problem in worktree_problems(&repo.dir) {
+                for problem in blocking_problems(name, &repo.dir, &clone) {
                     problems.push(format!("{name} in {}: {problem}", ticket.name));
                 }
             }
@@ -658,21 +658,28 @@ pub fn edit_workspace_logged(root: &Path, remove: &[String], add: &[NewRepo], lo
     Ok(notes)
 }
 
-/// Why worktree `wt` can't be removed without losing work; empty when it can.
-fn worktree_problems(wt: &Path) -> Vec<String> {
-    let st = git::RepoStatus::read(wt);
-    if let Some(e) = &st.error {
-        return vec![format!("git error: {e}")];
-    }
+/// What stops worktree `wt` of repo `name` from being removed; empty when nothing does. The commits
+/// that are not pushed stay in the clone, and what git ignores the user was told about first
+/// ([`removal_losses`]).
+fn blocking_problems(name: &str, wt: &Path, clone: &Path) -> Vec<String> {
+    crate::ops::worktree_problems(name, wt, clone)
+        .into_iter()
+        .filter(|problem| !matches!(problem.kind, ProblemKind::Unpushed | ProblemKind::Ignored))
+        .map(|problem| problem.message)
+        .collect()
+}
+
+/// *blocking*. What removing repo `name` from workspace `ws` deletes for good although git does not
+/// call it work: files it ignores in the worktrees ("LOGIN-42: ignored by git, will be deleted:
+/// .env"). To show before the user confirms.
+pub fn removal_losses(ws: &crate::model::Workspace, name: &str) -> Vec<String> {
+    let clone = if ws.single_repo { ws.root.join(MAIN) } else { ws.root.join(MAIN).join(name) };
     let mut out = Vec::new();
-    if let Some(message) = crate::ops::orphan_commits(wt, &st) {
-        out.push(message);
-    }
-    if st.changed > 0 {
-        out.push(format!("{} uncommitted change(s)", st.changed));
-    }
-    if crate::ops::has_shelf(wt) {
-        out.push(crate::ops::SHELF_MESSAGE.to_string());
+    for ticket in ws.tickets.iter().filter(|t| !t.is_main) {
+        for repo in ticket.repos.iter().filter(|r| r.name == name && r.kind == RepoKind::Worktree) {
+            let problems = crate::ops::worktree_problems(name, &repo.dir, &clone);
+            out.extend(problems.into_iter().filter(|p| p.kind == ProblemKind::Ignored).map(|p| format!("{}: {}", ticket.name, p.message)));
+        }
     }
     out
 }
@@ -1380,6 +1387,12 @@ mod tests {
         write(&t.join("frontend/work.txt"), "x");
         git(&t.join("frontend"), &["add", "-A"]);
         git(&t.join("frontend"), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work"]);
+        // what git ignores goes too: told beforehand
+        write(&root.join("main/frontend/.git/info/exclude"), "*.sqlite\n");
+        write(&t.join("frontend/db.sqlite"), "x");
+        let ws = crate::model::load_workspace(&root).unwrap();
+        assert_eq!(removal_losses(&ws, "frontend"), ["LOGIN-42: ignored by git, will be deleted: db.sqlite"]);
+        assert!(removal_losses(&ws, "backend").is_empty());
 
         let (notes, log) = edit(&root, &["frontend"], &[]).unwrap();
         assert!(log.warnings.is_empty(), "{:?}", log.warnings);

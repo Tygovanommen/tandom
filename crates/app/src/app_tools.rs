@@ -47,7 +47,7 @@ async fn run(shell: WeakEntity<Shell>, call: ToolCall, cx: &mut AsyncWindowConte
         "terminal_tabs" => terminal_tabs(&terminal, cx),
         "terminal_read" => terminal_read(&terminal, args, cx),
         #[cfg(target_os = "macos")]
-        name if name.starts_with("browser_") => browser::run(&editor, name, args, cx).await,
+        name if name.starts_with("browser_") => browser::run(&editor, name, args, &call.dir, cx).await,
         name => {
             let _ = editor;
             ToolReply::error(format!("{name} is not available here: the in-app browser is macOS only."))
@@ -123,10 +123,10 @@ mod browser {
         browser: Entity<BrowserPanel>,
     }
 
-    pub(super) async fn run(editor: &Entity<EditorPane>, name: &str, args: &Value, cx: &mut AsyncWindowContext) -> ToolReply {
+    pub(super) async fn run(editor: &Entity<EditorPane>, name: &str, args: &Value, dir: &Path, cx: &mut AsyncWindowContext) -> ToolReply {
         let result = match name {
             "browser_tabs" => Ok(tabs(editor, cx)),
-            "browser_open" => open(editor, args, cx).await,
+            "browser_open" => open(editor, args, dir, cx).await,
             _ => match pick(editor, args, cx) {
                 Ok(tab) => on_tab(editor, &tab, name, args, cx).await,
                 Err(error) => Err(error),
@@ -180,8 +180,9 @@ mod browser {
         Ok(Tab { number: found.0, browser: found.1.clone() })
     }
 
-    async fn open(editor: &Entity<EditorPane>, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+    async fn open(editor: &Entity<EditorPane>, args: &Value, dir: &Path, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
         let url = args.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty()).ok_or("Say which address (url).")?.to_string();
+        may_open(&url, dir)?;
         let tabs = editor.read_with(cx, |editor, _| editor.browser_tabs());
         let reuse = if args.get("new_tab").and_then(Value::as_bool).unwrap_or(false) {
             None
@@ -292,7 +293,7 @@ mod browser {
                 let gone = args.get("gone").and_then(Value::as_bool).unwrap_or(false);
                 let seconds = args.get("timeout_seconds").and_then(Value::as_f64).unwrap_or(10.).clamp(0.1, 60.);
                 let started = Instant::now();
-                let what = text.map(|t| format!("the text \"{t}\"")).or_else(|| selector.map(|s| format!("{s}"))).unwrap_or_default();
+                let what = text.map(|t| format!("the text \"{t}\"")).or_else(|| selector.map(|s| s.to_string())).unwrap_or_default();
                 loop {
                     if !browser.read_with(cx, |browser, _| browser.loading_now()) {
                         // a page between two loads has no script to answer: try again
@@ -313,7 +314,7 @@ mod browser {
             }
             "browser_evaluate" => {
                 let script = args.get("script").and_then(Value::as_str).ok_or("Say what to run (script).")?;
-                evaluate(browser, script, cx).await.map(|text| ToolReply::text(text))
+                evaluate(browser, script, cx).await.map(ToolReply::text)
             }
             _ => Err(format!("Unknown tool {name}.")),
         }
@@ -429,9 +430,33 @@ mod browser {
         answer.get("text").and_then(Value::as_str).unwrap_or_default().to_string()
     }
 
+    /// Whether an agent working in `dir` may open `url`: a web page, or a file of its own
+    /// worktree. These tools run without asking, so any other file would be a way around the
+    /// permission Claude needs to read it.
+    pub(super) fn may_open(url: &str, dir: &Path) -> Result<(), String> {
+        let scheme = match tandom_core::dev_server::split_scheme(url) {
+            Some((scheme, _)) => scheme.to_ascii_lowercase(),
+            None => return Ok(()), // `localhost:5173`: gets http(s)
+        };
+        match scheme.as_str() {
+            "http" | "https" => Ok(()),
+            "file" => {
+                use objc2_foundation::{NSString, NSURL};
+                let path = NSURL::URLWithString(&NSString::from_str(url)).and_then(|url| url.path()).map(|path| path.to_string());
+                // without links, `..` and other names for the same folder
+                let path = path.and_then(|path| Path::new(&path).canonicalize().ok());
+                match (path, dir.canonicalize()) {
+                    (Some(path), Ok(dir)) if path.starts_with(&dir) => Ok(()),
+                    _ => Err(format!("{url} is not a file in this worktree ({}); the browser tools only open those and web pages.", dir.display())),
+                }
+            }
+            _ => Err(format!("The browser tools open http and https addresses, not {scheme}://.")),
+        }
+    }
+
     /// `localhost:5173` as the browser loads it, to compare servers.
     fn with_scheme(url: &str) -> String {
-        if url.contains("://") {
+        if tandom_core::dev_server::split_scheme(url).is_some() {
             url.to_string()
         } else {
             format!("http://{url}")
@@ -444,6 +469,26 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::pick_view;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_agent_opens_web_pages_and_files_of_its_worktree_only() {
+        use super::browser::may_open;
+        let root = std::env::temp_dir().join(format!("tandom may open {}", std::process::id()));
+        let dir = root.join("ticket");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.html"), "a").unwrap();
+        std::fs::write(root.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), dir.join("link")).unwrap();
+        let file = |path: &str| format!("file://{}/{path}", root.display()).replace(' ', "%20");
+        for ok in ["localhost:5173", "localhost:5173/login?next=http://localhost:5173/", "http://localhost:5173/a", "HTTPS://example.com", &file("ticket/a.html")] {
+            assert_eq!(may_open(ok, &dir), Ok(()), "{ok}");
+        }
+        for bad in [&file("secret"), &file("ticket/../secret"), &file("ticket/%2E%2E/secret"), &file("ticket/link"), "FILE:///etc/hosts", "ftp://x/y"] {
+            assert!(may_open(bad, &dir).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn calls_go_to_the_deepest_worktree_holding_the_folder() {

@@ -18,7 +18,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::{h_flex, spinner::Spinner, v_flex, Icon, IconName, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use tandom_core::api::AgentOutcome;
 
@@ -364,7 +364,7 @@ impl ClaudePanel {
 
 fn render_row(key: u64, ix: usize, row: &CardRow, mono: &SharedString) -> AnyElement {
     let status: AnyElement = match row.ended {
-        None => Spinner::new().xsmall().color(theme::muted()).into_any_element(),
+        None => motion::pulse_dot(px(6.), theme::muted()).into_any_element(),
         Some(AgentOutcome::Completed) => Icon::new(IconName::Check).xsmall().text_color(theme::green_text()).into_any_element(),
         Some(AgentOutcome::Failed) => Icon::new(IconName::Close).xsmall().text_color(theme::red_text()).into_any_element(),
         Some(AgentOutcome::Stopped) => Icon::new(IconName::Close).xsmall().text_color(theme::muted()).into_any_element(),

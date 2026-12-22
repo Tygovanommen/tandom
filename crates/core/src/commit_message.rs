@@ -30,16 +30,13 @@
 //! message). Not verified against a real `codex` CLI (none was installed where this was written).
 
 use std::ffi::OsString;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::time::Duration;
-
-use wait_timeout::ChildExt;
 
 use crate::agent::{ClaudeEvent, Provider};
 use crate::state::ClaudeConnection;
-use crate::{claude, env, git};
+use crate::{claude, env, git, proc};
 
 /// The model that writes the message: fast and cheap, and good enough for a summary.
 pub const MODEL: &str = "haiku";
@@ -255,45 +252,15 @@ fn run_cli(
     let mut cmd = env::command(program);
     cmd.args(pre_args)
         .args(cli_args(system_prompt))
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .current_dir(cwd);
     for name in claude::env_to_remove(connection) {
         cmd.env_remove(name);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start Claude: {e}"))?;
-    // Written from a thread: a prompt larger than the pipe buffer would otherwise block while
-    // the CLI blocks on a full stdout.
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let prompt = prompt.to_string();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(prompt.as_bytes());
-    });
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stdout.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stderr.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let status = match child.wait_timeout(TIMEOUT) {
-        Ok(Some(status)) => status,
-        Ok(None) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("Claude took longer than {} seconds; try again.", TIMEOUT.as_secs()));
-        }
-        Err(e) => return Err(format!("Claude failed: {e}")),
+    let done = proc::run(cmd, Some(prompt.as_bytes().to_vec()), TIMEOUT).map_err(|e| format!("Could not start Claude: {e}"))?;
+    let Some(status) = done.status else {
+        return Err(format!("Claude took longer than {} seconds; try again.", TIMEOUT.as_secs()));
     };
-    let _ = writer.join();
-    let out = out.join().unwrap_or_default();
-    let err = err.join().unwrap_or_default();
+    let (out, err) = (done.out(), done.err());
     // An error result (not logged in, unknown model, ...) is printed as JSON with a non-zero
     // exit: let `parse_output` read it.
     if status.success() || out.trim_start().starts_with('{') {
@@ -339,48 +306,19 @@ fn run_codex_cli(program: &Path, pre_args: &[OsString], cwd: &Path, prompt: &str
     let mut cmd = env::command(program);
     cmd.args(pre_args)
         .args(codex_cli_args())
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| {
+        .current_dir(cwd);
+    let full_prompt = format!("{system_prompt}\n\n{prompt}");
+    let done = proc::run(cmd, Some(full_prompt.into_bytes()), TIMEOUT).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             crate::codex::NOT_FOUND.to_string()
         } else {
             format!("Could not start Codex: {e}")
         }
     })?;
-    // Written from a thread: a prompt larger than the pipe buffer would otherwise block while
-    // the CLI blocks on a full stdout.
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let full_prompt = format!("{system_prompt}\n\n{prompt}");
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(full_prompt.as_bytes());
-    });
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stdout.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = stderr.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let status = match child.wait_timeout(TIMEOUT) {
-        Ok(Some(status)) => status,
-        Ok(None) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("Codex took longer than {} seconds; try again.", TIMEOUT.as_secs()));
-        }
-        Err(e) => return Err(format!("Codex failed: {e}")),
+    let Some(status) = done.status else {
+        return Err(format!("Codex took longer than {} seconds; try again.", TIMEOUT.as_secs()));
     };
-    let _ = writer.join();
-    let out = out.join().unwrap_or_default();
-    let err = err.join().unwrap_or_default();
+    let (out, err) = (done.out(), done.err());
     parse_codex_output(&out, &err, status)
 }
 

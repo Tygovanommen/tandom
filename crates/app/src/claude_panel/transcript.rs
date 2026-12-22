@@ -161,7 +161,7 @@ pub(super) fn render_item(
             let offset = motion::ease_fold(&fold_key, "offset", tool_row_height() * hidden as f32, window, cx);
             // Only the call that runs now is lit (a subagent's own call, not the Agent call
             // waiting on it); the light moves along with it.
-            let lit_row = rows.iter().rposition(|row| row.ok.is_none() && row.pending_permission.is_none() && !row.asking);
+            let lit_row = rows.iter().rposition(|row| row.ok.is_none() && row.pending_permission.is_none() && row.asking.is_none());
             let mut lines = Vec::new();
             // rows are drawn while open or still folding shut
             if open || height > px(0.5) {
@@ -174,7 +174,7 @@ pub(super) fn render_item(
             let lines = lines.into_iter().map(|(row_ix, row, lit, animate)| {
                     let failed = row.ok == Some(false);
                     let verb_colour = match row.line.kind {
-                        _ if row.pending_permission.is_some() || row.asking || row.declined => theme::amber_text(),
+                        _ if row.pending_permission.is_some() || row.asking.is_some() || row.declined => theme::amber_text(),
                         _ if row.denied => theme::amber_text(),
                         _ if failed => theme::red_text(),
                         ToolKind::Edit => theme::amber_text(),
@@ -524,7 +524,7 @@ pub(super) fn tool_group_header(
     let running = group.running();
     let count = group.rows.len();
     let failed = group.rows.iter().filter(|row| row.ok == Some(false)).count();
-    let asking = group.rows.iter().any(|row| row.pending_permission.is_some() || row.asking);
+    let asking = group.rows.iter().any(|row| row.pending_permission.is_some() || row.asking.is_some());
     let mut status = h_flex().flex_1().min_w_0().gap_2();
     if running {
         status = status.child(motion::pulse_dot(px(6.), if asking { theme::amber_text() } else { accent }));
@@ -537,7 +537,7 @@ pub(super) fn tool_group_header(
         let current = group
             .rows
             .iter()
-            .find(|row| row.pending_permission.is_some() || row.asking)
+            .find(|row| row.pending_permission.is_some() || row.asking.is_some())
             .or_else(|| group.rows.iter().find(|row| row.ok.is_none()));
         if let Some(row) = current {
             status = status

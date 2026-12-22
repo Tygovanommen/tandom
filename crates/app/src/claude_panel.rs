@@ -467,7 +467,7 @@ impl ClaudePanel {
                         .into_iter()
                         .map(|capture| match capture {
                             Capture::Image { name, media_type, data } => {
-                                Ok((name.clone(), api::Attachment::Image { media_type, data, name }))
+                                Ok((name.clone(), api::Attachment::Image { media_type, data: data.into(), name }))
                             }
                             Capture::Text { name, text } => {
                                 logic::text_attachment_file(&name, &text).map(|path| (name, api::Attachment::File(path)))
@@ -527,7 +527,7 @@ impl ClaudePanel {
             agents: agents::Agents::default(),
             todos: api::TodoList::default(),
             todos_folded: false,
-            asking: None,
+            asking: Default::default(),
             info,
             items: Vec::new(),
             input,
@@ -836,7 +836,7 @@ impl ClaudePanel {
                                 denied: false,
                                 pending_permission: None,
                                 declined: false,
-                                asking: false,
+                                asking: None,
                                 fail_reason: None,
                                 fail_output: None,
                                 output_open: false,
@@ -1197,7 +1197,9 @@ impl ClaudePanel {
                 .await;
             this.update_in(cx, |this, window, cx| {
                 let Some(session) = this.session_mut(key) else {
-                    return; // closed meanwhile; dropping `started` stops the process
+                    // closed meanwhile; dropping `started` stops the process, which can take a moment
+                    cx.background_spawn(async move { drop(started) }).detach();
+                    return;
                 };
                 match started {
                     Ok(claude) => {
@@ -1310,7 +1312,7 @@ impl ClaudePanel {
         }
         let thumbnail = match &attachment {
             api::Attachment::Image { media_type, data, .. } => {
-                image_format(media_type).map(|format| Arc::new(Image::from_bytes(format, data.clone())))
+                image_format(media_type).map(|format| Arc::new(Image::from_bytes(format, data.to_vec())))
             }
             api::Attachment::File(_) => None,
         };
@@ -1373,7 +1375,7 @@ impl ClaudePanel {
                     let name: SharedString = format!("pasted-{}.{extension}", self.pasted_images).into();
                     let attachment = api::Attachment::Image {
                         media_type: media_type.to_string(),
-                        data: image.bytes.clone(),
+                        data: image.bytes.as_slice().into(),
                         name: name.to_string(),
                     };
                     self.add_attachment(key, name, attachment, false);

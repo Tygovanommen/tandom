@@ -471,7 +471,7 @@ fn toml_string(value: &str) -> String {
 }
 
 /// The images of a message: (file extension, bytes) each.
-pub type PromptImages = Vec<(String, Vec<u8>)>;
+pub type PromptImages = Vec<(String, std::sync::Arc<[u8]>)>;
 
 /// The prompt text and the images of a message. Files are listed under "Attached files:" with
 /// their absolute paths (relative ones are taken from `cwd`), as for Claude. Errors with a
@@ -954,7 +954,7 @@ fn reap(child: &Mutex<Option<Child>>) -> Option<std::process::ExitStatus> {
 }
 
 /// Writes the images of a message to a new folder in the temp dir, for `-i`.
-fn write_images(images: &[(String, Vec<u8>)]) -> Result<(PathBuf, Vec<PathBuf>), String> {
+fn write_images(images: &[(String, std::sync::Arc<[u8]>)]) -> Result<(PathBuf, Vec<PathBuf>), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!("tandom-codex-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare the images: {e}"))?;
@@ -1383,11 +1383,11 @@ mod tests {
         let (text, images) = prompt_parts("Fix it", &[Attachment::File("backend/a.php".into())], cwd).unwrap();
         assert_eq!(text, "Fix it\n\nAttached files:\n- /p/T-1/backend/a.php");
         assert!(images.is_empty());
-        let png = Attachment::Image { media_type: "image/png".into(), data: vec![1, 2, 3], name: "s.png".into() };
+        let png = Attachment::Image { media_type: "image/png".into(), data: vec![1, 2, 3].into(), name: "s.png".into() };
         let (text, images) = prompt_parts("  ", &[png], cwd).unwrap();
         assert_eq!((text.as_str(), images.len(), images[0].0.as_str()), ("See the attached image.", 1, "png"));
         assert!(prompt_parts(" ", &[], cwd).is_err());
-        let tiff = Attachment::Image { media_type: "image/tiff".into(), data: vec![1], name: "t.tiff".into() };
+        let tiff = Attachment::Image { media_type: "image/tiff".into(), data: vec![1].into(), name: "t.tiff".into() };
         assert!(prompt_parts("x", &[tiff], cwd).unwrap_err().contains("not supported"));
     }
 

@@ -47,7 +47,13 @@ pub(super) enum CardAction {
     Conflicts,
     /// An "Open" button for a web page (a pull request just made), shown in a browser tab of
     /// the card's ticket.
+    #[allow(dead_code)] // for pages that are no pull request
     OpenUrl(String),
+    /// An "Open" button for the tab of a pull request (its checkout and number); clicking the
+    /// card does the same.
+    Pull(RepoRoot, u64),
+    /// A "Finish…" button: every pull request of the card's ticket is merged.
+    Finish,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +173,7 @@ impl Shell {
         match card.action {
             Some(CardAction::Session(session)) => self.show_claude_session(&dir, session, window, cx),
             Some(CardAction::Commit) => self.show_ticket_commit(&dir, window, cx),
+            Some(CardAction::Pull(repo, number)) => self.show_pull_in(dir, repo, number, window, cx),
             _ if self.active.as_deref() != Some(dir.as_path()) => self.activate(dir, window, cx),
             _ => {}
         }
@@ -188,6 +195,19 @@ impl Shell {
                 Some(dir) => self.open_link(&dir, &url, window, cx),
                 None => cx.open_url(&url),
             },
+            CardAction::Pull(repo, number) => {
+                if let Some(dir) = card.dir.or_else(|| self.active.clone()) {
+                    self.show_pull_in(dir, repo, number, window, cx);
+                }
+            }
+            CardAction::Finish => {
+                if let Some(dir) = card.dir.filter(|dir| self.find_ticket(dir).is_some()) {
+                    if self.active.as_deref() != Some(dir.as_path()) {
+                        self.activate(dir, window, cx);
+                    }
+                    self.open_finish(window, cx);
+                }
+            }
             _ => {}
         }
     }
@@ -201,7 +221,8 @@ impl Shell {
             let button = match &card.action {
                 Some(CardAction::PullRebase(_)) => Some("Pull with rebase"),
                 Some(CardAction::Conflicts) => Some("Resolve…"),
-                Some(CardAction::OpenUrl(_)) => Some("Open"),
+                Some(CardAction::OpenUrl(_) | CardAction::Pull(..)) => Some("Open"),
+                Some(CardAction::Finish) => Some("Finish…"),
                 _ => None,
             };
             let tooltip = (card.wrap && card.body.chars().count() > LONG_BODY).then(|| card.body.clone());

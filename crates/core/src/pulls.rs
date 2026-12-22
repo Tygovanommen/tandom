@@ -182,14 +182,14 @@ fn parse_remote_url(url: &str) -> Option<(String, String)> {
     (!host.is_empty() && path.contains('/')).then(|| (host, path.to_string()))
 }
 
-fn cli(forge: Forge) -> Result<PathBuf, String> {
+pub(crate) fn cli(forge: Forge) -> Result<PathBuf, String> {
     env::find(forge.cli()).ok_or_else(|| {
         format!("{} is not installed. Install it with `{}`, then sign in in Settings → Git accounts.", forge.cli(), forge.install_hint())
     })
 }
 
 /// The CLI's complaint, with the host's own error text when it sent one.
-fn cli_error(forge: Forge, out: &str, err: &str) -> String {
+pub(crate) fn cli_error(forge: Forge, out: &str, err: &str) -> String {
     let mut message = first_line(err);
     if let Ok(json) = serde_json::from_str::<Value>(out) {
         let detail = json
@@ -200,7 +200,14 @@ fn cli_error(forge: Forge, out: &str, err: &str) -> String {
             .map(str::to_string)
             .or_else(|| json.get("message").and_then(Value::as_array).map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")));
         if let Some(detail) = detail.filter(|d| !d.is_empty()) {
-            message = if message.is_empty() { detail } else { format!("{message}: {detail}") };
+            // gh puts a plain error in both places
+            message = if message.is_empty() {
+                detail
+            } else if message.contains(&detail) {
+                message
+            } else {
+                format!("{message}: {detail}")
+            };
         }
     }
     if message.is_empty() {
@@ -262,6 +269,13 @@ fn find_on(remote: &Remote, branch: &str) -> Result<Option<PullRequest>, String>
                 if let Some(json) = ok.then(|| serde_json::from_str::<Value>(&out).ok()).flatten() {
                     pr.checks = gitlab_pipeline(&json);
                 }
+                // Who approved is a request of its own; the merge status only says what is missing.
+                if pr.review.is_none() {
+                    let (ok, out, _) = run_cli(&cli, &["api", &format!("{one}/approvals")], Some(&remote.host));
+                    if ok && serde_json::from_str::<Value>(&out).is_ok_and(|json| gitlab_approved(&json)) {
+                        pr.review = Some(Review::Approved);
+                    }
+                }
             }
             Ok(Some(pr))
         }
@@ -277,7 +291,7 @@ fn pick(prs: Vec<PullRequest>) -> Option<PullRequest> {
     prs.into_iter().nth(ix)
 }
 
-fn text(item: &Value, key: &str) -> String {
+pub(crate) fn text(item: &Value, key: &str) -> String {
     item.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
@@ -286,7 +300,7 @@ fn parse_github_list(out: &str) -> Result<Vec<PullRequest>, String> {
     Ok(json.as_array().map(|items| items.iter().map(parse_github).collect()).unwrap_or_default())
 }
 
-fn parse_github(item: &Value) -> PullRequest {
+pub(crate) fn parse_github(item: &Value) -> PullRequest {
     let draft = item.get("isDraft").and_then(Value::as_bool).unwrap_or(false);
     let state = match text(item, "state").as_str() {
         "MERGED" => PrState::Merged,
@@ -314,7 +328,7 @@ fn parse_github(item: &Value) -> PullRequest {
 
 /// GitHub's check runs and commit statuses together: failing when one failed, else running
 /// when one is not done, else passing.
-fn github_checks(rollup: Option<&Value>) -> Checks {
+pub(crate) fn github_checks(rollup: Option<&Value>) -> Checks {
     let Some(items) = rollup.and_then(Value::as_array).filter(|items| !items.is_empty()) else {
         return Checks::None;
     };
@@ -344,7 +358,7 @@ fn parse_gitlab_list(out: &str) -> Result<Vec<PullRequest>, String> {
     Ok(json.as_array().map(|items| items.iter().map(parse_gitlab).collect()).unwrap_or_default())
 }
 
-fn parse_gitlab(item: &Value) -> PullRequest {
+pub(crate) fn parse_gitlab(item: &Value) -> PullRequest {
     let draft = item.get("draft").or(item.get("work_in_progress")).and_then(Value::as_bool).unwrap_or(false);
     let state = match text(item, "state").as_str() {
         "merged" => PrState::Merged,
@@ -369,7 +383,14 @@ fn parse_gitlab(item: &Value) -> PullRequest {
     }
 }
 
-fn gitlab_pipeline(item: &Value) -> Checks {
+/// Whether someone approved and no approval is missing. `approved` alone is also true for a
+/// project that asks for none.
+pub(crate) fn gitlab_approved(approvals: &Value) -> bool {
+    approvals.get("approved").and_then(Value::as_bool) == Some(true)
+        && approvals.get("approved_by").and_then(Value::as_array).is_some_and(|by| !by.is_empty())
+}
+
+pub(crate) fn gitlab_pipeline(item: &Value) -> Checks {
     let status = item.get("head_pipeline").or(item.get("pipeline")).and_then(|p| p.get("status")).and_then(Value::as_str);
     match status {
         None | Some("skipped" | "manual") => Checks::None,
@@ -650,6 +671,7 @@ mod tests {
             "gh: Validation Failed (HTTP 422): A pull request already exists for acme:feature/x."
         );
         let out = r#"{"message":["Another open merge request already exists for this source branch: !3"]}"#;
+        assert_eq!(cli_error(Forge::GitHub, r#"{"message":"Head branch was modified."}"#, "gh: Head branch was modified. (HTTP 409)"), "gh: Head branch was modified. (HTTP 409)");
         assert_eq!(cli_error(Forge::GitLab, out, ""), "Another open merge request already exists for this source branch: !3");
         assert!(cli_error(Forge::GitHub, "", "To get started with GitHub CLI, please run:  gh auth login").contains("log in with `gh auth login`"));
         assert_eq!(cli_error(Forge::GitLab, "", ""), "glab failed.");

@@ -241,6 +241,8 @@ pub struct Shell {
     /// A ticket just created and the setup commands to run in its terminal once the reload that
     /// finds it has opened it.
     pending_setup: Option<(PathBuf, Vec<SetupRun>)>,
+    /// A pull request to show once its worktree (folder, repo, number) is there.
+    pending_pull: Option<(PathBuf, String, u64)>,
     /// Ticket folders in which Claude finished (or needs the user) and that were not shown since.
     unread: HashSet<PathBuf>,
     rail_scroll: ScrollHandle,
@@ -379,6 +381,7 @@ impl Shell {
             ui_save: None,
             dialog_subscription: None,
             pending_setup: None,
+            pending_pull: None,
             unread: HashSet::new(),
             rail_scroll: ScrollHandle::new(),
             rail_hover: None,
@@ -906,6 +909,7 @@ impl Shell {
                     }
                 }
                 this.run_pending_setup(window, cx);
+                this.show_pending_pull(window, cx);
                 cx.notify();
             })
             .ok();

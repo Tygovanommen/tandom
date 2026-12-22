@@ -7,19 +7,22 @@
 //! shows it for every ticket too.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, PrState, PullChecks, PullRequest, PullReview, RepoKind, Ticket, UpdateMethod};
+use tandom_core::api::{self, OpenPull, PrState, PullAction, PullChecks, PullRequest, PullReview, RepoKind, SetupRun, Ticket, UpdateMethod};
 
 use super::cards::{CardAction, Tone};
 use super::{Menu, Shell};
 use crate::file_tree::RepoRoot;
+use crate::editor_pane::TabIcon;
 use crate::pull_dialog::{PullDialog, PullEvent};
+use crate::pull_dialogs::{make_worktree, MergeDialog, MergeEvent, OpenPullsDialog, OpenPullsEvent, PickDialog, PickEvent};
+use crate::pull_view::{PullView, PullViewEvent};
 use crate::theme::px;
 use crate::vcs_dialogs::{UpdateDialog, UpdateEvent};
 use crate::{assets, theme, ui};
@@ -33,6 +36,32 @@ pub(super) struct PullsState {
     entries: HashMap<PathBuf, PullEntry>,
     /// Checkouts being asked about right now.
     busy: HashSet<PathBuf>,
+    /// The ticket something was merged of from here, until its state was read again.
+    merging: Option<PathBuf>,
+}
+
+/// What changed for the user between two looks at a pull request; `None` when nothing they wait
+/// for did.
+fn news(old: &PullRequest, now: &PullRequest) -> Option<&'static str> {
+    if old.number != now.number {
+        return None;
+    }
+    match now.state {
+        PrState::Merged if old.is_open() => return Some("was merged"),
+        PrState::Closed if old.is_open() => return Some("was closed"),
+        _ if !now.is_open() => return None,
+        _ => {}
+    }
+    match now.review {
+        Some(PullReview::Approved) if old.review != now.review => return Some("was approved"),
+        Some(PullReview::ChangesRequested) if old.review != now.review => return Some("needs changes"),
+        _ => {}
+    }
+    match now.checks {
+        PullChecks::Failing if old.checks != now.checks => Some("has a failing check"),
+        PullChecks::Passing if matches!(old.checks, PullChecks::Pending | PullChecks::Failing) => Some("passes its checks"),
+        _ => None,
+    }
 }
 
 struct PullEntry {
@@ -122,16 +151,55 @@ impl Shell {
                     this.pulls.busy.remove(&dir);
                     // Offline or logged out: keep what was known, and ask again later.
                     let pr = match pr {
-                        Ok(pr) => pr,
+                        Ok(pr) => {
+                            this.pull_news(&dir, &branch, pr.as_ref(), cx);
+                            pr
+                        }
                         Err(_) => this.pulls.entries.get(&dir).filter(|e| e.branch == branch).and_then(|e| e.pr.clone()),
                     };
                     this.pulls.entries.insert(dir, PullEntry { branch, pr, at: Instant::now() });
                 }
+                this.offer_finish(cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Something the user waits for happened to the pull request of `branch` in checkout `dir`
+    /// since it was last asked about: a card says so, and its open tab reads it again.
+    fn pull_news(&mut self, dir: &Path, branch: &str, now: Option<&PullRequest>, cx: &mut Context<Self>) {
+        let Some(now) = now else {
+            return;
+        };
+        let old = self.pulls.entries.get(dir).filter(|entry| entry.branch == branch).and_then(|entry| entry.pr.clone());
+        let Some(old) = old.filter(|old| old != now) else {
+            return;
+        };
+        let owner = self.workspaces.iter().flat_map(|ws| &ws.tickets).find_map(|ticket| {
+            let repo = ticket.repos.iter().find(|r| r.dir == dir && matches!(r.kind, RepoKind::Clone | RepoKind::Worktree))?;
+            Some((ticket.dir.clone(), RepoRoot { name: repo.name.clone(), dir: repo.dir.clone() }))
+        });
+        let Some((ticket, repo)) = owner else {
+            return;
+        };
+        self.reload_pull_tabs(&ticket, cx);
+        if let Some(news) = news(&old, now) {
+            let title = format!("{} {} {news}", repo.name, now.reference());
+            self.push_card(Some(&ticket), title, &now.title, Tone::Info, Some(CardAction::Pull(repo, now.number)), cx);
+        }
+    }
+
+    /// The open pull request tabs of a ticket read theirs again.
+    fn reload_pull_tabs(&self, ticket: &Path, cx: &mut Context<Self>) {
+        let Some(editor) = self.views.get(ticket).map(|view| view.editor.read(cx)) else {
+            return;
+        };
+        let tabs: Vec<Entity<PullView>> = editor.view_keys().iter().filter_map(|key| editor.view::<PullView>(key)).collect();
+        for tab in tabs {
+            tab.update(cx, |tab, cx| tab.reload(cx));
+        }
     }
 
     /// Another account may see other pull requests: asks about all the known ones again.
@@ -224,8 +292,10 @@ impl Shell {
 
     fn render_pulls_menu(&self, pulls: Vec<(String, PullRequest)>, cx: &mut Context<Self>) -> impl IntoElement {
         let (anchor, surface) = self.menu_surface(px(360.), cx);
+        let open = pulls.iter().filter(|(_, pr)| pr.is_open()).count();
         let rows = pulls.into_iter().enumerate().map(|(ix, (repo, pr))| {
-            let url = pr.url.clone();
+            let number = pr.number;
+            let root = self.own_repos().into_iter().find(|root| root.name == repo);
             ui::menu_row(ui::eid("pull-item", ix), false)
                 .h_auto()
                 .py(px(5.))
@@ -242,8 +312,8 @@ impl Shell {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.menu = None;
-                    if let Some(dir) = this.active.clone() {
-                        this.open_link(&dir, &url, window, cx);
+                    if let Some(root) = root.clone() {
+                        this.open_pull(root, number, window, cx);
                     }
                     cx.notify();
                 }))
@@ -255,6 +325,18 @@ impl Shell {
                     .child(ui::menu_title("Pull requests"))
                     .children(rows)
                     .child(ui::menu_separator())
+                    .when(open > 0, |menu| {
+                        menu.child(
+                            ui::menu_row("pull-merge-all", false)
+                                .child(if open == 1 { "Merge…".to_string() } else { format!("Merge {open} together…") })
+                                .on_click(cx.listener(|this, _, window, cx| this.open_merge_pulls(None, window, cx))),
+                        )
+                    })
+                    .child(
+                        ui::menu_row("pull-list", false)
+                            .child("Open pull requests…")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_pull_list(window, cx))),
+                    )
                     .child(
                         ui::menu_row("pull-create", false)
                             .child("Create pull request…")
@@ -269,6 +351,206 @@ impl Shell {
             ))
             .with_priority(1),
         )
+    }
+
+    // ----- the tab, the list and merging ---------------------------------------------------------
+
+    /// The tab of pull request `number` of `repo` in the active ticket's editor.
+    pub(super) fn open_pull(&mut self, repo: RepoRoot, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.leave_agentic_mode(window, cx);
+        let Some(editor) = self.active_view().map(|view| view.editor.clone()) else {
+            return;
+        };
+        let key = PullView::key(&repo, number);
+        if let Some(existing) = editor.read(cx).view::<PullView>(&key) {
+            existing.update(cx, |view, cx| view.reload(cx));
+            editor.update(cx, |editor, cx| editor.activate_view(&key, window, cx));
+            return;
+        }
+        let view = cx.new(|cx| PullView::new(repo, number, cx));
+        cx.subscribe_in(&view, window, |this, view, event: &PullViewEvent, window, cx| this.on_pull_event(view, event, window, cx)).detach();
+        let focus = view.read(cx).focus_handle();
+        editor.update(cx, |editor, cx| editor.open_view(key, TabIcon::Glyph(assets::ICON_PULL_REQUEST), view, |view, _| view.title(), Some(focus), window, cx));
+        cx.notify();
+    }
+
+    /// [`Self::open_pull`] in ticket `dir`, which is shown first.
+    pub(super) fn show_pull_in(&mut self, dir: PathBuf, repo: RepoRoot, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.as_deref() != Some(dir.as_path()) {
+            self.activate(dir.clone(), window, cx);
+        }
+        if self.active == Some(dir) {
+            self.open_pull(repo, number, window, cx);
+        }
+    }
+
+    /// A worktree was made for a pull request: shows it as soon as the worktree is.
+    pub(super) fn show_pending_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ready = self.pending_pull.as_ref().is_some_and(|(dir, ..)| self.find_ticket(dir).is_some());
+        let Some((dir, name, number)) = self.pending_pull.take_if(|_| ready) else {
+            return;
+        };
+        let repo = self.find_ticket(&dir).and_then(|(_, ticket)| Self::repo_roots(ticket).into_iter().find(|repo| repo.name == name));
+        if let Some(repo) = repo {
+            self.show_pull_in(dir, repo, number, window, cx);
+        }
+    }
+
+    fn on_pull_event(&mut self, view: &Entity<PullView>, event: &PullViewEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.active.clone() else {
+            return;
+        };
+        match event {
+            PullViewEvent::OpenUrl(url) => self.open_link(&dir, url, window, cx),
+            PullViewEvent::AddToClaude(captures) => self.add_to_claude(&dir, captures.clone(), window, cx),
+            PullViewEvent::Changed => {
+                let dirs = vec![view.read(cx).repo().dir.clone()];
+                self.refresh_pulls(dirs, true, cx);
+            }
+            PullViewEvent::Merge => self.open_merge_pulls(Some(view.clone()), window, cx),
+            PullViewEvent::Pick(kind) => {
+                let (Some(of), kind) = (view.read(cx).details(), *kind) else {
+                    return;
+                };
+                let dialog = cx.new(|cx| PickDialog::new(&of, kind, window, cx));
+                let view = view.clone();
+                self.dialog_subscription = Some(cx.subscribe(&dialog, move |_, _, event: &PickEvent, cx| {
+                    let PickEvent::Chosen(kind, chosen) = event;
+                    let action = PullAction::Pick { kind: *kind, chosen: chosen.clone() };
+                    view.update(cx, |view, cx| view.run("Saving…", action, None, cx));
+                }));
+                window.open_dialog(cx, move |d, _, _| d.text_size(theme::font_size()).title(PickDialog::heading(kind)).w(px(380.)).overlay_closable(false).child(dialog.clone()));
+            }
+            PullViewEvent::CheckOut => self.check_out_pull(view, window, cx),
+        }
+    }
+
+    /// "Check out in a worktree" in a pull request's tab.
+    fn check_out_pull(&mut self, view: &Entity<PullView>, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((_, workspace)), Some(of)) = (self.active_workspace(), view.read(cx).details()) else {
+            return;
+        };
+        let workspace = workspace.clone();
+        let name = view.read(cx).repo().name.clone();
+        let main = workspace.tickets.iter().find(|t| t.is_main).and_then(|t| Self::repo_roots(t).into_iter().find(|r| r.name == name));
+        let Some(repo) = main else {
+            return;
+        };
+        let pull = OpenPull {
+            pull: of.pull.clone(),
+            author: of.author.clone(),
+            mine: of.mine,
+            waits_for_me: false,
+            source_branch: of.source_branch.clone(),
+            fork: of.fork,
+        };
+        let about = self.active.clone();
+        self.push_card(about.as_deref(), format!("Making a worktree for {}…", of.pull.reference()), &of.pull.title, Tone::Info, None, cx);
+        let number = of.pull.number;
+        cx.spawn_in(window, async move |this, cx| {
+            let made = cx.background_spawn(async move { make_worktree(&workspace, &repo, &pull, &[]) }).await;
+            this.update_in(cx, |this, window, cx| match made {
+                Ok((ticket, setup)) => this.go_to_pull(ticket, name, number, setup, window, cx),
+                Err(error) => this.push_card(about.as_deref(), "No worktree was made", &error, Tone::Error, None, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn go_to_pull(&mut self, ticket: PathBuf, repo: String, number: u64, setup: Vec<SetupRun>, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_pull = Some((ticket.clone(), repo, number));
+        if self.find_ticket(&ticket).is_some() {
+            self.show_pending_pull(window, cx);
+            return;
+        }
+        self.pending_setup = (!setup.is_empty()).then(|| (ticket.clone(), setup));
+        self.reload_workspaces(Some(ticket), window, cx);
+    }
+
+    /// The open pull requests of the workspace's repos, those that wait for the user first.
+    pub(super) fn open_pull_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some((_, workspace)) = self.active_workspace() else {
+            return;
+        };
+        let title = format!("Open pull requests in {}", workspace.name);
+        let workspace = workspace.clone();
+        let dialog = cx.new(|cx| OpenPullsDialog::new(workspace, window, cx));
+        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &OpenPullsEvent, window, cx| match event {
+            OpenPullsEvent::Show { repo, number } => {
+                let root = this.active_ticket().and_then(|t| Self::repo_roots(t).into_iter().find(|r| r.name == *repo));
+                if let Some(root) = root {
+                    this.open_pull(root, *number, window, cx);
+                }
+            }
+            OpenPullsEvent::Go { ticket, repo, number, setup } => this.go_to_pull(ticket.clone(), repo.clone(), *number, setup.clone(), window, cx),
+        }));
+        window.open_dialog(cx, move |d, _, cx| {
+            let busy = dialog.read(cx).is_busy();
+            d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(680.)).overlay_closable(false).keyboard(!busy).close_button(!busy).on_ok(|_, _, _| false).child(dialog.clone())
+        });
+        cx.notify();
+    }
+
+    /// The Merge dialog: the active ticket's open pull requests in the workspace's repo order, or
+    /// (`from`) the one of a tab, with the ticket's others to go along.
+    pub(super) fn open_merge_pulls(&mut self, from: Option<Entity<PullView>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(ticket) = self.active_ticket() else {
+            return;
+        };
+        let roots = self.own_repos();
+        let mut pulls: Vec<(RepoRoot, PullRequest)> = self
+            .ticket_pulls(ticket)
+            .into_iter()
+            .filter(|(_, pr)| pr.is_open())
+            .filter_map(|(name, pr)| Some((roots.iter().find(|r| r.name == name)?.clone(), pr)))
+            .collect();
+        let one = from.and_then(|view| {
+            let view = view.read(cx);
+            Some((view.repo().clone(), view.details()?.pull.clone()))
+        });
+        let only = one.as_ref().map(|(repo, _)| repo.dir.clone());
+        if let Some((repo, pull)) = one {
+            // a request that is only looked at here has nothing to do with this worktree's own
+            if !pulls.iter().any(|(r, p)| r.dir == repo.dir && p.number == pull.number) {
+                pulls = vec![(repo, pull)];
+            }
+        }
+        if pulls.is_empty() {
+            return;
+        }
+        let title = if let [(_, pull)] = pulls.as_slice() { format!("Merge {}", pull.reference()) } else { format!("Merge {}", ticket.name) };
+        let about = ticket.dir.clone();
+        let dialog = cx.new(|cx| MergeDialog::new(pulls, only, cx));
+        self.dialog_subscription = Some(cx.subscribe(&dialog, move |this, _, event: &MergeEvent, cx| {
+            let MergeEvent::Merged(repos) = event;
+            this.pulls.merging = Some(about.clone());
+            this.reload_pull_tabs(&about, cx);
+            this.refresh_pulls(repos.iter().map(|r| r.dir.clone()).collect(), true, cx);
+        }));
+        window.open_dialog(cx, move |d, _, cx| {
+            let busy = dialog.read(cx).is_busy();
+            d.text_size(theme::font_size()).title(SharedString::from(title.clone())).w(px(600.)).overlay_closable(false).keyboard(!busy).close_button(!busy).on_ok(|_, _, _| false).child(dialog.clone())
+        });
+        cx.notify();
+    }
+
+    /// After a merge from here: when that was the ticket's last open one, offers Finish.
+    fn offer_finish(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.pulls.merging.take() else {
+            return;
+        };
+        let Some(ticket) = self.find_ticket(&dir).map(|(_, ticket)| ticket).filter(|ticket| !ticket.is_main) else {
+            return;
+        };
+        let pulls = self.ticket_pulls(ticket);
+        if !pulls.is_empty() && pulls.iter().all(|(_, pr)| pr.state == PrState::Merged) {
+            let title = format!("{} is merged", ticket.name);
+            self.push_sticky_card(Some(&dir), title, "Finish removes its worktree; your main checkout stays.", Some(CardAction::Finish), cx);
+        }
     }
 
     // ----- Create pull request ---------------------------------------------------------------------
@@ -319,7 +601,7 @@ impl Shell {
                 self.pulls.entries.insert(repo.dir.clone(), PullEntry { branch, pr: Some(pr.clone()), at: Instant::now() });
             }
             let title = format!("Opened {} {} · {}", api::pull_noun(pr.forge), pr.reference(), repo.name);
-            self.push_card(about.as_deref(), title, &pr.title, Tone::Info, Some(CardAction::OpenUrl(pr.url.clone())), cx);
+            self.push_card(about.as_deref(), title, &pr.title, Tone::Info, Some(CardAction::Pull(repo.clone(), pr.number)), cx);
         }
         // The branches were pushed.
         self.refresh_git(window, cx);
@@ -389,12 +671,22 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::badge;
+    use super::{badge, news};
     use crate::theme;
     use tandom_core::api::{Forge, PrState, PullChecks, PullRequest};
 
     fn pr(number: u64, state: PrState, checks: PullChecks) -> PullRequest {
         PullRequest { forge: Forge::GitHub, number, title: String::new(), url: String::new(), base: "main".into(), state, checks, review: None }
+    }
+
+    #[test]
+    fn only_what_the_user_waits_for_is_news() {
+        let open = |checks| pr(1, PrState::Open, checks);
+        assert_eq!(news(&open(PullChecks::Pending), &open(PullChecks::Failing)), Some("has a failing check"));
+        assert_eq!(news(&open(PullChecks::Pending), &open(PullChecks::Passing)), Some("passes its checks"));
+        assert_eq!(news(&open(PullChecks::Failing), &open(PullChecks::Pending)), None);
+        assert_eq!(news(&open(PullChecks::Failing), &pr(1, PrState::Merged, PullChecks::Failing)), Some("was merged"));
+        assert_eq!(news(&pr(1, PrState::Merged, PullChecks::None), &pr(2, PrState::Open, PullChecks::Failing)), None);
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod http;
 pub mod gitops;
 pub mod gitlog;
 pub mod pulls;
+pub mod review;
 pub mod model;
 pub mod notify;
 pub mod claude;

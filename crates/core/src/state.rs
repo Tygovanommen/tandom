@@ -23,7 +23,7 @@ pub struct SessionInfo {
     /// The model chosen for it; `None` is the CLI's default.
     pub model: Option<String>,
     /// Claude section: the model id the CLI last reported for this conversation
-    /// ([`ClaudeEvent::SessionStarted`]), so the picker can say "Default Opus 5.5" before the
+    /// ([`ClaudeEvent::SessionStarted`]), so the picker can say "Default Opus 5.6" before the
     /// first reply of a restored session. `None` until the CLI named one.
     pub resolved_model: Option<String>,
     /// The effort chosen for it; `None` is the CLI's default.

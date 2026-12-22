@@ -1198,7 +1198,7 @@ mod tests {
     fn model_button() {
         // Claude always shows a concrete model+version; with none chosen it is the latest
         let latest = picker_label(Provider::Claude, &claude_models(), None, None);
-        assert_eq!((latest.main.as_str(), latest.detail.as_deref()), ("Opus 5.5", None));
+        assert_eq!((latest.main.as_str(), latest.detail.as_deref()), ("Opus 5.6", None));
         assert_eq!(latest.main, model_label(&claude_models(), Some(api::LATEST_CLAUDE_MODEL)));
         assert_eq!(latest.hint, "Model for this session");
 

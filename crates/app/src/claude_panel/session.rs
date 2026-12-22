@@ -116,12 +116,14 @@ pub(super) struct ToolRow {
     /// Why it failed, one line, when `ok` is `Some(false)` and the CLI said why (not a permission
     /// denial, shown instead by `denied`/`declined`); `None` otherwise.
     pub(super) fail_reason: Option<String>,
-    /// The full result of a failed call (its command's output, the error), over its own lines, so
-    /// the user can open the row and read what went wrong; `None` otherwise. Not kept across a
-    /// reload from the history.
-    pub(super) fail_output: Option<String>,
-    /// The user clicked a failed row to show its full `fail_output` below it.
-    pub(super) output_open: bool,
+    /// What the call was given, in full (the whole command, a subagent's prompt, the lines an
+    /// edit changes); `None` when the row says it all.
+    pub(super) detail: Option<String>,
+    /// The full result (what the command printed, a subagent's report, the error); `None` while
+    /// it runs and when it said nothing.
+    pub(super) output: Option<String>,
+    /// The user clicked the row to show its `detail` and `output` below it.
+    pub(super) details_open: bool,
     /// When the call started; only meaningful while `ok` is `None`.
     pub(super) started: Instant,
     /// Its result shows what a command printed, so a server it announces counts.
@@ -131,6 +133,13 @@ pub(super) struct ToolRow {
     /// The id of the `Agent`/`Task` call whose subagent made this call; `None` for the
     /// conversation's own calls.
     pub(super) parent: Option<String>,
+}
+
+impl ToolRow {
+    /// Whether a click can open the row: it has something to show below it.
+    pub(super) fn has_details(&self) -> bool {
+        self.detail.is_some() || self.output.is_some()
+    }
 }
 
 /// A tool call waiting for the user to allow or deny it ([`ClaudeEvent::PermissionRequest`]),
@@ -402,7 +411,7 @@ impl ClaudePanel {
             ClaudeEvent::Todo(step) => {
                 session.todos.apply(step);
             }
-            ClaudeEvent::ToolUse { name, summary, id, parent, lines } => {
+            ClaudeEvent::ToolUse { name, summary, id, parent, lines, detail } => {
                 session.streaming = None;
                 session.used_tools = true;
                 if name == "Bash" && dev_server::starts_server(&summary) {
@@ -419,8 +428,9 @@ impl ClaudePanel {
                     declined: false,
                     asking: None,
                     fail_reason: None,
-                    fail_output: None,
-                    output_open: false,
+                    detail,
+                    output: None,
+                    details_open: false,
                     started: Instant::now(),
                     shows_output,
                     id,
@@ -434,11 +444,13 @@ impl ClaudePanel {
                 // than the one that gets the permission.
                 let line = logic::tool_line(&tool_name, &summary, &roots);
                 let action = permission_summary(&line);
+                let detail = api::tool_detail(&tool_name, &input);
                 // the row of the call that asked, if its ToolUse already arrived (the expected
                 // order); else a row of its own, so the ask is not silently lost
                 match asking_row(&mut session.items, tool_use_id.as_deref(), |row| row.name == tool_name && row.line.detail == line.detail) {
                     Some(row) => {
                         row.line = ToolLine { lines: row.line.lines, ..line };
+                        row.detail = detail;
                         row.pending_permission = Some(PendingPermission { request_id, input });
                     }
                     None => {
@@ -452,8 +464,9 @@ impl ClaudePanel {
                             declined: false,
                             asking: None,
                             fail_reason: None,
-                            fail_output: None,
-                            output_open: false,
+                            detail,
+                            output: None,
+                            details_open: false,
                             started: Instant::now(),
                             shows_output,
                             id: tool_use_id,
@@ -487,8 +500,9 @@ impl ClaudePanel {
                             declined: false,
                             asking: Some(request_id.clone()),
                             fail_reason: None,
-                            fail_output: None,
-                            output_open: false,
+                            detail: None,
+                            output: None,
+                            details_open: false,
                             started: Instant::now(),
                             shows_output: false,
                             id: tool_use_id,
@@ -531,7 +545,7 @@ impl ClaudePanel {
                         session.asking.retain(|asking| asking.request_id != request);
                     }
                     row.fail_reason = reason;
-                    row.fail_output = output;
+                    row.output = output;
                     if row.shows_output {
                         server = server_url;
                     }
@@ -919,8 +933,9 @@ mod tests {
             declined: false,
             asking: None,
             fail_reason: None,
-            fail_output: None,
-            output_open: false,
+            detail: None,
+            output: None,
+            details_open: false,
             started: Instant::now(),
             shows_output: false,
             id: id.map(String::from),

@@ -16,17 +16,26 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
     }
 }
 
-/// `text` trimmed and cut to at most `max` characters (the "…" of a cut included), keeping its
-/// line breaks so a command's output stays readable over several lines.
-pub(crate) fn capped(text: &str, max: usize) -> String {
-    let trimmed = text.trim();
-    if trimmed.chars().count() > max {
-        let mut cut: String = trimmed.chars().take(max.saturating_sub(1)).collect();
-        cut.push('…');
-        cut
-    } else {
-        trimmed.to_string()
+/// `text` without blank lines around it, its line breaks and indentation kept, so a command's
+/// output stays readable. Of a text over `max` characters the middle goes, with a line that says
+/// how much: what a command ends with (its errors, a test summary) matters as much as its start.
+/// `None` when nothing is left.
+pub(crate) fn capped(text: &str, max: usize) -> Option<String> {
+    let text = text.trim_end();
+    // the first line keeps its indentation; blank lines before it go
+    let blank = text.len() - text.trim_start().len();
+    let text = &text[text[..blank].rfind('\n').map_or(0, |at| at + 1)..];
+    if text.is_empty() {
+        return None;
     }
+    let count = text.chars().count();
+    if count <= max {
+        return Some(text.to_string());
+    }
+    let half = max / 2;
+    let head: String = text.chars().take(half).collect();
+    let tail: String = text.chars().skip(count - half).collect();
+    Some(format!("{head}\n… {} characters left out …\n{tail}", count - 2 * half))
 }
 
 /// The string field `key` of a JSON object; `None` when it is missing or not a string.
@@ -58,11 +67,12 @@ mod tests {
     #[test]
     fn capped_keeps_lines_and_cuts_on_length() {
         // short text is only trimmed, its line breaks kept
-        assert_eq!(capped("  a\nb  ", 50), "a\nb");
-        assert_eq!(capped("   \n ", 5), "");
-        // over the cap it ends in an ellipsis, counting characters not bytes
-        assert_eq!(capped("abcdef", 5), "abcd…");
-        assert_eq!(capped(&"é😀".repeat(50), 81), format!("{}…", "é😀".repeat(40)));
+        assert_eq!(capped("\n \n  a\n    b  \n", 50).as_deref(), Some("  a\n    b"));
+        assert_eq!(capped("   \n ", 5), None);
+        // over the cap its middle goes, counting characters not bytes
+        assert_eq!(capped("abcdefg", 4).as_deref(), Some("ab\n… 3 characters left out …\nfg"));
+        assert_eq!(capped("é😀é😀é", 5).as_deref(), Some("é😀é😀é"));
+        assert_eq!(capped("é😀é😀é", 4).as_deref(), Some("é😀\n… 1 characters left out …\n😀é"));
     }
 
     #[test]

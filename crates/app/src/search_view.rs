@@ -259,7 +259,7 @@ mod tests {
     use tandom_core::search::{ClassHit, ClassKind, FileHit, TextHit};
 
     fn file(rel: &str) -> FileHit {
-        FileHit { path: PathBuf::from("/r").join(rel), root: 0, rel: rel.into(), score: 1, positions: vec![] }
+        FileHit { path: PathBuf::from("/r").join(rel), root: 0, rel: rel.into(), is_dir: false, score: 1, positions: vec![] }
     }
 
     fn class(rel: &str, name: &str, line: usize) -> ClassHit {

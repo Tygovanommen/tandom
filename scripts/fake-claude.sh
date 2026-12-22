@@ -11,6 +11,8 @@
 #   ...ask...     a Bash call that asks first (can_use_tool control_request); waits for the real
 #                 control_response (allow or deny) before finishing the turn
 #   ...fail...    a tool call whose result is an error
+#   ...outputs... calls with a long command, long output, a subagent's prompt and report, and a
+#                 failure: for the details that open under a tool row
 #   ...slow...    like the default, but waits 4 s first (a turn long enough to count seconds)
 #   ...devserver... a Bash call that starts Vite (its output announces http://localhost:5173/),
 #                 then an answer with a link to https://vite.dev
@@ -91,6 +93,8 @@ aborted() {
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$log/stdin.log"
   case "$line" in
+    *'"initialize"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"catalog","response":{"commands":[{"name":"deploy","description":"Ship the current branch to staging","argumentHint":"[environment]"},{"name":"design:ux-copy","description":"(Design) Write or review UX copy","argumentHint":"<copy>","aliases":["ux-copy"]},{"name":"code-review","description":"Review the current diff","argumentHint":"[low|medium|high]","aliases":["review"]},{"name":"compact","description":"Free up context by summarizing the conversation so far","argumentHint":""}],"agents":[{"name":"Explore","description":"Fast read-only search agent"},{"name":"Plan","description":"Designs an implementation plan"}]}}}' ;;
     *control_request*) aborted ;;
     *error*)
       init
@@ -113,6 +117,20 @@ while IFS= read -r line; do
         fi
       done
       [ "$stopped" = 0 ] && ok ;;
+    *outputs*)
+      init
+      tool t1 Bash '{"command":"cd backend && php artisan test --filter=LoginTest --stop-on-failure --display-warnings --colors=never\n  && echo finished","description":"Run the tests"}'
+      out=$(for n in $(seq 1 40); do printf '  ok %s it logs in as user %s\\n' "$n" "$n"; done)
+      printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"%s\\nTests: 40 passed"}]},"parent_tool_use_id":null}\n' "$out"
+      tool t2 Edit "{\"file_path\":\"$PWD/backend/routes/api.php\",\"old_string\":\"Route::get('/a');\",\"new_string\":\"Route::post('/login');\"}"
+      tool_result t2
+      tool t3 Agent '{"description":"Find the login form","prompt":"Find the login form.\nReport its file.","subagent_type":"Explore"}'
+      echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":[{"type":"text","text":"The form is in pages/login.vue.\nIt posts to /api/login."}]}]},"parent_tool_use_id":null}'
+      tool t4 Bash '{"command":"npm run lint"}'
+      echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t4","is_error":true,"content":"Exit code 1\nlogin.vue:3 unexpected token"}]},"parent_tool_use_id":null}'
+      delta "Done."
+      text "Done."
+      ok ;;
     *deny*)
       init
       delta "I need to run the tests."

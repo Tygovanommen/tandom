@@ -19,6 +19,8 @@ mod complete;
 pub(crate) mod logic;
 #[path = "claude_panel/motion.rs"]
 pub(crate) mod motion;
+#[path = "claude_panel/history.rs"]
+mod history;
 #[path = "claude_panel/questions.rs"]
 mod questions;
 #[path = "claude_panel/render.rs"]
@@ -66,7 +68,8 @@ use crate::claude_contract::{AgentTask, Capture, ClaudePanelEvent, PanelContext}
 use crate::image_view::ImageView;
 use crate::{assets, file_icons, theme, ui};
 use complete::CompletionKey;
-use logic::{ToolKind, ToolLine, NEW_SESSION_TITLE};
+use history::HistoryList;
+use logic::{HistoryRow, ToolKind, ToolLine, NEW_SESSION_TITLE};
 use tokens::*;
 use render::*;
 pub(crate) use render::{provider_mark, provider_mark_colour, provider_mark_path};
@@ -137,9 +140,11 @@ pub struct ClaudePanel {
     claude_cli_version: Option<String>,
     history: Vec<PastSession>,
     history_loaded: bool,
-    /// The history is being read for the starters of an empty session.
+    /// The history is being read.
     history_loading: bool,
     history_open: bool,
+    /// The search field and the keyboard selection of the history popover.
+    history_list: HistoryList,
     /// Whether the pointer is over the panel: the hide button fades in while it is.
     hovered: bool,
     /// The model popover, which also holds the effort.
@@ -187,6 +192,9 @@ pub struct ClaudePanel {
     commands_reported: Option<Vec<String>>,
     /// The skills and commands on disk, read when the popup opens.
     commands_found: Vec<api::SlashCommand>,
+    /// The commands and subagents as the CLI describes them, and when it was last asked.
+    catalog: api::Catalog,
+    catalog_read: Option<Instant>,
 }
 
 impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
@@ -217,6 +225,7 @@ impl ClaudePanel {
             history_loaded: false,
             history_loading: false,
             history_open: false,
+            history_list: HistoryList::new(window, cx),
             hovered: false,
             model_open: false,
             provider_open: false,
@@ -241,6 +250,8 @@ impl ClaudePanel {
             completion_closed: None,
             commands_reported: None,
             commands_found: Vec::new(),
+            catalog: api::Catalog::default(),
+            catalog_read: None,
             ctx,
         };
         for info in panel.ctx.sessions.clone() {
@@ -828,7 +839,7 @@ impl ClaudePanel {
                         TranscriptItem::Assistant(text) => {
                             earlier.push(Item::Assistant(cx.new(|cx| TextViewState::markdown(&weblinks::linkify_markdown(&text), cx))))
                         }
-                        TranscriptItem::Tool { name, summary, ok } => {
+                        TranscriptItem::Tool { name, summary, ok, detail, output } => {
                             let line = logic::tool_line(&name, &summary, &roots);
                             let row = ToolRow {
                                 name,
@@ -839,8 +850,9 @@ impl ClaudePanel {
                                 declined: false,
                                 asking: None,
                                 fail_reason: None,
-                                fail_output: None,
-                                output_open: false,
+                                detail,
+                                output,
+                                details_open: false,
                                 started: Instant::now(),
                                 shows_output: false,
                                 id: None,
@@ -1586,17 +1598,33 @@ impl ClaudePanel {
     /// Opens or closes one of the pickers under the input; opening one closes the others.
     /// Folds a run of tool calls open or closed.
     fn toggle_tool_group(&mut self, key: u64, ix: usize, cx: &mut Context<Self>) {
-        if let Some(Item::Tools(group)) = self.session_mut(key).and_then(|session| session.items.get_mut(ix)) {
-            group.open = Some(!group.is_open());
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        if let Some(Item::Tools(group)) = session.items.get_mut(ix) {
+            let open = !group.is_open();
+            group.open = Some(open);
+            // what was clicked stays in place instead of the end of the talk; scrolling back to
+            // the end follows it again
+            if open {
+                session.list.pause_following_tail();
+            }
             cx.notify();
         }
     }
 
-    /// Shows or hides the full output of a failed tool call, so the user can read what went wrong.
-    fn toggle_tool_output(&mut self, key: u64, ix: usize, row_ix: usize, cx: &mut Context<Self>) {
-        if let Some(Item::Tools(group)) = self.session_mut(key).and_then(|session| session.items.get_mut(ix)) {
+    /// Shows or hides what a tool call was given and gave back, below its row.
+    fn toggle_tool_details(&mut self, key: u64, ix: usize, row_ix: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        if let Some(Item::Tools(group)) = session.items.get_mut(ix) {
             if let Some(row) = group.rows.get_mut(row_ix) {
-                row.output_open = !row.output_open;
+                row.details_open = !row.details_open;
+                // the clicked row stays in place, as in `toggle_tool_group`
+                if row.details_open {
+                    session.list.pause_following_tail();
+                }
                 cx.notify();
             }
         }
@@ -1667,25 +1695,6 @@ impl ClaudePanel {
             Picker::Usage => self.usage_open = open,
         }
         self.opened += u64::from(open);
-        cx.notify();
-    }
-
-    fn open_history(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.history_open = open;
-        self.opened += u64::from(open);
-        if open {
-            let cwd = self.ctx.ticket_dir.clone();
-            cx.spawn(async move |this, cx| {
-                let found = cx.background_spawn(async move { api::list_past_sessions(&cwd) }).await;
-                this.update(cx, |this, cx| {
-                    this.history = found;
-                    this.history_loaded = true;
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-        }
         cx.notify();
     }
 }

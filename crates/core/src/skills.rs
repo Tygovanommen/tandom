@@ -98,12 +98,31 @@ pub fn delete_skill(dir: &Path) -> Result<(), String> {
 
 /// Something to type after a `/` in the Claude input: a skill or a custom command
 /// ([`slash_commands`], or a name the CLI itself reported).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlashCommand {
     /// Without the `/`: `code-review`.
     pub name: String,
     /// One line about it; empty when nothing says.
     pub description: String,
+    /// What can be typed after it (`[low|high] [<pr#>]`); empty when nothing says.
+    pub hint: String,
+    /// Other names it goes by, without the `/`.
+    pub aliases: Vec<String>,
+}
+
+/// A subagent a prompt can name with `@agent-<name>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentEntry {
+    pub name: String,
+    pub description: String,
+}
+
+/// What the CLI itself says a prompt can use ([`crate::api::read_catalog`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Catalog {
+    /// Skills, custom commands, those of plugins and the built-in ones, in the CLI's order.
+    pub commands: Vec<SlashCommand>,
+    pub agents: Vec<AgentEntry>,
 }
 
 /// How deep `.claude/commands` is searched: commands may sit in folders (`frontend/test.md`).
@@ -120,7 +139,7 @@ pub fn slash_commands(home: &Path, projects: &[PathBuf]) -> Vec<SlashCommand> {
         let claude = base.join(".claude");
         let mut here: Vec<SlashCommand> = list_skills(&claude.join("skills"))
             .into_iter()
-            .map(|skill| SlashCommand { name: skill.name, description: skill.description })
+            .map(|skill| SlashCommand { name: skill.name, description: skill.description, ..Default::default() })
             .collect();
         collect_commands(&claude.join("commands"), COMMAND_DEPTH, &mut here);
         here.sort_by(|a, b| a.name.cmp(&b.name));
@@ -153,7 +172,7 @@ fn collect_commands(dir: &Path, depth: usize, into: &mut Vec<SlashCommand>) {
             continue;
         };
         let description = std::fs::read_to_string(&path).map(|text| skill_description(&text)).unwrap_or_default();
-        into.push(SlashCommand { name: name.to_string(), description });
+        into.push(SlashCommand { name: name.to_string(), description, ..Default::default() });
     }
 }
 

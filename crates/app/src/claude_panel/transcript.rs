@@ -156,6 +156,10 @@ pub(super) fn render_item(
                 _ if live => (rows.len() - tail, tail),
                 _ => (rows.len(), 0),
             };
+            // A row the user opened shows its details right below it. They are as tall as their
+            // text, so the rows then take the height they need instead of a counted one.
+            let first = if live { tail } else { 0 };
+            let detailed = open && rows.iter().skip(first).any(|row| row.details_open && row.has_details());
             let fold_key = format!("claude-group-{key}-{ix}");
             let height = motion::ease_fold(&fold_key, "height", tool_row_height() * shown as f32, window, cx);
             let offset = motion::ease_fold(&fold_key, "offset", tool_row_height() * hidden as f32, window, cx);
@@ -165,7 +169,7 @@ pub(super) fn render_item(
             let mut lines = Vec::new();
             // rows are drawn while open or still folding shut
             if open || height > px(0.5) {
-                for (row_ix, row) in rows.iter().enumerate() {
+                for (row_ix, row) in rows.iter().enumerate().skip(if detailed { first } else { 0 }) {
                     let lit = if lit_row == Some(row_ix) { theme::hover() } else { motion::clear(theme::hover()) };
                     let lit = motion::ease_colour(&format!("claude-tool-{key}-{ix}-{row_ix}"), "lit", lit, window, cx);
                     lines.push((row_ix, row, lit, entered.animate(ix, Some(row_ix))));
@@ -191,9 +195,8 @@ pub(super) fn render_item(
                     } else if row.denied {
                         Some(div().flex_none().text_color(theme::amber_text()).child("denied").into_any_element())
                     } else if failed {
-                        // the one-line reason stays as a tooltip; a chevron shows the row opens to
-                        // its full output (the command's errors) when the CLI gave any
-                        let label = match row.fail_reason.clone() {
+                        // the one-line reason is a tooltip; the row opens to the full output
+                        Some(match row.fail_reason.clone() {
                             Some(reason) => div()
                                 .id(SharedString::from(format!("claude-tool-failed-{key}-{ix}-{row_ix}")))
                                 .flex_none()
@@ -202,23 +205,7 @@ pub(super) fn render_item(
                                 .tooltip(tip(reason))
                                 .into_any_element(),
                             None => div().flex_none().text_color(theme::red_text()).child("failed").into_any_element(),
-                        };
-                        Some(
-                            h_flex()
-                                .flex_none()
-                                .gap(px(4.))
-                                .child(label)
-                                .when(row.fail_output.is_some(), |el| {
-                                    el.child(
-                                        Icon::new(IconName::ChevronRight)
-                                            .xsmall()
-                                            .flex_none()
-                                            .text_color(theme::red_text())
-                                            .rotate(radians(if row.output_open { std::f32::consts::FRAC_PI_2 } else { 0. })),
-                                    )
-                                })
-                                .into_any_element(),
-                        )
+                        })
                     } else if row.ok.is_none() {
                         Some(motion::pulse_dot(px(6.), accent).into_any_element())
                     } else if !row.line.repo.is_empty() {
@@ -232,6 +219,41 @@ pub(super) fn render_item(
                     } else {
                         None
                     };
+                    // A file or picture opens with a click on its row, so its details open with
+                    // the chevron; any other row opens them wherever it is clicked.
+                    let opens_file = !failed && (row.line.image().is_some() || row.line.file().is_some());
+                    let details_tip = if row.details_open { "Hide the details" } else { "Show the details" };
+                    let toggle_details = {
+                        let panel = panel.clone();
+                        move |cx: &mut App| {
+                            panel.update(cx, |this, cx| this.toggle_tool_details(key, ix, row_ix, cx)).ok();
+                        }
+                    };
+                    let chevron = row.has_details().then(|| {
+                        let toggle = toggle_details.clone();
+                        div()
+                            .id(SharedString::from(format!("claude-tool-chevron-{key}-{ix}-{row_ix}")))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|el| el.bg(theme::border_input()))
+                            .tooltip(tip(details_tip))
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .xsmall()
+                                    .flex_none()
+                                    .text_color(if failed { theme::red_text() } else { theme::muted() })
+                                    .rotate(radians(if row.details_open { std::f32::consts::FRAC_PI_2 } else { 0. })),
+                            )
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                toggle(cx);
+                            })
+                    });
                     let line = h_flex()
                         .id(SharedString::from(format!("claude-tool-{key}-{ix}-{row_ix}")))
                         .gap_2()
@@ -261,6 +283,7 @@ pub(super) fn render_item(
                                 .child(SharedString::from(row.line.detail.clone())),
                         )
                         .children(trailing)
+                        .children(chevron)
                         // A picture Claude read or made: a click shows it.
                         .when_some(row.line.image().filter(|_| !failed).map(Path::to_path_buf), |el, path| {
                             let panel = panel.clone();
@@ -282,55 +305,25 @@ pub(super) fn render_item(
                                     panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::OpenFile { path, line: None })).ok();
                                 })
                         })
-                        // A failed call opens to its full output (what the command printed): a
-                        // click shows or hides it below the row.
-                        .when(failed && row.fail_output.is_some(), |el| {
-                            let panel = panel.clone();
+                        // Any other call: a click shows or hides what it was given and gave back.
+                        .when(row.has_details() && !opens_file, |el| {
                             el.cursor_pointer()
                                 .hover(|el| el.bg(theme::hover()))
-                                .tooltip(tip(if row.output_open { "Hide the output" } else { "Show what went wrong" }))
-                                .on_click(move |_, _, cx| {
-                                    panel.update(cx, |this, cx| this.toggle_tool_output(key, ix, row_ix, cx)).ok();
-                                })
+                                .tooltip(tip(details_tip))
+                                .on_click(move |_, _, cx| toggle_details(cx))
                         });
-                    if animate {
+                    let line = if animate {
                         motion::enter(line, SharedString::from(format!("claude-tool-in-{key}-{ix}-{row_ix}")), item_rise(), cx)
                     } else {
                         line.into_any_element()
+                    };
+                    if detailed && row.details_open && row.has_details() {
+                        v_flex().flex_none().child(line).child(tool_details(key, ix, row_ix, row, mono)).into_any_element()
+                    } else {
+                        line
                     }
                 });
             let lines: Vec<AnyElement> = lines.collect();
-            // The full output of any failed call the user opened, under the rows, so what the
-            // command printed can be read and copied. Only while the rows are in view.
-            let outputs: Vec<AnyElement> = if open {
-                rows.iter()
-                    .enumerate()
-                    .filter_map(|(row_ix, row)| {
-                        let output = (row.ok == Some(false) && row.output_open)
-                            .then(|| row.fail_output.clone())
-                            .flatten()?;
-                        Some(
-                            div()
-                                .id(SharedString::from(format!("claude-tool-output-{key}-{ix}-{row_ix}")))
-                                .border_t_1()
-                                .border_color(theme::border())
-                                .bg(theme::raised())
-                                .max_h(px(260.))
-                                .overflow_y_scroll()
-                                .p(px(10.))
-                                .font_family(mono.clone())
-                                .text_color(theme::text_soft())
-                                .child(SelectableText::new(
-                                    SharedString::from(format!("claude-tool-output-text-{key}-{ix}-{row_ix}")),
-                                    output,
-                                ))
-                                .into_any_element(),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
             return v_flex()
                 .border_1()
                 .border_color(theme::border())
@@ -339,7 +332,9 @@ pub(super) fn render_item(
                 .overflow_hidden()
                 .text_size(theme::font_small())
                 .children(header)
-                .child(
+                .child(if detailed {
+                    v_flex().flex_none().children(lines)
+                } else {
                     div()
                         .relative()
                         .flex_none()
@@ -347,9 +342,8 @@ pub(super) fn render_item(
                         .overflow_hidden()
                         .when(!lines.is_empty(), |window| {
                             window.child(v_flex().absolute().left_0().right_0().top(-offset).children(lines))
-                        }),
-                )
-                .children(outputs)
+                        })
+                })
                 .into_any_element();
         }
         Item::Changes { files, open } => {
@@ -503,6 +497,56 @@ fn line_counts(added: u32, removed: u32) -> Div {
         .gap(px(5.))
         .when(added > 0, |counts| counts.child(div().text_color(theme::green_text()).child(format!("+{added}"))))
         .when(removed > 0, |counts| counts.child(div().text_color(theme::red_text()).child(format!("\u{2212}{removed}"))))
+}
+
+/// What the call of `row` was given and what it gave back, each under its own small title, below
+/// the row: selectable text that wraps, and scrolls when it is long.
+fn tool_details(key: u64, ix: usize, row_ix: usize, row: &ToolRow, mono: &SharedString) -> AnyElement {
+    let given = match row.name.as_str() {
+        "Bash" => "Command",
+        "Agent" | "Task" => "Prompt",
+        "Edit" | "MultiEdit" => "Change",
+        "Write" => "Content",
+        _ => "Input",
+    };
+    let result = match row.name.as_str() {
+        _ if row.ok == Some(false) => "Error",
+        "Agent" | "Task" => "Result",
+        _ => "Output",
+    };
+    let part = |title: &'static str, text: &String| {
+        v_flex()
+            .id(SharedString::from(format!("claude-tool-{title}-{key}-{ix}-{row_ix}")))
+            .flex_none()
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(4.))
+            .border_t_1()
+            .border_color(theme::border())
+            .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(title))
+            .child(
+                div().flex_none().w_full().font_family(mono.clone()).text_color(theme::text_soft()).child(SelectableText::new(
+                    SharedString::from(format!("claude-tool-{title}-text-{key}-{ix}-{row_ix}")),
+                    text.clone(),
+                )),
+            )
+    };
+    let silent = match row.ok {
+        None => Some("Still running: the output shows once it is done."),
+        Some(_) if row.output.is_none() => Some("No output."),
+        Some(_) => None,
+    };
+    v_flex()
+        .flex_none()
+        .bg(theme::raised())
+        .children(row.detail.as_ref().map(|text| part(given, text)))
+        .children(row.output.as_ref().map(|text| part(result, text)))
+        .children(silent.map(|text| {
+            div().px(px(10.)).py(px(8.)).border_t_1().border_color(theme::border()).text_color(theme::muted()).child(text)
+        }))
+        .into_any_element()
 }
 
 /// The header of a run of tool calls: a chevron, what runs now (or how many calls ran and how

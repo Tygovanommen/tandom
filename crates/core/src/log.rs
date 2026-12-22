@@ -256,6 +256,14 @@ pub(crate) fn timestamp(time: SystemTime) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}{suffix}")
 }
 
+/// `unix` (seconds since 1970) on the user's calendar and clock; UTC when the offset is not known.
+pub(crate) fn local_moment(unix: u64) -> crate::api::LocalMoment {
+    let secs = unix as i64;
+    let local = secs + local_offset(secs).unwrap_or(0);
+    let (year, month, date, hour, minute, _) = civil(local);
+    crate::api::LocalMoment { day: local.div_euclid(86_400), year, month, date, hour, minute }
+}
+
 /// Seconds east of UTC at `secs`, from libc's `localtime_r`.
 fn local_offset(secs: i64) -> Option<i64> {
     // `struct tm` with the BSD/glibc `tm_gmtoff` field; both macOS and Linux have it.

@@ -27,8 +27,15 @@ macro_rules! embed {
 /// Add a name per SVG file. These must use `currentColor`-style strokes/fills.
 const ICONS: &[(&str, &[u8])] = embed!(
     "icons",
-    ["git-branch", "branch", "chevron-down", "chevron-right", "search", "close", "more", "check", "grid", "dot", "box"]
+    ["git-branch", "branch", "chevron-down", "chevron-right", "search", "close", "more", "check", "grid", "box"]
 );
+
+/// The shapes of `ui::Status`, drawn for Tandom.
+const STATUS_ICONS: &[(&str, &[u8])] =
+    embed!("icons", ["status-working", "status-needs", "status-done", "status-failed", "status-idle"]);
+
+/// The mode switch in the title bar and the buttons of the message box (Lucide, as below).
+const COMPOSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square", "code", "paperclip", "shield"]);
 
 /// Lucide icons of the git workflow that gpui-kit's default bundle (`default-icons.txt`) leaves
 /// out: its `Assets` only serves the listed ~100 icons, so these are copied into
@@ -61,7 +68,7 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
 /// The marks of the coding agents the Claude panel runs (Claude Code, OpenAI's Codex), single
 /// colour, from `@lobehub/icons-static-svg` 1.107.0 (MIT; the marks belong to Anthropic and
 /// OpenAI). Only the path data was kept.
-const PROVIDER_ICONS: &[(&str, &[u8])] = embed!("icons", ["claude", "openai"]);
+const PROVIDER_ICONS: &[(&str, &[u8])] = embed!("icons", ["claude", "tandom", "openai"]);
 
 /// More of gpui-kit's own Lucide set (ISC licence) that its default bundle leaves out, needed by
 /// the in-app browser: zoom, downloads, clearing the cache.
@@ -71,7 +78,11 @@ const BROWSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["zoom-in", "zoom-out", 
 const CLAUDE_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square-plus"]);
 
 /// The icons of `tandom_core::extensions::CATALOG`.
-const EXTENSION_ICONS: &[(&str, &[u8])] = &[("extensions/bitwarden.png", include_bytes!("../assets/extensions/bitwarden.png"))];
+const EXTENSION_ICONS: &[(&str, &[u8])] = &[
+    ("extensions/bitwarden.png", include_bytes!("../assets/extensions/bitwarden.png")),
+    ("extensions/1password.png", include_bytes!("../assets/extensions/1password.png")),
+    ("extensions/proton-pass.png", include_bytes!("../assets/extensions/proton-pass.png")),
+];
 
 /// The Symbols files that `file_icons.rs` maps to.
 const FILE_ICONS: &[(&str, &[u8])] = embed!(
@@ -95,6 +106,8 @@ impl AssetSource for AppAssets {
             .chain(PROVIDER_ICONS)
             .chain(BROWSER_ICONS)
             .chain(CLAUDE_ICONS)
+            .chain(STATUS_ICONS)
+            .chain(COMPOSER_ICONS)
             .chain(FILE_ICONS)
             .chain(EXTENSION_ICONS)
             .find(|(p, _)| *p == path)
@@ -113,6 +126,8 @@ impl AssetSource for AppAssets {
                 .chain(PROVIDER_ICONS)
                 .chain(BROWSER_ICONS)
             .chain(CLAUDE_ICONS)
+            .chain(STATUS_ICONS)
+            .chain(COMPOSER_ICONS)
                 .chain(FILE_ICONS)
                 .chain(EXTENSION_ICONS)
                 .filter(|(p, _)| p.starts_with(path))
@@ -148,10 +163,8 @@ pub const ICON_GRID: &str = "icons/grid.svg";
 pub const ICON_CLASS: &str = "icons/box.svg";
 pub const ICON_MORE: &str = "icons/more.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";
-/// A filled circle, for dots that pulse (`claude_panel::motion::pulse_dot`).
-pub const ICON_DOT: &str = "icons/dot.svg";
 // Bundled with gpui-kit's default Lucide set, not embedded here: served by the fallback in `load`.
-pub const ICON_PANEL_LEFT_CLOSE: &str = "icons/panel-left-close.svg";
+pub const ICON_PANEL_LEFT: &str = "icons/panel-left.svg";
 pub const ICON_PANEL_RIGHT_OPEN: &str = "icons/panel-right-open.svg";
 pub const ICON_PANEL_RIGHT_CLOSE: &str = "icons/panel-right-close.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it
@@ -176,7 +189,6 @@ pub const ICON_CHEVRON_UP: &str = "icons/chevron-up.svg";
 pub const ICON_PLUS: &str = "icons/plus.svg";
 pub const ICON_TERMINAL: &str = "icons/square-terminal.svg";
 pub const ICON_PLAY: &str = "icons/play.svg";
-pub const ICON_EYE: &str = "icons/eye.svg";
 pub const ICON_DIFF: &str = "icons/file-diff.svg";
 /// PhpStorm's "Update project" is a blue arrow pointing down-left; push points up-right.
 pub const ICON_PULL: &str = "icons/arrow-down-left.svg";
@@ -189,6 +201,7 @@ pub const ICON_EXTERNAL: &str = "icons/external-link.svg";
 pub const ICON_SPLIT: &str = "icons/columns-2.svg";
 pub const ICON_UNIFIED: &str = "icons/rows-2.svg";
 /// The current branch in the branches popup (PhpStorm's tag-shaped icon).
+pub const ICON_COMMIT: &str = "icons/git-commit-horizontal.svg";
 pub const ICON_TAG: &str = "icons/tag.svg";
 /// Fetch, next to the search field of the branches popup.
 pub const ICON_FETCH: &str = "icons/arrow-down-to-line.svg";
@@ -210,13 +223,24 @@ pub const ICON_FOLD: &str = "icons/fold-vertical.svg";
 pub const ICON_RELOAD: &str = "icons/refresh-cw.svg";
 pub const ICON_HISTORY: &str = "icons/clock.svg";
 pub const ICON_MINUS: &str = "icons/minus.svg";
-pub const ICON_FILE_TEXT: &str = "icons/file-text.svg";
 pub const ICON_COPY: &str = "icons/copy.svg";
 /// "Generate commit message" (Lucide sparkles, as PhpStorm's AI actions).
+/// To agentic mode, and from it back to the editor.
+pub const ICON_CHAT: &str = "icons/message-square.svg";
+pub const ICON_CODE: &str = "icons/code.svg";
+pub const ICON_PAPERCLIP: &str = "icons/paperclip.svg";
+pub const ICON_SHIELD: &str = "icons/shield.svg";
+pub const STATUS_WORKING: &str = "icons/status-working.svg";
+pub const STATUS_NEEDS: &str = "icons/status-needs.svg";
+pub const STATUS_DONE: &str = "icons/status-done.svg";
+pub const STATUS_FAILED: &str = "icons/status-failed.svg";
+pub const STATUS_IDLE: &str = "icons/status-idle.svg";
 pub const ICON_SPARKLES: &str = "icons/sparkles.svg";
 /// "Add to Claude": hand what a browser tab or the terminal shows to the Claude input.
 pub const ICON_ADD_TO_CLAUDE: &str = "icons/message-square-plus.svg";
 /// Claude's mark, for Claude sessions (the panel draws it in Claude's orange).
 pub const ICON_CLAUDE: &str = "icons/claude.svg";
+/// Tandom's own icon, in colour (for `img`, not `glyph`).
+pub const ICON_TANDOM: &str = "icons/tandom.svg";
 /// OpenAI's mark, for Codex sessions.
 pub const ICON_OPENAI: &str = "icons/openai.svg";

@@ -1,11 +1,10 @@
 //! Settings → Extensions: the catalog of add-ons for the browser tabs (`tandom_core::extensions`),
-//! as a list to search with an Install button per row, the installed ones on a tab of their own,
-//! and a page per extension with what it does and how to turn it off or remove it.
+//! the installed ones above the ones to add, with an Install button per row, and a page per extension with what it does and how to turn it off or remove it.
 
 #![cfg(target_os = "macos")]
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{FocusableExt as _, Sizable as _};
+use gpui_kit::component::FocusableExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::extensions::{Extension, Installed, CATALOG};
@@ -14,7 +13,6 @@ use crate::theme::px;
 use crate::{assets, extensions, theme, ui};
 
 pub struct ExtensionsPage {
-    installed_only: bool,
     search: Entity<InputState>,
     /// The extension whose own page is shown, instead of the list.
     open: Option<&'static Extension>,
@@ -29,6 +27,9 @@ fn id(what: &str, extension: &Extension) -> SharedString {
     format!("extension-{what}-{}", extension.id).into()
 }
 
+/// "Good to know", for all of them.
+const UPDATES: &[&str] = &["It updates itself. Tandom tries a new version out first and keeps the one you have when the new one doesn't work here."];
+
 impl ExtensionsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search extensions"));
@@ -37,12 +38,11 @@ impl ExtensionsPage {
                 cx.notify();
             }
         });
-        ExtensionsPage { installed_only: false, search, open: None, _search: changed }
+        ExtensionsPage { search, open: None, _search: changed }
     }
 
     /// Install, Update or the on/off switch, whichever applies.
     fn control(&self, extension: &'static Extension, installed: Option<&Installed>, cx: &mut Context<Self>) -> AnyElement {
-        let accent = theme::active_accent(cx).color();
         if !extensions::supported() {
             return small("Needs macOS 15.4").flex_none().into_any_element();
         }
@@ -50,15 +50,14 @@ impl ExtensionsPage {
             let label = if installed.is_some() { "Updating…" } else { "Installing…" };
             return ui::busy_button(id("install", extension), label, ui::ButtonKind::Secondary).into_any_element();
         }
-        let install = |label: &'static str, kind| {
-            ui::button(id("install", extension), label, kind, false).on_click(move |_, _, cx| {
-                // not a click on the row under it too
-                cx.stop_propagation();
-                extensions::install(extension, cx);
-            })
-        };
         let Some(installed) = installed else {
-            return install("Install", ui::ButtonKind::Primary(accent)).into_any_element();
+            return ui::button(id("install", extension), "Install", ui::ButtonKind::Secondary, false)
+                .on_click(move |_, _, cx| {
+                    // not a click on the row under it too
+                    cx.stop_propagation();
+                    extensions::install(extension, cx);
+                })
+                .into_any_element();
         };
         let on = installed.enabled;
         div()
@@ -66,8 +65,13 @@ impl ExtensionsPage {
             .flex_none()
             .items_center()
             .gap(px(10.))
-            .when(installed.version != extension.version, |row| row.child(install("Update", ui::ButtonKind::Secondary)))
-            .child(ui::toggle(id("on", extension), on, accent).on_click(move |_, _, cx| {
+            .when(installed.update.is_some(), |row| {
+                row.child(ui::button(id("update", extension), "Update", ui::ButtonKind::Secondary, false).on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    extensions::update(extension, cx);
+                }))
+            })
+            .child(ui::toggle(id("on", extension), on).on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 extensions::set_enabled(extension, !on, cx);
             }))
@@ -77,91 +81,70 @@ impl ExtensionsPage {
     fn render_list(&self, cx: &mut Context<Self>) -> Div {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let all: Vec<(&'static Extension, Option<Installed>)> = CATALOG.iter().map(|extension| (extension, extension.installed())).collect();
-        let count = all.iter().filter(|(_, installed)| installed.is_some()).count();
-        let tab = |tab_id: &'static str, label: String, installed_only: bool, cx: &mut Context<Self>| {
-            let selected = self.installed_only == installed_only;
-            ui::fade(tab_id, if selected { theme::raised() } else { theme::raised().opacity(0.) }, theme::raised())
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(26.))
-                .px(px(10.))
-                .rounded(theme::radius())
-                .cursor_pointer()
-                .text_color(if selected { theme::text() } else { theme::muted() })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.installed_only = installed_only;
-                    cx.notify();
-                }))
+        // a handful needs no search
+        let search = (CATALOG.len() > 6).then(|| {
+            Input::new(&self.search)
+                .bg(theme::input_bg())
+                .id("extensions-search")
+                .text_size(theme::font_size())
+                .focus_ring(false)
+                .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted()))
+        });
+        let part = |title: &'static str, wanted: bool, cx: &mut Context<Self>| {
+            let rows: Vec<AnyElement> = all
+                .iter()
+                .filter(|(extension, installed)| installed.is_some() == wanted && extension.matches(&query))
+                .map(|(extension, installed)| self.render_row(extension, installed.as_ref(), cx))
+                .collect();
+            (!rows.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme::text_soft()).child(title))
+                    .child(ui::rows_box(rows))
+            })
         };
-        let installed_label = if count > 0 { format!("Installed ({count})") } else { "Installed".to_string() };
-        let bar = div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .child(tab("extensions-marketplace", "Marketplace".into(), false, cx))
-            .child(tab("extensions-installed", installed_label, true, cx))
-            .child(div().flex_1())
-            .child(
-                div().w(px(220.)).child(
-                    Input::new(&self.search)
-                        .id("extensions-search")
-                        .small()
-                        .text_size(theme::font_size())
-                        .focus_ring(false)
-                        .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted())),
-                ),
-            );
-        let rows: Vec<AnyElement> = all
-            .iter()
-            .filter(|(extension, installed)| (!self.installed_only || installed.is_some()) && extension.matches(&query))
-            .map(|(extension, installed)| self.render_row(extension, installed.as_ref(), cx))
-            .collect();
-        let empty = match (rows.is_empty(), query.is_empty()) {
-            (false, _) => None,
-            (true, false) => Some("No extension matches that."),
-            (true, true) => Some("Nothing installed yet. The Marketplace tab has what you can add."),
-        };
+        let parts: Vec<Div> = [part("Installed", true, cx), part("Available", false, cx)].into_iter().flatten().collect();
+        let nothing = parts.is_empty();
         div()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .child(bar)
-            .children(empty.map(|text| small(text).py(px(28.)).text_center()))
-            .children(rows)
+            .gap(px(24.))
+            .children(search)
+            .when(nothing, |list| list.child(small("No extension matches that.").py(px(28.)).text_center()))
+            .children(parts)
     }
 
     fn render_row(&self, extension: &'static Extension, installed: Option<&Installed>, cx: &mut Context<Self>) -> AnyElement {
         let off = installed.is_some_and(|installed| !installed.enabled);
-        ui::fade(id("row", extension), theme::hover(), theme::raised())
+        ui::fade_row(id("row", extension), theme::hover())
             .flex()
             .items_center()
-            .gap(px(14.))
-            .p(px(14.))
+            .gap(px(12.))
+            .min_h(px(56.))
+            .px(px(14.))
+            .py(px(8.))
             .rounded(theme::radius_panel())
-            .border_1()
-            .border_color(theme::border())
             .cursor_pointer()
-            .child(img(extension.icon).size(px(40.)).flex_none().when(off, |icon| icon.opacity(0.4)))
+            .child(img(extension.icon).size(px(30.)).flex_none().when(off, |icon| icon.opacity(0.4)))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(extension.name))
-                            .child(small(extension.vendor)),
-                    )
-                    .child(small(extension.summary))
+                    .gap(px(2.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(extension.name))
+                    .child(small(extension.vendor))
                     .children(extensions::error(extension, cx).map(ui::error_text)),
             )
+            .when(installed.is_some() && !extensions::busy(extension, cx), |row| {
+                row.child(ui::ghost_button(id("remove", extension), "Remove").on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    extensions::remove(extension, cx);
+                }))
+            })
             .child(self.control(extension, installed, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open = Some(extension);
@@ -175,6 +158,7 @@ impl ExtensionsPage {
         let version = installed.as_ref().map_or(extension.version, |installed| &installed.version);
         let facts = match &installed {
             Some(installed) if !installed.enabled => format!("{} · {version} · Turned off", extension.vendor),
+            Some(Installed { update: Some(update), .. }) => format!("{} · {version} · {update} is used from the next start", extension.vendor),
             Some(_) => format!("{} · {version} · Installed", extension.vendor),
             None => format!("{} · {version} · {} MB", extension.vendor, extension.megabytes),
         };
@@ -234,16 +218,15 @@ impl ExtensionsPage {
                     .rounded(theme::radius_panel())
                     .border_1()
                     .border_color(theme::border())
-                    .bg(theme::hover())
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Good to know"))
-                    .children(paragraphs(extension.good_to_know).map(|text| text.text_size(theme::font_small()).text_color(theme::text_soft()))),
+                    .children(paragraphs(extension.good_to_know).chain(paragraphs(UPDATES)).map(|text| text.text_size(theme::font_small()).text_color(theme::text_soft()))),
             )
             .child(
                 div()
                     .flex()
                     .gap(px(8.))
                     .child(link("website", "Website", extension.website))
-                    .child(link("source", "Source code", extension.source))
+                    .children(extension.source.map(|source| link("source", "Source code", source)))
                     .child(div().flex_1())
                     .when(removable, |row| {
                         row.child(ui::button(id("remove", extension), "Remove", ui::ButtonKind::Danger, false).on_click(move |_, _, cx| extensions::remove(extension, cx)))

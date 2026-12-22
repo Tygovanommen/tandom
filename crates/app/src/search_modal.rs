@@ -25,6 +25,11 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(140);
 /// At most this many result rows are shown before the list scrolls.
 const VISIBLE_ROWS: usize = 14;
 
+/// How high a result is.
+fn row_height() -> Pixels {
+    px(30.)
+}
+
 /// Which kind of result the popup looks for, chosen with the tabs (or Tab / Shift-Tab).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchFilter {
@@ -226,24 +231,40 @@ impl SearchModal {
 
     /// The All · Classes · Files · Text tabs, in the style of the Files panel's switch.
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        SearchFilter::ALL.iter().fold(div().flex().items_center().gap(px(2.)).mt(px(8.)), |row, &filter| {
+        let counts = self.results.as_ref().map(|results| results.counts()).unwrap_or_default();
+        let place = match self.repo_names.len() {
+            1 => self.repo_names[0].clone(),
+            2 => "Both repos".to_string(),
+            n => format!("{n} repos"),
+        };
+        let tabs = SearchFilter::ALL.iter().fold(div().flex().items_center().gap(px(4.)).pl(px(12.)).pr(px(18.)).pt(px(8.)).pb(px(4.)), |row, &filter| {
             let active = self.filter == filter;
+            let count = match filter {
+                SearchFilter::All => None,
+                SearchFilter::Classes => counts[0].clone(),
+                SearchFilter::Files => counts[1].clone(),
+                SearchFilter::Text => counts[2].clone(),
+            };
             row.child(
                 ui::clickable(ui::eid("search-filter", filter as usize))
                     .flex()
                     .items_center()
-                    .h(px(24.))
-                    .px(px(10.))
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .px(px(12.))
                     .rounded(theme::radius())
                     .cursor_pointer()
                     .text_size(theme::font_small())
-                    .text_color(if active { theme::text() } else { theme::muted() })
-                    .when(active, |t| t.bg(theme::raised()).font_weight(FontWeight::SEMIBOLD))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active { theme::text() } else { theme::text_soft() })
+                    .when(active, |t| t.bg(theme::border_input()))
                     .when(!active, |t| t.hover(|s| s.bg(theme::hover())))
                     .child(filter.label())
+                    .children(count.map(|count| div().font_weight(FontWeight::NORMAL).text_color(theme::muted()).child(count)))
                     .on_click(cx.listener(move |this, _, window, cx| this.set_filter(filter, window, cx))),
             )
-        })
+        });
+        tabs.child(div().flex_1()).child(div().text_size(theme::font_small()).text_color(theme::muted()).child(place))
     }
 
     fn render_results(&self, results: &Rc<SearchResults>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -252,10 +273,12 @@ impl SearchModal {
         let mono = cx.theme().mono_font_family.clone();
         let view = cx.entity();
         let count = results.rows.len();
-        let height = theme::tree_row_height() * count.clamp(1, VISIBLE_ROWS) as f32;
+        let height = row_height() * count.clamp(1, VISIBLE_ROWS) as f32;
         div()
             .relative()
-            .mt(px(6.))
+            .mx(px(6.))
+            .mt(px(2.))
+            .mb(px(8.))
             .h(height)
             .child(
                 uniform_list("search-results", count, move |range, _window, _cx| {
@@ -266,15 +289,15 @@ impl SearchModal {
                             let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_));
                             let view = view.clone();
                             let line = ui::clickable(ui::eid("result", ix))
-                                .h(theme::tree_row_height())
+                                .h(row_height())
                                 .w_full()
-                                .rounded(theme::radius_row())
+                                .rounded(px(7.))
                                 .flex()
                                 .flex_col()
                                 .justify_center()
                                 .map(|line| {
                                     if selected {
-                                        line.bg(theme::selected())
+                                        line.bg(theme::selected_raised())
                                     } else if openable {
                                         line.hover(|s| s.bg(theme::hover()))
                                     } else {
@@ -287,7 +310,7 @@ impl SearchModal {
                                         view.update(cx, |this, cx| this.open_result(ix, window, cx));
                                     })
                                 });
-                            div().w_full().h(theme::tree_row_height()).child(line)
+                            div().w_full().h(row_height()).child(line)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -338,19 +361,37 @@ impl Render for SearchModal {
                 cx.stop_propagation();
             }))
             .child(
-                ui::well()
+                div()
                     .id("search-box")
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .h(px(30.))
-                    .px(px(8.))
-                    .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
+                    .gap(px(12.))
+                    .h(px(52.))
+                    .px(px(18.))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(ui::glyph(assets::ICON_SEARCH, px(16.), theme::muted()))
                     .child(div().flex_1().min_w_0().child(
-                        Input::new(&self.search_input).id("search").appearance(false).bordered(false).focus_bordered(false),
-                    )),
+                        Input::new(&self.search_input).px_0().text_size(px(16.)).id("search").appearance(false).bordered(false).focus_bordered(false),
+                    ))
+                    .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child("esc")),
             )
             .child(self.render_tabs(cx))
             .when_some(self.results.clone(), |panel, results| panel.child(self.render_results(&results, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(18.))
+                    .h(px(34.))
+                    .px(px(18.))
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .text_size(theme::font_small())
+                    .text_color(theme::muted())
+                    .child("↑ ↓ to choose")
+                    .child("↩ to open")
+                    .child("⇥ for the next tab"),
+            )
     }
 }

@@ -309,7 +309,7 @@ pub struct RateWindow {
 pub struct ClaudeOptions {
     /// Which CLI runs the conversation.
     pub provider: Provider,
-    /// `--model`: an alias or full model name, see [`claude_models`]. `None` is the CLI's default.
+    /// `--model`: an alias or full model name, see [`crate::claude_models`]. `None` is the CLI's default.
     pub model: Option<String>,
     /// `--effort`: one of [`claude_efforts`]. `None`, or a level that is not offered there, is
     /// the CLI's default (no `--effort`).
@@ -475,48 +475,11 @@ pub struct ModelChoice {
 pub struct ModelFamily {
     /// The family's name, shown as the heading ("Opus").
     pub label: String,
-    /// Its versions, newest first. Each [`ModelChoice`]'s `label` is the version alone ("4.8")
-    /// and its `id` the full model name passed to `--model`.
+    /// Its current versions. Each [`ModelChoice`]'s `label` is the version alone ("4.8") and its
+    /// `id` the full model name passed to `--model`.
     pub models: Vec<ModelChoice>,
-}
-
-/// The full name of the newest Claude model: what a session runs on when neither it nor the
-/// settings name one. Keep it the first id of [`claude_model_families`].
-pub const LATEST_CLAUDE_MODEL: &str = "claude-opus-5-6";
-
-/// The Claude models offered in the picker, grouped by family and newest first. Each version
-/// passes its full model name to `--model`; `claude --help` (v2.1.351) describes the value as
-/// "an alias for the latest model (e.g. 'fable', 'opus', or 'sonnet') or a model's full name",
-/// so a session always lands on a concrete version rather than an alias that drifts.
-///
-/// This list is maintained by hand: add a version or a family here when one ships, newest first,
-/// and keep [`LATEST_CLAUDE_MODEL`] equal to the first id below.
-pub fn claude_model_families() -> Vec<ModelFamily> {
-    let version = |id: &str, label: &str| ModelChoice { id: Some(id.to_string()), label: label.to_string() };
-    let family = |label: &str, models: Vec<ModelChoice>| ModelFamily { label: label.to_string(), models };
-    vec![
-        family("Opus", vec![version("claude-opus-5-6", "5.6"), version("claude-opus-5-5", "5.5"), version("claude-opus-5", "5")]),
-        family("Fable", vec![version("claude-fable-5-2", "5.2"), version("claude-fable-5-1", "5.1")]),
-        family("Sonnet", vec![version("claude-sonnet-5-6", "5.6"), version("claude-sonnet-5-5", "5.5"), version("claude-sonnet-5", "5")]),
-        family("Haiku", vec![version("claude-haiku-5-5", "5.5")]),
-    ]
-}
-
-/// The Claude models as one flat picker list, newest first, each labelled with family and
-/// version ("Opus 4.8"). Unlike the grouped [`claude_model_families`] it has no "Default": a
-/// Claude session always runs on a concrete model (the settings' default, else
-/// [`LATEST_CLAUDE_MODEL`]). Used to label the model button and to look an id's name up.
-pub fn claude_models() -> Vec<ModelChoice> {
-    claude_model_families()
-        .into_iter()
-        .flat_map(|family| {
-            let name = family.label;
-            family
-                .models
-                .into_iter()
-                .map(move |version| ModelChoice { id: version.id, label: format!("{name} {}", version.label) })
-        })
-        .collect()
+    /// Its older versions, which the picker keeps in a menu of their own.
+    pub older: Vec<ModelChoice>,
 }
 
 /// The oldest Claude Code that can run a model. A CLI older than that refuses it halfway
@@ -524,7 +487,7 @@ pub fn claude_models() -> Vec<ModelChoice> {
 /// newer is required", which reaches the user as a red API error long after they picked it.
 /// The picker uses this to grey the model out up front instead, saying what to update to.
 ///
-/// Hand-maintained like [`claude_model_families`], and on purpose incomplete: a model is listed
+/// Hand-maintained, and on purpose incomplete: a model is listed
 /// only once a CLI was actually seen asking for a version, never on a guess. An unlisted model
 /// is offered, and if the CLI then refuses it, [`note_cli_refused`] remembers that for the rest
 /// of this run so the same wall is not walked into twice.
@@ -586,7 +549,7 @@ pub fn cli_too_old_for(model: &str, installed: Option<&str>) -> Option<String> {
 /// only "Default" when it can not be read).
 pub fn models_for(provider: Provider) -> Vec<ModelChoice> {
     match provider {
-        Provider::Claude => claude_models(),
+        Provider::Claude => crate::claude_models::claude_models(),
         Provider::Codex => std::iter::once(ModelChoice { id: None, label: "Default".to_string() })
             .chain(crate::codex::listed_models().into_iter().map(|(id, label)| ModelChoice { id: Some(id), label }))
             .collect(),

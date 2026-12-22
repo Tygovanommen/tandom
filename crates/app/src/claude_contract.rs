@@ -55,6 +55,8 @@ pub enum Capture {
 /// What a panel needs to know about its ticket.
 #[derive(Debug, Clone)]
 pub struct PanelContext {
+    /// What the ticket is called.
+    pub ticket_name: String,
     /// The ticket folder: the CLI's working directory.
     pub ticket_dir: PathBuf,
     /// Every repo checkout of the ticket (passed as `--add-dir`), including attached main clones.

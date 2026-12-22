@@ -46,7 +46,6 @@ enum Mode {
 /// A repo the edited workspace already has: shown read-only, can be marked for removal.
 struct ExistingRow {
     name: String,
-    name_input: Entity<InputState>,
     /// Its URL (or folder), filled in once read.
     source: Entity<InputState>,
     /// Tickets with their own worktree of it; removing the repo removes those.
@@ -115,8 +114,6 @@ impl NewWorkspaceDialog {
             .unwrap_or_default()
             .iter()
             .map(|repo| {
-                let name_input = cx.new(|cx| InputState::new(window, cx));
-                name_input.update(cx, |input, cx| input.set_value(repo.name.clone(), window, cx));
                 let source = cx.new(|cx| InputState::new(window, cx));
                 source.update(cx, |input, cx| input.set_value(repo.dir.display().to_string(), window, cx));
                 let worktrees = ws
@@ -128,9 +125,9 @@ impl NewWorkspaceDialog {
                     .map(|t| t.name.clone())
                     .collect();
                 let setup = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("Runs in each new worktree, e.g. npm ci")
+                    InputState::new(window, cx).placeholder("npm ci")
                 });
-                ExistingRow { name: repo.name.clone(), name_input, source, worktrees, removing: false, losses: None, setup, setup_was: String::new() }
+                ExistingRow { name: repo.name.clone(), source, worktrees, removing: false, losses: None, setup, setup_was: String::new() }
             })
             .collect();
         let ws_name = ws.name.clone();
@@ -600,7 +597,7 @@ impl NewWorkspaceDialog {
 
     /// The note under a repo row, indented to start under the source field.
     fn note(text: String, colour: Hsla) -> Div {
-        div().pl(px(136.)).text_size(theme::font_tiny()).text_color(colour).truncate().child(text)
+        div().pl(px(24.)).text_size(theme::font_small()).text_color(colour).truncate().child(text)
     }
 
     /// The rows of the repos the edited workspace already has.
@@ -633,75 +630,78 @@ impl NewWorkspaceDialog {
                 } else {
                     (assets::ICON_CLOSE, "edit-ws-remove")
                 };
+                // where a clone is says nothing new; what is about to happen to it does
+                let note = Some(note).filter(|_| ws.folder || row.removing || converting);
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(4.))
+                    .px(px(12.))
+                    .py(px(10.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(10.))
+                            .child(ui::glyph(assets::ICON_BRANCH, px(14.), theme::muted()))
                             .child(
                                 div()
                                     .flex()
+                                    .flex_col()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(6.))
                                     .when(row.removing, |d| d.opacity(0.5))
-                                    .child(div().w(px(130.)).flex_none().child(
-                                        Input::new(&row.name_input).id(ui::eid("edit-ws-repo-name", ix)).disabled(true),
-                                    ))
-                                    .child(div().flex_1().min_w_0().child(
-                                        Input::new(&row.source).id(ui::eid("edit-ws-source", ix)).disabled(true),
-                                    )),
+                                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(row.name.clone()))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(theme::font_small())
+                                            .text_color(theme::muted())
+                                            .child(row.source.read(cx).value().to_string()),
+                                    ),
                             )
-                            // where the folder button is on a new row, so the buttons line up
-                            .child(div().flex_none().size(px(28.)))
-                            .map(|line| {
-                                if ws.folder {
-                                    return line.child(div().flex_none().size(px(28.)));
-                                }
-                                line.child(ui::icon_button(ui::eid(tooltip_id, ix), icon, busy).when(!busy, |b| {
+                            .when(!row.removing, |line| {
+                                line.child(div().w(px(330.)).flex_none().child(
+                                    Input::new(&row.setup)
+                                        .text_size(theme::font_size())
+                                        .bg(theme::input_bg())
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .id(ui::eid("edit-ws-setup", ix))
+                                        .disabled(busy),
+                                ))
+                            })
+                            .when(!ws.folder, |line| {
+                                line.child(quiet(ui::eid(tooltip_id, ix), icon, busy).when(!busy, |b| {
                                     b.on_click(cx.listener(move |this, _, _, cx| this.toggle_removing(ix, cx)))
                                 }))
                             }),
                     )
-                    .child(Self::note(note.0, note.1))
+                    .children(note.map(|(text, colour)| Self::note(text, colour)))
                     // the whole text: this is the one warning before these files are gone
                     .children(row.losses.iter().flatten().filter(|_| row.removing).map(|loss| {
-                        div().pl(px(136.)).text_size(theme::font_tiny()).text_color(theme::red_text()).child(loss.clone())
+                        div().pl(px(24.)).text_size(theme::font_tiny()).text_color(theme::red_text()).child(loss.clone())
                     }))
-                    .when(!row.removing, |col| {
-                        col.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .w(px(130.))
-                                        .flex_none()
-                                        .text_size(theme::font_small())
-                                        .text_color(theme::muted())
-                                        .child("Setup"),
-                                )
-                                .child(div().flex_1().min_w_0().child(
-                                    Input::new(&row.setup).id(ui::eid("edit-ws-setup", ix)).disabled(busy),
-                                ))
-                                // under the two buttons of the row above
-                                .child(div().flex_none().w(px(62.))),
-                        )
-                    })
             })
             .collect()
     }
 }
 
+/// A button of a repo's row: only its icon.
+fn quiet(id: ElementId, icon: &'static str, busy: bool) -> ui::Fade {
+    ui::fade_row(id, theme::hover())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(theme::radius())
+        .map(|b| if busy { b.opacity(0.45) } else { b.cursor_pointer() })
+        .child(ui::glyph(icon, px(12.), theme::muted()))
+}
+
 impl Render for NewWorkspaceDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::active_accent(cx).color();
-        let mono = cx.theme().mono_font_family.clone();
         let name = self.name_text(cx);
         let busy = self.is_busy();
         let editing = self.editing().is_some();
@@ -753,11 +753,11 @@ impl Render for NewWorkspaceDialog {
         let problem = self.problem(cx);
         let filled = self.filled(cx);
         let converting = self.converting(cx);
-        let (where_label, where_to) = match &self.mode {
+        let where_to = match &self.mode {
             Mode::Create { projects_dir, .. } => {
-                ("Creates", projects_dir.join(if name.is_empty() { "<name>" } else { name.as_str() }))
+                format!("Goes in {}", ui::short_path(&projects_dir.join(if name.is_empty() { "…" } else { name.as_str() })))
             }
-            Mode::Edit { ws, .. } => ("Folder", ws.root.clone()),
+            Mode::Edit { ws, .. } => format!("In {}", ui::short_path(&ws.root)),
         };
         // only a new workspace puts a lone repo in main/ itself
         let single = !editing && filled.len() == 1;
@@ -795,33 +795,36 @@ impl Render for NewWorkspaceDialog {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(4.))
+                .px(px(12.))
+                .py(px(10.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(8.))
+                        .child(ui::glyph(assets::ICON_BRANCH, px(14.), theme::muted()))
                         .child(
                             div()
-                                .w(px(130.))
+                                .w(px(150.))
                                 .flex_none()
-                                .child(Input::new(&row.name).id(ui::eid("new-ws-repo-name", ix)).disabled(busy)),
+                                .child(Input::new(&row.name).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ws-repo-name", ix)).disabled(busy)),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&row.source).id(ui::eid("new-ws-source", ix)).disabled(busy)),
+                                .child(Input::new(&row.source).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ws-source", ix)).disabled(busy)),
                         )
                         .child(
-                            ui::icon_button(ui::eid("new-ws-browse", ix), assets::ICON_FOLDER, busy)
+                            quiet(ui::eid("new-ws-browse", ix), assets::ICON_FOLDER, busy)
                                 .when(!busy, |b| {
                                     b.on_click(cx.listener(move |this, _, window, cx| this.browse(id, window, cx)))
                                 }),
                         )
                         .when(removable, |line| {
                             line.child(
-                                ui::icon_button(ui::eid("new-ws-remove", ix), assets::ICON_CLOSE, busy)
+                                quiet(ui::eid("new-ws-remove", ix), assets::ICON_CLOSE, busy)
                                     .when(!busy, |b| {
                                         b.on_click(cx.listener(move |this, _, _, cx| this.remove_row(id, cx)))
                                     }),
@@ -829,64 +832,41 @@ impl Render for NewWorkspaceDialog {
                         }),
                 )
                 .when_some(note, |col, (text, colour)| col.child(Self::note(text, colour)))
+                .into_any_element()
         });
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
+        let rows: Vec<AnyElement> = existing_rows.into_iter().map(IntoElement::into_any_element).chain(repo_rows).collect();
+        ui::dialog_body()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .child(ui::field_label("Name"))
-                    .child(Input::new(&self.name).id("new-ws-name").disabled(busy || editing))
-                    .child(
-                        div().flex().items_center().gap(px(8.)).child(ui::field_label(where_label)).child(
-                            div()
-                                .id("new-ws-where")
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono)
-                                .text_size(theme::font_small())
-                                .text_color(theme::text_soft())
-                                .child(where_to.display().to_string()),
-                        ),
-                    ),
+                    .child(Input::new(&self.name).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ws-name").disabled(busy || editing))
+                    .child(div().id("new-ws-where").truncate().text_size(theme::font_small()).text_color(theme::muted()).child(where_to)),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(ui::field_label(if folder {
-                        "Project"
-                    } else {
-                        "Repos: a git URL to clone, or a folder with a clone on this computer"
-                    }))
-                    .children(existing_rows)
-                    .children(repo_rows)
-                    .when(!folder, |col| col.child(
-                        div().flex().items_center().gap(px(10.)).child(
-                            ui::fade_row("new-ws-add-repo", theme::border_input())
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(6.))
-                                .h(px(26.))
-                                .px(px(8.))
-                                .rounded(theme::radius_row())
-                                .text_size(theme::font_small())
-                                .text_color(theme::text_soft())
-                                .map(|b| if busy { b.opacity(0.45) } else { b.cursor_pointer() })
-                                .child(ui::glyph(assets::ICON_PLUS, px(13.), theme::text_soft()))
-                                .child("Add repo")
-                                .when(!busy, |b| {
-                                    b.on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx)))
-                                }),
-                        ),
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(ui::field_label(if folder { "Project" } else { "Repos" }).flex_1())
+                            .when(editing, |line| line.child(div().w(px(378.)).text_size(theme::font_small()).text_color(theme::muted()).child("Runs in each new worktree"))),
+                    )
+                    .when(!rows.is_empty(), |col| col.child(ui::rows_box(rows)))
+                    .when(!folder, |col| {
+                        col.child(
+                            div().flex().child(
+                                ui::button("new-ws-add-repo", "Add repo", ui::ButtonKind::Secondary, busy)
+                                    .when(!busy, |b| b.on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx)))),
+                            ),
+                        )
+                    })
                     .when(!folder, |col| col.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(hint))),
             )
             .when_some(self.issue_input(), |col, issue| {
@@ -896,10 +876,9 @@ impl Render for NewWorkspaceDialog {
                         .flex_col()
                         .gap(px(6.))
                         .child(ui::field_label("Issue tracker"))
-                        .child(Input::new(&issue).id("edit-ws-issue").disabled(busy))
+                        .child(Input::new(&issue).bg(theme::input_bg()).id("edit-ws-issue").disabled(busy))
                         .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(
-                            "A ticket's page: {ticket} becomes the key at the start of its name (LOGIN-42). \
-                             The worktree menu then opens it, and new pull requests link to it.",
+                            "Optional. {ticket} becomes the key a worktree's name starts with (LOGIN-42); its menu and its pull requests then link to the ticket.",
                         )),
                 )
             })
@@ -916,12 +895,12 @@ impl Render for NewWorkspaceDialog {
                     .text_size(theme::font_small())
                     .text_color(theme::red_text())
                     .child(message.clone()),
-                (_, Some(problem)) => div()
+                (_, Some(problem)) if !problem.is_empty() => div()
                     .id("new-ws-problem")
                     .text_size(theme::font_small())
                     .text_color(theme::amber_text())
                     .child(problem.clone()),
-                _ => div().id("new-ws-status"),
+                _ => div().id("new-ws-status").hidden(),
             })
             .child(
                 ui::dialog_footer(ui::cancel_button("new-ws-cancel", "Cancel", busy))

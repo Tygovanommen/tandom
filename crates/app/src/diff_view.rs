@@ -686,7 +686,7 @@ fn new_line_of(changes: &[DiffChange], old_line: usize) -> usize {
 }
 
 /// The check box of a change in the gutter, a little smaller than the line.
-fn hunk_box(id: ElementId, ticked: bool, accent: Hsla) -> impl ui::Clickable {
+fn hunk_box(id: ElementId, ticked: bool) -> impl ui::Clickable {
     ui::clickable(id)
         .flex()
         .size_full()
@@ -703,7 +703,7 @@ fn hunk_box(id: ElementId, ticked: bool, accent: Hsla) -> impl ui::Clickable {
                 .border_1()
                 .map(|b| {
                     if ticked {
-                        b.bg(accent).border_color(accent).child(ui::glyph(assets::ICON_CHECK, px(10.), theme::on_accent()))
+                        b.bg(theme::text()).border_color(theme::text()).child(ui::glyph(assets::ICON_CHECK, px(10.), theme::panel()))
                     } else {
                         b.bg(theme::input_bg()).border_color(theme::border_popover())
                     }
@@ -768,7 +768,6 @@ impl Render for DiffView {
                 if self.pick_changes() {
                     let file = self.source.abs_path();
                     let changes = Rc::new(self.changes.clone());
-                    let accent = theme::active_accent(cx).color();
                     diff = diff.gutter_markers(self.gutter_markers()).render_gutter_marker(move |marker, _, cx| {
                         let ix = match marker.id() {
                             ElementId::NamedInteger(_, ix) => *ix as usize,
@@ -777,7 +776,7 @@ impl Render for DiffView {
                         let change = changes.get(ix).copied();
                         let ticked = change.is_some_and(|change| !hunk_choices::is_excluded(&file, &change, cx));
                         let (file, all) = (file.clone(), changes.clone());
-                        hunk_box(marker.id().clone(), ticked, accent)
+                        hunk_box(marker.id().clone(), ticked)
                             .tooltip(|window, cx| Tooltip::new("Include this change in the commit").build(window, cx))
                             .on_click(move |_, _, cx| {
                                 if let Some(change) = change {

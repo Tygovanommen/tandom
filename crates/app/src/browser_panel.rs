@@ -257,7 +257,7 @@ const MAX_FAVICON_BYTES: usize = 1 << 20;
 pub enum BrowserEvent {
     /// Open another browser tab, optionally with this URL.
     NewTab(Option<String>),
-    /// "Add to Claude" in the toolbar: attach these (a screenshot of the page, and a report
+    /// "Add to Claude" in the menu of the toolbar: attach these (a screenshot of the page, and a report
     /// with its address, console and failed requests) to the Claude input.
     AddToClaude(Vec<Capture>),
     /// The page opened a window: show it in a new tab ([`BrowserPanel::popup`]). Taken out of
@@ -265,6 +265,8 @@ pub enum BrowserEvent {
     Popup(Rc<RefCell<Option<WebViewParts>>>),
     /// The page closed its window (`window.close()`): close the tab.
     Close,
+    /// Bring this tab to the front.
+    Activate,
 }
 
 /// One finished or running download, most recent first; see [`BrowserPanel::downloads`].
@@ -305,12 +307,12 @@ enum NativeEvent {
     /// The screenshot for "Add to Claude", as a media type and the file's bytes; `None` when
     /// none could be taken.
     Snapshot(Option<(&'static str, Vec<u8>)>),
-    /// The page opened a window, already loading in this webview.
+    /// The page or an extension opened a window, already loading in this webview.
     Popup(WebViewParts),
-    /// The page called `window.close()`.
+    /// The page called `window.close()`, or an extension closes the tab.
     Closed,
-    /// An extension opens a page.
-    NewTab(String),
+    /// An extension brings the tab to the front.
+    Activated,
 }
 
 /// A webview with its delegate and the channel the delegate reports on, before a panel owns it.
@@ -622,10 +624,11 @@ impl BrowserPanel {
     }
 
     /// Whether a password manager may have filled a login in this page: it was opened here, or a
-    /// password is filled in that no agent typed. An agent could read it out of the page.
+    /// password is filled in that no agent typed. An agent could read it out of the page. Also
+    /// for the password manager's own pages.
     pub fn holds_a_login(&self, cx: &App) -> impl std::future::Future<Output = bool> + 'static {
         let page = self.page(cx);
-        let opened = page.is_some() && self.login_page == page;
+        let opened = page.is_some() && self.login_page == page || page.as_deref().is_some_and(extensions::is_own_page);
         let look = !opened && extensions::running().iter().any(|extension| extension.fills_logins) && self.agent_typed_page != page;
         let filled = look.then(|| self.call_js("return String([...document.querySelectorAll('input[type=password]')].some(i => i.value))"));
         async move {
@@ -920,7 +923,7 @@ impl BrowserPanel {
             NativeEvent::Hover(href) => self.hovered_link = href,
             NativeEvent::Popup(parts) => cx.emit(BrowserEvent::Popup(Rc::new(RefCell::new(Some(parts))))),
             NativeEvent::Closed => cx.emit(BrowserEvent::Close),
-            NativeEvent::NewTab(url) => cx.emit(BrowserEvent::NewTab(Some(url))),
+            NativeEvent::Activated => cx.emit(BrowserEvent::Activate),
             NativeEvent::FindResult { found } => self.find_no_match = !found,
             NativeEvent::DownloadStarted { id, filename, path } => {
                 self.downloads.insert(0, Download { id, filename, path, state: DownloadState::InProgress });
@@ -1549,13 +1552,30 @@ define_class!(
         fn extension_webview(&self, _context: &WKWebExtensionContext) -> Option<Retained<WKWebView>> {
             Some(Retained::into_super(self.retain()))
         }
+
+        #[unsafe(method(activateForWebExtensionContext:completionHandler:))]
+        fn extension_activates(&self, _context: &WKWebExtensionContext, done: &block2::DynBlock<dyn Fn(*mut NSError)>) {
+            self.ivars().sender.unbounded_send(NativeEvent::Activated).ok();
+            done.call((std::ptr::null_mut(),));
+        }
+
+        #[unsafe(method(closeForWebExtensionContext:completionHandler:))]
+        fn extension_closes(&self, _context: &WKWebExtensionContext, done: &block2::DynBlock<dyn Fn(*mut NSError)>) {
+            self.ivars().sender.unbounded_send(NativeEvent::Closed).ok();
+            done.call((std::ptr::null_mut(),));
+        }
     }
 );
 
 impl TandomWebView {
-    /// Asks the panel for a new tab with `url`.
-    pub fn open_in_new_tab(&self, url: String) {
-        self.ivars().sender.unbounded_send(NativeEvent::NewTab(url)).ok();
+    /// Opens `url` in a new tab, in a webview on `configuration`.
+    pub fn open_in_new_tab(&self, url: &NSURL, configuration: &WKWebViewConfiguration) -> Retained<Self> {
+        let parts = WebViewParts::new(MainThreadMarker::from(self), configuration);
+        let webview = parts.webview.clone();
+        // SAFETY: a fresh webview, on the main thread.
+        unsafe { webview.loadRequest(&NSURLRequest::requestWithURL(url)) };
+        self.ivars().sender.unbounded_send(NativeEvent::Popup(parts)).ok();
+        webview
     }
 
     fn new(mtm: MainThreadMarker, configuration: &WKWebViewConfiguration, sender: mpsc::UnboundedSender<NativeEvent>) -> Retained<Self> {
@@ -1900,6 +1920,7 @@ impl Render for BrowserPanel {
         let clearing_cache = self.clearing_cache;
         let can_find = self.can_find;
         let has_page = self.url(cx).is_some();
+        let can_capture = self.loaded && self.capturing.is_none();
         let more_button = nav("browser-more", assets::ICON_MORE, true)
             .when(!self.menu_open, |b| b.tooltip(|window, cx| Tooltip::new("More").build(window, cx)))
             .when(self.menu_open, |b| b.bg(theme::raised()));
@@ -1921,6 +1942,8 @@ impl Render for BrowserPanel {
                         })
                         .disabled(!has_page),
                     )
+                    // a screenshot, the console and the failed requests
+                    .item(item("Add this page to Claude", Some(assets::ICON_ADD_TO_CLAUDE), |this, _, cx| this.add_to_claude(cx)).disabled(!can_capture))
                     .separator()
                     .label(format!("Zoom ({zoom_pct}%)"))
                     .item(item("Zoom in", Some(assets::ICON_ZOOM_IN), |this, _, cx| this.zoom_in(cx)).action(Box::new(ZoomIn)).disabled(!can_zoom_in))
@@ -1948,9 +1971,9 @@ impl Render for BrowserPanel {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(4.))
-            .h(px(36.))
-            .px(px(8.))
+            .gap(px(6.))
+            .h(px(43.))
+            .px(px(10.))
             .border_b_1()
             .border_color(theme::border())
             .child(nav("browser-back", assets::ICON_ARROW_LEFT, self.can_go_back).when(self.can_go_back, |b| {
@@ -1972,7 +1995,7 @@ impl Render for BrowserPanel {
                     .child(self.spin.icon("browser-reload-spin", ui::glyph(assets::ICON_REFRESH, theme::icon_size(), theme::muted()), cx))
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
-            .child(div().flex_1().min_w_0().child(Input::new(&self.address).id("browser-address")))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.address).h(px(28.)).text_size(theme::font_size()).bg(theme::input_bg()).id("browser-address")))
             .children(extensions::running().into_iter().map(|extension| {
                 let badge = self.badges.iter().find(|(id, _)| *id == extension.id).map(|(_, text)| text.clone()).filter(|text| !text.is_empty());
                 ui::clickable(SharedString::from(format!("browser-extension-{}", extension.id)))
@@ -2028,12 +2051,6 @@ impl Render for BrowserPanel {
             .children(self.cache_notice.as_ref().map(|(text, _)| {
                 div().flex_none().text_size(small_size()).text_color(theme::muted()).child(text.clone())
             }))
-            .child({
-                let ready = self.loaded && self.capturing.is_none();
-                nav("browser-add-to-claude", assets::ICON_ADD_TO_CLAUDE, ready)
-                    .tooltip(|window, cx| Tooltip::new("Add to Claude: a screenshot, the console and failed requests").build(window, cx))
-                    .when(ready, |b| b.on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))))
-            })
             .child(more_menu);
 
         let progress_bar = self.is_loading.then(|| {
@@ -2125,7 +2142,7 @@ impl Render for BrowserPanel {
                 .border_1()
                 .border_color(theme::border())
                 .shadow_md()
-                .child(div().w(px(160.)).child(Input::new(&self.find_query).id("browser-find-query")))
+                .child(div().w(px(160.)).child(Input::new(&self.find_query).bg(theme::input_bg()).id("browser-find-query")))
                 .when(self.find_no_match, |bar| {
                     bar.child(div().flex_none().text_size(small_size()).text_color(theme::red_text()).child("No matches"))
                 })

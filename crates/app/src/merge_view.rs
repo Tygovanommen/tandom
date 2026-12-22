@@ -33,7 +33,7 @@ use crate::{assets, theme, ui};
 const ADDED: u32 = 0x3f8a4f;
 const DELETED: u32 = 0x8a5a57;
 const MODIFIED: u32 = 0x3d6fb4;
-const CONFLICT: u32 = 0xa0454a;
+const CONFLICT: u32 = 0xb07a20;
 const FILL: f32 = 0.32;
 /// Chunks with nothing left to decide.
 const RESOLVED_FILL: f32 = 0.14;
@@ -546,9 +546,9 @@ impl MergeView {
         } else if total == 0 {
             "No differences".to_string()
         } else if left == 0 {
-            format!("All conflicts resolved · {total} change{}", if total == 1 { "" } else { "s" })
+            format!("All conflicts resolved, {total} change{}", if total == 1 { "" } else { "s" })
         } else {
-            format!("{left} conflict{} left · {total} change{}", if left == 1 { "" } else { "s" }, if total == 1 { "" } else { "s" })
+            format!("{left} conflict{} left, {total} change{}", if left == 1 { "" } else { "s" }, if total == 1 { "" } else { "s" })
         };
         let busy = self.busy;
         div()
@@ -556,7 +556,7 @@ impl MergeView {
             .flex_none()
             .items_center()
             .gap(px(2.))
-            .h(px(34.))
+            .h(px(38.))
             .px(px(8.))
             .border_b_1()
             .border_color(theme::border())
@@ -569,8 +569,9 @@ impl MergeView {
                 tool("merge-next", assets::ICON_ARROW_DOWN, "Next conflict (F7)", !ready)
                     .when(ready, |b| b.on_click(cx.listener(|this, _, window, cx| this.step(true, window, cx)))),
             )
-            .child(div().ml(px(8.)).flex_none().text_color(if left > 0 { theme::red_text() } else { theme::muted() }).child(summary))
-            .child(div().w(px(1.)).h(px(16.)).mx(px(8.)).bg(theme::border_input()))
+            .child(div().ml(px(8.)).flex_none().text_color(theme::text_soft()).child(summary))
+            .when_some(self.error.clone(), |bar, error| bar.child(div().ml(px(8.)).min_w_0().truncate().text_color(theme::red_text()).child(error)))
+            .child(div().flex_1())
             .child(
                 small("merge-accept-ours", "Accept Yours", busy)
                     .tooltip(|window, cx| Tooltip::new("Resolve the whole file as your version has it").build(window, cx))
@@ -582,9 +583,6 @@ impl MergeView {
                     .tooltip(|window, cx| Tooltip::new("Resolve the whole file as the incoming version has it").build(window, cx))
                     .when(!busy, |b| b.on_click(cx.listener(|this, _, _, cx| this.accept(MergeSide::Theirs, cx)))),
             )
-            .when_some(self.error.clone(), |bar, error| bar.child(div().ml(px(8.)).min_w_0().truncate().text_color(theme::red_text()).child(error)))
-            .child(div().flex_1())
-            .child(div().min_w_0().truncate().mr(px(8.)).text_color(theme::muted()).child(format!("{} · {}", self.repo.name, self.path)))
             .when(self.confirm_apply, |bar| {
                 bar.child(div().flex_none().mr(px(8.)).text_color(theme::red_text()).child(format!(
                     "{left} conflict{} not resolved",
@@ -601,8 +599,9 @@ impl MergeView {
                 )
             })
             .child(
-                ui::button("merge-apply", if self.confirm_apply { "Apply Anyway" } else { "Apply" }, ui::ButtonKind::Primary(accent), !ready || busy)
-                    .h(px(24.))
+                ui::button("merge-apply", if self.confirm_apply { "Apply Anyway" } else { "Apply" }, if left > 0 { ui::ButtonKind::Secondary } else { ui::ButtonKind::Primary(accent) }, !ready || busy)
+                    .h(px(26.))
+                    .ml(px(8.))
                     .when(ready && !busy, |b| {
                         b.tooltip(|window, cx| Tooltip::new("Write the result to the file and mark it resolved").build(window, cx))
                             .on_click(cx.listener(|this, _, _, cx| this.apply(cx)))
@@ -612,22 +611,25 @@ impl MergeView {
 
     /// The names of the three panes.
     fn render_labels(&self) -> impl IntoElement {
-        let cell = |text: String| div().flex_1().min_w_0().px(px(12.)).truncate().child(text);
+        let cell = |name: &'static str, detail: String| {
+            div().flex_1().min_w_0().px(px(14.)).flex().items_baseline().gap(px(8.)).child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(name)).child(
+                div().min_w_0().truncate().text_size(theme::font_small()).text_color(theme::muted()).child(detail),
+            )
+        };
+        let after = |label: &str| label.split_once(" · ").map(|(_, rest)| rest.to_string()).unwrap_or_default();
         let gap = || div().flex_none().w(px(STRIP)).h_full().border_l_1().border_r_1().border_color(theme::border());
         div()
             .flex()
             .flex_none()
             .items_center()
-            .h(px(24.))
+            .h(px(34.))
             .border_b_1()
             .border_color(theme::border())
-            .text_size(theme::font_tiny())
-            .text_color(theme::muted())
-            .child(cell(self.labels.0.clone()))
+            .child(cell("Yours", after(&self.labels.0)))
             .child(gap())
-            .child(cell("Result".to_string()).text_color(theme::text_soft()))
+            .child(cell("Result", self.path.rsplit('/').next().unwrap_or_default().to_string()))
             .child(gap())
-            .child(cell(self.labels.1.clone()))
+            .child(cell("Theirs", after(&self.labels.1)))
     }
 
     /// A strip between two editors: per chunk a band, with the buttons for `side` (», ✕ left of
@@ -794,7 +796,7 @@ fn tool(id: &'static str, icon: &'static str, tip: &'static str, disabled: bool)
 }
 
 fn small(id: &'static str, label: &'static str, disabled: bool) -> ui::Fade {
-    ui::button(id, label, ui::ButtonKind::Secondary, disabled).h(px(24.)).px(px(8.))
+    ui::ghost_button(id, label).h(px(26.)).px(px(10.)).when(disabled, |b| b.opacity(0.45))
 }
 
 fn strip_button(id: ElementId, icon: &'static str, tip: &'static str) -> impl ui::Clickable {

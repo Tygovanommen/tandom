@@ -12,7 +12,7 @@ use tandom_core::gitlog::ResetMode;
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::shell::change_word;
-use crate::{file_icons, theme, ui};
+use crate::{assets, file_icons, theme, ui};
 
 // ----- Update Project ------------------------------------------------------------------------
 
@@ -43,8 +43,28 @@ impl UpdateDialog {
 }
 
 /// A radio row with a title and a line of detail under it.
-fn radio(id: &'static str, on: bool, accent: Hsla, title: &'static str, detail: &'static str) -> impl ui::Clickable {
-    ui::radio(id, on, false, accent, div().flex().flex_col().child(title).child(div().text_size(theme::font_small()).text_color(theme::muted()).child(detail)))
+fn radio(id: impl Into<SharedString>, on: bool, title: &'static str, detail: &'static str) -> ui::Fade {
+    ui::fade_row(id.into(), theme::hover())
+        .flex()
+        .gap(px(10.))
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(theme::radius_panel())
+        .cursor_pointer()
+        .border_1()
+        .border_color(if on { theme::text() } else { theme::border_input() })
+        .child(ui::radio_mark(on).mt(px(1.)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .whitespace_normal()
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(detail)),
+        )
 }
 
 impl Render for UpdateDialog {
@@ -53,26 +73,20 @@ impl Render for UpdateDialog {
         let mono = cx.theme().mono_font_family.clone();
         let method = self.method;
         let repos = self.repos.iter().map(|(name, branch)| {
-            div()
-                .flex()
-                .gap(px(8.))
-                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+            ui::box_row()
+                .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(name.clone()))
                 .child(div().min_w_0().truncate().font_family(mono.clone()).text_size(theme::font_small()).text_color(theme::text_soft()).child(branch.clone()))
+                .into_any_element()
         });
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .pt(px(6.))
+        let content = ui::dialog_body()
             .child(div().text_color(theme::text_soft()).child(match (self.from_base, self.repos.len() == 1) {
                 (true, _) => "Bring in what was added to the base branch since the worktree started. The base is fetched first.",
                 (false, true) => "This branch and its remote both have new commits, so it can not simply be fast-forwarded.",
                 (false, false) => "These branches and their remotes both have new commits, so they can not simply be fast-forwarded.",
             }))
-            .child(div().flex().flex_col().gap(px(4.)).children(repos))
-            .child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Update type"))
-            .child(
-                radio("update-merge", method == UpdateMethod::Merge, accent, "Merge", if self.from_base {
+            .child(ui::rows_box(repos))
+            .child(div().flex().flex_col().gap(px(6.)).child(
+                radio("update-merge", method == UpdateMethod::Merge, "Merge", if self.from_base {
                     "Merge the base branch into the worktree's branch."
                 } else {
                     "Merge the incoming changes into the current branch."
@@ -83,7 +97,7 @@ impl Render for UpdateDialog {
                     })),
             )
             .child(
-                radio("update-rebase", method == UpdateMethod::Rebase, accent, "Rebase", if self.from_base {
+                radio("update-rebase", method == UpdateMethod::Rebase, "Rebase", if self.from_base {
                     "Replay the worktree's commits on top of the base. A branch that was pushed can then only be pushed with force, which Tandom never does."
                 } else {
                     "Rebase the current branch on top of the incoming changes."
@@ -92,7 +106,7 @@ impl Render for UpdateDialog {
                         this.method = UpdateMethod::Rebase;
                         cx.notify();
                     })),
-            )
+            ))
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(if self.from_base {
                 "Merge and rebase do not start with uncommitted changes. On a conflict you resolve it or abort, which puts everything back."
             } else {
@@ -169,65 +183,65 @@ impl Render for PushDialog {
         let mono = cx.theme().mono_font_family.clone();
         let loading = self.repos.iter().any(|(_, o)| o.is_none());
         let to_push = self.to_push();
+        let plural = |n: usize| if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
+        let commits: usize = self.repos.iter().filter_map(|(_, out)| out.as_ref()?.as_ref().ok()).map(|out| out.commits.len()).sum();
         let sections = self.repos.iter().map(|(repo, out)| {
-            let head = div().flex().items_center().gap(px(8.)).child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(repo.name.clone()));
-            let body: AnyElement = match out {
-                None => div().text_color(theme::muted()).child("Reading…").into_any_element(),
-                Some(Err(message)) => ui::error_text(message.clone()).into_any_element(),
-                Some(Ok(o)) => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(theme::font_small())
-                            .text_color(theme::text_soft())
-                            .child(format!("{} → {}{}", o.branch, o.target, if o.new_branch { "  (new)" } else { "" })),
-                    )
-                    .when(o.commits.is_empty(), |c| {
-                        c.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(if o.new_branch {
-                            "No new commits; creates the branch on the remote."
-                        } else {
-                            "Nothing to push."
-                        }))
-                    })
-                    .children(o.commits.iter().map(|c| {
+            let out = match out {
+                None => {
+                    return ui::box_row()
+                        .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(repo.name.clone()))
+                        .child(ui::menu_hint("Reading…"))
+                        .into_any_element()
+                }
+                Some(Err(message)) => {
+                    return ui::box_row()
+                        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(repo.name.clone()))
+                        .child(ui::error_text(message.clone()).flex_1().min_w_0())
+                        .into_any_element()
+                }
+                Some(Ok(out)) => out,
+            };
+            let nothing = out.commits.is_empty() && !out.new_branch;
+            let side = match (nothing, out.commits.len()) {
+                (true, _) => "Nothing to push".to_string(),
+                (_, 0) => "New branch".to_string(),
+                (_, n) if out.new_branch => format!("New branch, {}", plural(n)),
+                (_, n) => plural(n),
+            };
+            let branch = if nothing { out.branch.clone() } else { format!("{} → {}", out.branch, out.target) };
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    ui::box_row()
+                        .when(!out.commits.is_empty(), |row| row.min_h(px(38.)))
+                        .child(div().flex_none().font_weight(FontWeight::MEDIUM).when(nothing, |name| name.text_color(theme::muted())).child(repo.name.clone()))
+                        .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(theme::font_small()).text_color(theme::muted()).child(branch))
+                        .child(ui::menu_hint(side)),
+                )
+                .when(!out.commits.is_empty(), |col| {
+                    col.child(div().flex().flex_col().gap(px(6.)).px(px(12.)).pb(px(12.)).children(out.commits.iter().map(|c| {
                         let (hash, subject) = c.split_once(' ').unwrap_or((c.as_str(), ""));
                         div()
                             .flex()
-                            .gap(px(8.))
-                            .text_size(theme::font_small())
-                            .child(div().flex_none().font_family(mono.clone()).text_color(theme::hsla(crate::branch_popup::PULL_BLUE)).child(hash.to_string()))
-                            .child(div().min_w_0().truncate().child(subject.to_string()))
-                    }))
-                    .into_any_element(),
-            };
-            div().flex().flex_col().gap(px(4.)).child(head.child(div())).child(body)
+                            .items_center()
+                            .gap(px(9.))
+                            .child(ui::glyph(assets::ICON_COMMIT, px(13.), theme::muted()))
+                            .child(div().flex_1().min_w_0().truncate().child(subject.to_string()))
+                            .child(div().flex_none().font_family(mono.clone()).text_size(theme::font_tiny()).text_color(theme::muted()).child(hash.to_string()))
+                    })))
+                })
+                .into_any_element()
         });
         let disabled = loading || to_push.is_empty();
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .pt(px(6.))
-            .child(
-                ui::well()
-                    .id("push-list")
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .max_h(px(360.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .p(px(10.))
-                    .children(sections),
-            )
-            .child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Never forced: when the remote has new commits the push is refused and nothing changes."))
+        let label = if commits > 0 { format!("Push {}", plural(commits)) } else { "Push".to_string() };
+        let content = ui::dialog_body()
+            .child(div().id("push-list").max_h(px(360.)).overflow_y_scroll().track_scroll(&self.scroll).child(ui::rows_box(sections)))
+            .child(div().text_color(theme::text_soft()).child("Never forced. If the remote has new commits, the push is refused and nothing changes."))
             .child(
                 ui::dialog_footer(ui::cancel_button("push-cancel", "Cancel", false))
                     .child(
-                        ui::button("push-confirm", "Push", ui::ButtonKind::Primary(accent), disabled)
+                        ui::button("push-confirm", label, ui::ButtonKind::Primary(accent), disabled)
                             .when(!disabled, |b| b.on_click(cx.listener(|this, _, _, cx| cx.emit(PushEvent::Run(this.to_push()))))),
                     ),
             );
@@ -356,40 +370,13 @@ impl Render for ResetDialog {
             (ResetMode::Hard, "Hard", "The later commits and ALL your local changes to tracked files are thrown away. This can not be undone."),
         ];
         let rows = options.into_iter().map(|(mode, name, text)| {
-            let on = self.mode == mode;
-            let danger = mode == ResetMode::Hard;
-            ui::clickable(SharedString::from(format!("reset-mode-{name}")))
-                .flex()
-                .gap(px(10.))
-                .p(px(8.))
-                .rounded(theme::radius())
-                .cursor_pointer()
-                .border_1()
-                .border_color(if on { accent } else { theme::border_input() })
-                .when(on, |r| r.bg(theme::raised()))
-                .hover(|r| r.bg(theme::raised()))
-                .child(ui::radio_mark(on, accent).mt(px(1.)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .whitespace_normal()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(if danger { theme::red_text() } else { theme::text() }).child(name))
-                        .child(div().text_size(theme::font_small()).text_color(theme::text_soft()).child(text)),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mode = mode;
-                    cx.notify();
-                }))
+            radio(format!("reset-mode-{name}"), self.mode == mode, name, text).on_click(cx.listener(move |this, _, _, cx| {
+                this.mode = mode;
+                cx.notify();
+            }))
         });
         let hard = self.mode == ResetMode::Hard;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
+        ui::dialog_body()
             .child(
                 div()
                     .text_color(theme::text_soft())

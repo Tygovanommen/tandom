@@ -105,12 +105,9 @@ impl ConflictsDialog {
         let action = |action: ConflictAction| cx.listener(move |_, _, _, cx| cx.emit(action.clone()));
         let (repo_a, repo_b, repo_c) = (repo.clone(), repo.clone(), repo.clone());
         let mergeable = file.mergeable();
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .min_h(px(30.))
+        ui::box_row()
             .text_size(theme::font_small())
+            .child(ui::status(ui::Status::NeedsYou, px(13.)))
             .child(ui::file_icon(file_icons::for_file(&name)))
             .child(
                 div()
@@ -118,7 +115,7 @@ impl ConflictsDialog {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().flex().items_baseline().gap(px(6.)).child(div().flex_none().text_size(theme::font_size()).text_color(theme::red_text()).child(name)).child(
+                    .child(div().flex().items_baseline().gap(px(6.)).child(div().flex_none().text_size(theme::font_size()).child(name)).child(
                         div().min_w_0().truncate().text_size(theme::font_tiny()).text_color(theme::muted()).child(dir),
                     ))
                     .child(div().text_size(theme::font_tiny()).text_color(theme::muted()).child(sides)),
@@ -144,35 +141,34 @@ impl ConflictsDialog {
     }
 
     fn render_repo(&self, ix: usize, repo: &RepoRoot, state: &InProgress, multi: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = theme::active_accent(cx).color();
-        let busy = self.busy;
         let done = state.files.is_empty();
-        let asking = self.confirm_abort == Some(ix);
         let files = state.files.iter().enumerate().map(|(n, file)| self.render_file(repo, file, ix * 10_000 + n, cx).into_any_element()).collect::<Vec<_>>();
-        let (repo_continue, repo_abort) = (repo.clone(), repo.clone());
         let heading = if multi { format!("{} · {}", repo.name, state.title) } else { state.title.clone() };
         div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .p(px(8.))
-                    .rounded(theme::radius())
-                    .bg(theme::input_bg())
-                    .when(done, |list| {
-                        list.child(div().text_size(theme::font_small()).text_color(theme::green_text()).child(match state.operation {
-                            api::Operation::Rebase => "All conflicts are resolved. Continue the rebase to go on with the next commit.",
-                            _ => "All conflicts are resolved. Commit to finish.",
-                        }))
+            .gap(px(10.))
+            .child(div().font_weight(FontWeight::MEDIUM).text_color(theme::text_soft()).child(heading))
+            .child(if done {
+                ui::rows_box([ui::box_row()
+                    .child(ui::status(ui::Status::Done, px(13.)))
+                    .child(match state.operation {
+                        api::Operation::Rebase => "All conflicts are resolved. Continue the rebase to go on with the next commit.",
+                        _ => "All conflicts are resolved. Commit to finish.",
                     })
-                    .children(files),
-            )
-            .child(if asking {
+                    .into_any_element()])
+            } else {
+                ui::rows_box(files)
+            })
+            .when(multi, |section| section.child(self.render_actions(ix, repo, state, cx)))
+    }
+
+    /// Abort and Commit Merge (or the like) of a repo; the question first once Abort was clicked.
+    fn render_actions(&self, ix: usize, repo: &RepoRoot, state: &InProgress, cx: &mut Context<Self>) -> Div {
+        let accent = theme::active_accent(cx).color();
+        let (busy, done) = (self.busy, state.files.is_empty());
+        let (repo_continue, repo_abort) = (repo.clone(), repo.clone());
+        if self.confirm_abort == Some(ix) {
                 div()
                     .flex()
                     .flex_col()
@@ -199,9 +195,9 @@ impl ConflictsDialog {
             } else {
                 div()
                     .flex()
-                    .justify_end()
+                    .justify_between()
                     .gap(px(8.))
-                    .child(ui::button(ui::eid("conflict-abort", ix), abort_label(state), ui::ButtonKind::Danger, busy).when(!busy, |b| {
+                    .child(ui::ghost_button(ui::eid("conflict-abort", ix), abort_label(state)).when(busy, |b| b.opacity(0.45)).when(!busy, |b| {
                         b.on_click(cx.listener(move |this, _, _, cx| {
                             this.confirm_abort = Some(ix);
                             cx.notify();
@@ -214,7 +210,7 @@ impl ConflictsDialog {
                             })
                             .when(!busy && done, |b| b.on_click(cx.listener(move |_, _, _, cx| cx.emit(ConflictAction::Continue(repo_continue.clone()))))),
                     )
-            })
+            }
     }
 }
 
@@ -223,23 +219,19 @@ impl Render for ConflictsDialog {
         let reading = self.repos.iter().all(|(_, s)| s.is_none()) && self.busy;
         let shown: Vec<(usize, RepoRoot, InProgress)> =
             self.repos.iter().enumerate().filter_map(|(ix, (repo, state))| state.clone().map(|s| (ix, repo.clone(), s))).collect();
-        let multi = self.repos.len() > 1;
+        let multi = shown.len() > 1;
         let sections: Vec<AnyElement> = shown.iter().map(|(ix, repo, state)| self.render_repo(*ix, repo, state, multi, cx).into_any_element()).collect();
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .pt(px(6.))
+        let content = ui::dialog_body()
             .when(reading, |c| c.child(div().text_color(theme::muted()).child("Reading…")))
             .when(!reading && shown.is_empty(), |c| c.child(div().text_color(theme::muted()).child("Nothing is in progress any more.")))
-            .when(!shown.is_empty(), |c| {
-                c.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(
-                    "Accept a whole file as one side has it, or open Merge… to combine them line by line. \
-                     Yours is on the left of the merge window, theirs on the right.",
-                ))
-            })
             .child(div().id("conflicts-list").flex().flex_col().gap(px(16.)).max_h(px(460.)).overflow_y_scroll().track_scroll(&self.scroll).children(sections))
-            .child(ui::dialog_footer(ui::cancel_button("conflicts-close", "Close", false)));
+            .when(!shown.is_empty(), |c| {
+                c.child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Changes only one side made are merged already."))
+            })
+            .child(match shown.as_slice() {
+                [(ix, repo, state)] => ui::dialog_footer(self.render_actions(*ix, repo, state, cx).flex_1()),
+                _ => ui::dialog_footer(ui::cancel_button("conflicts-close", "Close", false)),
+            });
         ui::fade_in("conflicts-dialog", content)
     }
 }

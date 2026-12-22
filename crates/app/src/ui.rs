@@ -5,7 +5,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::motion::{transition, Transition};
+use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Selectable, Sizable as _, WindowExt as _};
@@ -176,6 +178,75 @@ pub fn glyph(path: &'static str, size: Pixels, color: Hsla) -> Svg {
     svg().path(path).size(size).flex_none().text_color(color)
 }
 
+/// What a session, a check or a pull request is doing. Each has a shape of its own, so that it
+/// can be told apart without its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Working,
+    NeedsYou,
+    Done,
+    Failed,
+    Idle,
+}
+
+/// The shape of `status`. The one for work turns; with reduced motion it stands still.
+pub fn status(status: Status, size: Pixels) -> Svg {
+    let (path, color) = match status {
+        Status::Working => (assets::STATUS_WORKING, theme::blue_text()),
+        Status::NeedsYou => (assets::STATUS_NEEDS, theme::amber_text()),
+        Status::Done => (assets::STATUS_DONE, theme::green_text()),
+        Status::Failed => (assets::STATUS_FAILED, theme::red_text()),
+        Status::Idle => (assets::STATUS_IDLE, theme::hsla(theme::LINE_NUMBER)),
+    };
+    let glyph = glyph(path, size, color);
+    if status != Status::Working {
+        return glyph;
+    }
+    glyph.with_timed_transformation(TimedTransformation::rotation(STATUS_TURN, Transformation::default()).with_max_fps(30.))
+}
+
+/// How long the shape of [`Status::Working`] takes for one turn.
+const STATUS_TURN: Duration = Duration::from_millis(1100);
+
+/// A circle filled clockwise to `fraction`: how much of a limit is used. Amber and red when it
+/// is nearly used up.
+pub fn gauge(id: impl Into<ElementId>, fraction: f64, size: Pixels) -> ProgressCircle {
+    let color = match fraction {
+        f if f >= 0.95 => theme::red_text(),
+        f if f >= 0.8 => theme::amber_text(),
+        _ => theme::text(),
+    };
+    ProgressCircle::new(id).value((fraction * 100.) as f32).color(color).with_size(size)
+}
+
+/// A small text button without a surface, for the lesser actions next to a [`button`].
+pub fn ghost_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Fade {
+    fade_row(id, theme::raised())
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(28.))
+        .px(px(12.))
+        .rounded(theme::radius())
+        .cursor_pointer()
+        .text_color(theme::text_soft())
+        .font_weight(FontWeight::MEDIUM)
+        .child(label.into())
+}
+
+/// An icon button in a panel's bar.
+pub fn tool_button(id: impl Into<ElementId>, icon: &'static str) -> Fade {
+    fade_row(id, theme::raised())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(theme::tool_size())
+        .rounded(theme::radius())
+        .cursor_pointer()
+        .child(glyph(icon, theme::tool_icon(), theme::muted()))
+}
+
 /// How long a busy refresh icon takes for one turn.
 pub const SPIN_TURN: Duration = Duration::from_millis(800);
 
@@ -248,7 +319,7 @@ pub fn popup_surface() -> Div {
         .flex()
         .flex_col()
         .p(px(6.))
-        .rounded(theme::radius_panel())
+        .rounded(px(10.))
         .bg(theme::raised())
         .border_1()
         .border_color(theme::border_popover())
@@ -270,38 +341,42 @@ pub fn list_height(most: Pixels, rest: Pixels, window: &Window) -> Pixels {
 
 /// The small heading at the top of a menu.
 pub fn menu_title(text: impl Into<SharedString>) -> Div {
-    div().px(px(8.)).pt(px(4.)).pb(px(6.)).text_size(theme::font_small()).text_color(theme::muted()).child(text.into())
+    div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(theme::font_tiny()).font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child(text.into())
 }
 
 /// The line between groups of menu rows.
 pub fn menu_separator() -> Div {
-    div().h(px(1.)).my(px(6.)).flex_none().bg(theme::border_popover())
+    div().h(px(1.)).my(px(6.)).mx(px(4.)).flex_none().bg(theme::border_popover())
+}
+
+/// How high a row of a menu is.
+pub fn menu_row_height() -> Pixels {
+    px(30.)
 }
 
 /// One row of a menu. `selected` rows get the selection colour; the others fade in a hover
 /// colour.
 pub fn menu_row(id: impl Into<ElementId>, selected: bool) -> Fade {
-    let row = if selected { fade(id, theme::selected(), theme::selected()) } else { fade_row(id, theme::border_input()) };
+    let row = if selected { fade(id, theme::selected_raised(), theme::selected_raised()) } else { fade_row(id, theme::border_input()) };
     row.flex()
         .flex_none()
         .items_center()
-        .gap(px(8.))
-        .h(px(28.))
-        .px(px(8.))
-        .rounded(theme::radius_row())
+        .gap(px(9.))
+        .h(menu_row_height())
+        .px(px(10.))
+        .rounded(theme::radius())
         .cursor_pointer()
-        .when(selected, |row| row.text_color(theme::white()))
 }
 
 /// A menu row that can not be used right now: dimmed, no hover, give it no `on_click`.
 pub fn menu_row_disabled(id: impl Into<ElementId>) -> Fade {
     let nothing = gpui_kit::transparent_black();
-    fade(id, nothing, nothing).flex().flex_none().items_center().gap(px(8.)).h(px(28.)).px(px(8.)).rounded(theme::radius_row()).opacity(0.45)
+    fade(id, nothing, nothing).flex().flex_none().items_center().gap(px(9.)).h(menu_row_height()).px(px(10.)).rounded(theme::radius()).opacity(0.45)
 }
 
 /// The muted text at the right end of a menu row (a count, a shortcut).
 pub fn menu_hint(text: impl Into<SharedString>) -> Div {
-    div().flex_none().text_size(theme::font_small()).font_weight(FontWeight::NORMAL).text_color(theme::text_soft()).child(text.into())
+    div().flex_none().text_size(theme::font_small()).font_weight(FontWeight::NORMAL).text_color(theme::muted()).child(text.into())
 }
 
 /// A view with a right-click menu: what closes it (a click outside, a click on a row).
@@ -384,6 +459,11 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Bu
     button_frame(id, kind, disabled).child(label.into())
 }
 
+/// A [`button`] with an icon before its label.
+pub fn button_with_icon(id: impl Into<ElementId>, icon: &'static str, label: impl Into<SharedString>, kind: ButtonKind) -> Fade {
+    button_frame(id, kind, false).gap(px(7.)).child(glyph(icon, px(12.), theme::text_soft())).child(label.into())
+}
+
 /// A [`button`] with a spinner where its label starts: the button that set a job going, saying
 /// so while the job runs. Always disabled, since pressing it again would do nothing.
 pub fn busy_button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: ButtonKind) -> Fade {
@@ -402,7 +482,8 @@ pub fn busy_button(id: impl Into<ElementId>, label: impl Into<SharedString>, kin
 fn button_frame(id: impl Into<ElementId>, kind: ButtonKind, disabled: bool) -> Fade {
     let rest = match kind {
         ButtonKind::Primary(accent) => accent,
-        ButtonKind::Secondary | ButtonKind::Danger => theme::border_input(),
+        ButtonKind::Secondary => theme::border_input(),
+        ButtonKind::Danger => theme::danger_bg(),
     };
     let hover = if disabled { rest } else { theme::brighten(rest, 1.18) };
     fade(id, rest, hover)
@@ -416,8 +497,8 @@ fn button_frame(id: impl Into<ElementId>, kind: ButtonKind, disabled: bool) -> F
         .text_size(theme::font_size())
         .map(|b| match kind {
             ButtonKind::Primary(_) => b.text_color(theme::on_accent()).font_weight(FontWeight::SEMIBOLD),
-            ButtonKind::Secondary => b.text_color(theme::text()),
-            ButtonKind::Danger => b.text_color(theme::red_text()),
+            ButtonKind::Secondary => b.text_color(theme::text()).font_weight(FontWeight::MEDIUM),
+            ButtonKind::Danger => b.text_color(theme::red_text()).font_weight(FontWeight::MEDIUM),
         })
         .map(|b| {
             if disabled {
@@ -430,13 +511,63 @@ fn button_frame(id: impl Into<ElementId>, kind: ButtonKind, disabled: bool) -> F
 
 /// The Cancel button of a dialog: closes it. Dimmed and not clickable while `busy`.
 pub fn cancel_button(id: impl Into<ElementId>, label: impl Into<SharedString>, busy: bool) -> Fade {
-    button(id, label, ButtonKind::Secondary, busy).when(!busy, |b| b.on_click(|_, window, cx| window.close_dialog(cx)))
+    fade_row(id, theme::raised())
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(28.))
+        .px(px(12.))
+        .rounded(theme::radius_row())
+        .text_color(theme::text_soft())
+        .child(label.into())
+        .map(|b| if busy { b.opacity(0.45) } else { b.cursor_pointer().on_click(|_, window, cx| window.close_dialog(cx)) })
 }
 
 /// The row of buttons at the bottom of a dialog, right-aligned, starting with `cancel` (usually
 /// a [`cancel_button`]). Add the other buttons as children.
 pub fn dialog_footer(cancel: impl IntoElement) -> Div {
-    div().flex().justify_end().gap(px(8.)).child(cancel)
+    div().flex().justify_end().gap(px(8.)).mt(px(4.)).mx(-dialog_padding()).px(dialog_padding()).pt(px(12.)).border_t_1().border_color(theme::border()).child(cancel)
+}
+
+/// The space between the edge of a dialog and what is in it.
+pub fn dialog_padding() -> Pixels {
+    px(20.)
+}
+
+/// The look every dialog starts from. Dialogs draw outside the shell, so they don't inherit its
+/// text size.
+pub fn dialog(dialog: Dialog) -> Dialog {
+    dialog.text_size(theme::font_size()).p(dialog_padding()).pt(px(16.)).pb(px(12.)).rounded(px(12.))
+}
+
+/// A path with the home folder as `~`.
+pub fn short_path(path: &std::path::Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(|rest| rest.display().to_string())) {
+        Some(rest) if rest.is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{rest}"),
+        None => path.display().to_string(),
+    }
+}
+
+/// The parts of a dialog under its title, one under the other.
+pub fn dialog_body() -> Div {
+    div().flex().flex_col().gap(px(16.)).pt(px(6.))
+}
+
+/// A row of a [`rows_box`]: a repo, a file.
+pub fn box_row() -> Div {
+    div().flex().items_center().gap(px(10.)).min_h(px(46.)).px(px(12.)).py(px(6.))
+}
+
+/// A bordered box of rows, with a line between them.
+pub fn rows_box(rows: impl IntoIterator<Item = AnyElement>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(theme::radius_panel())
+        .border_1()
+        .border_color(theme::border())
+        .children(rows.into_iter().enumerate().map(|(ix, row)| div().when(ix > 0, |d| d.border_t_1().border_color(theme::border())).child(row)))
 }
 
 type ConfirmRun = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -491,11 +622,8 @@ impl Confirm {
                     run(window, cx);
                 })
             });
-            dialog.text_size(theme::font_size()).title(this.title.clone()).w(this.width).overlay_closable(false).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
+            self::dialog(dialog).title(this.title.clone()).w(this.width).overlay_closable(false).child(
+                dialog_body()
                     .child(div().text_color(theme::text_soft()).child(this.text.clone()))
                     .child(dialog_footer(cancel_button(this.cancel.0.clone(), this.cancel.1.clone(), false)).children(buttons)),
             )
@@ -503,9 +631,9 @@ impl Confirm {
     }
 }
 
-/// The small muted label above a field of a dialog.
+/// The label above a field of a dialog.
 pub fn field_label(text: impl Into<SharedString>) -> Div {
-    div().text_size(theme::font_small()).text_color(theme::muted()).child(text.into())
+    div().font_weight(FontWeight::MEDIUM).child(text.into())
 }
 
 /// The red line under a form that says what went wrong.
@@ -533,7 +661,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: &'static str, disabled: bool)
 }
 
 /// The round mark of a radio button: a ring, filled in the middle while `on`.
-pub fn radio_mark(on: bool, accent: Hsla) -> Div {
+pub fn radio_mark(on: bool) -> Div {
     div()
         .flex()
         .flex_none()
@@ -542,23 +670,9 @@ pub fn radio_mark(on: bool, accent: Hsla) -> Div {
         .size(px(16.))
         .rounded_full()
         .border_1()
-        .border_color(if on { accent } else { theme::border_popover() })
+        .border_color(if on { theme::text() } else { theme::border_popover() })
         .bg(theme::input_bg())
-        .when(on, |r| r.child(div().size(px(8.)).rounded_full().bg(accent)))
-}
-
-/// A radio button with `label` to its right (a title, or a column with a title and a line of
-/// detail); the whole row is the click target. `disabled` rows are dimmed and must not get an
-/// `on_click`.
-pub fn radio(id: impl Into<ElementId>, on: bool, disabled: bool, accent: Hsla, label: impl IntoElement) -> impl Clickable {
-    clickable(id)
-        .flex()
-        .items_start()
-        .gap(px(8.))
-        .py(px(4.))
-        .map(|r| if disabled { r.opacity(0.45) } else { r.cursor_pointer() })
-        .child(radio_mark(on, accent).mt(px(1.)))
-        .child(label)
+        .when(on, |r| r.child(div().size(px(8.)).rounded_full().bg(theme::text())))
 }
 
 /// A small quiet button for inside rows and cards (24 px high).
@@ -583,12 +697,11 @@ pub struct Toggle {
     id: ElementId,
     base: Stateful<Div>,
     on: bool,
-    accent: Hsla,
 }
 
-pub fn toggle(id: impl Into<ElementId>, on: bool, accent: Hsla) -> Toggle {
+pub fn toggle(id: impl Into<ElementId>, on: bool) -> Toggle {
     let id = id.into();
-    Toggle { base: div().id(id.clone()), id, on, accent }
+    Toggle { base: div().id(id.clone()), id, on }
 }
 
 impl Styled for Toggle {
@@ -614,8 +727,8 @@ impl StatefulInteractiveElement for Toggle {}
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let policy = || Transition::new(HOVER_FADE);
-        let track = transition(self.id.clone(), if self.on { self.accent } else { theme::border_popover() }, policy(), window, cx);
-        let knob_x = transition(self.id.clone(), if self.on { px(14.) } else { px(2.) }, policy(), window, cx);
+        let track = transition(self.id.clone(), if self.on { theme::text() } else { theme::border_popover() }, policy(), window, cx);
+        let knob_x = transition(self.id.clone(), if self.on { px(16.) } else { px(2.) }, policy(), window, cx);
         self.base
             .flex()
             .items_center()
@@ -623,45 +736,48 @@ impl RenderOnce for Toggle {
             .min_h(px(28.))
             .cursor_pointer()
             .child(
-                div().relative().flex_none().w(px(28.)).h(px(16.)).rounded_full().bg(track).child(
+                div().relative().flex_none().w(px(32.)).h(px(18.)).rounded_full().bg(track).child(
                     div()
                         .absolute()
                         .top(px(2.))
                         .left(knob_x)
-                        .size(px(12.))
+                        .size(px(14.))
                         .rounded_full()
-                        .bg(if self.on { theme::on_accent() } else { theme::text() }),
+                        .bg(if self.on { theme::panel() } else { theme::text_soft() }),
                 ),
             )
             .test_support()
     }
 }
 
+/// The square mark of a checkbox: filled, with a tick, while `on`.
+pub fn checkbox_mark(checked: bool) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded(px(4.))
+        .border_1()
+        .map(|b| {
+            if checked {
+                b.bg(theme::text()).border_color(theme::text()).child(glyph(assets::ICON_CHECK, px(12.), theme::panel()))
+            } else {
+                b.bg(theme::input_bg()).border_color(theme::border_popover())
+            }
+        })
+}
+
 /// A check box with a label to its right. The whole row is the click target.
-pub fn checkbox(id: impl Into<ElementId>, checked: bool, accent: Hsla, label: impl IntoElement) -> impl Clickable {
+pub fn checkbox(id: impl Into<ElementId>, checked: bool, label: impl IntoElement) -> impl Clickable {
     clickable(id)
         .flex()
         .items_center()
         .gap(px(8.))
         .h(theme::row_height())
         .cursor_pointer()
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(16.))
-                .rounded(px(4.))
-                .border_1()
-                .map(|b| {
-                    if checked {
-                        b.bg(accent).border_color(accent).child(glyph(assets::ICON_CHECK, px(12.), theme::on_accent()))
-                    } else {
-                        b.bg(theme::input_bg()).border_color(theme::border_popover())
-                    }
-                }),
-        )
+        .child(checkbox_mark(checked))
         .child(label)
 }
 
@@ -695,11 +811,6 @@ pub fn editor_scrollbars() -> gpui_kit::base::input::EditorScrollbarRenderer {
         let (axis, placement) = (context.axis(), context.placement());
         thin(Scrollbar::new(&context).axis(axis).placement(placement)).into_any_element()
     })
-}
-
-/// A small round state dot.
-pub fn dot(color: Hsla) -> Div {
-    div().size(px(7.)).flex_none().rounded_full().bg(color)
 }
 
 /// The two letters on a workspace badge: the first two characters, upper case.

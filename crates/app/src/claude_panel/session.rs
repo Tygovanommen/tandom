@@ -203,6 +203,8 @@ pub(super) struct Session {
     /// Counts sends; tells a late answer of an earlier start apart.
     pub(super) turn: u64,
     pub(super) turn_started: Option<Instant>,
+    /// When the last turn ended (Unix seconds).
+    pub(super) ended: Option<u64>,
     /// The last turn ended while subagents or background commands it started ran on: the shell
     /// was told to stay quiet. When they have all ended and the turn the CLI then runs on its
     /// own is done, the shell is told the session finished (the sound and the notification).
@@ -227,6 +229,8 @@ pub(super) struct Session {
     /// The last turn was stopped or failed: the queue waits until a prompt is sent by hand (or
     /// "Send now" is clicked) and that turn ends well.
     pub(super) queue_paused: bool,
+    /// What the input says while it is empty.
+    pub(super) placeholder: String,
     /// "Send now" was clicked on a queued prompt: it goes out as soon as the turn has stopped.
     pub(super) send_next: bool,
     /// The queue's list, which scrolls once it is long.
@@ -294,6 +298,31 @@ impl Entered {
 }
 
 impl Session {
+    /// A call waits for the user: Allow or Deny, or the answer to a question.
+    pub(super) fn waits_for_user(&self) -> bool {
+        !self.asking.is_empty()
+            || self.items.iter().rev().any(|item| match item {
+                Item::Tools(group) => group.rows.iter().any(|row| row.pending_permission.is_some()),
+                _ => false,
+            })
+    }
+
+    /// What the session waits for, in words for the list of sessions.
+    pub(super) fn waits_for(&self) -> Option<&'static str> {
+        if !self.asking.is_empty() {
+            return Some("Has a question");
+        }
+        let row = self.items.iter().rev().find_map(|item| match item {
+            Item::Tools(group) => group.rows.iter().find(|row| row.pending_permission.is_some()),
+            _ => None,
+        })?;
+        Some(match row.name.as_str() {
+            "Bash" => "Wants to run a command",
+            "Edit" | "MultiEdit" | "NotebookEdit" | "Write" => "Wants to edit a file",
+            _ => "Wants permission",
+        })
+    }
+
     /// The list again for `items` as they are now (after earlier messages were put before
     /// them), showing the end.
     pub(super) fn rebuild_list(&mut self) {
@@ -773,6 +802,7 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
             attention.get_or_insert(format!("{reason} (permissions: {mode})"));
         }
     }
+    session.ended = Some(now_unix());
     let started = session.turn_started.take();
     let took = started.map(|at| at.elapsed()).unwrap_or_default();
     // background subagents and commands that run on (the foreground ones ended), or a turn the

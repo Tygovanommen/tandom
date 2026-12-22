@@ -10,7 +10,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api;
 
-use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::{theme, ui};
 
@@ -166,12 +165,8 @@ impl Render for BranchDialog {
             (BranchMode::Revision, false) => "Checkout",
             (BranchMode::Revision, true) => "Checking out…",
         };
-        let content = div()
-            .flex()
-            .flex_col()
-            .pt(px(6.))
-            .gap(px(12.))
-            .child(Input::new(&self.input).id("branch-input").disabled(busy))
+        let content = ui::dialog_body()
+            .child(Input::new(&self.input).bg(theme::input_bg()).id("branch-input").disabled(busy))
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(note))
             .when_some(self.error.clone(), |col, error| {
                 col.child(ui::error_text(error).id("branch-error").test_support())

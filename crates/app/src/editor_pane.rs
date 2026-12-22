@@ -117,6 +117,39 @@ pub enum EditorEvent {
     /// "Add to Claude" in a browser tab: attach these to the Claude input.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the browser panel is macOS only
     AddToClaude(Vec<crate::claude_contract::Capture>),
+    /// A pull request on the start page: open its tab.
+    OpenPull(RepoRoot, u64),
+    /// The start page's buttons, which open the dialogs of the worktree and pull request menus.
+    UpdateFromBase,
+    MergePulls,
+}
+
+/// The ticket on the start page, which the editor shows while no tab is open.
+#[derive(Clone, PartialEq, Default)]
+pub struct StartInfo {
+    pub ticket: SharedString,
+    /// Worktrees of their own, which can be brought up to date with the branch they started from.
+    pub worktree: bool,
+    pub repos: Vec<StartRepo>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct StartRepo {
+    pub root: RepoRoot,
+    pub branch: SharedString,
+    pub changed: u32,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Its number, what it is called, and the state of it in a shape and in words.
+    pub pull: Option<(u64, SharedString, ui::Status, &'static str)>,
+}
+
+/// A shortcut with air between its signs: "⇧ ⌘ B"; double Shift as two of them.
+fn spaced(keys: &str) -> SharedString {
+    if keys == "Double ⇧" {
+        return "⇧ ⇧".into();
+    }
+    keys.chars().flat_map(|c| std::iter::once(c).chain("⇧⌘⌥⌃".contains(c).then_some(' '))).collect::<String>().into()
 }
 
 /// When a file was last changed and how long it is: a refresh that finds the same skips reading it.
@@ -184,10 +217,11 @@ struct OpenFile {
     markdown: Option<MarkdownDoc>,
     /// `package.json` and `composer.json`: the scripts, for the row of Run buttons.
     scripts: Option<ManifestScripts>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 pub struct EditorPane {
+    start: StartInfo,
     repos: Vec<RepoRoot>,
     /// Some repo is a git repo (a plain folder may not be): the empty editor offers Commit.
     has_git: bool,
@@ -273,8 +307,16 @@ impl EditorPane {
         }
     }
 
+    pub fn set_start(&mut self, start: StartInfo, cx: &mut Context<Self>) {
+        if self.start != start {
+            self.start = start;
+            cx.notify();
+        }
+    }
+
     pub fn new(repos: Vec<RepoRoot>) -> Self {
         EditorPane {
+            start: StartInfo::default(),
             repos,
             has_git: true,
             tabs: Vec::new(),
@@ -403,6 +445,15 @@ impl EditorPane {
                 this.save(ix, false, SaveBy::Auto, window, cx);
             }
         });
+        // The bar under the code says where the cursor is.
+        let mut at = editor.read(cx).cursor_position();
+        let moved = cx.observe(&editor, move |_, editor, cx| {
+            let now = editor.read(cx).cursor_position();
+            if now != at {
+                at = now;
+                cx.notify();
+            }
+        });
         // Markdown: the mode it had in this session; else Preview (a README is opened to be
         // read), or Split when opened at a search hit.
         let markdown = (language == "markdown").then(|| {
@@ -430,7 +481,7 @@ impl EditorPane {
             jump,
             markdown,
             scripts: ManifestScripts::of(&path),
-            _subscriptions: [subscription, blur],
+            _subscriptions: [subscription, blur, moved],
         });
         let ix = self.tabs.len() - 1;
         self.activate(ix, focus, window, cx);
@@ -1086,6 +1137,12 @@ impl EditorPane {
                     this.add_browser_tab(popup, true, window, cx);
                 }
             }
+            BrowserEvent::Activate => {
+                let id = browser.entity_id();
+                if let Some(ix) = this.views.iter().position(|v| v.view.entity_id() == id) {
+                    this.activate_tab(Tab::View(ix), true, window, cx);
+                }
+            }
             BrowserEvent::Close => {
                 let id = browser.entity_id();
                 if let Some(ix) = this.views.iter().position(|v| v.view.entity_id() == id) {
@@ -1492,7 +1549,7 @@ impl EditorPane {
             match (active_pos.and_then(|ix| bounds.get(ix)), bounds.first()) {
                 (Some(tab), Some(first)) if bounds.len() == count => {
                     let strip = self.tab_scroll.bounds();
-                    Some((px(6.) + (tab.left() - first.left()) + px(2.), tab.size.width - px(4.), tab.bottom() - strip.top() - px(2.)))
+                    Some((px(6.) + (tab.left() - first.left()) + px(8.), tab.size.width - px(16.), strip.size.height - px(2.)))
                 }
                 _ => None,
             }
@@ -1505,6 +1562,8 @@ impl EditorPane {
         });
         let has_slide = underline.is_some();
 
+        // the repo is only worth saying where two open files have the same name
+        let twice = |name: &SharedString| self.tabs.iter().filter(|file| file.name == *name).count() > 1;
         let tabs = order.iter().map(|tab| {
             let tab = *tab;
             let active = self.active == Some(tab);
@@ -1516,7 +1575,7 @@ impl EditorPane {
                         ui::eid("close-tab", ix),
                         ui::file_icon(file_icons::for_file(&file.name)).into_any_element(),
                         file.name.clone(),
-                        file.repo.clone(),
+                        if twice(&file.name) { file.repo.clone() } else { SharedString::default() },
                         file.modified,
                     )
                 }
@@ -1533,25 +1592,24 @@ impl EditorPane {
                     )
                 }
             };
-            if active { ui::fade(id, theme::raised(), theme::raised()) } else { ui::fade_row(id, theme::hover()) }
+            ui::fade_row(id, theme::panel())
                 .group("editor-tab")
                 .relative()
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(8.))
-                .h(theme::tab_height())
-                .pl(px(10.))
-                .pr(px(6.))
-                .rounded(theme::radius())
+                .gap(px(7.))
+                .h_full()
+                .px(px(10.))
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .text_color(if active { theme::text() } else { theme::text_soft() })
+                .text_color(if active { theme::text() } else { theme::muted() })
+                .when(active, |tab| tab.font_weight(FontWeight::MEDIUM))
                 .child(icon)
                 .child(div().max_w(px(220.)).truncate().child(title))
                 .when(!repo.is_empty(), |el| el.child(div().text_size(theme::font_tiny()).text_color(theme::muted()).child(repo)))
                 .child(
-                    // One 16 px slot: the modified dot, replaced by the close button on hover.
+                    // The modified dot, replaced by the close button on hover.
                     ui::clickable(close_id)
                         .relative()
                         .flex()
@@ -1559,7 +1617,13 @@ impl EditorPane {
                         .items_center()
                         .justify_center()
                         .size(px(16.))
+                        .mx(px(-3.))
                         .rounded(px(4.))
+                        // over the end of a tab's name while the pointer is on the tab: no room
+                        // is kept for it
+                        .when(!active && !modified, |slot| {
+                            slot.absolute().right(px(8.)).bg(theme::panel()).invisible().group_hover("editor-tab", |s| s.visible())
+                        })
                         .hover(|s| s.bg(theme::border_input()))
                         .when(modified, |slot| {
                             slot.child(
@@ -1573,7 +1637,7 @@ impl EditorPane {
                         })
                         .child(
                             ui::glyph(assets::ICON_CLOSE, px(10.), theme::muted())
-                                .when(!active || modified, |x| x.invisible())
+                                .when(modified, |x| x.invisible())
                                 .group_hover("editor-tab", |s| s.visible()),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1601,7 +1665,7 @@ impl EditorPane {
                     }),
                 )
                 .when(active && !has_slide, |el| {
-                    el.child(div().absolute().left(px(2.)).right(px(2.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent))
+                    el.child(div().absolute().left(px(8.)).right(px(8.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent))
                 })
                 .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(tab, true, window, cx)))
         });
@@ -1623,8 +1687,8 @@ impl EditorPane {
             .relative()
             .flex()
             .items_center()
-            .gap(px(2.))
-            .h_full()
+            .gap(px(4.))
+            .h(theme::tab_bar_height() - px(1.))
             // As wide as its tabs (the + follows the last one), narrower when they do not fit.
             .flex_shrink(1.)
             .min_w_0()
@@ -1709,19 +1773,11 @@ impl EditorPane {
                 .when(cfg!(target_os = "macos"), |menu| {
                     menu.child(item("editor-add-browser", "New Browser Tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab), cx))
                 });
-            div().absolute().top(px(28.)).left_0().child(deferred(ui::pop_in("editor-add-popup", surface)).with_priority(1))
+            div().absolute().top(px(32.)).left_0().child(deferred(ui::pop_in("editor-add-popup", surface)).with_priority(1))
         });
         div().relative().flex_none().pl(px(2.)).child(
-            ui::clickable("editor-add")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(24.))
-                .rounded(theme::radius())
-                .cursor_pointer()
+            ui::tool_button("editor-add", assets::ICON_PLUS)
                 .when(self.add_menu_open, |b| b.bg(theme::raised()))
-                .hover(|s| s.bg(theme::raised()))
-                .child(ui::glyph(assets::ICON_PLUS, px(14.), theme::muted()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.add_menu_open = !this.add_menu_open;
                     cx.notify();
@@ -1734,11 +1790,11 @@ impl EditorPane {
     /// empty editor. Each row also works as a button.
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows: Vec<(&'static str, &'static str, SharedString, Box<dyn Action>)> = vec![
-            ("editor-empty-search", "Search Files and Text", ui::search_shortcut(), Box::new(crate::FocusSearch)),
-            ("editor-empty-new-file", "New File", ui::shortcut("N"), Box::new(crate::NewFile)),
+            ("editor-empty-search", "Search files and text", ui::search_shortcut(), Box::new(crate::FocusSearch)),
+            ("editor-empty-new-file", "New file", ui::shortcut("N"), Box::new(crate::NewFile)),
         ];
         if cfg!(target_os = "macos") {
-            rows.push(("editor-empty-browser", "New Browser Tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab)));
+            rows.push(("editor-empty-browser", "New browser tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab)));
         }
         rows.push((
             "editor-empty-terminal",
@@ -1749,21 +1805,145 @@ impl EditorPane {
         if self.has_git {
             rows.push(("editor-empty-commit", "Commit", ui::shortcut("K"), Box::new(crate::GitCommit)));
         }
+        let pulls = self.start.repos.iter().filter(|repo| repo.pull.is_some()).count();
+        let cards: Vec<_> = self.start.repos.iter().enumerate().map(|(ix, repo)| self.render_start_repo(ix, repo, cx).into_any_element()).collect();
         let rows = rows.into_iter().map(|(id, label, keys, action)| {
-            ui::clickable(id)
+            ui::fade_row(id, theme::hover())
                 .flex()
                 .items_center()
-                .gap(px(12.))
-                .px(px(10.))
-                .py(px(4.))
-                .rounded(theme::radius())
+                .h(px(32.))
+                .mx(px(-12.))
+                .px(px(12.))
+                .rounded(px(7.))
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::raised()))
-                .child(div().w(px(170.)).flex().justify_end().text_color(theme::muted()).child(label))
-                .child(div().w(px(110.)).text_color(theme::text_soft()).child(keys))
+                .child(div().flex_1().child(label))
+                .child(div().text_size(theme::font_tiny()).text_color(theme::muted()).child(spaced(&keys)))
                 .on_click(cx.listener(move |_, _, window, cx| window.dispatch_action(action.boxed_clone(), cx)))
         });
-        div().flex_1().flex().items_center().justify_center().child(div().flex().flex_col().gap(px(2.)).children(rows)).into_any_element()
+        div()
+            .id("editor-start")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(640.))
+                    .my_auto()
+                    .px(px(20.))
+                    .pt(px(24.))
+                    .pb(px(64.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.))
+                    .when(!self.start.ticket.is_empty(), |page| {
+                        page.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(24.))
+                                        .line_height(px(32.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.start.ticket.clone()),
+                                )
+                                .when(self.start.worktree, |head| {
+                                    head.child(
+                                        ui::button("editor-start-update", "Update from base…", ui::ButtonKind::Secondary, false)
+                                            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::UpdateFromBase))),
+                                    )
+                                })
+                                .when(pulls > 0, |head| {
+                                    let label = if pulls == 1 { "Merge…".to_string() } else { format!("Merge {pulls}…") };
+                                    head.child(
+                                        ui::button("editor-start-merge", label, ui::ButtonKind::Secondary, false)
+                                            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::MergePulls))),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(!cards.is_empty(), |page| page.child(div().flex().flex_wrap().gap(px(12.)).children(cards)))
+                    .child(div().flex().flex_col().children(rows)),
+            )
+            .into_any_element()
+    }
+
+    /// A repo of the ticket on the start page: its branch, what changed and its pull request.
+    fn render_start_repo(&self, ix: usize, repo: &StartRepo, cx: &mut Context<Self>) -> impl IntoElement {
+        let line = |id: ElementId, icon: &'static str| {
+            ui::fade_row(id, theme::hover())
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .h(px(26.))
+                .mx(px(-8.))
+                .px(px(8.))
+                .rounded(theme::radius())
+                .cursor_pointer()
+                .child(ui::glyph(icon, px(14.), theme::muted()))
+        };
+        let changed = match repo.changed {
+            0 => "No changes".to_string(),
+            1 => "1 file changed".to_string(),
+            n => format!("{n} files changed"),
+        };
+        let sync = match (repo.ahead, repo.behind) {
+            (0, 0) => "Up to date".to_string(),
+            (ahead, 0) => format!("{ahead} to push"),
+            (0, behind) => format!("{behind} to pull"),
+            (ahead, behind) => format!("{ahead} to push, {behind} to pull"),
+        };
+        let small = || div().flex_none().text_size(theme::font_small()).text_color(theme::muted());
+        let root = repo.root.clone();
+        div()
+            .flex_1()
+            .min_w(px(240.))
+            .px(px(16.))
+            .pt(px(14.))
+            .pb(px(10.))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(20.))
+                    .mb(px(8.))
+                    .child(div().flex_none().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(repo.root.name.clone()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(theme::font_tiny())
+                            .text_color(theme::muted())
+                            .child(repo.branch.clone()),
+                    ),
+            )
+            .child(
+                line(ui::eid("editor-start-changes", ix), assets::ICON_DIFF)
+                    .child(div().flex_1().min_w_0().truncate().child(changed))
+                    .child(small().child(sync))
+                    .on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(crate::GitCommit), cx))),
+            )
+            .children(repo.pull.clone().map(|(number, title, status, words)| {
+                line(ui::eid("editor-start-pull", ix), assets::ICON_PULL_REQUEST)
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(small().flex().items_center().gap(px(5.)).child(ui::status(status, px(12.))).child(words))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::OpenPull(root.clone(), number))))
+            }))
     }
 
     /// The right-click menu of a tab, as PhpStorm's: the close variants, the file's path, and
@@ -1966,6 +2146,53 @@ impl EditorPane {
     }
 }
 
+impl EditorPane {
+    /// Under the code: where the file is, where the cursor is, the language, and whether the
+    /// file is saved.
+    fn render_file_bar(tab: &OpenFile, cx: &App) -> impl IntoElement {
+        let at = tab.editor.read(cx).cursor_position();
+        let path = std::iter::once(tab.repo.as_ref()).chain(tab.rel.split('/')).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" / ");
+        let saved = match () {
+            _ if tab.saving => "Saving…",
+            _ if tab.modified => "Not saved",
+            _ => "Saved",
+        };
+        let part = || div().flex_none();
+        div()
+            .id("editor-file-bar")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(18.))
+            .h(px(28.))
+            .px(px(14.))
+            .border_t_1()
+            .border_color(theme::border())
+            .text_size(theme::font_small())
+            .text_color(theme::muted())
+            .child(div().flex_1().min_w_0().truncate().child(path))
+            .child(part().child(format!("{}:{}", at.line + 1, at.character + 1)))
+            .child(part().child(language_label(api::language_for(&tab.path))))
+            .child(part().child(saved))
+    }
+}
+
+/// What a language of the highlighter is called.
+fn language_label(id: &str) -> SharedString {
+    match id {
+        "php" | "html" | "css" | "scss" | "json" | "yaml" | "toml" | "sql" | "xml" => id.to_uppercase().into(),
+        "javascript" => "JavaScript".into(),
+        "typescript" => "TypeScript".into(),
+        "csharp" => "C#".into(),
+        "cpp" => "C++".into(),
+        "text" | "plain" | "" => "Text".into(),
+        _ => {
+            let mut letters = id.chars();
+            letters.next().map(|first| first.to_uppercase().chain(letters).collect::<String>()).unwrap_or_default().into()
+        }
+    }
+}
+
 impl Render for EditorPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let message = |text: SharedString| {
@@ -1988,7 +2215,7 @@ impl Render for EditorPane {
                     let pane = cx.weak_entity();
                     let editor = || {
                         let (pane, state) = (pane.clone(), tab.editor.clone());
-                        div().flex_1().min_w_0().min_h_0().pt(px(6.)).child(
+                        div().flex_1().min_w_0().min_h_0().child(
                             Editor::new(&tab.editor)
                                 // Draw the menu ourselves; an empty native menu is not shown.
                                 .context_menu(move |menu, window, cx| {
@@ -2008,7 +2235,8 @@ impl Render for EditorPane {
                                 .h_full()
                                 .font_family(mono.clone())
                                 .font_features(FontFeatures::disable_ligatures())
-                                .text_size(mono_size),
+                                .text_size(mono_size)
+                                .text_color(theme::hsla(theme::CODE_PLAIN)),
                         )
                     };
                     let content = match (&tab.markdown, &self.preview_actions) {
@@ -2019,8 +2247,11 @@ impl Render for EditorPane {
                                 .min_w_0()
                                 .min_h_0()
                                 .px(px(20.))
-                                .pt(px(12.))
-                                .child(markdown_preview::preview(doc, &tab.path, actions.clone()));
+                                .pt(px(24.))
+                                .flex()
+                                .justify_center()
+                                // a column narrow enough to read, in the middle of the tab
+                                .child(div().h_full().w_full().max_w(px(620.)).child(markdown_preview::preview(doc, &tab.path, actions.clone())));
                             div()
                                 .flex_1()
                                 .min_h_0()
@@ -2051,7 +2282,7 @@ impl Render for EditorPane {
                             None => editor().into_any_element(),
                         },
                     };
-                    match &tab.disk_change {
+                    let content = match &tab.disk_change {
                         Some(change) => div()
                             .flex_1()
                             .min_h_0()
@@ -2061,7 +2292,9 @@ impl Render for EditorPane {
                             .child(content)
                             .into_any_element(),
                         None => content,
-                    }
+                    };
+                    let bar = tab.markdown.as_ref().is_none_or(|doc| doc.mode.shows_editor()).then(|| Self::render_file_bar(tab, cx));
+                    div().flex_1().min_h_0().flex().flex_col().child(content).children(bar).into_any_element()
                 }
             },
         };

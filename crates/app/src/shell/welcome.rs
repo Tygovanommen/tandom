@@ -35,15 +35,10 @@ impl Shell {
     pub(super) fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
         let accent = theme::active_accent(cx).color();
         let found = self.workspaces.len();
-        let lead = if found == 0 {
-            format!(
-                "Every project gets a workspace, every task its own worktree of each repo, and Claude works next to your code. No workspaces in {} yet: start with one of these.",
-                self.projects_dir.display()
-            )
-        } else {
-            "Every project gets a workspace, every task its own worktree of each repo, and Claude works next to your code.".to_string()
-        };
+        let lead = "Every project gets a workspace, every task its own worktree of each repo, and Claude works next to your code.";
         let mut actions = Vec::new();
+        // the first one stands out
+        let colour = if found > 0 { theme::text_soft() } else { accent };
         if found > 0 {
             actions.push(action(
                 "welcome-open-workspace",
@@ -51,6 +46,7 @@ impl Shell {
                 "Open a workspace",
                 format!("{found} found in your projects folder"),
                 accent,
+                true,
                 cx.listener(|this, _, window, cx| this.toggle_menu(Menu::AllWorkspaces, window, cx)),
             ));
         }
@@ -59,7 +55,8 @@ impl Shell {
             assets::ICON_PLUS,
             "New workspace",
             "Clone your repos, or move clones you have, into one".into(),
-            accent,
+            colour,
+            found == 0,
             cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx)),
         ));
         actions.push(action(
@@ -67,15 +64,17 @@ impl Shell {
             assets::ICON_DOWNLOAD,
             "Clone a repository",
             "From a URL, GitHub, GitLab or Bitbucket".into(),
-            accent,
+            theme::text_soft(),
+            false,
             cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx)),
         ));
         actions.push(action(
             "welcome-open-folder",
-            assets::ICON_FOLDER_OPEN,
+            assets::ICON_FOLDER,
             "Open a folder",
             "Any folder, no workspace needed".into(),
-            accent,
+            theme::text_soft(),
+            false,
             cx.listener(|this, _, window, cx| this.open_folder(window, cx)),
         ));
 
@@ -85,12 +84,18 @@ impl Shell {
             .gap(px(6.))
             .text_size(theme::font_small())
             .text_color(theme::muted())
-            .child(format!("Projects folder: {}", self.projects_dir.display()))
+            .child(div().flex_none().child("Projects go in"))
+            .child(div().min_w_0().truncate().font_family(theme::MONO_FONT).text_color(theme::text_soft()).child(ui::short_path(&self.projects_dir)))
             .child(
                 ui::clickable("welcome-projects-folder")
-                    .text_color(accent)
-                    .hover(|s| s.underline())
-                    .child("Change")
+                    .flex_none()
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(theme::radius())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_soft())
+                    .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                    .child("Change…")
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             );
 
@@ -99,92 +104,86 @@ impl Shell {
             .flex_1()
             .h_full()
             .rounded(theme::radius_panel())
-            .bg(theme::panel())
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .items_center()
             .child(
                 div()
-                    .w(px(560.))
+                    .w(px(568.))
                     .max_w_full()
                     .my_auto()
                     .py(px(40.))
                     .px(px(24.))
                     .flex()
                     .flex_col()
-                    .gap(px(20.))
+                    .gap(px(30.))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
-                            .child(div().text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to Tandom"))
-                            .child(div().text_color(theme::text_soft()).line_height(px(20.)).child(lead)),
+                            .gap(px(10.))
+                            .child(img(assets::ICON_TANDOM).size(px(44.)).mb(px(8.)))
+                            .child(div().text_size(px(26.)).line_height(px(34.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to Tandom"))
+                            .child(div().text_size(px(14.)).text_color(theme::text_soft()).line_height(px(22.)).child(lead)),
                     )
-                    .child(div().flex().flex_col().gap(px(6.)).children(actions))
-                    .child(projects)
-                    .children(self.setup.as_ref().filter(|setup| !setup.complete()).map(|setup| render_setup(setup, cx))),
+                    .child(div().flex().flex_col().gap(px(8.)).children(actions))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .children(self.setup.as_ref().filter(|setup| !setup.complete()).map(|setup| render_setup(setup, cx)))
+                            .child(projects),
+                    ),
             )
             .into_any_element()
     }
 }
 
-/// A big row that starts something: an icon, a title and a line under it.
+/// A big row that starts something: an icon, a title and a line under it. The `first` one has a
+/// border in the accent colour.
 fn action(
     id: &'static str,
     icon: &'static str,
     title: &'static str,
     about: String,
-    accent: Hsla,
+    colour: Hsla,
+    first: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    ui::fade_row(id, theme::hover())
+    ui::fade(id, theme::panel(), theme::hover())
         .flex()
         .items_center()
-        .gap(px(12.))
-        .px(px(12.))
-        .py(px(10.))
-        .rounded(theme::radius_row())
+        .gap(px(14.))
+        .px(px(16.))
+        .py(px(13.))
+        .rounded(px(9.))
         .border_1()
-        .border_color(theme::border())
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(32.))
-                .rounded(px(8.))
-                .bg(theme::raised())
-                .child(ui::glyph(icon, px(16.), accent)),
-        )
+        .border_color(if first { colour } else { theme::border() })
+        .child(ui::glyph(icon, px(18.), colour))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .gap(px(2.))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(div().text_size(theme::font_small()).text_color(theme::muted()).truncate().child(about)),
         )
+        .child(ui::glyph(assets::ICON_CHEVRON_RIGHT, theme::chevron_size(), theme::muted()))
         .on_click(on_click)
         .into_any_element()
 }
 
 /// "Before you start": git, and the agents with how to install or sign in to each.
 fn render_setup(setup: &SetupCheck, cx: &mut Context<Shell>) -> AnyElement {
-    let git_hint = "Tandom runs git for everything. Install it, then come back.";
-    let claude_hint = if setup.claude.program.is_none() {
-        "Install Claude Code, then run `claude` once in a terminal to sign in."
-    } else {
-        "Run `claude` once in a terminal to sign in, or pick the API key in Settings → AI agents."
-    };
-    let codex_hint =
-        if setup.codex.program.is_none() { "Or install Codex (npm install -g @openai/codex)." } else { "Run `codex login` once in a terminal." };
-    let mut rows = vec![tool_row("welcome-setup-git", assets::ICON_GIT, "Git", &setup.git, git_hint, "https://git-scm.com/downloads")];
-    rows.push(tool_row("welcome-setup-claude", assets::ICON_CLAUDE, "Claude Code", &setup.claude, claude_hint, "https://code.claude.com"));
-    rows.push(tool_row("welcome-setup-codex", assets::ICON_OPENAI, "Codex", &setup.codex, codex_hint, "https://github.com/openai/codex"));
+    let rows = [
+        tool_row("welcome-setup-git", "Git", &setup.git, "Tandom runs git for everything", "", "https://git-scm.com/downloads"),
+        tool_row("welcome-setup-claude", "Claude Code", &setup.claude, "You need only one of the two", "Run `claude` in a terminal, or pick the API key in Settings", "https://code.claude.com"),
+        tool_row("welcome-setup-codex", "Codex", &setup.codex, "You need only one of the two", "Run `codex login` in a terminal", "https://github.com/openai/codex"),
+    ];
     div()
         .flex()
         .flex_col()
@@ -193,23 +192,22 @@ fn render_setup(setup: &SetupCheck, cx: &mut Context<Shell>) -> AnyElement {
             div()
                 .flex()
                 .items_center()
-                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Before you start"))
+                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_color(theme::text_soft()).child("Before you start"))
                 .child(
-                    ui::button("welcome-setup-recheck", "Check again", ui::ButtonKind::Secondary, false)
+                    ui::ghost_button("welcome-setup-recheck", "")
+                        .gap(px(6.))
+                        .child(ui::glyph(assets::ICON_REFRESH, px(12.), theme::muted()))
+                        .child("Check again")
+                        .mr(px(-12.))
+                        .text_size(theme::font_small())
                         .on_click(cx.listener(|this, _, _, cx| this.check_setup(cx))),
                 ),
         )
         .child(
             div()
-                .text_size(theme::font_small())
-                .text_color(theme::muted())
-                .child("Tandom needs git, and Claude Code or Codex for the agent panel."),
-        )
-        .child(
-            div()
                 .flex()
                 .flex_col()
-                .rounded(theme::radius_row())
+                .rounded(px(9.))
                 .border_1()
                 .border_color(theme::border())
                 .children(rows.into_iter().enumerate().map(|(ix, row)| row.when(ix > 0, |row| row.border_t_1().border_color(theme::border())))),
@@ -218,40 +216,22 @@ fn render_setup(setup: &SetupCheck, cx: &mut Context<Shell>) -> AnyElement {
 }
 
 /// A line of the checklist: a tick when the tool is ready, else what to do and a link.
-fn tool_row(id: &'static str, icon: &'static str, name: &'static str, tool: &ToolCheck, hint: &'static str, url: &'static str) -> Div {
-    let (status, colour) = match (tool.program.is_some(), tool.signed_in) {
-        (true, true) => ("Ready", theme::green_text()),
-        (true, false) => ("Not signed in", theme::amber_text()),
-        (false, _) => ("Not installed", theme::amber_text()),
+fn tool_row(id: &'static str, name: &'static str, tool: &ToolCheck, missing: &str, sign_in: &str, url: &'static str) -> Div {
+    let (shape, words) = match (tool.program.is_some(), tool.signed_in) {
+        (true, true) => (ui::Status::Done, "Ready".to_string()),
+        (true, false) => (ui::Status::NeedsYou, format!("Not signed in. {sign_in}.")),
+        (false, _) => (ui::Status::Idle, format!("Not installed. {missing}.")),
     };
-    let ready = tool.ready();
     div()
         .flex()
         .items_center()
-        .gap(px(10.))
-        .px(px(12.))
-        .py(px(8.))
-        .child(div().flex_none().child(ui::glyph(icon, px(16.), theme::text_soft())))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(name)
-                        .child(div().text_size(theme::font_small()).text_color(colour).child(status)),
-                )
-                .when(!ready, |col| col.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(hint))),
-        )
-        .when(ready, |row| row.child(ui::glyph(assets::ICON_CHECK, px(14.), theme::green_text())))
-        .when(!ready && tool.program.is_none(), |row| {
-            row.child(
-                ui::button(id, "Get it", ui::ButtonKind::Secondary, false).on_click(move |_, _, cx| cx.open_url(url)),
-            )
+        .gap(px(11.))
+        .min_h(px(46.))
+        .px(px(14.))
+        .child(div().flex_none().child(ui::status(shape, px(14.))))
+        .child(div().flex_none().w(px(92.)).font_weight(FontWeight::MEDIUM).child(name))
+        .child(div().flex_1().min_w_0().py(px(6.)).text_size(theme::font_small()).text_color(theme::muted()).child(words))
+        .when(tool.program.is_none(), |row| {
+            row.child(ui::ghost_button(id, "Get it").on_click(move |_, _, cx| cx.open_url(url)))
         })
 }

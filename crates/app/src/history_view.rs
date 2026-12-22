@@ -60,7 +60,7 @@ impl HistoryView {
     }
 
     pub fn title(&self) -> SharedString {
-        format!("History · {}", self.file_name()).into()
+        format!("History: {}", self.file_name()).into()
     }
 
     fn file_name(&self) -> String {
@@ -117,6 +117,13 @@ impl HistoryView {
     }
 }
 
+/// The day a revision was made and the time on that day: ("Today", "19:33"), ("18 Dec", "19:33").
+fn day_and_time(time_ms: u64, now_ms: u64) -> (String, String) {
+    let text = when(time_ms, now_ms);
+    let (day, time) = text.rsplit_once(' ').unwrap_or((&text, ""));
+    (day.to_string(), time.get(..5).unwrap_or(time).to_string())
+}
+
 /// When a revision was made, for people: `Today 19:33:42`, else `18 Dec 19:33`.
 fn when(time_ms: u64, now_ms: u64) -> String {
     let (stamp, today) = (api::local_time(time_ms), api::local_time(now_ms));
@@ -133,53 +140,71 @@ fn when(time_ms: u64, now_ms: u64) -> String {
 impl Render for HistoryView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = api::history_now();
-        let rows = self.revisions.iter().enumerate().map(|(ix, revision)| {
+        let mut shown_day = String::new();
+        let rows: Vec<_> = self.revisions.iter().enumerate().map(|(ix, revision)| {
             let selected = ix == self.selected;
-            div()
+            let (day, time) = day_and_time(revision.time_ms, now);
+            // a title above the first of each day
+            let title = (day != shown_day).then(|| ui::menu_title(day.clone()));
+            shown_day = day;
+            let row = div()
                 .id(("history-row", ix))
                 .flex()
                 .flex_col()
-                .gap(px(1.))
+                .gap(px(2.))
                 .px(px(10.))
                 .py(px(5.))
                 .rounded(theme::radius_row())
                 .cursor_pointer()
                 .when(selected, |row| row.bg(theme::selected()))
                 .when(!selected, |row| row.hover(|s| s.bg(theme::hover())))
-                .child(div().text_color(theme::text()).child(when(revision.time_ms, now)))
+                .child(div().text_color(theme::text()).font_weight(FontWeight::MEDIUM).child(time))
                 .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(revision.origin.label()))
-                .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
-        });
+                .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)));
+            div().flex_none().flex().flex_col().children(title).child(row)
+        }).collect();
         let chosen = self.revisions.get(self.selected).cloned();
-        let revert = ui::button("history-revert", "Revert to this version", ui::ButtonKind::Secondary, chosen.is_none()).when_some(chosen, |button, revision| {
+        let time = chosen.as_ref().map(|revision| day_and_time(revision.time_ms, now)).map(|(day, time)| if day == "Today" { time } else { format!("{day} {time}") });
+        let revert = ui::button("history-revert", "Revert to this version", ui::ButtonKind::Secondary, chosen.is_none()).h(px(26.)).when_some(chosen, |button, revision| {
             button.on_click(cx.listener(move |_, _, _, cx| cx.emit(HistoryViewEvent::Revert(revision.clone()))))
         });
         let list = div()
-            .w(px(250.))
+            .w(px(190.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .border_r_1()
             .border_color(theme::border())
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(12.))
-                    .pt(px(10.))
-                    .pb(px(8.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(self.file_name()))
-                    .child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Local history, kept for a week")),
-            )
-            .child(div().id("history-rows").flex_1().min_h_0().overflow_y_scroll().px(px(6.)).flex().flex_col().gap(px(1.)).children(rows))
-            .child(div().flex_none().p(px(10.)).border_t_1().border_color(theme::border()).flex().child(revert));
+            .child(div().id("history-rows").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).flex().flex_col().gap(px(1.)).children(rows))
+            .child(div().flex_none().px(px(16.)).py(px(14.)).text_size(theme::font_small()).text_color(theme::muted()).child("Kept for a week"));
         let body = match &self.diff {
-            Some(diff) => div().flex_1().min_w_0().h_full().child(diff.clone()),
-            None => div().flex_1().min_w_0().h_full().flex().items_center().justify_center().px(px(24.)).text_color(theme::muted()).child(
-                "No earlier versions yet. One is kept each time this file is saved here, or changed by another program while it is open.",
+            Some(diff) => div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(38.))
+                        .pl(px(14.))
+                        .pr(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .border_b_1()
+                        .border_color(theme::border())
+                        .children(time.map(|time| div().flex_none().font_weight(FontWeight::SEMIBOLD).child(time)))
+                        .child(div().flex_1().min_w_0().truncate().text_size(theme::font_small()).text_color(theme::muted()).child("compared with the file now"))
+                        .child(revert),
+                )
+                .child(div().flex_1().min_h_0().child(diff.clone())),
+            None => div().flex_1().min_w_0().h_full().flex().items_center().justify_center().px(px(24.)).child(
+                div().max_w(px(360.)).text_center().text_color(theme::muted()).child(
+                    "No earlier versions yet. One is kept each time this file is saved here, or changed by another program while it is open.",
+                ),
             ),
         };
         div().id("history-view").track_focus(&self.focus).size_full().flex().child(list).child(body)

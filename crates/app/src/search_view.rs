@@ -65,8 +65,7 @@ impl SearchResults {
             rows.extend((0..classes.len()).map(SearchRow::Class));
         }
         if !text.is_empty() {
-            let more = if text.len() >= TEXT_LIMIT { "+" } else { "" };
-            rows.push(SearchRow::Header(format!("Text  ·  {}{more} matches", text.len()).into()));
+            rows.push(SearchRow::Header("Text".into()));
             for (ix, hit) in text.iter().enumerate() {
                 if ix == 0 || text[ix - 1].path != hit.path {
                     rows.push(SearchRow::TextFile(ix));
@@ -133,7 +132,7 @@ fn file_row(path: &Path, rel: &str, repo: &str, matched: &[usize]) -> Div {
     let name = if name.is_empty() { path.to_string_lossy().into_owned() } else { name.to_string() };
     // The marks that fall in the file name, as byte ranges of the name.
     let name_start = rel.chars().count().saturating_sub(name.chars().count());
-    let mark = HighlightStyle { color: Some(theme::white()), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    let mark = HighlightStyle { color: Some(theme::text()), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
     let marks: Vec<_> = name
         .char_indices()
         .enumerate()
@@ -144,7 +143,7 @@ fn file_row(path: &Path, rel: &str, repo: &str, matched: &[usize]) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(9.))
         .min_w_0()
         .child(ui::file_icon(icon))
         .child(div().flex_none().child(StyledText::new(SharedString::from(name)).with_highlights(marks)))
@@ -153,7 +152,7 @@ fn file_row(path: &Path, rel: &str, repo: &str, matched: &[usize]) -> Div {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(theme::font_tiny())
+                .text_size(theme::font_small())
                 .text_color(theme::muted())
                 .child(location(repo, dir)),
         )
@@ -162,7 +161,7 @@ fn file_row(path: &Path, rel: &str, repo: &str, matched: &[usize]) -> Div {
 /// A class/type result: its icon, its name (with the matched characters marked) and the file it
 /// lives in.
 fn class_row(name: &str, rel: &str, repo: &str, matched: &[usize]) -> Div {
-    let mark = HighlightStyle { color: Some(theme::white()), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    let mark = HighlightStyle { color: Some(theme::text()), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
     let marks: Vec<_> = name
         .char_indices()
         .enumerate()
@@ -172,7 +171,7 @@ fn class_row(name: &str, rel: &str, repo: &str, matched: &[usize]) -> Div {
     div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(9.))
         .min_w_0()
         .child(ui::glyph(assets::ICON_CLASS, theme::icon_size(), theme::muted()))
         .child(div().flex_none().child(StyledText::new(SharedString::from(name.to_string())).with_highlights(marks)))
@@ -181,10 +180,19 @@ fn class_row(name: &str, rel: &str, repo: &str, matched: &[usize]) -> Div {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(theme::font_tiny())
+                .text_size(theme::font_small())
                 .text_color(theme::muted())
                 .child(location(repo, rel)),
         )
+}
+
+impl SearchResults {
+    /// How many hits each kind has, once a search ran: classes, files, text ("300+" when it
+    /// stopped looking).
+    pub fn counts(&self) -> [Option<String>; 3] {
+        let count = |n: usize, limit: usize| (n > 0).then(|| if n >= limit { format!("{n}+") } else { n.to_string() });
+        [count(self.classes.len(), CLASS_LIMIT), count(self.files.len(), FILE_LIMIT), count(self.text.len(), TEXT_LIMIT)]
+    }
 }
 
 /// Draws one result row (without the click handling, which the panel adds).
@@ -194,28 +202,29 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
         SearchRow::Header(label) => div()
             .flex()
             .items_center()
-            .px(px(8.))
+            .px(px(10.))
             .text_size(theme::font_tiny())
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::muted())
             .child(label.clone()),
-        SearchRow::Info(label) => div().flex().items_center().px(px(8.)).text_color(theme::muted()).child(label.clone()),
+        SearchRow::Info(label) => div().flex().items_center().px(px(10.)).text_color(theme::muted()).child(label.clone()),
         SearchRow::File(ix) => match results.files.get(*ix) {
-            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root), &hit.positions).px(px(8.)),
+            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root), &hit.positions).px(px(12.)),
             None => div(),
         },
         SearchRow::Class(ix) => match results.classes.get(*ix) {
-            Some(hit) => class_row(&hit.name, &hit.rel, repo(hit.root), &hit.positions).px(px(8.)),
+            Some(hit) => class_row(&hit.name, &hit.rel, repo(hit.root), &hit.positions).px(px(12.)),
             None => div(),
         },
         SearchRow::TextFile(ix) => match results.text.get(*ix) {
-            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root), &[]).px(px(8.)),
+            Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root), &[]).px(px(12.)),
             None => div(),
         },
         SearchRow::Text(ix) => match results.text.get(*ix) {
             Some(hit) => {
                 let highlight = HighlightStyle {
-                    color: Some(theme::white()),
-                    background_color: Some(theme::accent().opacity(0.35)),
+                    color: Some(theme::match_text()),
+                    background_color: Some(theme::match_bg()),
                     ..Default::default()
                 };
                 let range = hit.preview_match.clone();
@@ -228,9 +237,9 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .pl(px(14.))
-                    .pr(px(8.))
+                    .gap(px(12.))
+                    .pl(px(24.))
+                    .pr(px(12.))
                     .min_w_0()
                     .font_family(mono.clone())
                     .font_features(FontFeatures::disable_ligatures())
@@ -297,7 +306,7 @@ mod tests {
             vec![
                 SearchRow::Header("Files".into()),
                 SearchRow::File(0),
-                SearchRow::Header("Text  ·  3 matches".into()),
+                SearchRow::Header("Text".into()),
                 SearchRow::TextFile(0),
                 SearchRow::Text(0),
                 SearchRow::Text(1),

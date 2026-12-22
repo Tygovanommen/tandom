@@ -97,24 +97,23 @@ impl FinishDialog {
     }
 
     fn problem_rows(&self) -> impl IntoElement {
-        div().flex().flex_col().gap(px(6.)).children(self.problems.iter().map(|problem| {
+        ui::rows_box(self.problems.iter().map(|problem| {
             // amber: work that is lost or stops the finish (ignored files are deleted with it)
             let blocking = matches!(problem.kind, ProblemKind::Uncommitted | ProblemKind::Error | ProblemKind::Ignored);
-            div()
-                .flex()
-                .items_start()
-                .gap(px(8.))
-                .child(div().mt(px(5.)).child(ui::dot(if blocking { theme::amber_text() } else { theme::muted() })))
+            ui::box_row()
+                .child(ui::status(if blocking { ui::Status::NeedsYou } else { ui::Status::Idle }, px(14.)))
                 .when(!problem.repo.is_empty(), |row| {
-                    row.child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(problem.repo.clone()))
+                    row.child(div().flex_none().font_weight(FontWeight::MEDIUM).child(problem.repo.clone()))
                 })
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .when(!problem.repo.is_empty(), |text| text.text_right())
                         .text_color(if blocking { theme::amber_text() } else { theme::text_soft() })
                         .child(problem.message.clone()),
                 )
+                .into_any_element()
         }))
     }
 
@@ -130,26 +129,26 @@ impl Render for FinishDialog {
         let name = self.ticket.name.clone();
         let soft = |text: String| div().text_color(theme::text_soft()).child(text);
         let cancel = |label: &'static str| {
-            ui::button("finish-cancel", label, ui::ButtonKind::Secondary, false).on_click(|_, window, cx| window.close_dialog(cx))
+            ui::cancel_button("finish-cancel", label, false)
         };
-        let buttons = || div().flex().justify_end().gap(px(8.)).pt(px(4.));
-        let body = div().flex().flex_col().gap(px(12.));
+        let buttons = || ui::dialog_footer(div());
+        let body = ui::dialog_body();
 
         match &self.phase {
             Phase::Checking => body.child(soft(format!("Checking {name} for work that is not committed or pushed…"))).child(buttons().child(cancel("Cancel"))),
             Phase::Ready => body
                 .child(soft(format!(
-                    "Removes the worktrees of {name} and its folder. The clones in main are not touched."
+                    "Removes the worktrees of {name} and its folder. Your clones in main stay as they are."
                 )))
                 .map(|body| {
                     if self.problems.is_empty() {
-                        body.child(div().flex().items_center().gap(px(8.)).child(ui::dot(theme::green())).child("Everything is committed and pushed."))
+                        body.child(div().flex().items_center().gap(px(8.)).child(ui::status(ui::Status::Done, px(13.))).child("Everything is committed and pushed."))
                     } else {
                         body.child(self.problem_rows())
                     }
                 })
                 .child(
-                    ui::checkbox("finish-delete-merged", self.delete_merged, accent, div().child("Also delete the branch where it is fully merged"))
+                    ui::checkbox("finish-delete-merged", self.delete_merged, div().child("Also delete the branch where it is fully merged"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.delete_merged = !this.delete_merged;
                             cx.notify();

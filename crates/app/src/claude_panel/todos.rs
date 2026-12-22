@@ -9,17 +9,18 @@
 //! [`ClaudeEvent::Todo`]: tandom_core::api::ClaudeEvent::Todo
 
 use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _};
-use gpui_kit::*;
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::{prelude::FluentBuilder as _, *};
 use tandom_core::api::{Todo, TodoList, TodoStatus};
 
 use super::session::Session;
-use super::{motion, on_raised, tip, ClaudePanel};
+use super::{on_raised, tip, ClaudePanel};
 use crate::theme::{self, px};
-use crate::{assets, ui};
+use crate::ui;
 
 /// Tasks past this many scroll.
 const MAX_ROWS: f32 = 6.;
-const ROW_HEIGHT: f32 = 24.;
+const ROW_HEIGHT: f32 = 26.;
 
 /// The header's words: "Tasks · 2 of 5", and folded also what runs now.
 pub(super) fn title(todos: &TodoList, folded: bool) -> String {
@@ -32,7 +33,7 @@ pub(super) fn title(todos: &TodoList, folded: bool) -> String {
 
 impl ClaudePanel {
     /// The task card of `session`; `None` while the agent has no list.
-    pub(super) fn render_todos(&self, session: &Session, accent: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_todos(&self, session: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
         let todos = &session.todos;
         if todos.is_empty() {
             return None;
@@ -41,11 +42,11 @@ impl ClaudePanel {
         let folded = session.todos_folded;
         let running = session.running;
         let marker: AnyElement = if todos.all_done() {
-            Icon::new(IconName::Check).xsmall().flex_none().text_color(theme::green_text()).into_any_element()
+            ui::status(ui::Status::Done, px(12.)).into_any_element()
         } else if running && todos.current().is_some() {
-            motion::pulse_dot(px(6.), accent).into_any_element()
+            ui::status(ui::Status::Working, px(12.)).into_any_element()
         } else {
-            ui::glyph(assets::ICON_DOT, px(6.), theme::muted()).into_any_element()
+            ui::status(ui::Status::Idle, px(12.)).into_any_element()
         };
         let fold_id = format!("claude-todos-header-{key}");
         let fold = h_flex().id(SharedString::from(fold_id.clone())).flex_1().min_w_0().gap_2().h(px(24.)).px(px(6.)).rounded(px(4.)).cursor_pointer();
@@ -71,7 +72,7 @@ impl ClaudePanel {
                 }
             }));
         let list = (!folded).then(|| {
-            let rows = todos.items().iter().enumerate().map(|(ix, todo)| render_row(key, ix, todo, running, accent));
+            let rows = todos.items().iter().enumerate().map(|(ix, todo)| render_row(key, ix, todo, running));
             v_flex()
                 .id(SharedString::from(format!("claude-todos-list-{key}")))
                 .max_h(px(MAX_ROWS * ROW_HEIGHT))
@@ -82,7 +83,7 @@ impl ClaudePanel {
             v_flex()
                 .id(SharedString::from(format!("claude-todos-{key}")))
                 .flex_none()
-                .mx_2()
+                .mx(self.side())
                 .mb(px(6.))
                 .p(px(4.))
                 .rounded(px(6.))
@@ -94,19 +95,65 @@ impl ClaudePanel {
     }
 }
 
-fn render_row(key: u64, ix: usize, todo: &Todo, running: bool, accent: Hsla) -> AnyElement {
+impl ClaudePanel {
+    /// The tasks and subagents of the shown session as sections of agentic mode's right panel.
+    pub(crate) fn render_beside(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mono = cx.theme().mono_font_family.clone();
+        let Some(session) = self.sessions.get(self.active) else {
+            return Vec::new();
+        };
+        let (key, running) = (session.key, session.running);
+        let section = |title: &'static str, side: String, rows: Vec<AnyElement>| {
+            v_flex()
+                .flex_none()
+                .border_t_1()
+                .border_color(theme::border())
+                .pt(px(4.))
+                .pb(px(6.))
+                .child(
+                    h_flex()
+                        .h(px(32.))
+                        .px(px(16.))
+                        .gap_2()
+                        .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(side)),
+                )
+                .child(v_flex().px(px(6.)).children(rows))
+                .into_any_element()
+        };
+        let mut sections = Vec::new();
+        let todos = &session.todos;
+        if !todos.is_empty() {
+            let rows = todos.items().iter().enumerate().map(|(ix, todo)| render_row(key, ix, todo, running)).collect();
+            sections.push(section("Tasks", format!("{} of {}", todos.done(), todos.items().len()), rows));
+        }
+        let mut agents = Self::agent_card_rows(session);
+        // there is only room for the clock
+        agents.iter_mut().for_each(|agent| agent.tool_uses = 0);
+        if !agents.is_empty() {
+            let left = agents.iter().filter(|row| row.ended.is_none()).count();
+            let side = if left > 0 { format!("{left} running") } else { "Done".to_string() };
+            let title = if agents.iter().any(|row| row.shell) { "In the background" } else { "Subagents" };
+            sections.push(section(title, side, agents.iter().enumerate().map(|(ix, row)| super::agents::render_row(key, ix, row, &mono)).collect()));
+        }
+        sections
+    }
+}
+
+fn render_row(key: u64, ix: usize, todo: &Todo, running: bool) -> AnyElement {
     let (mark, colour): (AnyElement, Hsla) = match todo.status {
-        TodoStatus::Completed => (Icon::new(IconName::Check).xsmall().text_color(theme::green_text()).into_any_element(), theme::muted()),
-        TodoStatus::InProgress if running => (motion::pulse_dot(px(6.), accent).into_any_element(), theme::text()),
-        TodoStatus::InProgress => (ui::glyph(assets::ICON_DOT, px(6.), accent).into_any_element(), theme::text()),
-        TodoStatus::Pending => (ui::glyph(assets::ICON_DOT, px(4.), theme::muted()).into_any_element(), theme::text_soft()),
+        TodoStatus::Completed => (ui::status(ui::Status::Done, px(12.)).into_any_element(), theme::muted()),
+        TodoStatus::InProgress if running => (ui::status(ui::Status::Working, px(12.)).into_any_element(), theme::text()),
+        TodoStatus::InProgress => (ui::status(ui::Status::Idle, px(12.)).into_any_element(), theme::text()),
+        TodoStatus::Pending => (ui::status(ui::Status::Idle, px(12.)).into_any_element(), theme::text_soft()),
     };
     h_flex()
         .id(SharedString::from(format!("claude-todo-{key}-{ix}")))
         .flex_none()
-        .gap_2()
+        .gap(px(9.))
         .h(px(ROW_HEIGHT))
-        .px(px(6.))
+        .px(px(10.))
+        .when(running && todo.status == TodoStatus::InProgress, |row| row.font_weight(FontWeight::MEDIUM))
         .child(div().w(px(12.)).flex_none().flex().justify_center().child(mark))
         .child(div().flex_1().min_w_0().truncate().text_color(colour).child(todo.label().to_string()))
         .tooltip(tip(todo.text.clone()))

@@ -614,7 +614,6 @@ impl DiffView {
         let pick = self.source.is_local() && !pair.dirty;
         let file = self.source.abs_path();
         let all = Rc::new(self.changes.clone());
-        let accent = theme::active_accent(cx).color();
         let bands: Vec<AnyElement> = self
             .changes
             .iter()
@@ -671,7 +670,7 @@ impl DiffView {
                             .when(pick, |row| {
                                 row.child(
                                     div().size(px(16.)).child(
-                                        hunk_box(ElementId::NamedInteger("diff-strip-hunk".into(), ix as u64), ticked, accent)
+                                        hunk_box(ElementId::NamedInteger("diff-strip-hunk".into(), ix as u64), ticked)
                                             .tooltip(|window, cx| Tooltip::new("Include this change in the commit").build(window, cx))
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();

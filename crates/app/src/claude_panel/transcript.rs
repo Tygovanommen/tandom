@@ -9,8 +9,8 @@ pub(super) fn render_item(
     ix: usize,
     item: &Item,
     mono: &SharedString,
-    accent: Hsla,
     panel: &WeakEntity<ClaudePanel>,
+    wide: bool,
     entered: &mut Entered,
     window: &mut Window,
     cx: &mut App,
@@ -37,12 +37,13 @@ pub(super) fn render_item(
                     })
             });
             v_flex()
-            .max_w(relative(0.86))
+            .max_w(relative(0.84))
             .self_end()
-            .px(px(10.))
-            .py(px(7.))
+            .px(px(12.))
+            .py(px(8.))
             .gap_1()
-            .rounded(px(8.))
+            .rounded(px(10.))
+            .rounded_br(px(3.))
             .bg(theme::raised())
             // selectable with the mouse and copyable, like the answers
             .when(!text.is_empty(), |bubble| bubble.child(SelectableText::new(item_id("-text"), shown.clone())))
@@ -144,7 +145,7 @@ pub(super) fn render_item(
             // one call shows as it is; a run of them folds behind a header
             let folds = rows.len() > 1;
             let open = !folds || group.is_open();
-            let header = folds.then(|| tool_group_header(key, ix, group, mono, accent, panel, window, cx));
+            let header = folds.then(|| tool_group_header(key, ix, group, mono, panel, window, cx));
             // While a run goes on open by itself (a call waits for Allow or Deny, not opened by a
             // click) only its latest calls show: a long run, as a subagent's, then keeps its
             // height instead of pushing the conversation down with every call. Folded, the rows
@@ -181,43 +182,52 @@ pub(super) fn render_item(
                         _ if row.pending_permission.is_some() || row.asking.is_some() || row.declined => theme::amber_text(),
                         _ if row.denied => theme::amber_text(),
                         _ if failed => theme::red_text(),
-                        ToolKind::Edit => theme::amber_text(),
+                        ToolKind::Edit => theme::text(),
                         ToolKind::Create => theme::green_text(),
                         ToolKind::Other => theme::text_soft(),
                     };
                     // The ask is answered in the card above the input (see `render_permission`);
                     // the row only says it waits, so the eye can still find which call it is.
+                    let said = |text: &'static str, colour: Hsla| Some(div().flex_none().text_color(colour).child(text).into_any_element());
                     let trailing = if row.pending_permission.is_some() {
-                        Some(div().flex_none().text_color(theme::amber_text()).child("Waiting for you").into_any_element())
+                        said("Waiting for you", theme::amber_text())
                     } else if row.declined {
-                        let said = if row.name == "AskUserQuestion" { "skipped" } else { "declined" };
-                        Some(div().flex_none().text_color(theme::amber_text()).child(said).into_any_element())
+                        said(if row.name == "AskUserQuestion" { "skipped" } else { "declined" }, theme::amber_text())
                     } else if row.denied {
-                        Some(div().flex_none().text_color(theme::amber_text()).child("denied").into_any_element())
+                        said("denied", theme::amber_text())
                     } else if failed {
                         // the one-line reason is a tooltip; the row opens to the full output
-                        Some(match row.fail_reason.clone() {
-                            Some(reason) => div()
-                                .id(SharedString::from(format!("claude-tool-failed-{key}-{ix}-{row_ix}")))
-                                .flex_none()
-                                .text_color(theme::red_text())
-                                .child("failed")
-                                .tooltip(tip(reason))
-                                .into_any_element(),
-                            None => div().flex_none().text_color(theme::red_text()).child("failed").into_any_element(),
-                        })
-                    } else if row.ok.is_none() {
-                        Some(motion::pulse_dot(px(6.), accent).into_any_element())
-                    } else if !row.line.repo.is_empty() {
-                        Some(
-                            div()
-                                .flex_none()
-                                .text_color(theme::muted())
-                                .child(SharedString::from(row.line.repo.clone()))
-                                .into_any_element(),
-                        )
+                        match row.fail_reason.clone() {
+                            Some(reason) => Some(
+                                div()
+                                    .id(SharedString::from(format!("claude-tool-failed-{key}-{ix}-{row_ix}")))
+                                    .flex_none()
+                                    .text_color(theme::red_text())
+                                    .child("failed")
+                                    .tooltip(tip(reason))
+                                    .into_any_element(),
+                            ),
+                            None => said("failed", theme::red_text()),
+                        }
                     } else {
                         None
+                    };
+                    let counts = row.line.lines.filter(|_| row.ok == Some(true)).map(|(added, removed)| line_counts(added, removed, mono));
+                    let repo = (!row.line.repo.is_empty())
+                        .then(|| div().flex_none().text_color(theme::muted()).child(SharedString::from(row.line.repo.clone())));
+                    let lead: AnyElement = match row.ok {
+                        _ if row.pending_permission.is_some() || row.asking.is_some() => ui::status(ui::Status::NeedsYou, px(12.)).into_any_element(),
+                        None => ui::status(ui::Status::Working, px(12.)).into_any_element(),
+                        Some(false) => ui::status(ui::Status::Failed, px(12.)).into_any_element(),
+                        Some(true) => ui::glyph(assets::ICON_CHECK, px(11.), theme::muted()).into_any_element(),
+                    };
+                    let lead = div().flex().flex_none().justify_center().w(px(12.)).child(lead);
+                    let icon: Option<AnyElement> = match row.name.as_str() {
+                        _ if row.line.is_file => Some(ui::file_icon(file_icons::for_file(last_part(&row.line.detail))).into_any_element()),
+                        "Agent" | "Task" => Some(ui::glyph(assets::ICON_SPARKLES, px(14.), theme::muted()).into_any_element()),
+                        "Bash" => Some(ui::glyph(assets::ICON_TERMINAL, px(14.), theme::muted()).into_any_element()),
+                        "Grep" | "Glob" | "WebSearch" => Some(ui::glyph(assets::ICON_SEARCH, px(14.), theme::muted()).into_any_element()),
+                        _ => None,
                     };
                     // A file or picture opens with a click on its row, so its details open with
                     // the chevron; any other row opens them wherever it is clicked.
@@ -259,20 +269,19 @@ pub(super) fn render_item(
                         .gap_2()
                         .px(px(10.))
                         .h(tool_row_height())
-                        .when(row_ix > 0 || folds, |el| el.border_t_1().border_color(theme::border()))
+                        .rounded(px(6.))
                         // the call that runs now is lit, so the eye finds it in a long list
                         .bg(lit)
+                        .child(lead)
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(46.))
+                                .w(px(42.))
                                 .truncate()
                                 .text_color(verb_colour)
                                 .child(SharedString::from(row.line.verb.clone())),
                         )
-                        .when(row.line.is_file, |el| {
-                            el.child(ui::file_icon(file_icons::for_file(last_part(&row.line.detail))))
-                        })
+                        .children(icon)
                         .child(
                             div()
                                 .flex_1()
@@ -282,7 +291,9 @@ pub(super) fn render_item(
                                 .when(failed, |el| el.text_color(theme::muted()))
                                 .child(SharedString::from(row.line.detail.clone())),
                         )
+                        .children(counts)
                         .children(trailing)
+                        .children(repo)
                         .children(chevron)
                         // A picture Claude read or made: a click shows it.
                         .when_some(row.line.image().filter(|_| !failed).map(Path::to_path_buf), |el, path| {
@@ -327,9 +338,8 @@ pub(super) fn render_item(
             return v_flex()
                 .border_1()
                 .border_color(theme::border())
-                .rounded(px(6.))
-                // the lit row of the running call keeps to the rounded corners
-                .overflow_hidden()
+                .rounded(px(8.))
+                .p(px(3.))
                 .text_size(theme::font_small())
                 .children(header)
                 .child(if detailed {
@@ -355,7 +365,7 @@ pub(super) fn render_item(
                     None => (String::new(), file.detail.clone()),
                 };
                 let colour = match file.change {
-                    logic::Change::Modified => theme::amber_text(),
+                    logic::Change::Modified => theme::blue_text(),
                     logic::Change::New => theme::green_text(),
                     logic::Change::Deleted => theme::red_text(),
                 };
@@ -377,7 +387,7 @@ pub(super) fn render_item(
                     .child(ui::file_icon(file_icons::for_file(&name)))
                     .child(div().flex_none().max_w(relative(0.6)).truncate().text_color(colour).child(name))
                     .child(div().flex_1().min_w_0().truncate().text_size(theme::font_tiny()).text_color(theme::muted()).child(dir))
-                    .child(line_counts(file.added, file.removed).text_size(theme::font_tiny()))
+                    .child(line_counts(file.added, file.removed, mono))
                     .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(side))
                     .tooltip(tip(format!("Show the changes of {}", file.detail)))
                     .on_click(move |_, _, cx| {
@@ -396,31 +406,35 @@ pub(super) fn render_item(
             v_flex()
                 .border_1()
                 .border_color(theme::border())
-                .rounded(px(6.))
+                .rounded(px(10.))
                 .overflow_hidden()
                 .child(
                     h_flex()
                         .id(SharedString::from(format!("claude-changes-{key}-{ix}")))
-                        .h(px(34.))
-                        .pl(px(10.))
-                        .pr(px(10.))
-                        .gap_2()
+                        .h(px(if wide { 46. } else { 42. }))
+                        .pl(px(if wide { 14. } else { 12. }))
+                        .pr(px(if wide { 10. } else { 8. }))
+                        .gap(px(if wide { 10. } else { 9. }))
                         .cursor_pointer()
-                        .hover(|row| row.bg(theme::hover()))
                         .when(open || height > px(0.5), |header| header.border_b_1().border_color(theme::border()))
-                        .child(
-                            Icon::new(IconName::ChevronRight)
-                                .xsmall()
-                                .rotate(radians(turn * std::f32::consts::FRAC_PI_2))
-                                .flex_none()
-                                .text_color(theme::muted()),
-                        )
-                        .child(ui::glyph(assets::ICON_CHECK, px(14.), theme::green_text()))
-                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(logic::changes_title(files)))
+                        .child(ui::status(ui::Status::Done, px(if wide { 15. } else { 14. })))
+                        .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(logic::changes_title(files)))
                         .child({
                             let (added, removed) = logic::line_totals(files);
-                            line_counts(added, removed).font_weight(FontWeight::SEMIBOLD)
+                            line_counts(added, removed, mono)
                         })
+                        .child(ui::glyph(assets::ICON_CHEVRON_RIGHT, px(10.), theme::muted()).with_transformation(Transformation::rotate(radians(turn * std::f32::consts::FRAC_PI_2))))
+                        .child(div().flex_1())
+                        .children(files.first().map(|first| {
+                            let (path, panel) = (first.path.clone(), panel.clone());
+                            ui::button(SharedString::from(format!("claude-review-{key}-{ix}")), if wide { "Review diff" } else { "Review" }, ui::ButtonKind::Secondary, false)
+                                .h(px(if wide { 28. } else { 26. }))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let path = path.clone();
+                                    panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::ShowChange(path))).ok();
+                                })
+                        }))
                         .tooltip(tip("Show or hide the changed files"))
                         .on_click(move |_, _, cx| {
                             toggle.update(cx, |this, cx| this.toggle_changes(key, ix, cx)).ok();
@@ -438,26 +452,12 @@ pub(super) fn render_item(
                 .into_any_element()
         }
         Item::Summary { took, input, output } => {
-            let mut line = format!("This reply took {}", logic::clock(*took));
+            let mut line = format!("Took {}", logic::clock(*took));
             if let Some(tokens) = logic::tokens_line(*input, *output) {
                 line.push_str(" · ");
                 line.push_str(&tokens);
             }
-            h_flex()
-                .w_full()
-                .justify_center()
-                .child(
-                    div()
-                        .px(px(10.))
-                        .py(px(3.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(theme::border())
-                        .text_size(theme::font_small())
-                        .text_color(theme::muted())
-                        .child(line),
-                )
-                .into_any_element()
+            div().text_size(theme::font_small()).text_color(theme::muted()).child(line).into_any_element()
         }
         Item::Error(message) => h_flex()
             .items_start()
@@ -491,10 +491,12 @@ const CHANGE_ROW: f32 = 26.;
 
 /// "+12 −3": the lines a file (or the whole turn) gained in green and lost in red, as the
 /// Commit view counts them. A count of nothing is left out; with both nothing, it is empty.
-fn line_counts(added: u32, removed: u32) -> Div {
+pub(crate) fn line_counts(added: u32, removed: u32, mono: &SharedString) -> Div {
     h_flex()
         .flex_none()
-        .gap(px(5.))
+        .font_family(mono.clone())
+        .text_size(theme::font_tiny())
+        .gap(px(6.))
         .when(added > 0, |counts| counts.child(div().text_color(theme::green_text()).child(format!("+{added}"))))
         .when(removed > 0, |counts| counts.child(div().text_color(theme::red_text()).child(format!("\u{2212}{removed}"))))
 }
@@ -558,7 +560,6 @@ pub(super) fn tool_group_header(
     ix: usize,
     group: &ToolGroup,
     mono: &SharedString,
-    accent: Hsla,
     panel: &WeakEntity<ClaudePanel>,
     window: &mut Window,
     cx: &mut App,
@@ -570,8 +571,8 @@ pub(super) fn tool_group_header(
     let failed = group.rows.iter().filter(|row| row.ok == Some(false)).count();
     let asking = group.rows.iter().any(|row| row.pending_permission.is_some() || row.asking.is_some());
     let mut status = h_flex().flex_1().min_w_0().gap_2();
-    if running {
-        status = status.child(motion::pulse_dot(px(6.), if asking { theme::amber_text() } else { accent }));
+    if running && !open {
+        status = status.child(ui::status(if asking { ui::Status::NeedsYou } else { ui::Status::Working }, px(12.)));
         let label = if asking { "Waiting for you" } else { "Running" };
         status = status.child(
             div().flex_none().text_color(if asking { theme::amber_text() } else { theme::text_soft() }).child(label),
@@ -597,21 +598,14 @@ pub(super) fn tool_group_header(
                 );
         }
     } else {
-        status = status.child(div().flex_none().text_color(theme::text_soft()).child(format!("{count} tool calls")));
+        status = status.child(div().flex_none().text_color(theme::text_soft()).child(format!("{count} steps")));
         if failed > 0 {
             status = status.child(div().flex_none().text_color(theme::red_text()).child(format!("{failed} failed")));
         }
     }
+    // what it cost is in the line under the answer
     let took = group.elapsed();
-    let stats = [
-        (!took.is_zero()).then(|| logic::clock(took)),
-        logic::tokens_line(group.input, group.output),
-        running.then(|| format!("{count} calls")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ");
+    let stats = if took.is_zero() { String::new() } else { logic::clock(took) };
     let panel = panel.clone();
     h_flex()
         .id(SharedString::from(format!("claude-group-{key}-{ix}")))
@@ -622,15 +616,12 @@ pub(super) fn tool_group_header(
         .rounded(px(6.))
         .hover(|el| el.bg(theme::hover()))
         .child(
-            Icon::new(IconName::ChevronRight)
-                .xsmall()
-                .rotate(radians(turn * std::f32::consts::FRAC_PI_2))
-                .flex_none()
-                .text_color(theme::muted()),
+            ui::glyph(assets::ICON_CHEVRON_RIGHT, px(10.), theme::muted())
+                .with_transformation(Transformation::rotate(radians(turn * std::f32::consts::FRAC_PI_2))),
         )
         .child(status)
         .when(!stats.is_empty(), |el| {
-            el.child(div().flex_none().font_family(mono.clone()).text_color(theme::muted()).child(stats))
+            el.child(div().flex_none().font_family(mono.clone()).text_size(theme::font_tiny()).text_color(theme::muted()).child(stats))
         })
         .on_click(move |_, _, cx| {
             panel.update(cx, |this, cx| this.toggle_tool_group(key, ix, cx)).ok();

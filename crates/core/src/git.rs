@@ -270,6 +270,32 @@ pub struct FileChange {
     pub staged: bool,
 }
 
+/// See [`crate::api::changed_lines`].
+pub fn changed_lines(dir: &Path, files: &[FileChange]) -> std::collections::HashMap<String, (u32, u32)> {
+    /// A new file larger than this is not read to count its lines.
+    const LARGEST: u64 = 2_000_000;
+    let mut lines = std::collections::HashMap::new();
+    if files.iter().any(|file| file.kind != "?") {
+        let out = run(dir, &["diff", "--numstat", "--no-renames", "-z", "HEAD"]);
+        for entry in out.stdout.split('\0') {
+            let mut parts = entry.splitn(3, '\t');
+            if let (Some(Ok(added)), Some(Ok(removed)), Some(path)) = (parts.next().map(str::parse), parts.next().map(str::parse), parts.next()) {
+                lines.insert(path.to_string(), (added, removed));
+            }
+        }
+    }
+    for file in files.iter().filter(|file| file.kind == "?") {
+        let path = dir.join(&file.path);
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= LARGEST) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            lines.insert(file.path.clone(), (text.lines().count() as u32, 0));
+        }
+    }
+    lines
+}
+
 impl RepoStatus {
     pub fn error(msg: impl Into<String>) -> Self {
         RepoStatus { error: Some(msg.into()), ..Default::default() }

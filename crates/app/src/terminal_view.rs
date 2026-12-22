@@ -22,7 +22,7 @@ use crate::{theme, ui};
 actions!(terminal, [Copy, Paste, SelectAll, NewTerminalTab, CloseTerminalTab]);
 
 /// Space between the panel's edge and the first cell.
-fn padding_size() -> Pixels { px(8.) }
+fn padding_size() -> Pixels { px(14.) }
 /// How much output "Add to Claude" takes when nothing is selected: enough for a failing test
 /// run or a stack trace, without filling the conversation with an hour of logs.
 pub const CAPTURE_LINES: usize = 300;
@@ -482,7 +482,7 @@ fn paint_screen(
             size(cell_width * cells as f32, line_height),
         )
     };
-    let selection = theme::selected();
+    let selection = theme::text_selection();
     // Backgrounds first, so wide glyphs and italics are not cut by a neighbour's background.
     for (line, runs) in screen.rows.iter().enumerate() {
         for run in runs {
@@ -492,7 +492,7 @@ fn paint_screen(
             }
         }
     }
-    let cursor_color = theme::accent();
+    let cursor_color = theme::text();
     let mut cursor_text: Option<(usize, usize, Rgb)> = None;
     if let Some(cursor) = screen.cursor {
         let cells = if cursor.wide { 2 } else { 1 };

@@ -199,6 +199,7 @@ fn main() {
     let context = PanelContext {
         add_dirs: repo_names.iter().map(|name| dir.join(name)).collect(),
         repo_names,
+        ticket_name: "demo".to_string(),
         ticket_dir: dir,
         accent,
         active_session: (!sessions.is_empty()).then_some(0),

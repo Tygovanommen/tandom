@@ -7,7 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -215,7 +217,7 @@ impl TerminalPanel {
         Ok((tab.label.to_string(), text))
     }
 
-    /// "Add to Claude" in the header: the selection of the shown tab, else its latest output.
+    /// "Add to Claude" in the header's menu: the selection of the shown tab, else its latest output.
     fn add_to_claude(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -246,18 +248,6 @@ impl TerminalPanel {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::active_accent(cx).color();
-        let icon_button = |id: &'static str, icon: &'static str| {
-            ui::clickable(id)
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(22.))
-                .rounded(theme::radius_row())
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::raised()))
-                .child(ui::glyph(icon, px(14.), theme::muted()))
-        };
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let active = ix == self.active;
             ui::clickable(ui::eid("terminal-tab", ix))
@@ -266,15 +256,12 @@ impl TerminalPanel {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
-                .h(px(24.))
-                .pl(px(8.))
-                .pr(px(4.))
-                .rounded(theme::radius_row())
+                .gap(px(7.))
+                .h_full()
+                .px(px(10.))
                 .cursor_pointer()
                 .whitespace_nowrap()
-                .text_size(theme::font_small())
-                .map(|el| if active { el.bg(theme::raised()).text_color(theme::text()) } else { el.text_color(theme::text_soft()).hover(|s| s.bg(theme::hover())) })
+                .map(|el| if active { el.text_color(theme::text()).font_weight(FontWeight::MEDIUM) } else { el.text_color(theme::muted()).hover(|s| s.text_color(theme::text())) })
                 .child(div().max_w(px(220.)).truncate().child(tab.label.clone()))
                 .child(
                     ui::clickable(ui::eid("close-terminal-tab", ix))
@@ -283,28 +270,30 @@ impl TerminalPanel {
                         .items_center()
                         .justify_center()
                         .size(px(16.))
+                        .mx(px(-3.))
                         .rounded(px(4.))
+                        // over the end of another tab's name while the pointer is on it
+                        .when(!active, |close| {
+                            close.absolute().right(px(8.)).bg(theme::panel()).invisible().group_hover("terminal-tab", |s| s.visible())
+                        })
                         .hover(|s| s.bg(theme::border_input()))
-                        .child(
-                            ui::glyph(assets::ICON_CLOSE, px(10.), theme::muted())
-                                .when(!active, |x| x.invisible())
-                                .group_hover("terminal-tab", |s| s.visible()),
-                        )
+                        .child(ui::glyph(assets::ICON_CLOSE, px(10.), theme::muted()))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.close(ix, window, cx);
                         })),
                 )
-                .when(active, |el| el.child(div().absolute().left(px(4.)).right(px(4.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent)))
+                .when(active, |el| el.child(div().absolute().left(px(8.)).right(px(8.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent)))
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
         });
         div()
-            .h(px(32.))
+            .h(theme::tab_bar_height())
             .flex_none()
             .flex()
             .items_center()
             .gap(px(4.))
-            .px(px(8.))
+            .pl(px(14.))
+            .pr(px(6.))
             .border_b_1()
             .border_color(theme::border())
             .child(
@@ -312,17 +301,16 @@ impl TerminalPanel {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(6.))
-                    .pr(px(6.))
-                    .text_size(theme::font_small())
+                    .gap(px(8.))
+                    .pr(px(8.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_soft())
                     .child(ui::glyph(assets::ICON_TERMINAL, px(14.), theme::muted()))
                     .child("Terminal"),
             )
             .child(
                 div()
                     .id("terminal-tabs")
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(2.))
@@ -348,18 +336,24 @@ impl TerminalPanel {
                     .children(tabs),
             )
             .child(
-                icon_button("terminal-new-tab", assets::ICON_PLUS)
+                ui::tool_button("terminal-new-tab", assets::ICON_PLUS)
                     .on_click(cx.listener(|this, _, window, cx| this.new_tab_action(&NewTerminalTab, window, cx))),
             )
             .child(div().flex_1())
             .when(!self.tabs.is_empty(), |header| {
+                let view = cx.entity();
                 header.child(
-                    icon_button("terminal-add-to-claude", assets::ICON_ADD_TO_CLAUDE)
-                        .tooltip(|window, cx| Tooltip::new("Add to Claude: the selection, or the latest output").build(window, cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))),
+                    ui::MenuTrigger(ui::tool_button("terminal-more", assets::ICON_MORE).tooltip(|window, cx| Tooltip::new("More").build(window, cx)))
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                            menu.item(
+                                PopupMenuItem::new("Add the selection or latest output to Claude")
+                                    .icon(Icon::empty().path(assets::ICON_ADD_TO_CLAUDE))
+                                    .on_click(window.listener_for(&view, |this: &mut TerminalPanel, _, _, cx| this.add_to_claude(cx))),
+                            )
+                        }),
                 )
             })
-            .child(icon_button("terminal-hide", assets::ICON_MINUS).on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Hide))))
+            .child(ui::tool_button("terminal-hide", assets::ICON_MINUS).on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Hide))))
     }
 }
 

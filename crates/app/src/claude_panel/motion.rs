@@ -8,7 +8,7 @@
 use gpui_kit::base::motion::{transition, Interpolate, Transition};
 use gpui_kit::*;
 
-use super::tokens::{ENTER_TIME, FOLD_TIME, HOVER_TIME, PULSE_TIME};
+use super::tokens::{ENTER_TIME, FOLD_TIME, HOVER_TIME};
 use crate::theme::px;
 
 /// Whether animations are off.
@@ -96,18 +96,4 @@ fn popover_shadow(strength: f32) -> Vec<BoxShadow> {
         spread_radius: px(0.),
         inset: false,
     }]
-}
-
-/// A round dot of `size` in `colour` whose opacity swells and fades over [`PULSE_TIME`]: the
-/// running indicators. It is an SVG the window moves in the scene it already has, at most 30
-/// frames a second, so no view renders again while it pulses; every dot shares one clock. With
-/// reduced motion it stays lit.
-pub fn pulse_dot(size: Pixels, colour: Hsla) -> Svg {
-    let beat = TimedTransformation::new(PULSE_TIME)
-        .from(Transformation::alpha(1.))
-        .to(Transformation::alpha(0.3))
-        .alternate()
-        .with_easing(Easing::EaseInOut)
-        .with_max_fps(30.);
-    svg().path(crate::assets::ICON_DOT).size(size).flex_none().text_color(colour).with_timed_transformation(beat)
 }

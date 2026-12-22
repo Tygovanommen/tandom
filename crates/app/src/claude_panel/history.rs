@@ -111,12 +111,12 @@ impl ClaudePanel {
     }
 
     /// The clock right of "+" in the tab strip, and its popover.
-    pub(super) fn render_history_button(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_history_button(&mut self, anchor: Anchor, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let button = ghost("claude-history", theme::tab_height(), self.history_open)
             .w(theme::tab_height())
             .px_0()
             .justify_center()
-            .child(ui::glyph(assets::ICON_HISTORY, theme::icon_size(), theme::text_soft()))
+            .child(ui::glyph(assets::ICON_HISTORY, theme::tool_icon(), theme::muted()))
             .when(!self.history_open, |button| button.tooltip(tip("Earlier sessions")))
             .into_any_element();
         let history = self.history_open.then(|| {
@@ -124,7 +124,7 @@ impl ClaudePanel {
             popover_surface("claude-history-surface", self.opened, content, cx)
         });
         Popover::new("claude-history-popover")
-            .anchor(Anchor::TopRight)
+            .anchor(anchor)
             .appearance(false)
             .track_focus(&self.history_list.search.read(cx).focus_handle(cx))
             .open(self.history_open)
@@ -187,7 +187,7 @@ impl ClaudePanel {
                     .mb(px(4.))
                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                     .child(div().flex_1().min_w_0().child(
-                        Input::new(&self.history_list.search).id("claude-history-search").appearance(false).bordered(false).focus_bordered(false),
+                        Input::new(&self.history_list.search).text_size(theme::font_size()).id("claude-history-search").appearance(false).bordered(false).focus_bordered(false),
                     )),
             )
             .children(empty.map(|text| div().px_2().py(px(8.)).text_color(theme::muted()).child(text)))

@@ -12,7 +12,7 @@ use gpui_kit::*;
 use tandom_core::api::{self, MergeMethod, OpenPull, Person, PickKind, PrState, PullAction, PullChecks, PullDetails, PullRequest, RepoChoice, RepoKind, ReviewerState, SetupRun, Workspace};
 
 use crate::file_tree::RepoRoot;
-use crate::pull_view::{check_color, state_pill};
+use crate::pull_view::{check_status, state_pill};
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
@@ -96,7 +96,7 @@ impl Render for PickDialog {
             .collect();
         let none = shown.is_empty() && self.all.is_some();
         let rows = shown.into_iter().enumerate().map(|(ix, (person, on))| {
-            ui::checkbox(ui::eid("pick", ix), on, accent, div().child(person.name.clone())).px(px(8.)).py(px(4.)).on_click(cx.listener(move |this, _, _, cx| {
+            ui::checkbox(ui::eid("pick", ix), on, div().child(person.name.clone())).px(px(8.)).py(px(4.)).on_click(cx.listener(move |this, _, _, cx| {
                 if on {
                     this.chosen.retain(|p| p.id != person.id);
                 } else {
@@ -109,7 +109,7 @@ impl Render for PickDialog {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(Input::new(&self.search).id("pick-search"))
+            .child(Input::new(&self.search).text_size(theme::font_size()).bg(theme::input_bg()).id("pick-search"))
             .child(
                 ui::well()
                     .id("pick-list")
@@ -296,75 +296,113 @@ impl Render for MergeDialog {
                 (None, Some(Err(why))) => (why.clone(), theme::red_text()),
                 (None, Some(Ok(of))) => match (&of.merging.blocked, of.pull.checks) {
                     (Some(why), _) => (why.clone().into(), theme::amber_text()),
-                    (None, PullChecks::Failing) => ("Can be merged, but a check fails.".into(), theme::amber_text()),
-                    (None, PullChecks::Pending) => ("Can be merged; its checks are still running.".into(), theme::amber_text()),
-                    _ => ("Ready to merge.".into(), theme::green_text()),
+                    (None, PullChecks::Failing) => ("Can be merged, but a check fails".into(), theme::red_text()),
+                    (None, PullChecks::Pending) => ("Can be merged; its checks are still running".into(), theme::amber_text()),
+                    _ => ("Ready to merge".into(), theme::text_soft()),
+                },
+            };
+            let mark = match (&row.done, &row.details) {
+                (Some(Ok(_)), _) => ui::Status::Done,
+                (Some(Err(_)), _) | (None, Some(Err(_))) => ui::Status::Failed,
+                (None, None) => ui::Status::Working,
+                (None, Some(Ok(of))) if of.merging.blocked.is_some() => ui::Status::NeedsYou,
+                (None, Some(Ok(of))) => match of.pull.checks {
+                    PullChecks::Failing => ui::Status::Failed,
+                    PullChecks::Pending => ui::Status::Working,
+                    _ => ui::Status::Done,
                 },
             };
             let methods = row.ready().map(|of| of.merging.methods.clone()).unwrap_or_default();
             let method = row.method;
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .p(px(10.))
-                .rounded(theme::radius())
-                .border_1()
-                .border_color(theme::border_input())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            ui::checkbox(ui::eid("merge-row", ix), row.picked, accent, div().min_w_0().truncate().child(format!("{} {} {}", row.repo.name, row.pull.reference(), row.pull.title)))
-                                .flex_1()
-                                .min_w_0()
-                                .when(!can_pick, |check| check.opacity(0.6))
-                                .when(can_pick, |check| {
-                                    check.on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(row) = this.rows.get_mut(ix) {
-                                            row.picked = !row.picked;
-                                        }
-                                        cx.notify();
-                                    }))
-                                }),
-                        )
-                        .when(several, |line| {
-                            line.child(
-                                ui::icon_button(ui::eid("merge-up", ix), assets::ICON_ARROW_UP, running || ix == 0)
+            let arrow = |id: &str, icon: &'static str, off: bool| {
+                ui::fade_row(ui::eid(id, ix), theme::hover())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(20.))
+                    .rounded(px(5.))
+                    .map(|b| if off { b.opacity(0.4) } else { b.cursor_pointer() })
+                    .child(ui::glyph(icon, px(12.), theme::text_soft()))
+            };
+            ui::box_row()
+                .min_h(px(64.))
+                .when(several, |line| {
+                    line.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .gap(px(2.))
+                            .child(
+                                arrow("merge-up", assets::ICON_ARROW_UP, running || ix == 0)
                                     .tooltip(|window, cx| Tooltip::new("Merge earlier").build(window, cx))
-                                    .when(!running, |b| b.on_click(cx.listener(move |this, _, _, cx| this.move_row(ix, true, cx)))),
+                                    .when(!running && ix > 0, |b| b.on_click(cx.listener(move |this, _, _, cx| this.move_row(ix, true, cx)))),
                             )
                             .child(
-                                ui::icon_button(ui::eid("merge-down", ix), assets::ICON_ARROW_DOWN, running || ix + 1 == count)
+                                arrow("merge-down", assets::ICON_ARROW_DOWN, running || ix + 1 == count)
                                     .tooltip(|window, cx| Tooltip::new("Merge later").build(window, cx))
-                                    .when(!running, |b| b.on_click(cx.listener(move |this, _, _, cx| this.move_row(ix, false, cx)))),
-                            )
-                        }),
-                )
+                                    .when(!running && ix + 1 < count, |b| b.on_click(cx.listener(move |this, _, _, cx| this.move_row(ix, false, cx)))),
+                            ),
+                    )
+                })
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .pl(px(24.))
-                        .child(note(line, color).flex_1().min_w_0())
-                        .children(methods.into_iter().filter(|_| row.done.is_none()).map(|one| {
-                            let on = one == method;
-                            ui::small_button(SharedString::from(format!("merge-method-{ix}-{}", one.label())), one.label())
-                                .when(on, |b| b.border_1().border_color(accent))
-                                .when(!on, |b| b.opacity(0.7))
-                                .when(!running, |b| {
-                                    b.on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(row) = this.rows.get_mut(ix) {
-                                            row.method = one;
-                                        }
-                                        cx.notify();
-                                    }))
-                                })
-                        })),
+                    ui::checkbox(
+                        ui::eid("merge-row", ix),
+                        row.picked,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(format!("{} {}", row.pull.reference(), row.pull.title)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(ui::status(mark, px(12.)))
+                                    .child(note(format!("{}. {line}", row.repo.name), color).min_w_0().truncate()),
+                            ),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .when(!can_pick, |check| check.opacity(0.6))
+                    .when(can_pick, |check| {
+                        check.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(row) = this.rows.get_mut(ix) {
+                                row.picked = !row.picked;
+                            }
+                            cx.notify();
+                        }))
+                    }),
                 )
+                .when(row.done.is_none() && !methods.is_empty(), |line| {
+                    // one well with the ways to merge, the chosen one lit
+                    line.child(div().flex().flex_none().gap(px(2.)).p(px(2.)).rounded(theme::radius()).bg(theme::input_bg()).children(methods.into_iter().map(|one| {
+                        let on = one == method;
+                        ui::clickable(SharedString::from(format!("merge-method-{ix}-{}", one.label())))
+                            .flex()
+                            .items_center()
+                            .h(px(24.))
+                            .px(px(10.))
+                            .rounded(px(5.))
+                            .text_size(theme::font_small())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if on { theme::text() } else { theme::text_soft() })
+                            .when(on, |b| b.bg(theme::border_input()))
+                            .child(one.label())
+                            .when(!running, |b| {
+                                b.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(row) = this.rows.get_mut(ix) {
+                                        row.method = one;
+                                    }
+                                    cx.notify();
+                                }))
+                            })
+                    })))
+                })
+                .into_any_element()
         });
         let picked: Vec<&MergeRow> = self.rows.iter().filter(|r| r.picked).collect();
         let may_wait = matches!(picked.as_slice(), [one] if one.ready().is_some_and(|of| of.merging.can_auto));
@@ -377,26 +415,23 @@ impl Render for MergeDialog {
             (_, _, n) => format!("Merge {n} in this order"),
         };
         let disabled = running || problem.is_some();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .children(rows)
-            .child(ui::checkbox("merge-delete-branch", self.delete_branch, accent, div().child("Delete the branch on the host")).when(!running, |check| {
+        ui::dialog_body()
+            .when(several, |col| col.child(div().text_color(theme::text_soft()).child("Merged from top to bottom. It stops at the first one that fails.")))
+            .child(ui::rows_box(rows))
+            .child(ui::checkbox("merge-delete-branch", self.delete_branch, div().child("Delete the branch on the host")).when(!running, |check| {
                 check.on_click(cx.listener(|this, _, _, cx| {
                     this.delete_branch = !this.delete_branch;
                     cx.notify();
                 }))
             }))
             .when(may_wait, |col| {
-                col.child(ui::checkbox("merge-auto", waits, accent, div().child("Let the host merge it once its requirements are met")).when(!running && !forced, |check| {
+                col.child(ui::checkbox("merge-auto", waits, div().child("Let the host merge it once its requirements are met")).when(!running && !forced, |check| {
                     check.on_click(cx.listener(|this, _, _, cx| {
                         this.auto = !this.auto;
                         cx.notify();
                     }))
                 }))
             })
-            .when(several, |col| col.child(note("Merged from top to bottom; it stops at the first that fails.", theme::muted())))
             .children(problem.filter(|p| !p.is_empty()).map(|p| note(p, theme::muted())))
             .child(ui::dialog_footer(ui::cancel_button("merge-cancel", if self.rows.iter().any(|r| r.done.is_some()) { "Close" } else { "Cancel" }, running)).child(
                 ui::button("merge-confirm", label, ui::ButtonKind::Primary(accent), disabled).when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.merge(window, cx)))),
@@ -580,7 +615,7 @@ impl Render for OpenPullsDialog {
                 )
                 .when(pull.pull.state == PrState::Draft, |row| row.child(note("Draft", theme::muted())))
                 .when(pull.waits_for_me, |row| row.child(note("Review", theme::amber_text())))
-                .when(pull.pull.checks != PullChecks::None, |row| row.child(ui::dot(check_color(pull.pull.checks))))
+                .when(pull.pull.checks != PullChecks::None, |row| row.child(ui::status(check_status(pull.pull.checks), px(12.))))
                 .child(
                     ui::small_button(ui::eid("open-pull-worktree", ix), "Worktree")
                         .tooltip(|window, cx| Tooltip::new("Check its branch out in a worktree of its own").build(window, cx))
@@ -611,7 +646,7 @@ impl Render for OpenPullsDialog {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(Input::new(&self.search).id("open-pulls-search"))
+            .child(Input::new(&self.search).text_size(theme::font_size()).bg(theme::input_bg()).id("open-pulls-search"))
             .child(
                 div()
                     .flex()

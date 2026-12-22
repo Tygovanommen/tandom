@@ -3,7 +3,7 @@
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, RepoChoice, SetupRun, Ticket, Workspace};
@@ -278,7 +278,6 @@ impl NewTicketDialog {
 impl Render for NewTicketDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::active_accent(cx).color();
-        let mono = cx.theme().mono_font_family.clone();
         let key = self.key_text(cx);
         let branch = if key.is_empty() { self.branch_pattern.clone() } else { self.branch_pattern.replace("{ticket}", &key) };
         let problem = self.problem(cx);
@@ -310,14 +309,11 @@ impl Render for NewTicketDialog {
 
         let single = self.repos.len() == 1;
         let repo_rows = self.repos.iter().enumerate().map(|(ix, row)| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
+            ui::box_row()
                 .child(
-                    ui::checkbox(ui::eid("new-ticket-repo", ix), row.worktree, accent, div().child(row.name.clone()))
-                        .w(px(150.))
-                        .flex_none()
+                    ui::checkbox(ui::eid("new-ticket-repo", ix), row.worktree, div().font_weight(FontWeight::MEDIUM).truncate().child(row.name.clone()))
+                        .flex_1()
+                        .min_w_0()
                         .when(!busy && !single, |check| {
                             check.on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(row) = this.repos.get_mut(ix) {
@@ -328,36 +324,27 @@ impl Render for NewTicketDialog {
                         }),
                 )
                 .child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child("from"))
-                .child(div().flex_1().min_w_0().child(Input::new(&row.base).id(ui::eid("new-ticket-base", ix)).disabled(!row.worktree || busy)))
+                .child(div().w(px(150.)).flex_none().child(Input::new(&row.base).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ticket-base", ix)).disabled(!row.worktree || busy)))
+                .into_any_element()
         });
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
+        ui::dialog_body()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .child(ui::field_label("Name"))
-                    .child(Input::new(&self.key).id("new-ticket-key").disabled(busy)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(ui::field_label("Branch"))
-                    .child(div().font_family(mono).text_size(theme::font_small()).text_color(theme::text_soft()).child(branch)),
+                    .child(Input::new(&self.key).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ticket-key").disabled(busy))
+                    .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!("Creates the branch {}", branch.replace("{ticket}", "…")))),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(ui::field_label(if single { "Repo and base branch" } else { "Repos to branch, and from which branch" }))
-                    .children(repo_rows)
+                    .child(ui::field_label(if single { "Repo and base branch" } else { "Repos" }))
+                    .child(ui::rows_box(repo_rows))
                     .when(!single, |col| {
                         col.child(
                             div()
@@ -375,8 +362,8 @@ impl Render for NewTicketDialog {
             .child(match (&self.phase, &problem) {
                 (Phase::Creating, _) => self.progress(),
                 (Phase::Failed(message), _) => ui::error_text(message.clone()),
-                (_, Some(problem)) => div().text_size(theme::font_small()).text_color(theme::amber_text()).child(problem.clone()),
-                _ => div(),
+                (_, Some(problem)) if !problem.is_empty() => div().text_size(theme::font_small()).text_color(theme::amber_text()).child(problem.clone()),
+                _ => div().hidden(),
             })
             .child(
                 ui::dialog_footer(ui::cancel_button("new-ticket-cancel", "Cancel", busy)).child(if busy {

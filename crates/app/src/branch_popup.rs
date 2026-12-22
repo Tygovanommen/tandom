@@ -8,8 +8,8 @@
 //!   are a tree grouped by the parts of their names (`feature/` is a folder, remote branches sit
 //!   under `origin`); folders start collapsed unless they hold the current branch, and searching
 //!   opens them all. Local folders keep what was opened or closed ([`TreeState`]);
-//! - a branch row: its icon (the current branch has the tag icon in the accent colour and its
-//!   name in bold accent, favourites a star; a click on the icon stars or unstars it), its name,
+//! - a branch row: its icon (favourites have a star; a click on the icon stars or unstars it), its name,
+//!   "current" for the branch that is checked out,
 //!   the branch it tracks, and the commits to pull (blue) and to push (green);
 //! - a branch opens a submenu to its right with PhpStorm's entries: Checkout, New Branch from,
 //!   Checkout and Rebase onto, Compare with, Show Diff with Working Tree, Rebase onto, Merge
@@ -79,9 +79,9 @@ const GHOST_ROWS: usize = 1 << 20;
 fn header_height() -> Pixels { px(24.) }
 /// [`ui::menu_separator`]: one pixel and 6 above and below.
 fn separator_height() -> Pixels { px(13.) }
-fn popup_width() -> Pixels { px(380.) }
+fn popup_width() -> Pixels { px(360.) }
 /// Room above the list: the search field and the popup's padding.
-fn list_top() -> Pixels { px(48.) }
+fn list_top() -> Pixels { px(44.) }
 /// The indent of one level of the branch tree.
 fn indent_step() -> Pixels { px(16.) }
 
@@ -189,6 +189,7 @@ impl Item {
         match self {
             Item::Header(_) => header_height(),
             Item::Separator => separator_height(),
+            Item::Top(_) => ui::menu_row_height(),
             _ => row_height(),
         }
     }
@@ -729,31 +730,32 @@ impl BranchPopup {
         list_top() + above + self.scroll.offset().y - px(6.)
     }
 
-    fn render_item(&self, ix: usize, item: &Item, accent: Hsla, cx: &mut Context<Self>) -> AnyElement {
+    fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.selected == Some(ix);
         let open = self.submenu.map(|(i, _)| i) == Some(ix);
-        let indent = |depth: usize| px(8.) + indent_step() * depth as f32;
+        let indent = |depth: usize| px(10.) + indent_step() * depth as f32;
         match item {
             Item::Header(text) => div()
                 .h(header_height())
                 .flex()
                 .items_end()
-                .px(px(8.))
-                .pb(px(3.))
+                .px(px(10.))
+                .pb(px(4.))
                 .text_size(theme::font_tiny())
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::muted())
                 .child(text.clone())
                 .into_any_element(),
             Item::Separator => ui::menu_separator().into_any_element(),
-            Item::Note(text) => div().h(row_height()).flex().items_center().px(px(8.)).text_size(theme::font_small()).text_color(theme::muted()).child(text.clone()).into_any_element(),
+            Item::Note(text) => div().h(row_height()).flex().items_center().px(px(10.)).text_size(theme::font_small()).text_color(theme::muted()).child(text.clone()).into_any_element(),
             Item::Top(top) => {
                 let top = *top;
                 let (icon, colour) = match top {
                     Top::Update => (Some(assets::ICON_PULL), theme::hsla(PULL_BLUE)),
-                    Top::Commit => (Some(assets::ICON_CHECK), theme::green_text()),
+                    Top::Commit => (Some(assets::ICON_COMMIT), theme::muted()),
                     Top::Push => (Some(assets::ICON_PUSH), theme::green_text()),
-                    Top::NewBranch => (Some(assets::ICON_PLUS), theme::text_soft()),
-                    Top::CheckoutRevision => (None, theme::text_soft()),
+                    Top::NewBranch => (Some(assets::ICON_PLUS), theme::muted()),
+                    Top::CheckoutRevision => (Some(assets::ICON_TAG), theme::muted()),
                 };
                 let hint = match top {
                     Top::Update => self.shortcuts[0].clone(),
@@ -763,7 +765,7 @@ impl BranchPopup {
                 };
                 ui::menu_row(top.id(), selected)
                     .child(div().flex_none().size(px(16.)).flex().items_center().justify_center().when_some(icon, |slot, icon| {
-                        slot.child(ui::glyph(icon, px(15.), if selected { theme::white() } else { colour }))
+                        slot.child(ui::glyph(icon, px(13.), colour))
                     }))
                     .child(div().flex_1().child(top.label()))
                     .child(ui::menu_hint(hint))
@@ -771,28 +773,26 @@ impl BranchPopup {
                     .into_any_element()
             }
             Item::Group { label, depth, expanded, path, .. } => ui::menu_row(ui::eid("branch-group", ix), selected)
+                .h(row_height())
                 .pl(indent(*depth))
                 .child(collapse::chevron(
                     ElementId::Name(format!("branch-chevron:{}", item.key().unwrap_or_default()).into()),
                     *expanded,
-                    if selected { theme::white() } else { theme::muted() },
+                    if selected { theme::text() } else { theme::muted() },
                 ))
                 .when(path.is_empty(), |row| {
                     // A section ("Local", "api · Remote"): no folder icon, the muted text of a heading.
                     row.text_size(theme::font_small()).when(!selected, |row| row.text_color(theme::muted()))
                 })
-                .when(!path.is_empty(), |row| row.child(ui::glyph(assets::ICON_FOLDER, px(14.), if selected { theme::white() } else { theme::muted() })))
+                .when(!path.is_empty(), |row| row.child(ui::glyph(assets::ICON_FOLDER, px(14.), if selected { theme::text() } else { theme::muted() })))
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                 .on_click(cx.listener(move |this, _, _, cx| this.click_item(ix, cx)))
                 .into_any_element(),
             Item::Branch(row) => {
                 let lit = selected || open;
                 let hovered = self.hovered == Some(ix);
-                // PhpStorm: the current branch has the tag icon, a favourite the star; the
-                // star shows on hover as the way to add one.
-                let (icon, colour) = if row.current {
-                    (assets::ICON_TAG, accent)
-                } else if row.favorite {
+                // A favourite has the star; it shows on hover as the way to add one.
+                let (icon, colour) = if row.favorite {
                     (assets::ICON_STAR_FILL, theme::hsla(STAR_YELLOW))
                 } else if hovered {
                     (assets::ICON_STAR, theme::muted())
@@ -811,13 +811,13 @@ impl BranchPopup {
                     .justify_center()
                     .cursor_pointer()
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child(ui::glyph(icon, px(14.), if lit && !row.favorite && !row.current { theme::white() } else { colour }))
+                    .child(ui::glyph(icon, px(12.), colour))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.toggle_favorite(name.clone(), cx);
                     }));
-                let soft = if lit { theme::white().opacity(0.75) } else { theme::muted() };
+                let soft = if lit { theme::text_soft() } else { theme::muted() };
                 let this = cx.entity().downgrade();
                 ui::menu_row(ui::eid("branch-row", ix), lit)
                     .on_hover_change(move |hovered, _, cx| {
@@ -830,6 +830,7 @@ impl BranchPopup {
                         })
                         .ok();
                     })
+                    .h(row_height())
                     .pl(indent(row.depth))
                     .child(star)
                     .child(
@@ -837,14 +838,17 @@ impl BranchPopup {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .when(row.current, |d| d.font_weight(FontWeight::SEMIBOLD).when(!lit, |d| d.text_color(accent)))
+                            .when(row.current, |d| d.font_weight(FontWeight::MEDIUM))
                             .child(row.label.clone()),
                     )
-                    .when_some(row.upstream.clone(), |el, upstream| {
+                    .when(row.current, |el| {
+                        el.child(div().flex().flex_none().items_center().gap(px(8.)).text_size(theme::font_small()).text_color(soft).child("current").child(ui::glyph(assets::ICON_CHECK, px(11.), theme::text())))
+                    })
+                    .when_some(row.upstream.clone().filter(|_| !row.current), |el, upstream| {
                         el.child(div().flex_none().max_w(px(150.)).truncate().text_size(theme::font_small()).text_color(soft).child(upstream))
                     })
-                    .when(row.behind > 0, |el| el.child(count(assets::ICON_PULL, row.behind, if lit { theme::white() } else { theme::hsla(PULL_BLUE) })))
-                    .when(row.ahead > 0, |el| el.child(count(assets::ICON_PUSH, row.ahead, if lit { theme::white() } else { theme::green_text() })))
+                    .when(row.behind > 0, |el| el.child(count(assets::ICON_PULL, row.behind, if lit { theme::text() } else { theme::hsla(PULL_BLUE) })))
+                    .when(row.ahead > 0, |el| el.child(count(assets::ICON_PUSH, row.ahead, if lit { theme::text() } else { theme::green_text() })))
                     .child(ui::glyph(assets::ICON_CHEVRON_RIGHT, theme::chevron_size(), soft))
                     .on_click(cx.listener(move |this, _, _, cx| this.click_item(ix, cx)))
                     .into_any_element()
@@ -858,7 +862,7 @@ impl BranchPopup {
         // It opens to the right, level with its row; near the window's edges it moves left (over
         // the popup) and up as far as it has to.
         let width = px(320.);
-        let height = entries.iter().map(|e| if e.is_some() { row_height() } else { separator_height() }).fold(px(14.), |a, b| a + b);
+        let height = entries.iter().map(|e| if e.is_some() { ui::menu_row_height() } else { separator_height() }).fold(px(14.), |a, b| a + b);
         let edge = window.viewport_size();
         let origin = self.origin.get();
         let over = (origin.x + popup_width() - px(4.) + width + px(8.) - edge.width).max(px(0.));
@@ -876,7 +880,7 @@ impl BranchPopup {
                 ui::menu_row(entry.id, lit)
                     .when(entry.danger && !lit, |row| row.text_color(theme::red_text()))
                     .child(div().flex_none().size(px(16.)).flex().items_center().justify_center().when_some(entry.icon, |slot, (icon, colour)| {
-                        slot.child(ui::glyph(icon, px(14.), if lit { theme::white() } else { theme::hsla(colour) }))
+                        slot.child(ui::glyph(icon, px(14.), if lit { theme::text() } else { theme::hsla(colour) }))
                     }))
                     .child(div().flex_1().min_w_0().truncate().child(entry.label))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(BranchPopupEvent::Action(action.clone()))))
@@ -902,12 +906,11 @@ fn count(icon: &'static str, n: u32, colour: Hsla) -> Div {
 
 impl Render for BranchPopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = theme::active_accent(cx).color();
         let origin = self.origin.clone();
         let items = self.items.clone();
-        let mut rows: Vec<AnyElement> = items.iter().enumerate().map(|(ix, item)| self.render_item(ix, item, accent, cx)).collect();
+        let mut rows: Vec<AnyElement> = items.iter().enumerate().map(|(ix, item)| self.render_item(ix, item, cx)).collect();
         if let Some(frame) = self.disclosure.frame(window, cx) {
-            rows = frame.reveal_rows(rows, |n, item| self.render_item(GHOST_ROWS + n, item, accent, cx));
+            rows = frame.reveal_rows(rows, |n, item| self.render_item(GHOST_ROWS + n, item, cx));
         }
         // The thin scrollbar shows that a long branch list scrolls (it only appears once the
         // rows overflow the 480 px). It sits in the popup's right padding: the wrapper reaches
@@ -989,15 +992,15 @@ impl Render for BranchPopup {
                                     .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .h(px(30.))
-                                    .px(px(8.))
+                                    .gap(px(8.))
+                                    .h(px(32.))
+                                    .px(px(10.))
                                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(Input::new(&self.search).id("branch-search").appearance(false).bordered(false).focus_bordered(false)),
+                                            .child(Input::new(&self.search).px_0().text_size(theme::font_size()).id("branch-search").appearance(false).bordered(false).focus_bordered(false)),
                                     ),
                             )
                             .child(fetch),

@@ -476,7 +476,7 @@ pub struct ModelFamily {
 
 /// The full name of the newest Claude model: what a session runs on when neither it nor the
 /// settings name one. Keep it the first id of [`claude_model_families`].
-pub const LATEST_CLAUDE_MODEL: &str = "claude-opus-5-5";
+pub const LATEST_CLAUDE_MODEL: &str = "claude-opus-5-6";
 
 /// The Claude models offered in the picker, grouped by family and newest first. Each version
 /// passes its full model name to `--model`; `claude --help` (v2.1.351) describes the value as
@@ -489,9 +489,9 @@ pub fn claude_model_families() -> Vec<ModelFamily> {
     let version = |id: &str, label: &str| ModelChoice { id: Some(id.to_string()), label: label.to_string() };
     let family = |label: &str, models: Vec<ModelChoice>| ModelFamily { label: label.to_string(), models };
     vec![
-        family("Opus", vec![version("claude-opus-5-5", "5.5"), version("claude-opus-5", "5")]),
+        family("Opus", vec![version("claude-opus-5-6", "5.6"), version("claude-opus-5-5", "5.5"), version("claude-opus-5", "5")]),
         family("Fable", vec![version("claude-fable-5-2", "5.2"), version("claude-fable-5-1", "5.1")]),
-        family("Sonnet", vec![version("claude-sonnet-5-5", "5.5"), version("claude-sonnet-5", "5")]),
+        family("Sonnet", vec![version("claude-sonnet-5-6", "5.6"), version("claude-sonnet-5-5", "5.5"), version("claude-sonnet-5", "5")]),
         family("Haiku", vec![version("claude-haiku-5-5", "5.5")]),
     ]
 }

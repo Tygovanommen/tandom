@@ -850,7 +850,7 @@ mod tests {
     fn claude_surface() {
         // every Claude row is a concrete model+version; the newest one leads and is the fallback
         let models = claude_models();
-        assert_eq!(models[0], ModelChoice { id: Some(LATEST_CLAUDE_MODEL.into()), label: "Opus 5.5".into() });
+        assert_eq!(models[0], ModelChoice { id: Some(LATEST_CLAUDE_MODEL.into()), label: "Opus 5.6".into() });
         assert!(models.iter().all(|m| m.id.is_some() && !m.label.is_empty()));
         let families = claude_model_families();
         assert_eq!(families[0].label, "Opus");
@@ -885,13 +885,15 @@ mod tests {
     #[test]
     fn a_model_the_installed_cli_is_too_old_for_is_known_before_it_is_picked() {
         // the listed requirement is keyed on a model that is really offered
-        let needed = min_cli_version(LATEST_CLAUDE_MODEL).expect("the newest model's requirement is listed");
-        assert_eq!(cli_too_old_for(LATEST_CLAUDE_MODEL, Some("2.1.159")).as_deref(), Some(needed.as_str()));
-        assert_eq!(cli_too_old_for(LATEST_CLAUDE_MODEL, Some(&needed)), None, "exactly the version asked for is enough");
-        assert_eq!(cli_too_old_for(LATEST_CLAUDE_MODEL, Some("9.0.0")), None);
+        let listed = "claude-opus-5-5";
+        assert!(claude_models().iter().any(|m| m.id.as_deref() == Some(listed)));
+        let needed = min_cli_version(listed).expect("its requirement is listed");
+        assert_eq!(cli_too_old_for(listed, Some("2.1.159")).as_deref(), Some(needed.as_str()));
+        assert_eq!(cli_too_old_for(listed, Some(&needed)), None, "exactly the version asked for is enough");
+        assert_eq!(cli_too_old_for(listed, Some("9.0.0")), None);
         // nothing known, or a CLI that did not say its version: the model is offered
         assert_eq!(cli_too_old_for("claude-made-up-9", Some("2.1.159")), None);
-        assert_eq!(cli_too_old_for(LATEST_CLAUDE_MODEL, None), None);
+        assert_eq!(cli_too_old_for(listed, None), None);
 
         // what the CLI says when it refuses one, and what it says about anything else
         let refusal = "API Error: 400 Claude Code 2.1.159 does not support this model; version 2.1.280 or newer is required. \

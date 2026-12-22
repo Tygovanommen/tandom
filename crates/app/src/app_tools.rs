@@ -233,6 +233,12 @@ mod browser {
     async fn on_tab(editor: &Entity<EditorPane>, tab: &Tab, name: &str, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
         let browser = &tab.browser;
         let prefix = format!("Browser tab {}: ", tab.number);
+        if name != "browser_navigate" && browser.read_with(cx, |browser, cx| browser.holds_a_login(cx)).await {
+            return Err(format!("{prefix}the user opened their password manager on this page, or a password is filled in, so it is off limits. It is available again once they are past it; browser_open can open another page."));
+        }
+        if name == "browser_type" {
+            browser.update(cx, |browser, cx| browser.agent_types(cx));
+        }
         match name {
             "browser_navigate" => {
                 let action = args.get("action").and_then(Value::as_str).unwrap_or_default();

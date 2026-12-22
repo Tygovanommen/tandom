@@ -1,13 +1,14 @@
 //! Small building blocks shared by the views: glyphs, popups, menu rows, buttons, check boxes
 //! and scrollbars, all drawn from the tokens in `theme.rs`.
 
+use std::f32::consts::TAU;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::motion::{transition, Transition};
 use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::menu::DropdownMenu;
-use gpui_kit::component::progress::ProgressCircle;
+use gpui_kit::component::plot::shape::{Arc, ArcData};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Selectable, Sizable as _, WindowExt as _};
@@ -208,16 +209,50 @@ pub fn status(status: Status, size: Pixels) -> Svg {
 /// How long the shape of [`Status::Working`] takes for one turn.
 const STATUS_TURN: Duration = Duration::from_millis(1100);
 
-/// A circle filled clockwise to `fraction`: how much of a limit is used. Amber and red when it
-/// is nearly used up.
-pub fn gauge(id: impl Into<ElementId>, fraction: f64, size: Pixels) -> ProgressCircle {
-    let color = match fraction {
-        f if f >= 0.95 => theme::red_text(),
-        f if f >= 0.8 => theme::amber_text(),
-        _ => theme::text(),
-    };
-    ProgressCircle::new(id).value((fraction * 100.) as f32).color(color).with_size(size)
+/// Two circles inside each other, each filled clockwise to its fraction in its colour, see
+/// [`rings`].
+#[derive(IntoElement)]
+pub struct Rings {
+    id: ElementId,
+    /// The outer one first.
+    parts: [(f64, Hsla); 2],
+    size: Pixels,
 }
+
+/// Two circles inside each other, `size` wide: how much of two limits is used, the outer one first.
+pub fn rings(id: impl Into<ElementId>, parts: [(f64, Hsla); 2], size: Pixels) -> Rings {
+    Rings { id: id.into(), parts, size }
+}
+
+impl RenderOnce for Rings {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let [(outer, outer_color), (inner, inner_color)] = self.parts;
+        let mut eased = |name: &'static str, fraction: f64| {
+            transition((self.id.clone(), name), fraction.clamp(0., 1.) as f32, Transition::new(RING_FILL), window, cx).clamp(0., 1.)
+        };
+        let parts = [(eased("outer", outer), outer_color), (eased("inner", inner), inner_color)];
+        let draw = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let radius = bounds.size.width.as_f32() / 2.;
+                // Of the radius: a line of a quarter, a gap of a fifth, and the next line.
+                let (line, step) = (radius * 0.25, radius * 0.45);
+                for (ix, (fraction, color)) in parts.into_iter().enumerate() {
+                    let outside = radius - step * ix as f32;
+                    let arc = Arc::new().inner_radius(outside - line).outer_radius(outside);
+                    arc.paint(&ArcData::new(&(), 0, 1., 0., TAU), color.opacity(0.22), &bounds, window);
+                    if fraction > 0. {
+                        arc.paint(&ArcData::new(&(), 1, fraction, 0., fraction * TAU), color, &bounds, window);
+                    }
+                }
+            },
+        );
+        div().flex_none().size(self.size).child(draw.size_full())
+    }
+}
+
+/// How long a circle of [`Rings`] takes to fill to a new fraction.
+const RING_FILL: Duration = Duration::from_millis(200);
 
 /// A small text button without a surface, for the lesser actions next to a [`button`].
 pub fn ghost_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Fade {

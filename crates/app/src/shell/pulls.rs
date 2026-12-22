@@ -19,7 +19,7 @@ use tandom_core::api::{self, OpenPull, PrState, PullAction, PullChecks, PullRequ
 use super::cards::{CardAction, Tone};
 use super::{Menu, Shell};
 use crate::file_tree::RepoRoot;
-use crate::editor_pane::{StartInfo, StartRepo, TabIcon};
+use crate::editor_pane::TabIcon;
 use crate::pull_dialog::{PullDialog, PullEvent};
 use crate::pull_dialogs::{make_worktree, MergeDialog, MergeEvent, OpenPullsDialog, OpenPullsEvent, PickDialog, PickEvent};
 use crate::pull_view::{PullView, PullViewEvent};
@@ -101,20 +101,6 @@ fn pull_status(pr: &PullRequest) -> ui::Status {
     }
 }
 
-/// The same in words.
-fn pull_words(pr: &PullRequest) -> &'static str {
-    match (pr.state, pr.checks, pr.review) {
-        (PrState::Closed, ..) => "Closed",
-        (PrState::Merged, ..) => "Merged",
-        (_, PullChecks::Failing, _) => "Check failed",
-        (_, _, Some(PullReview::ChangesRequested)) => "Changes asked",
-        (_, PullChecks::Pending, _) => "Checks running",
-        (PrState::Draft, ..) => "Draft",
-        (_, PullChecks::Passing, _) => "Ready",
-        (_, PullChecks::None, _) => "Open",
-    }
-}
-
 /// How bad a state is, to show the worst of several.
 fn severity(pr: &PullRequest) -> u8 {
     match (pr.state, pr.checks, pr.review) {
@@ -188,8 +174,6 @@ impl Shell {
                     this.pulls.entries.insert(dir, PullEntry { branch, pr, at: Instant::now() });
                 }
                 this.offer_finish(cx);
-                // the start page of the editor names them
-                this.push_statuses(cx);
                 cx.notify();
             })
             .ok();
@@ -256,34 +240,6 @@ impl Shell {
     /// its state.
     pub(super) fn ticket_pull_marks(&self, ticket: &Ticket) -> Vec<(String, ui::Status)> {
         self.ticket_pulls(ticket).iter().filter(|(_, pr)| pr.is_open()).map(|(_, pr)| (pr.reference(), pull_status(pr))).collect()
-    }
-
-    /// The start page of the editor: the ticket's own checkouts with what changed in them and
-    /// their pull requests.
-    pub(super) fn start_info(&self, ticket: &Ticket) -> StartInfo {
-        let pulls = self.ticket_pulls(ticket);
-        let own = ticket.repos.iter().filter(|repo| matches!(repo.kind, RepoKind::Clone | RepoKind::Worktree));
-        let repos = own.filter_map(|repo| {
-            let status = self.statuses.get(&repo.dir)?;
-            let pull = pulls.iter().find(|(name, pr)| *name == repo.name && pr.is_open());
-            Some(StartRepo {
-                root: RepoRoot { name: repo.name.clone(), dir: repo.dir.clone() },
-                branch: status.branch.clone()?.into(),
-                changed: status.changed,
-                ahead: super::ahead_of(status),
-                behind: status.behind,
-                pull: pull.map(|(_, pr)| {
-                    // the page is about this worktree: its name in front of every title says nothing
-                    let title = pr.title.strip_prefix(ticket.name.as_str()).map_or(pr.title.as_str(), |rest| rest.trim_start_matches([' ', ':', '-']));
-                    (pr.number, format!("{} {title}", pr.reference()).into(), pull_status(pr), pull_words(pr))
-                }),
-            })
-        });
-        StartInfo {
-            ticket: ticket.name.clone().into(),
-            worktree: !ticket.is_main && ticket.repos.iter().any(|repo| repo.kind == RepoKind::Worktree),
-            repos: repos.collect(),
-        }
     }
 
     /// The checkouts of the active ticket that can have a pull request of their own.

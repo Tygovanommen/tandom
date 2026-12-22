@@ -117,39 +117,6 @@ pub enum EditorEvent {
     /// "Add to Claude" in a browser tab: attach these to the Claude input.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the browser panel is macOS only
     AddToClaude(Vec<crate::claude_contract::Capture>),
-    /// A pull request on the start page: open its tab.
-    OpenPull(RepoRoot, u64),
-    /// The start page's buttons, which open the dialogs of the worktree and pull request menus.
-    UpdateFromBase,
-    MergePulls,
-}
-
-/// The ticket on the start page, which the editor shows while no tab is open.
-#[derive(Clone, PartialEq, Default)]
-pub struct StartInfo {
-    pub ticket: SharedString,
-    /// Worktrees of their own, which can be brought up to date with the branch they started from.
-    pub worktree: bool,
-    pub repos: Vec<StartRepo>,
-}
-
-#[derive(Clone, PartialEq)]
-pub struct StartRepo {
-    pub root: RepoRoot,
-    pub branch: SharedString,
-    pub changed: u32,
-    pub ahead: u32,
-    pub behind: u32,
-    /// Its number, what it is called, and the state of it in a shape and in words.
-    pub pull: Option<(u64, SharedString, ui::Status, &'static str)>,
-}
-
-/// A shortcut with air between its signs: "⇧ ⌘ B"; double Shift as two of them.
-fn spaced(keys: &str) -> SharedString {
-    if keys == "Double ⇧" {
-        return "⇧ ⇧".into();
-    }
-    keys.chars().flat_map(|c| std::iter::once(c).chain("⇧⌘⌥⌃".contains(c).then_some(' '))).collect::<String>().into()
 }
 
 /// When a file was last changed and how long it is: a refresh that finds the same skips reading it.
@@ -221,7 +188,6 @@ struct OpenFile {
 }
 
 pub struct EditorPane {
-    start: StartInfo,
     repos: Vec<RepoRoot>,
     /// Some repo is a git repo (a plain folder may not be): the empty editor offers Commit.
     has_git: bool,
@@ -307,16 +273,8 @@ impl EditorPane {
         }
     }
 
-    pub fn set_start(&mut self, start: StartInfo, cx: &mut Context<Self>) {
-        if self.start != start {
-            self.start = start;
-            cx.notify();
-        }
-    }
-
     pub fn new(repos: Vec<RepoRoot>) -> Self {
         EditorPane {
-            start: StartInfo::default(),
             repos,
             has_git: true,
             tabs: Vec::new(),
@@ -1790,11 +1748,11 @@ impl EditorPane {
     /// empty editor. Each row also works as a button.
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows: Vec<(&'static str, &'static str, SharedString, Box<dyn Action>)> = vec![
-            ("editor-empty-search", "Search files and text", ui::search_shortcut(), Box::new(crate::FocusSearch)),
-            ("editor-empty-new-file", "New file", ui::shortcut("N"), Box::new(crate::NewFile)),
+            ("editor-empty-search", "Search Files and Text", ui::search_shortcut(), Box::new(crate::FocusSearch)),
+            ("editor-empty-new-file", "New File", ui::shortcut("N"), Box::new(crate::NewFile)),
         ];
         if cfg!(target_os = "macos") {
-            rows.push(("editor-empty-browser", "New browser tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab)));
+            rows.push(("editor-empty-browser", "New Browser Tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab)));
         }
         rows.push((
             "editor-empty-terminal",
@@ -1805,145 +1763,21 @@ impl EditorPane {
         if self.has_git {
             rows.push(("editor-empty-commit", "Commit", ui::shortcut("K"), Box::new(crate::GitCommit)));
         }
-        let pulls = self.start.repos.iter().filter(|repo| repo.pull.is_some()).count();
-        let cards: Vec<_> = self.start.repos.iter().enumerate().map(|(ix, repo)| self.render_start_repo(ix, repo, cx).into_any_element()).collect();
         let rows = rows.into_iter().map(|(id, label, keys, action)| {
-            ui::fade_row(id, theme::hover())
+            ui::clickable(id)
                 .flex()
                 .items_center()
-                .h(px(32.))
-                .mx(px(-12.))
-                .px(px(12.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .child(div().flex_1().child(label))
-                .child(div().text_size(theme::font_tiny()).text_color(theme::muted()).child(spaced(&keys)))
-                .on_click(cx.listener(move |_, _, window, cx| window.dispatch_action(action.boxed_clone(), cx)))
-        });
-        div()
-            .id("editor-start")
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(640.))
-                    .my_auto()
-                    .px(px(20.))
-                    .pt(px(24.))
-                    .pb(px(64.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(20.))
-                    .when(!self.start.ticket.is_empty(), |page| {
-                        page.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(12.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(24.))
-                                        .line_height(px(32.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(self.start.ticket.clone()),
-                                )
-                                .when(self.start.worktree, |head| {
-                                    head.child(
-                                        ui::button("editor-start-update", "Update from base…", ui::ButtonKind::Secondary, false)
-                                            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::UpdateFromBase))),
-                                    )
-                                })
-                                .when(pulls > 0, |head| {
-                                    let label = if pulls == 1 { "Merge…".to_string() } else { format!("Merge {pulls}…") };
-                                    head.child(
-                                        ui::button("editor-start-merge", label, ui::ButtonKind::Secondary, false)
-                                            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::MergePulls))),
-                                    )
-                                }),
-                        )
-                    })
-                    .when(!cards.is_empty(), |page| page.child(div().flex().flex_wrap().gap(px(12.)).children(cards)))
-                    .child(div().flex().flex_col().children(rows)),
-            )
-            .into_any_element()
-    }
-
-    /// A repo of the ticket on the start page: its branch, what changed and its pull request.
-    fn render_start_repo(&self, ix: usize, repo: &StartRepo, cx: &mut Context<Self>) -> impl IntoElement {
-        let line = |id: ElementId, icon: &'static str| {
-            ui::fade_row(id, theme::hover())
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .h(px(26.))
-                .mx(px(-8.))
-                .px(px(8.))
+                .gap(px(12.))
+                .px(px(10.))
+                .py(px(4.))
                 .rounded(theme::radius())
                 .cursor_pointer()
-                .child(ui::glyph(icon, px(14.), theme::muted()))
-        };
-        let changed = match repo.changed {
-            0 => "No changes".to_string(),
-            1 => "1 file changed".to_string(),
-            n => format!("{n} files changed"),
-        };
-        let sync = match (repo.ahead, repo.behind) {
-            (0, 0) => "Up to date".to_string(),
-            (ahead, 0) => format!("{ahead} to push"),
-            (0, behind) => format!("{behind} to pull"),
-            (ahead, behind) => format!("{ahead} to push, {behind} to pull"),
-        };
-        let small = || div().flex_none().text_size(theme::font_small()).text_color(theme::muted());
-        let root = repo.root.clone();
-        div()
-            .flex_1()
-            .min_w(px(240.))
-            .px(px(16.))
-            .pt(px(14.))
-            .pb(px(10.))
-            .flex()
-            .flex_col()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(20.))
-                    .mb(px(8.))
-                    .child(div().flex_none().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(repo.root.name.clone()))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(theme::font_tiny())
-                            .text_color(theme::muted())
-                            .child(repo.branch.clone()),
-                    ),
-            )
-            .child(
-                line(ui::eid("editor-start-changes", ix), assets::ICON_DIFF)
-                    .child(div().flex_1().min_w_0().truncate().child(changed))
-                    .child(small().child(sync))
-                    .on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(crate::GitCommit), cx))),
-            )
-            .children(repo.pull.clone().map(|(number, title, status, words)| {
-                line(ui::eid("editor-start-pull", ix), assets::ICON_PULL_REQUEST)
-                    .child(div().flex_1().min_w_0().truncate().child(title))
-                    .child(small().flex().items_center().gap(px(5.)).child(ui::status(status, px(12.))).child(words))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::OpenPull(root.clone(), number))))
-            }))
+                .hover(|s| s.bg(theme::raised()))
+                .child(div().w(px(170.)).flex().justify_end().text_color(theme::muted()).child(label))
+                .child(div().w(px(110.)).text_color(theme::text_soft()).child(keys))
+                .on_click(cx.listener(move |_, _, window, cx| window.dispatch_action(action.boxed_clone(), cx)))
+        });
+        div().flex_1().flex().items_center().justify_center().child(div().flex().flex_col().gap(px(2.)).children(rows)).into_any_element()
     }
 
     /// The right-click menu of a tab, as PhpStorm's: the close variants, the file's path, and

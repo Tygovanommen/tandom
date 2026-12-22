@@ -1098,11 +1098,7 @@ impl Shell {
         let statuses: Vec<Option<RepoStatus>> =
             Self::repo_roots(&view.ticket).iter().map(|root| self.statuses.get(&root.dir).cloned()).collect();
         let has_git = self.has_git_repo();
-        let start = self.start_info(&view.ticket);
-        view.editor.update(cx, |editor, cx| {
-            editor.set_has_git(has_git, cx);
-            editor.set_start(start, cx);
-        });
+        view.editor.update(cx, |editor, cx| editor.set_has_git(has_git, cx));
         view.claude.update(cx, |claude, cx| claude.set_has_git(has_git, cx));
         view.files.update(cx, |files, cx| files.set_statuses(statuses, cx));
     }
@@ -1212,9 +1208,6 @@ impl Shell {
                 self.run_in_repo_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
             }
             EditorEvent::AddToClaude(captures) => self.add_to_claude(dir, captures.clone(), window, cx),
-            EditorEvent::OpenPull(repo, number) => self.open_pull(repo.clone(), *number, window, cx),
-            EditorEvent::UpdateFromBase => self.open_update_from_base(window, cx),
-            EditorEvent::MergePulls => self.open_merge_pulls(None, window, cx),
         }
     }
 

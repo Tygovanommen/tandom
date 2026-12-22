@@ -195,6 +195,25 @@ pub fn local_time(time_ms: u64) -> String {
     crate::log::timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_millis(time_ms))
 }
 
+/// A moment on the user's calendar and clock, see [`local_moment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalMoment {
+    /// Days since 1 January 1970 (a Thursday): two moments of one calendar day have the same.
+    pub day: i64,
+    pub year: i64,
+    /// 1 to 12.
+    pub month: u32,
+    /// Day of the month, from 1.
+    pub date: u32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+/// A moment (seconds since 1970) in local time.
+pub fn local_moment(unix: u64) -> LocalMoment {
+    crate::log::local_moment(unix)
+}
+
 /// Removes local history older than a week. For the start of the app.
 pub fn history_prune() {
     crate::local_history::prune_in(&history_dir(), crate::local_history::now_ms());
@@ -344,6 +363,8 @@ pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool) -> Resul
 pub use crate::workspace_ops::{expand_tilde, NewRepo, RepoSource, SuggestedNames};
 pub use crate::model::{check_repo_name, check_workspace_name};
 pub use crate::todos::{is_todo_tool, Todo, TodoList, TodoStatus, TodoStep};
+pub use crate::claude::{read_catalog, tool_detail};
+pub use crate::skills::{AgentEntry, Catalog};
 pub use crate::skills::{claude_skills_dir, delete_skill, is_command_name, list_skills, slash_commands, write_new_skill, SkillEntry, SlashCommand};
 
 /// A workspace that was created (or got repos added), and what went wrong on the way.

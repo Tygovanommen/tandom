@@ -15,19 +15,28 @@
 //!
 //! Only reads. Never writes to or deletes from Claude's folders.
 
-use std::io::{BufRead, BufReader};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
 use crate::agent::{PastSession, Provider, TranscriptItem};
+use crate::claude::{tool_detail, tool_result_text, tool_summary, OUTPUT_CHARS};
+use crate::text::{capped, one_line};
 
 /// Longest title, in characters (including the "…" of a cut one).
 pub const TITLE_CHARS: usize = 60;
 
 /// How many lines of a transcript are searched for the first prompt.
 const TITLE_SEARCH_LINES: usize = 200;
+
+/// How much of the end of a transcript is searched for the latest prompt.
+const TAIL_BYTES: u64 = 256 * 1024;
+
+/// How much of a prompt the history list can be searched by, in characters.
+const SEARCH_CHARS: usize = 500;
 
 /// Texts of `user` lines that the CLI wrote itself (commands, their output, reminders).
 const NOT_A_PROMPT: &[&str] = &["<command-", "<local-command-", "<system-reminder>", "<bash-", "Caveat: "];
@@ -77,7 +86,7 @@ pub fn list_past_sessions_in(projects_dir: &Path, cwd: &Path) -> Vec<PastSession
             if out.iter().any(|s| s.id == id) {
                 continue;
             }
-            let Some(title) = first_prompt(&path) else {
+            let Some(first) = first_prompt(&path) else {
                 continue;
             };
             let modified_unix = std::fs::metadata(&path)
@@ -86,11 +95,50 @@ pub fn list_past_sessions_in(projects_dir: &Path, cwd: &Path) -> Vec<PastSession
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            out.push(PastSession { id, title, modified_unix, provider: Provider::Claude });
+            out.push(past_session(Provider::Claude, id, &first, latest_prompt(&path), modified_unix));
         }
     }
     out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.id.cmp(&b.id)));
     out
+}
+
+/// The list entry of a conversation from its whole first and latest prompt.
+pub(crate) fn past_session(provider: Provider, id: String, first: &str, latest: Option<String>, modified_unix: u64) -> PastSession {
+    let title = one_line(first, TITLE_CHARS);
+    let last_prompt = latest.as_deref().map(|text| one_line(text, TITLE_CHARS)).filter(|last| !last.is_empty() && *last != title);
+    let mut search_text = one_line(first, SEARCH_CHARS).to_lowercase();
+    if let Some(latest) = latest.filter(|_| last_prompt.is_some()) {
+        search_text.push('\n');
+        search_text.push_str(&one_line(&latest, SEARCH_CHARS).to_lowercase());
+    }
+    PastSession { provider, id, title, last_prompt, search_text, modified_unix }
+}
+
+/// The last line in the end of `file` that `read` gets something out of. Transcripts grow to tens
+/// of MB, so the rest is not read.
+pub(crate) fn find_in_tail<T>(file: &Path, read: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let mut file = std::fs::File::open(file).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes).ok()?;
+    // a line cut at the start is not valid JSON: `read` skips it
+    String::from_utf8_lossy(&bytes).lines().rev().find_map(read)
+}
+
+/// The latest prompt in a transcript. The CLI also repeats it in `last-prompt` lines (seen in
+/// v2.1.355), which are there when the prompt itself is far back.
+fn latest_prompt(file: &Path) -> Option<String> {
+    find_in_tail(file, |line| {
+        // cheap test first: most lines are something else, and can be long
+        if line.contains("\"last-prompt\"") {
+            let value: Value = serde_json::from_str(line).ok()?;
+            if value.get("type").and_then(Value::as_str) == Some("last-prompt") {
+                return typed_text(value.get("lastPrompt")?.as_str()?);
+            }
+        }
+        if line.contains("\"user\"") { prompt_text(line) } else { None }
+    })
 }
 
 /// At most this many items of a transcript are loaded (the newest ones).
@@ -121,13 +169,14 @@ pub fn load_transcript_in(projects_dir: &Path, cwd: &Path, id: &str) -> Vec<Tran
             continue;
         };
         let mut items = Vec::new();
+        let mut calls = HashMap::new();
         let mut reader = BufReader::new(opened);
         let mut line = Vec::new();
         loop {
             line.clear();
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => transcript_items(&String::from_utf8_lossy(&line), &mut items),
+                Ok(_) => transcript_items(&String::from_utf8_lossy(&line), &mut items, &mut calls),
             }
         }
         if items.len() > TRANSCRIPT_ITEMS {
@@ -138,8 +187,9 @@ pub fn load_transcript_in(projects_dir: &Path, cwd: &Path, id: &str) -> Vec<Tran
     Vec::new()
 }
 
-/// Adds what one transcript line holds to `items`.
-fn transcript_items(line: &str, items: &mut Vec<TranscriptItem>) {
+/// Adds what one transcript line holds to `items`. `calls`: where in `items` the tool calls are
+/// that have no result yet, by their id.
+fn transcript_items(line: &str, items: &mut Vec<TranscriptItem>, calls: &mut HashMap<String, usize>) {
     let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
         return;
     };
@@ -154,8 +204,10 @@ fn transcript_items(line: &str, items: &mut Vec<TranscriptItem>) {
         Some("user") => {
             for block in blocks.iter().filter(|b| kind(b).as_deref() == Some("tool_result")) {
                 let failed = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                if let (true, Some(TranscriptItem::Tool { ok, .. })) = (failed, items.last_mut()) {
-                    *ok = false;
+                let at = block.get("tool_use_id").and_then(Value::as_str).and_then(|id| calls.remove(id));
+                if let Some(TranscriptItem::Tool { ok, output, .. }) = at.and_then(|at| items.get_mut(at)) {
+                    *ok = !failed;
+                    *output = capped(&tool_result_text(block), OUTPUT_CHARS);
                 }
             }
             if flag("isMeta") {
@@ -186,8 +238,12 @@ fn transcript_items(line: &str, items: &mut Vec<TranscriptItem>) {
                     }
                     Some("tool_use") => {
                         let name = block.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-                        let summary = crate::claude::tool_summary(&name, block.get("input").unwrap_or(&Value::Null));
-                        items.push(TranscriptItem::Tool { name, summary, ok: true });
+                        let input = block.get("input").unwrap_or(&Value::Null);
+                        let (summary, detail) = (tool_summary(&name, input), tool_detail(&name, input));
+                        if let Some(id) = block.get("id").and_then(Value::as_str) {
+                            calls.insert(id.to_string(), items.len());
+                        }
+                        items.push(TranscriptItem::Tool { name, summary, ok: true, detail, output: None });
                     }
                     _ => {}
                 }
@@ -197,7 +253,7 @@ fn transcript_items(line: &str, items: &mut Vec<TranscriptItem>) {
     }
 }
 
-/// The first prompt in a transcript as a title; `None` when the file can not be read or has none.
+/// The first prompt in a transcript; `None` when the file can not be read or has none.
 fn first_prompt(file: &Path) -> Option<String> {
     let mut reader = BufReader::new(std::fs::File::open(file).ok()?);
     let mut line = Vec::new();
@@ -207,15 +263,15 @@ fn first_prompt(file: &Path) -> Option<String> {
             Ok(0) | Err(_) => return None,
             Ok(_) => {}
         }
-        if let Some(title) = prompt_title(&String::from_utf8_lossy(&line)) {
-            return Some(title);
+        if let Some(text) = prompt_text(&String::from_utf8_lossy(&line)) {
+            return Some(text);
         }
     }
     None
 }
 
-/// The title for one transcript line, when it is a prompt the user typed.
-fn prompt_title(line: &str) -> Option<String> {
+/// The text of one transcript line, when it is a prompt the user typed.
+fn prompt_text(line: &str) -> Option<String> {
     let value: Value = serde_json::from_str(line.trim()).ok()?;
     if value.get("type").and_then(Value::as_str) != Some("user") {
         return None;
@@ -234,6 +290,11 @@ fn prompt_title(line: &str) -> Option<String> {
             .and_then(Value::as_str)?,
         _ => return None,
     };
+    typed_text(text)
+}
+
+/// `text` as the user typed it; `None` when the CLI wrote it or nothing is left.
+fn typed_text(text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() || NOT_A_PROMPT.iter().any(|prefix| text.starts_with(prefix)) {
         return None;
@@ -243,8 +304,7 @@ fn prompt_title(line: &str) -> Option<String> {
         Some(at) if at > 0 => &text[..at],
         _ => text,
     };
-    let title = crate::text::one_line(text, TITLE_CHARS);
-    (!title.is_empty()).then_some(title)
+    Some(text.to_string())
 }
 
 #[cfg(test)]
@@ -313,9 +373,33 @@ mod tests {
         assert_eq!(found[0].title, "Fix the héader 👍");
         assert_eq!(found[1].title, "Why does the login form lose its state when the page reload…");
         assert_eq!(found[1].title.chars().count(), TITLE_CHARS);
+        // only a conversation that went on has a latest prompt; the search sees past the cut
+        assert_eq!(found[0].last_prompt, None);
+        assert_eq!(found[0].search_text, "fix the héader 👍");
+        assert_eq!(found[1].last_prompt.as_deref(), Some("a later prompt"));
+        assert!(found[1].search_text.ends_with("page reloads?\na later prompt"), "{}", found[1].search_text);
         assert!(found[0].modified_unix > found[1].modified_unix);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         assert!((now - 20..=now).contains(&found[0].modified_unix), "{}", found[0].modified_unix);
+    }
+
+    #[test]
+    fn the_latest_prompt_comes_from_the_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read = |id: &str, lines: &[String]| {
+            write(tmp.path(), id, lines, 0);
+            latest_prompt(&tmp.path().join(format!("{id}.jsonl")))
+        };
+        let filler = format!(r#"{{"type":"assistant","message":{{"content":"{}"}}}}"#, "é".repeat(1000));
+        let far = vec![filler; 300];
+        let repeated = r#"{"type":"last-prompt","lastPrompt":"now push it","sessionId":"s"}"#.to_string();
+        let result = user(r#"[{"type":"tool_result","tool_use_id":"t","content":"x"}]"#);
+
+        assert_eq!(read("near", &[user(r#""first""#), user(r#""second""#), result]).as_deref(), Some("second"));
+        assert_eq!(read("far", &[vec![user(r#""first""#)], far.clone()].concat()), None);
+        assert_eq!(read("repeated", &[vec![user(r#""first""#)], far, vec![repeated]].concat()).as_deref(), Some("now push it"));
+        let command = r#"{"type":"last-prompt","lastPrompt":"<command-name>/x</command-name>"}"#.to_string();
+        assert_eq!(read("command", &[user(r#""first""#), command]).as_deref(), Some("first"));
     }
 
     #[test]
@@ -337,21 +421,30 @@ mod tests {
                 assistant(r#"[{"type":"thinking","thinking":"hm"},{"type":"text","text":"I will add it."}]"#),
                 assistant(r#"[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/p/a.php"}}]"#),
                 user(r#"[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]"#),
-                assistant(r#"[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"php artisan test"}}]"#),
+                // two calls at once: each result goes to its own call
+                assistant(r#"[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"php artisan test"}},{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"ls"}}]"#),
                 user(r#"[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"denied"}]"#),
+                user(r#"[{"type":"tool_result","tool_use_id":"t3","content":[{"type":"text","text":"a.php\nb.php"}]}]"#),
                 r#"{"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"sub"}]}}"#.to_string(),
                 assistant(r#"[{"type":"text","text":"Done."}]"#),
             ],
             0,
         );
-        let tool = |name: &str, summary: &str, ok: bool| TranscriptItem::Tool { name: name.into(), summary: summary.into(), ok };
+        let tool = |name: &str, summary: &str, ok: bool, output: &str| TranscriptItem::Tool {
+            name: name.into(),
+            summary: summary.into(),
+            ok,
+            detail: (name == "Bash").then(|| summary.to_string()),
+            output: Some(output.into()),
+        };
         assert_eq!(
             load_transcript_in(&projects, &cwd, "abc-1"),
             [
                 TranscriptItem::User("Add a login endpoint".into()),
                 TranscriptItem::Assistant("I will add it.".into()),
-                tool("Edit", "/p/a.php", true),
-                tool("Bash", "php artisan test", false),
+                tool("Edit", "/p/a.php", true, "ok"),
+                tool("Bash", "php artisan test", false, "denied"),
+                tool("Bash", "ls", true, "a.php\nb.php"),
                 TranscriptItem::Assistant("Done.".into()),
             ]
         );

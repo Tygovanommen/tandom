@@ -97,11 +97,18 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   a queue for prompts sent while it works (edit them in place, or send one now), and settings for
   the default provider, login or API key, and sounds. On a bigger job the task list Claude keeps
   for itself shows as a card above the input: what is done, what runs now and what is left.
-- **`@` a file, `/` a skill.** Type `@` and a part of a file's name in the Claude input to pick
-  a file of the worktree; its path goes into the prompt. A prompt that starts with `/` lists your
-  skills and commands (your own, the repo's, those of plugins) with what they do. Up and Down
-  choose, `Enter` or `Tab` picks, `Esc` closes the list. The `/` list is for Claude Code; Codex
-  has no such commands.
+- **Earlier sessions.** The clock in the tab strip (or `/resume`) lists every session of the worktree
+  by day, with its first and its latest prompt. Type to search both; the arrow keys and Enter open one.
+- **See what every action did.** Tool calls stay folded; click one to read the whole command, edit or
+  subagent prompt and its full output. On a file, the arrow opens the details and the row the file.
+- **`@` a file, `/` a skill.** Type `@` in the Claude input to browse the worktree, or a part of a
+  name to find a file or folder; its path goes into the prompt. `Tab` goes into a folder. Claude's
+  subagents are in the list too (`@agent-Explore`). A prompt that starts with `/` lists
+  everything your Claude Code offers, as it describes them: your own skills and commands, the
+  repo's, those of plugins (`/design:ux-copy`) and the built-in ones (`/compact`, `/code-review`).
+  `/clear` starts the tab over and `/resume` opens the earlier sessions. Up and Down choose,
+  `Enter` or `Tab` picks, `Esc` closes the list. The `/` list and the subagents are for Claude
+  Code; Codex has no such commands.
 - **Keep the CLIs current.** *Settings → AI agents* shows the version of each CLI and where it
   is, and whether a newer one is out. **Update** types the CLI's own update command
   (`claude update`, or npm's or Homebrew's for Codex) into a terminal tab, so you see what it

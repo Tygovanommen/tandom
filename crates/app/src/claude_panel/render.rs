@@ -138,65 +138,8 @@ impl ClaudePanel {
             .when(!self.wide, |header| header.child(hide_button))
     }
 
-    /// The clock right of "+" in the tab strip: earlier sessions in this ticket, in a popover.
-    pub(super) fn render_history_button(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = ghost("claude-history", theme::tab_height(), self.history_open)
-            .w(theme::tab_height())
-            .px_0()
-            .justify_center()
-            .child(ui::glyph(assets::ICON_HISTORY, theme::icon_size(), theme::text_soft()))
-            .when(!self.history_open, |button| button.tooltip(tip("History")))
-            .into_any_element();
-        let history = self.history_open.then(|| {
-            let content = self.render_history(cx);
-            popover_surface("claude-history-surface", self.opened, content, cx)
-        });
-        Popover::new("claude-history-popover")
-            .anchor(Anchor::TopRight)
-            .appearance(false)
-            .open(self.history_open)
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| this.open_history(*open, cx)))
-            .trigger(ui::MenuTrigger(button))
-            .children(history)
-    }
-
-    pub(super) fn render_history(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = now_unix();
-        let mut rows = Vec::with_capacity(self.history.len());
-        for (ix, past) in self.history.iter().enumerate() {
-            let open = self.sessions.iter().any(|s| s.info.id.as_deref() == Some(past.id.as_str()));
-            let chosen = past.clone();
-            let row =
-                h_flex().id(("claude-history-row", ix)).h(px(30.)).px_2().gap_3().rounded(px(5.)).cursor_pointer();
-            rows.push(
-                on_raised(row, &format!("claude-history-row-{ix}"))
-                    .child(div().flex_1().min_w_0().truncate().child(SharedString::from(past.title.clone())))
-                    .child(provider_mark(past.provider, px(12.)))
-                    .child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child(if open {
-                        "open".to_string()
-                    } else {
-                        logic::ago(now, past.modified_unix)
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_past(chosen.clone(), window, cx)))
-                    .into_any_element(),
-            );
-        }
-        let empty = if !self.history_loaded {
-            Some("Looking for earlier sessions…")
-        } else if self.history.is_empty() {
-            Some("No earlier sessions of Claude Code or Codex in this worktree.")
-        } else {
-            None
-        };
-        v_flex()
-            .w(px(360.))
-            .child(popover_title("Earlier sessions in this worktree"))
-            .when_some(empty, |list, text| list.child(div().px_2().py_1().text_color(theme::muted()).child(text)))
-            .child(v_flex().id("claude-history-list").max_h(px(320.)).overflow_y_scroll().children(rows))
-    }
-
     pub(super) fn render_tabs(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let history = self.render_history_button(cx);
+        let history = self.render_history_button(window, cx);
         let active = self.active;
         // which provider a tab talks to is only worth saying when the ticket has both
         let mixed = self.sessions.iter().any(|session| session.info.provider != self.sessions[0].info.provider);
@@ -456,27 +399,15 @@ impl ClaudePanel {
     /// start from and the latest earlier session of this ticket to resume. `input`, in agentic
     /// mode, goes between the two.
     pub(super) fn render_empty(&mut self, input: Option<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+        if !self.history_loaded && !self.history_loading {
+            self.read_history(cx);
+        }
         let Some(session) = self.sessions.get(self.active) else {
             return div().flex_1().into_any_element();
         };
         let key = session.key;
         let provider = session.info.provider;
         let name = provider.name();
-        if !self.history_loaded && !self.history_loading {
-            self.history_loading = true;
-            let cwd = self.ctx.ticket_dir.clone();
-            cx.spawn(async move |this, cx| {
-                let found = cx.background_spawn(async move { api::list_past_sessions(&cwd) }).await;
-                this.update(cx, |this, cx| {
-                    this.history = found;
-                    this.history_loaded = true;
-                    this.history_loading = false;
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-        }
         let repos = logic::repo_list(&self.ctx.repo_names);
         // What it may do on its own right now, so nobody is surprised by edits it makes
         // without asking (the default) or by Full access.

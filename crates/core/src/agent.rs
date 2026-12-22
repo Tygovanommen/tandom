@@ -173,10 +173,12 @@ pub enum ClaudeEvent {
     /// the id of the `Agent`/`Task` call whose subagent made it, `None` for the main
     /// conversation's own calls. Both `None` for Codex. `lines`: for a call that edits or
     /// writes a file, the lines it adds and removes, read from its input (a `Write` counts every
-    /// line it writes as added); `None` for other tools and for Codex.
+    /// line it writes as added); `None` for other tools and for Codex. `detail`: what the call
+    /// was given in full, over several lines (the whole command, a subagent's prompt, the lines
+    /// an edit changes), for the user to open; `None` when `summary` says it all.
     ///
     /// [`ToolResult`]: ClaudeEvent::ToolResult
-    ToolUse { name: String, summary: String, id: Option<String>, parent: Option<String>, lines: Option<(u32, u32)> },
+    ToolUse { name: String, summary: String, id: Option<String>, parent: Option<String>, lines: Option<(u32, u32)>, detail: Option<String> },
     /// Claude asked whether it may use a tool and is waiting for an answer (the CLI's
     /// `can_use_tool` control request; see the "Permissions" section of the `claude` module
     /// docs). Answer with [`ClaudeSession::respond_permission`]. `summary` is built the same way
@@ -201,11 +203,10 @@ pub enum ClaudeEvent {
     /// output ([`crate::dev_server::shows_command_output`]). `reason`: one line of why it failed,
     /// when `ok` is false and the CLI said why (its `tool_result`'s own text, not a permission
     /// denial, which is reported separately through [`Done`](ClaudeEvent::Done)'s
-    /// `denied_tools`); `None` when it succeeded or said nothing. `output`: the full text of a
-    /// failed call's result (the command's stderr/stdout, the error message), kept as-is over
-    /// several lines so the user can read what went wrong, capped at a few KB; `None` when it
-    /// succeeded or said nothing. Both `reason` and `output` are always `None` for Codex, which
-    /// does not carry this text through yet. `id`: the [`ToolUse`]'s `id` it answers; `None`
+    /// `denied_tools`); `None` when it succeeded or said nothing. `output`: the full text of the
+    /// call's result (what the command printed, a subagent's report, the error message), kept
+    /// over several lines so the user can read it, the middle left out when it is very long;
+    /// `None` when it said nothing. `reason` is always `None` for Codex. `id`: the [`ToolUse`]'s `id` it answers; `None`
     /// for Codex, whose results answer the latest calls in order.
     ///
     /// [`ToolUse`]: ClaudeEvent::ToolUse
@@ -744,6 +745,11 @@ pub struct PastSession {
     pub id: String,
     /// The first prompt of the conversation, on one line, at most 60 characters.
     pub title: String,
+    /// The latest prompt, cut like `title`: what the conversation came to be about. `None` when
+    /// it is the first one, or is not found near the end of the transcript.
+    pub last_prompt: Option<String>,
+    /// The first and the latest prompt in lower case and less cut, to search in.
+    pub search_text: String,
     /// When the transcript was last written, in seconds since 1970 (UTC).
     pub modified_unix: u64,
 }
@@ -755,6 +761,7 @@ pub enum TranscriptItem {
     User(String),
     /// A text block of Claude's answer (Markdown).
     Assistant(String),
-    /// A tool call, as in [`ClaudeEvent::ToolUse`]; `ok` false when its result was an error.
-    Tool { name: String, summary: String, ok: bool },
+    /// A tool call, as in [`ClaudeEvent::ToolUse`]; `ok` false when its result was an error,
+    /// `output` as in [`ClaudeEvent::ToolResult`].
+    Tool { name: String, summary: String, ok: bool, detail: Option<String>, output: Option<String> },
 }

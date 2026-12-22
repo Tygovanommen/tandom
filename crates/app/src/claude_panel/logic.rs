@@ -4,7 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tandom_core::api::{is_command_name, ClaudeSettings, ModelChoice, Provider, SlashCommand, Sound, LATEST_CLAUDE_MODEL};
+use tandom_core::api::{
+    is_command_name, local_moment, AgentEntry, ClaudeSettings, LocalMoment, ModelChoice, PastSession, Provider, SlashCommand, Sound,
+    LATEST_CLAUDE_MODEL,
+};
 
 /// The tab title of a session nothing was sent in yet.
 pub const NEW_SESSION_TITLE: &str = "New session";
@@ -389,7 +392,78 @@ pub fn sound_for_turn(
     (settings.sound_done && worth_it).then_some(Sound::Done)
 }
 
-/// "5 min ago", "3 h ago", "2 days ago" for the history list.
+/// A row of the history popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryRow {
+    Heading(&'static str),
+    /// The index of the session in the list.
+    Past(usize),
+}
+
+impl HistoryRow {
+    pub fn past(&self) -> Option<usize> {
+        match self {
+            HistoryRow::Past(ix) => Some(*ix),
+            HistoryRow::Heading(_) => None,
+        }
+    }
+}
+
+/// The sessions (newest first) that have every word of `query` in their prompts, under the day
+/// they were last used.
+pub fn history_rows(sessions: &[PastSession], query: &str, now_unix: u64) -> Vec<HistoryRow> {
+    let query = query.to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let today = local_moment(now_unix).day;
+    let mut rows = Vec::new();
+    let mut under = None;
+    for (ix, past) in sessions.iter().enumerate() {
+        if !words.iter().all(|word| past.search_text.contains(word)) {
+            continue;
+        }
+        let heading = history_day(today, local_moment(past.modified_unix).day);
+        if under != Some(heading) {
+            under = Some(heading);
+            rows.push(HistoryRow::Heading(heading));
+        }
+        rows.push(HistoryRow::Past(ix));
+    }
+    rows
+}
+
+fn history_day(today: i64, day: i64) -> &'static str {
+    match today - day {
+        ..=0 => "Today",
+        1 => "Yesterday",
+        2..=6 => "Last 7 days",
+        _ => "Older",
+    }
+}
+
+/// When a session was last used, next to the heading that says the day: "now", "12 min", "09:22",
+/// "Mon 14:05", "3 Dec", "3 Dec 2025".
+pub fn history_when(now_unix: u64, then_unix: u64) -> String {
+    match now_unix.saturating_sub(then_unix) {
+        0..=59 => "now".to_string(),
+        seconds @ 60..=3599 => format!("{} min", seconds / 60),
+        _ => moment_label(local_moment(now_unix), local_moment(then_unix)),
+    }
+}
+
+fn moment_label(now: LocalMoment, then: LocalMoment) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let clock = format!("{:02}:{:02}", then.hour, then.minute);
+    let month = MONTHS[(then.month as usize).clamp(1, 12) - 1];
+    match now.day - then.day {
+        ..=1 => clock,
+        2..=6 => format!("{} {clock}", DAYS[then.day.rem_euclid(7) as usize]),
+        _ if now.year == then.year => format!("{} {month}", then.date),
+        _ => format!("{} {month} {}", then.date, then.year),
+    }
+}
+
+/// "5 min ago", "3 h ago", "2 days ago" for the resume starter and the usage limits.
 pub fn ago(now_unix: u64, then_unix: u64) -> String {
     let seconds = now_unix.saturating_sub(then_unix);
     let plural = |n: u64, unit: &str| {
@@ -818,45 +892,109 @@ pub fn mention_text(path: &str) -> String {
     }
 }
 
-/// Commands that are not offered: the panel has its own control for what they do (a new
-/// session, the model and effort pickers), and the CLI would change it behind the panel's back.
-const HIDDEN_COMMANDS: &[&str] = &["clear", "model", "effort"];
+/// Commands of the CLI that are not offered: the panel has its own control for what they do (a
+/// new session, the model and effort pickers), and the CLI would change it behind the panel's
+/// back; or they only do something in a terminal, or for Anthropic's own servers.
+const HIDDEN_COMMANDS: &[&str] = &[
+    "clear", "resume", "model", "effort", "doctor", "color", "focus", "reload-plugins", "heapdump", "workflow-launch-exec",
+];
 
-/// The commands to offer for what was typed after the `/`. `reported` are the names the CLI
-/// last listed (in its order: the project's and the user's own first, its built-ins last),
-/// `found` what is on disk, which knows the descriptions and what was added since. With an
-/// empty `query` all of them; else those whose name starts with it, then those with a part
-/// (after a `:` or `-`) that does, then those that contain it.
-pub fn matching_commands(found: &[SlashCommand], reported: Option<&[String]>, query: &str) -> Vec<SlashCommand> {
-    let mut all: Vec<SlashCommand> = Vec::new();
-    for name in reported.unwrap_or_default() {
-        let description = found.iter().find(|c| &c.name == name).map(|c| c.description.clone()).unwrap_or_default();
-        all.push(SlashCommand { name: name.clone(), description });
-    }
-    for command in found {
-        if !all.iter().any(|known| known.name == command.name) {
-            all.push(command.clone());
+/// A command the panel carries out itself instead of sending it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelCommand {
+    /// `/clear`: the tab starts over.
+    Clear,
+    /// `/resume`: the list of earlier sessions.
+    Resume,
+}
+
+impl PanelCommand {
+    /// The one called `name`, for a row of [`matching_commands`].
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "clear" => Some(PanelCommand::Clear),
+            "resume" => Some(PanelCommand::Resume),
+            _ => None,
         }
     }
+
+    fn entries() -> [SlashCommand; 2] {
+        let entry = |name: &str, description: &str, aliases: &[&str]| SlashCommand {
+            name: name.to_string(),
+            description: description.to_string(),
+            hint: String::new(),
+            aliases: aliases.iter().map(|alias| alias.to_string()).collect(),
+        };
+        [
+            entry("clear", "Start a new session in this tab", &["new", "reset"]),
+            entry("resume", "Open an earlier session", &["continue", "history"]),
+        ]
+    }
+}
+
+/// The commands to offer for what was typed after the `/`. `listed` are those the CLI describes
+/// (in its order: the project's and the user's own first, its built-ins last), `reported` the
+/// names a running session gave, which has those of MCP servers too, `found` what is on disk,
+/// known before the CLI answered and with what was added since. The panel's own come last.
+/// With an empty `query` all of them; else those whose name starts with it or that go by exactly
+/// that name too (`/review` is `/code-review`), then those with a part (after a `:` or `-`) or another name that does, then those that contain it.
+pub fn matching_commands(
+    listed: &[SlashCommand],
+    reported: Option<&[String]>,
+    found: &[SlashCommand],
+    query: &str,
+) -> Vec<SlashCommand> {
+    let mut all: Vec<SlashCommand> = listed.to_vec();
+    for name in reported.unwrap_or_default() {
+        if !all.iter().any(|known| &known.name == name) {
+            all.push(SlashCommand { name: name.clone(), ..Default::default() });
+        }
+    }
+    for command in found {
+        match all.iter_mut().find(|known| known.name == command.name) {
+            Some(known) if known.description.is_empty() => known.description = command.description.clone(),
+            Some(_) => {}
+            None => all.push(command.clone()),
+        }
+    }
+    let gone = |c: &SlashCommand| c.description.starts_with("(removed)") || c.description.starts_with("Renamed to ");
+    all.retain(|c| is_command_name(&c.name) && !c.name.starts_with("__") && !HIDDEN_COMMANDS.contains(&c.name.as_str()) && !gone(c));
+    all.extend(PanelCommand::entries());
+
     let query = query.to_lowercase();
-    let rank = |name: &str| {
-        let name = name.to_lowercase();
-        if name.starts_with(&query) {
+    let rank = |command: &SlashCommand| {
+        let name = command.name.to_lowercase();
+        if name.starts_with(&query) || command.aliases.iter().any(|alias| alias.to_lowercase() == query) {
             Some(0)
-        } else if name.split([':', '-', '_']).any(|part| part.starts_with(&query)) {
+        } else if name.split([':', '-', '_']).any(|part| part.starts_with(&query))
+            || command.aliases.iter().any(|alias| alias.to_lowercase().starts_with(&query))
+        {
             Some(1)
         } else {
             name.contains(&query).then_some(2)
         }
     };
-    let mut ranked: Vec<(u8, SlashCommand)> = all
-        .into_iter()
-        .filter(|c| is_command_name(&c.name) && !c.name.starts_with("__") && !HIDDEN_COMMANDS.contains(&c.name.as_str()))
-        .filter_map(|c| rank(&c.name).map(|rank| (rank, c)))
-        .collect();
+    let mut ranked: Vec<(u8, SlashCommand)> = all.into_iter().filter_map(|c| rank(&c).map(|rank| (rank, c))).collect();
     // a stable sort: within a rank the order above stays
     ranked.sort_by_key(|(rank, _)| *rank);
     ranked.into_iter().map(|(_, c)| c).collect()
+}
+
+/// From how many characters on a subagent is offered above the files that match.
+const AGENT_QUERY: usize = 3;
+
+/// The subagents to offer for what was typed after an `@`: all of them when nothing was, else
+/// those whose name starts with it, with or without the `agent-` that a prompt names them by.
+pub fn matching_agents(agents: &[AgentEntry], query: &str) -> Vec<AgentEntry> {
+    let query = query.to_lowercase();
+    if !query.is_empty() && query.chars().count() < AGENT_QUERY {
+        return Vec::new();
+    }
+    let matches = |agent: &&AgentEntry| {
+        let name = agent.name.to_lowercase();
+        name.starts_with(&query) || format!("agent-{name}").starts_with(&query)
+    };
+    agents.iter().filter(matches).cloned().collect()
 }
 
 #[cfg(test)]
@@ -864,18 +1002,18 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use tandom_core::api::{self, claude_models, ClaudeSettings, ModelChoice, Provider, Sound};
+    use tandom_core::api::{self, claude_models, ClaudeSettings, LocalMoment, ModelChoice, PastSession, Provider, Sound};
 
     use super::{
-        link_file, split_line, ago, denied_reason, effort_hint, effort_label, friendly_model, login_needed, model_label,
+        history_day, history_rows, history_when, moment_label, HistoryRow, link_file, split_line, ago, denied_reason, effort_hint, effort_label, friendly_model, login_needed, model_label,
         pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
         sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
         CODEX_DEFAULT_MODEL_HINT, prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
     };
     use super::{compact_tokens, context_window, fraction, level, limit_label, limit_short, percent, resets_in, Level};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
-    use super::{completion_trigger, matching_commands, mention_path, mention_text, CompletionKind, Trigger};
-    use tandom_core::api::SlashCommand;
+    use super::{completion_trigger, matching_agents, matching_commands, PanelCommand, mention_path, mention_text, CompletionKind, Trigger};
+    use tandom_core::api::{AgentEntry, SlashCommand};
 
     #[test]
     fn an_at_word_or_a_leading_slash_word_at_the_cursor_is_completed() {
@@ -916,24 +1054,50 @@ mod tests {
     }
 
     #[test]
-    fn commands_are_the_reported_ones_then_the_rest_on_disk_best_match_first() {
-        let on_disk = |name: &str, description: &str| SlashCommand { name: name.into(), description: description.into() };
-        let found = [on_disk("deploy", "Ship it"), on_disk("review-api", "Check the routes"), on_disk("two words", "")];
+    fn commands_are_the_listed_ones_then_the_rest_best_match_first() {
+        let command = |name: &str, description: &str| SlashCommand { name: name.into(), description: description.into(), ..Default::default() };
+        let found = [command("deploy", "Ship it"), command("review-api", "Check the routes"), command("two words", "")];
         let names = |list: Vec<SlashCommand>| list.into_iter().map(|c| c.name).collect::<Vec<_>>();
-        // before the CLI said anything: what is on disk
-        assert_eq!(names(matching_commands(&found, None, "")), ["deploy", "review-api"]);
+        // before the CLI said anything: what is on disk, and the panel's own
+        assert_eq!(names(matching_commands(&[], None, &found, "")), ["deploy", "review-api", "clear", "resume"]);
 
-        let reported: Vec<String> =
-            ["review-api", "clock:clock", "code-review", "clear", "model", "compact", "__remote"].map(String::from).to_vec();
-        let all = matching_commands(&found, Some(&reported), "");
-        assert_eq!(all[0], on_disk("review-api", "Check the routes"));
-        // no `/clear`, `/model` or internal names; `deploy` was added after the CLI started
-        assert_eq!(names(all), ["review-api", "clock:clock", "code-review", "compact", "deploy"]);
-        // a name that starts with it, then a part that does, then one that contains it
-        assert_eq!(names(matching_commands(&found, Some(&reported), "c")), ["clock:clock", "code-review", "compact"]);
-        assert_eq!(names(matching_commands(&found, Some(&reported), "RE")), ["review-api", "code-review"]);
-        assert_eq!(names(matching_commands(&found, Some(&reported), "pi")), ["review-api"]);
-        assert!(matching_commands(&found, Some(&reported), "zzz").is_empty());
+        let review = SlashCommand { aliases: vec!["pr".into()], hint: "[low|high]".into(), ..command("code-review", "Review the diff") };
+        let listed = [
+            command("review-api", ""), command("clock:clock", "Time"), review.clone(), command("clear", "The CLI's"), command("model", "x"),
+            command("compact", "Free up context"), command("__remote", "x"), command("agents", "(removed) x"), command("extra", "Renamed to /y"),
+        ];
+        let reported = ["code-review", "mcp__docs__ask"].map(String::from);
+        let matching = |query: &str| matching_commands(&listed, Some(&reported), &found, query);
+        let all = matching("");
+        assert_eq!(all[0], found[1]);
+        assert_eq!(all[2], review);
+        // `/clear` is the panel's own; no `/model`, internal or removed names; the MCP prompt only
+        // a session knows and `deploy`, which was added since, come after the listed ones
+        assert_eq!(names(all), ["review-api", "clock:clock", "code-review", "compact", "mcp__docs__ask", "deploy", "clear", "resume"]);
+        // a name that starts with it, then a part or another name that does, then one that contains it
+        assert_eq!(names(matching("c")), ["clock:clock", "code-review", "compact", "clear", "resume", "mcp__docs__ask"]);
+        assert_eq!(names(matching("RE")), ["review-api", "resume", "code-review", "clear"]);
+        assert_eq!(names(matching("pr")), ["code-review"]);
+        assert_eq!(names(matching("new")), ["clear"]);
+        // another name typed in full counts as the name itself
+        let listed = [command("design:pr-text", ""), review.clone()];
+        assert_eq!(names(matching_commands(&listed, None, &[], "pr")), ["code-review", "design:pr-text"]);
+        assert_eq!(names(matching("pi")), ["review-api"]);
+        assert!(matching("zzz").is_empty());
+        assert_eq!(PanelCommand::named("clear"), Some(PanelCommand::Clear));
+        assert_eq!(PanelCommand::named("compact"), None);
+    }
+
+    #[test]
+    fn subagents_are_offered_by_name_once_enough_is_typed() {
+        let agents = ["Explore", "Plan", "design:critic"].map(|name| AgentEntry { name: name.into(), description: String::new() });
+        let names = |query: &str| matching_agents(&agents, query).into_iter().map(|agent| agent.name).collect::<Vec<_>>();
+        assert_eq!(names(""), ["Explore", "Plan", "design:critic"]);
+        assert!(names("pl").is_empty());
+        assert_eq!(names("pla"), ["Plan"]);
+        assert_eq!(names("agent-ex"), ["Explore"]);
+        assert_eq!(names("age"), ["Explore", "Plan", "design:critic"]);
+        assert!(names("src/plan").is_empty());
     }
 
     #[test]
@@ -1361,5 +1525,41 @@ mod tests {
         assert_eq!(std::fs::read(&first).unwrap(), data);
         let name = first.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.ends_with("-pasted-1.png"), "{name}");
+    }
+
+    #[test]
+    fn history_times() {
+        // Tuesday 22 December 2026, 10:00
+        let now = LocalMoment { day: 20_809, year: 2026, month: 12, date: 22, hour: 10, minute: 0 };
+        let at = |back: i64, year, month, date| LocalMoment { day: now.day - back, year, month, date, hour: 9, minute: 5 };
+        assert_eq!(moment_label(now, at(0, 2026, 12, 22)), "09:05");
+        assert_eq!(moment_label(now, at(1, 2026, 12, 21)), "09:05");
+        assert_eq!(moment_label(now, at(2, 2026, 12, 20)), "Sun 09:05");
+        assert_eq!(moment_label(now, at(6, 2026, 12, 16)), "Wed 09:05");
+        assert_eq!(moment_label(now, at(7, 2026, 12, 15)), "15 Dec");
+        assert_eq!(moment_label(now, at(365, 2025, 12, 22)), "22 Dec 2025");
+        assert_eq!(history_when(1000, 990), "now");
+        assert_eq!(history_when(1000, 1010), "now");
+        assert_eq!(history_when(10_000, 10_000 - 750), "12 min");
+        assert_eq!([0, 1, 2, 6, 7].map(|back| history_day(100, 100 - back)), ["Today", "Yesterday", "Last 7 days", "Last 7 days", "Older"]);
+    }
+
+    #[test]
+    fn history_is_searched_and_grouped() {
+        let now = 1_766_086_422;
+        let past = |id: &str, text: &str, days: u64| PastSession {
+            provider: Provider::Claude,
+            id: id.into(),
+            title: text.into(),
+            last_prompt: None,
+            search_text: text.to_lowercase(),
+            modified_unix: now - days * 86_400,
+        };
+        let all = [past("a", "Fix the login", 0), past("b", "Run dev", 0), past("c", "Login page\npush it", 30)];
+        use HistoryRow::{Heading, Past};
+        assert_eq!(history_rows(&all, " ", now), [Heading("Today"), Past(0), Past(1), Heading("Older"), Past(2)]);
+        assert_eq!(history_rows(&all, "PUSH login", now), [Heading("Older"), Past(2)]);
+        assert!(history_rows(&all, "nothing", now).is_empty());
+        assert!(history_rows(&[], "", now).is_empty());
     }
 }

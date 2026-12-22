@@ -1,33 +1,37 @@
-//! The popup above the input that completes the word being typed: a file of the ticket after an
-//! `@`, a skill or command after a `/` that starts the prompt (Claude Code only; see "Slash
-//! commands" in `tandom_core::claude`). Up and Down choose, Enter or Tab puts the choice in the
-//! prompt, Escape closes the popup until another word is started.
+//! The popup above the input that completes the word being typed: a file, folder or subagent
+//! after an `@`, a skill or command after a `/` that starts the prompt (subagents and commands:
+//! Claude Code only; see "Slash commands" in `tandom_core::claude`). Up and Down choose, Enter or
+//! Tab puts the choice in the prompt (Tab goes into a folder), Escape closes the popup until
+//! another word is started. The panel's own commands ([`PanelCommand`]) are carried out at once.
 //!
 //! The popup never takes the keyboard: the input keeps it, and the card around the input sees
 //! its keys first ([`ClaudePanel::completion_key`]). What is shown is checked against the input
 //! each time ([`ClaudePanel::live_completion`]), so a cursor moved away from the word leaves
 //! nothing to pick by mistake.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::v_flex;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, Provider};
 use tandom_core::search;
 
-use super::logic::{self, CompletionKind, Trigger};
+use super::logic::{self, CompletionKind, PanelCommand, Trigger};
 use super::render::{popover_surface, popover_title};
 use super::ClaudePanel;
 use crate::theme::px;
-use crate::{file_icons, theme, ui};
+use crate::{assets, file_icons, theme, ui};
 
 /// How many files a search offers.
 const FILE_LIMIT: usize = 30;
 /// How long typing must pause before the files are searched.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(60);
+/// The CLI is asked again what it offers when the popup opens this long after the last time.
+const CATALOG_AGE: Duration = Duration::from_secs(60);
 /// The popup shows this many rows; the rest scroll.
 const VISIBLE_ROWS: f32 = 8.;
 const ROW_HEIGHT: f32 = 28.;
@@ -50,17 +54,63 @@ pub(super) struct Completion {
     scroll: ScrollHandle,
 }
 
+#[derive(Clone, Copy)]
+enum RowIcon {
+    File(&'static str),
+    /// A folder or a subagent: a glyph in one colour.
+    Glyph(&'static str),
+}
+
 struct Row {
     /// The file's name, or the command with its `/`.
     name: SharedString,
+    /// What can be typed after a command. Shown on the selected row only: next to every name it
+    /// would leave no room for what the commands do.
+    hint: SharedString,
     /// The folder the file is in, or what the command does.
     detail: SharedString,
     /// What replaces the typed word.
     insert: String,
     /// What Enter leaves alone when it is all that was typed: the command's name.
     exact: Option<String>,
-    /// A file's icon.
-    icon: Option<&'static str>,
+    /// What Tab puts there for a folder: its path, to go on in it.
+    into: Option<String>,
+    /// The panel does this itself; nothing is put in the prompt.
+    action: Option<PanelCommand>,
+    icon: Option<RowIcon>,
+}
+
+impl Row {
+    fn path(hit: &search::FileHit, ticket_dir: &Path) -> Row {
+        let shown = logic::mention_path(&hit.path, ticket_dir);
+        let (folder, name) = shown.rsplit_once('/').unwrap_or(("", shown.as_str()));
+        let (name, folder) = (name.to_string(), folder.to_string());
+        let path = if hit.is_dir { format!("{shown}/") } else { shown };
+        Row {
+            icon: Some(if hit.is_dir { RowIcon::Glyph(file_icons::for_folder(false)) } else { RowIcon::File(file_icons::for_file(&name)) }),
+            name: if hit.is_dir { format!("{name}/") } else { name }.into(),
+            hint: SharedString::default(),
+            detail: folder.into(),
+            insert: logic::mention_text(&path),
+            exact: None,
+            // a path in quotes can not be typed on in
+            into: (hit.is_dir && !path.contains(char::is_whitespace)).then(|| format!("@{path}")),
+            action: None,
+        }
+    }
+
+    fn agent(agent: api::AgentEntry) -> Row {
+        Row {
+            name: agent.name.clone().into(),
+            hint: SharedString::default(),
+            detail: format!("Subagent · {}", agent.description).into(),
+            insert: format!("@agent-{} ", agent.name),
+            exact: None,
+            into: None,
+            action: None,
+            icon: Some(RowIcon::Glyph(assets::ICON_SPARKLES)),
+        }
+    }
 }
 
 /// What a key does to the popup.
@@ -70,7 +120,7 @@ pub(super) enum CompletionKey {
     Down,
     /// Enter: picks, unless the command is typed out already (then the prompt is sent).
     Enter,
-    /// Tab: picks.
+    /// Tab: picks; a folder is gone into.
     Tab,
     Escape,
 }
@@ -120,6 +170,9 @@ impl ClaudePanel {
         if let Some(open) = &mut self.completion {
             open.trigger = trigger.clone();
         }
+        if !same_word && commands {
+            self.read_catalog(key, window, cx);
+        }
         match trigger.kind {
             CompletionKind::Command => {
                 self.fill_commands();
@@ -142,23 +195,78 @@ impl ClaudePanel {
         let Some(open) = &mut self.completion else {
             return;
         };
-        let matching = logic::matching_commands(&self.commands_found, self.commands_reported.as_deref(), &open.trigger.query);
+        let matching = logic::matching_commands(
+            &self.catalog.commands,
+            self.commands_reported.as_deref(),
+            &self.commands_found,
+            &open.trigger.query,
+        );
         open.rows = matching
             .into_iter()
-            .map(|command| Row {
-                name: format!("/{}", command.name).into(),
-                detail: command.description.into(),
-                insert: format!("/{} ", command.name),
-                exact: Some(command.name),
-                icon: None,
+            .map(|command| {
+                let action = PanelCommand::named(&command.name);
+                Row {
+                    name: format!("/{}", command.name).into(),
+                    hint: command.hint.into(),
+                    detail: command.description.into(),
+                    insert: format!("/{} ", command.name),
+                    // the panel's own are never sent
+                    exact: action.is_none().then_some(command.name),
+                    into: None,
+                    action,
+                    icon: None,
+                }
             })
             .collect();
         open.selected = 0;
         open.scroll.scroll_to_item(0);
     }
 
-    /// Reads the skills and commands on disk (off the UI thread): they have the descriptions,
-    /// and they are all there is to offer before the CLI has listed its own. Done when the panel
+    /// Asks the CLI (off the UI thread) for its commands and subagents, unless it was just asked.
+    /// Until it answers, or when it can not, there is what is on disk.
+    fn read_catalog(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.catalog_read.is_some_and(|at| at.elapsed() < CATALOG_AGE) {
+            return;
+        }
+        let Some(options) = self.sessions.iter().find(|session| session.key == key).map(|session| self.options_for(&session.info)) else {
+            return;
+        };
+        self.catalog_read = Some(Instant::now());
+        let cwd = self.ctx.ticket_dir.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let read = cx.background_spawn(async move { api::read_catalog(&cwd, &options) }).await;
+            this.update_in(cx, |this, window, cx| {
+                let catalog = match read {
+                    Ok(catalog) => catalog,
+                    Err(error) => {
+                        tandom_core::log::warn(&format!("The commands of Claude: {error}"));
+                        return;
+                    }
+                };
+                if this.catalog == catalog {
+                    return;
+                }
+                this.catalog = catalog;
+                // a choice made in the meantime stays; a search that runs sees the new list itself
+                let Some(open) = this.completion.as_ref().filter(|open| open.selected == 0 && !open.searching) else {
+                    return;
+                };
+                match open.trigger.kind {
+                    CompletionKind::Command => this.fill_commands(),
+                    CompletionKind::File => {
+                        let query = open.trigger.query.clone();
+                        this.search_files(query, window, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the skills and commands on disk (off the UI thread): all there is to offer before
+    /// the CLI has listed its own. Done when the panel
     /// opens, so that the first `/` has them, and again each time the popup opens.
     pub(super) fn read_commands(&mut self, cx: &mut Context<Self>) {
         let projects: Vec<PathBuf> =
@@ -194,8 +302,9 @@ impl ClaudePanel {
         }
     }
 
-    /// Searches the ticket's repos for files whose path matches `query`, off the UI thread. The
-    /// rows of the previous query stay until the new ones are there.
+    /// Finds the files and folders of the ticket for `query` ([`search::complete_path`]) off the UI
+    /// thread, and the subagents that match. The rows of the previous query stay until the new
+    /// ones are there.
     fn search_files(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &mut self.completion else {
             return;
@@ -204,12 +313,9 @@ impl ClaudePanel {
         let cancel = Arc::new(AtomicBool::new(false));
         open.cancel = cancel.clone();
         open.pick_when_found = false;
-        if query.is_empty() {
-            open.rows.clear();
-            open.searching = false;
-            return;
-        }
         open.searching = true;
+        let key = open.session;
+        let claude = self.sessions.iter().any(|session| session.key == key && session.info.provider == Provider::Claude);
         let ticket_dir = self.ctx.ticket_dir.clone();
         // a plain folder has no repos: the folder itself
         let roots = if self.ctx.add_dirs.is_empty() { vec![ticket_dir.clone()] } else { self.ctx.add_dirs.clone() };
@@ -219,21 +325,12 @@ impl ClaudePanel {
                 return;
             }
             let flag = cancel.clone();
-            let rows = cx
+            let typed = query.clone();
+            let mut rows = cx
                 .background_spawn(async move {
-                    search::find_files_cancellable(&roots, &query, FILE_LIMIT, &flag)
-                        .into_iter()
-                        .map(|hit| {
-                            let shown = logic::mention_path(&hit.path, &ticket_dir);
-                            let (folder, name) = shown.rsplit_once('/').unwrap_or(("", shown.as_str()));
-                            Row {
-                                name: name.to_string().into(),
-                                detail: folder.to_string().into(),
-                                icon: Some(file_icons::for_file(name)),
-                                insert: logic::mention_text(&shown),
-                                exact: None,
-                            }
-                        })
+                    search::complete_path(&ticket_dir, &roots, &typed, FILE_LIMIT, &flag)
+                        .iter()
+                        .map(|hit| Row::path(hit, &ticket_dir))
                         .collect::<Vec<_>>()
                 })
                 .await;
@@ -241,6 +338,12 @@ impl ClaudePanel {
                 // a newer query was typed, or the popup closed, while this one ran
                 if cancel.load(Ordering::Relaxed) {
                     return;
+                }
+                if claude {
+                    let agents = logic::matching_agents(&this.catalog.agents, &query).into_iter().map(Row::agent);
+                    // named: above the files; nothing typed yet: below them
+                    let at = if query.is_empty() { rows.len() } else { 0 };
+                    rows.splice(at..at, agents);
                 }
                 let Some(open) = &mut this.completion else {
                     return;
@@ -250,7 +353,7 @@ impl ClaudePanel {
                 open.searching = false;
                 open.scroll.scroll_to_item(0);
                 if std::mem::take(&mut open.pick_when_found) {
-                    this.accept_completion(0, window, cx);
+                    this.accept_completion(0, false, window, cx);
                 }
                 cx.notify();
             })
@@ -324,7 +427,7 @@ impl ClaudePanel {
             }
             CompletionKey::Enter if typed_out => false,
             CompletionKey::Enter | CompletionKey::Tab => {
-                self.accept_completion(selected, window, cx);
+                self.accept_completion(selected, pressed == CompletionKey::Tab, window, cx);
                 true
             }
             CompletionKey::Escape => false,
@@ -339,12 +442,18 @@ impl ClaudePanel {
         }
     }
 
-    /// Puts row `ix` in the prompt, in place of the word that was typed.
-    fn accept_completion(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((key, start, insert)) = self
-            .live_completion(cx)
-            .and_then(|open| open.rows.get(ix).map(|row| (open.session, open.trigger.start, row.insert.clone())))
-        else {
+    /// Puts row `ix` in the prompt, in place of the word that was typed; with `into`, a folder so
+    /// that the popup goes on with what is in it. A command of the panel's own is carried out.
+    fn accept_completion(&mut self, ix: usize, into: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, start, insert, action)) = self.live_completion(cx).and_then(|open| {
+            let row = open.rows.get(ix)?;
+            let insert = match (&row.into, row.action) {
+                (_, Some(_)) => String::new(),
+                (Some(path), None) if into => path.clone(),
+                _ => row.insert.clone(),
+            };
+            Some((open.session, open.trigger.start, insert, row.action))
+        }) else {
             return;
         };
         self.close_completion();
@@ -355,6 +464,11 @@ impl ClaudePanel {
                 input.replace(insert, window, cx);
                 input.focus(window, cx);
             });
+        }
+        match action {
+            Some(PanelCommand::Clear) => self.new_session(window, cx),
+            Some(PanelCommand::Resume) => self.open_history(true, window, cx),
+            None => {}
         }
         cx.notify();
     }
@@ -371,8 +485,22 @@ impl ClaudePanel {
             let selected = ix == open.selected;
             ui::menu_row(("claude-complete-row", ix), selected)
                 .h(px(ROW_HEIGHT))
-                .children(row.icon.map(ui::file_icon))
+                .children(row.icon.map(|icon| match icon {
+                    RowIcon::File(path) => ui::file_icon(path).into_any_element(),
+                    RowIcon::Glyph(path) => ui::glyph(path, theme::icon_size(), theme::text_soft()).into_any_element(),
+                }))
                 .child(div().flex_none().max_w_full().truncate().child(row.name.clone()))
+                .when(selected && !row.hint.is_empty(), |line| {
+                    line.child(
+                        div()
+                            .flex_none()
+                            .max_w(relative(0.3))
+                            .truncate()
+                            .text_size(theme::font_small())
+                            .text_color(theme::text_soft())
+                            .child(row.hint.clone()),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -382,7 +510,7 @@ impl ClaudePanel {
                         .text_color(if selected { theme::text_soft() } else { theme::muted() })
                         .child(row.detail.clone()),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| this.accept_completion(ix, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.accept_completion(ix, false, window, cx)))
         });
         let note = |text: &'static str| div().px_2().pb(px(6.)).text_color(theme::muted()).child(text);
         let body = if !open.rows.is_empty() {
@@ -393,14 +521,12 @@ impl ClaudePanel {
                 .track_scroll(&open.scroll)
                 .children(rows)
                 .into_any_element()
-        } else if open.trigger.query.is_empty() {
-            note("Type a part of the file's name or path").into_any_element()
         } else if open.searching {
             note("Searching…").into_any_element()
         } else {
             note("No file matches").into_any_element()
         };
-        let title = if files { "Files" } else { "Skills and commands" };
+        let title = if files { "Files and folders" } else { "Skills and commands" };
         let content = v_flex().w_full().child(popover_title(title)).child(body);
         let surface = div()
             .id("claude-complete")

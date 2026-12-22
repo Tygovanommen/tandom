@@ -102,6 +102,13 @@
 //! a terminal (`doctor`, `color`, `focus`, `reload-plugins`). It has no descriptions.
 //! [`ClaudeEvent::Commands`] passes the first list on without the last.
 //!
+//! The descriptions, and the whole list before any prompt was sent, come from the `initialize`
+//! control request of the SDKs, which [`read_catalog`] sends to a process of its own. Checked on
+//! 2026-12-22 (v2.1.355): the answer comes in about 0.1 s without a model call, and the CLI exits
+//! when stdin closes after it. `response.response` holds `commands` (`name`, `description`,
+//! `argumentHint`, and for some `aliases` and a shorter `menuDescription`) and `agents` (`name`,
+//! `description`). Its commands were those of `init`, the terminal-only ones included.
+//!
 //! # Model
 //!
 //! `--model <name>` is passed when a model is chosen; without it the CLI uses the user's default.
@@ -204,6 +211,7 @@ use wait_timeout::ChildExt;
 use base64::Engine;
 
 use crate::agent::{clean_model, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions, Question, QuestionOption, RateWindow};
+use crate::skills::{is_command_name, AgentEntry, Catalog, SlashCommand};
 use crate::proc::{collect_stderr, join_within, lock, terminate_owned, TERM_GRACE};
 use crate::state::{ClaudeConnection, McpServerConfig};
 use crate::text::{capped, one_line, str_field};
@@ -223,9 +231,10 @@ pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif",
 /// Longest tool summary, in characters: 80 and the "…" of a cut.
 const SUMMARY_CHARS: usize = 81;
 
-/// Longest failed-call output kept for the user to read, in characters: enough for a stack trace
-/// or a compiler's errors without letting a command that dumps megabytes bloat the conversation.
-const OUTPUT_CHARS: usize = 20_000;
+/// Longest input or output of a call kept for the user to read, in characters: enough for a stack
+/// trace or a compiler's errors without letting a command that dumps megabytes bloat the
+/// conversation.
+pub(crate) const OUTPUT_CHARS: usize = 20_000;
 
 // ---------------------------------------------------------------------------------------------
 // Parsing
@@ -353,6 +362,70 @@ fn init_commands(init: &Value) -> Option<Vec<String>> {
     Some(all.into_iter().filter(|name| !name.is_empty() && !terminal_only.contains(name)).map(String::from).collect())
 }
 
+/// How long the CLI gets to say what it offers.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// *blocking*. Asks the CLI what a prompt in `cwd` can use: its commands and subagents, with
+/// their descriptions (see "Slash commands" in the module docs). Runs a process of its own that
+/// starts no hooks and no MCP servers, saves no session and calls no model.
+pub fn read_catalog(cwd: &Path, options: &ClaudeOptions) -> Result<Catalog, String> {
+    let program = match &options.program {
+        Some(program) => program.clone(),
+        None => crate::env::find("claude").ok_or_else(|| NOT_FOUND.to_string())?,
+    };
+    let mut command = crate::env::command(&program);
+    command.current_dir(cwd).args(["-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose"]);
+    command.args(["--strict-mcp-config", "--no-session-persistence", "--settings", r#"{"disableAllHooks":true}"#]);
+    for dir in &options.add_dirs {
+        command.arg("--add-dir").arg(dir);
+    }
+    for name in env_to_remove(options.connection) {
+        command.env_remove(name);
+    }
+    let request = json!({ "type": "control_request", "request_id": "catalog", "request": { "subtype": "initialize" } });
+    let done = crate::proc::run(command, Some(format!("{request}\n").into_bytes()), CATALOG_TIMEOUT)
+        .map_err(|e| format!("Could not start Claude ({}): {e}", program.display()))?;
+    done.out().lines().find_map(parse_catalog).ok_or_else(|| format!("Claude did not list its commands: {}", capped(&done.err(), 300).unwrap_or_default()))
+}
+
+/// The [`Catalog`] in the CLI's answer to `initialize`; `None` for any other line.
+fn parse_catalog(line: &str) -> Option<Catalog> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value.get("type")?.as_str()? != "control_response" {
+        return None;
+    }
+    let answer = value.get("response")?.get("response")?;
+    let entries = |field: &str| answer.get(field).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let text = |entry: &Value, field: &str| {
+        let text = entry.get(field).and_then(Value::as_str).unwrap_or_default();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    answer.get("commands")?.as_array()?;
+    let commands = entries("commands")
+        .iter()
+        .map(|entry| {
+            let short = text(entry, "menuDescription");
+            SlashCommand {
+                name: text(entry, "name"),
+                description: if short.is_empty() { text(entry, "description") } else { short },
+                hint: text(entry, "argumentHint"),
+                aliases: entry
+                    .get("aliases")
+                    .and_then(Value::as_array)
+                    .map(|list| list.iter().filter_map(Value::as_str).map(String::from).collect())
+                    .unwrap_or_default(),
+            }
+        })
+        .filter(|command| is_command_name(&command.name))
+        .collect();
+    let agents = entries("agents")
+        .iter()
+        .map(|entry| AgentEntry { name: text(entry, "name"), description: text(entry, "description") })
+        .filter(|agent| is_command_name(&agent.name))
+        .collect();
+    Some(Catalog { commands, agents })
+}
+
 /// The CLI's task lines, as v2.1.332 prints them (checked on 2026-12-18 with a run that started
 /// a foreground and a background subagent):
 ///
@@ -461,10 +534,11 @@ fn parse_assistant(value: &Value, parent: Option<String>) -> Vec<ClaudeEvent> {
                 let input = block.get("input").unwrap_or(&Value::Null);
                 let summary = tool_summary(&name, input);
                 let lines = tool_line_counts(&name, input);
+                let detail = tool_detail(&name, input);
                 let id = str_field(block, "id").filter(|id| !id.is_empty()).map(String::from);
                 // its own task list (a subagent's is not shown)
                 let todo = if from_subagent { None } else { crate::todos::claude_tool_use(&name, id.as_deref(), input) };
-                events.push(ClaudeEvent::ToolUse { name, summary, id, parent: parent.clone(), lines });
+                events.push(ClaudeEvent::ToolUse { name, summary, id, parent: parent.clone(), lines, detail });
                 events.extend(todo.map(ClaudeEvent::Todo));
             }
             _ => {}
@@ -552,9 +626,8 @@ fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
             let text = tool_result_text(block);
             let server_url = crate::dev_server::announced_url(&text);
             let reason = is_error.then(|| one_line(&text, SUMMARY_CHARS)).filter(|r| !r.is_empty());
-            // The full result of a failed call, kept over its lines, so the user can open the row
-            // and read what actually went wrong, not just the one-line `reason`.
-            let output = is_error.then(|| capped(&text, OUTPUT_CHARS)).filter(|o| !o.is_empty());
+            // the full result, kept over its lines, so the user can open the row and read it
+            let output = capped(&text, OUTPUT_CHARS);
             let id = str_field(block, "tool_use_id").filter(|id| !id.is_empty()).map(String::from);
             // web pages the command opened through Tandom's `open`
             let opened = crate::browser_shim::opened_urls(&text).into_iter().map(ClaudeEvent::OpenUrl);
@@ -569,7 +642,7 @@ fn parse_user(value: &Value) -> Vec<ClaudeEvent> {
 }
 
 /// The text of a `tool_result` block: its `content` string, or its `text` blocks joined.
-fn tool_result_text(block: &Value) -> String {
+pub(crate) fn tool_result_text(block: &Value) -> String {
     match block.get("content") {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(parts)) => {
@@ -683,6 +756,41 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
         return text.trim().to_string();
     }
     one_line(text, SUMMARY_CHARS)
+}
+
+/// What a tool call was given, in full and over several lines, for the user to open under its
+/// row: the whole command, a subagent's prompt, the lines an edit takes out ("-") and puts in
+/// ("+"), the text of a new file, and for any other tool its input as "name: value" lines.
+/// `None` when there is nothing the row does not say already.
+pub fn tool_detail(name: &str, input: &Value) -> Option<String> {
+    let edit = |edit: &Value| {
+        let (old, new) = (str_field(edit, "old_string")?, str_field(edit, "new_string")?);
+        // both end in a newline, as in `tool_line_counts`
+        let (old, new) = (format!("{old}\n"), format!("{new}\n"));
+        let diff = similar::TextDiff::from_lines(&old, &new);
+        Some(diff.iter_all_changes().map(|change| format!("{} {change}", change.tag())).collect::<String>())
+    };
+    let text = match name {
+        "Bash" => str_field(input, "command")?.to_string(),
+        "Task" | "Agent" => str_field(input, "prompt")?.to_string(),
+        "Write" => str_field(input, "content")?.to_string(),
+        "Edit" => edit(input)?,
+        "MultiEdit" => input.get("edits")?.as_array()?.iter().filter_map(edit).collect::<Vec<_>>().join("\n"),
+        // its result repeats the questions, with the answers
+        "AskUserQuestion" => return None,
+        _ => input
+            .as_object()?
+            .iter()
+            .filter(|(key, _)| !matches!((name, key.as_str()), ("Read", "file_path") | ("NotebookEdit", "notebook_path")))
+            .map(|(key, value)| match value {
+                Value::String(text) => format!("{key}: {text}"),
+                Value::Array(_) | Value::Object(_) => format!("{key}: {}", serde_json::to_string_pretty(value).unwrap_or_default()),
+                other => format!("{key}: {other}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    capped(&text, OUTPUT_CHARS)
 }
 
 /// The lines an `Edit`, `MultiEdit` or `Write` call adds and removes, from its input: the old and
@@ -1733,15 +1841,37 @@ mod tests {
 
     fn tool_use(name: &str, input_json: &str) -> Vec<ClaudeEvent> {
         let content = format!(r#"[{{"type":"tool_use","id":"toolu_01","name":"{name}","input":{input_json}}}]"#);
-        parse_line(&assistant(&content, "null"))
+        // `tool_detail` has a test of its own
+        let mut events = parse_line(&assistant(&content, "null"));
+        for event in &mut events {
+            if let ClaudeEvent::ToolUse { detail, .. } = event {
+                *detail = None;
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn tool_details() {
+        let detail = |name: &str, input: Value| tool_detail(name, &input);
+        let long = format!("cd backend &&\n  php artisan test {}", "--filter=LoginTest ".repeat(20).trim());
+        assert_eq!(detail("Bash", json!({"command": long, "description": "Test"})), Some(long.clone()));
+        assert_eq!(detail("Agent", json!({"description": "Look", "prompt": "Find it.\nReport."})).as_deref(), Some("Find it.\nReport."));
+        assert_eq!(detail("Edit", json!({"old_string": "a\nb", "new_string": "a\nc"})).as_deref(), Some("  a\n- b\n+ c"));
+        assert_eq!(detail("Write", json!({"file_path": "/a", "content": "x\ny\n"})).as_deref(), Some("x\ny"));
+        assert_eq!(detail("Read", json!({"file_path": "/a"})), None);
+        assert_eq!(detail("Read", json!({"file_path": "/a", "limit": 5})).as_deref(), Some("limit: 5"));
+        assert_eq!(detail("mcp__docs__search", json!({"query": "rust"})).as_deref(), Some("query: rust"));
+        assert_eq!(detail("Bash", Value::Null), None);
+        assert_eq!(detail("Other", json!({})), None);
     }
 
     fn tool(name: &str, summary: &str) -> Vec<ClaudeEvent> {
-        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: Some("toolu_01".into()), parent: None, lines: None }]
+        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: Some("toolu_01".into()), parent: None, lines: None, detail: None }]
     }
 
     fn edited(name: &str, summary: &str, lines: (u32, u32)) -> Vec<ClaudeEvent> {
-        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: Some("toolu_01".into()), parent: None, lines: Some(lines) }]
+        vec![ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: Some("toolu_01".into()), parent: None, lines: Some(lines), detail: None }]
     }
 
     #[test]
@@ -1755,14 +1885,14 @@ mod tests {
         assert_eq!(counts("Bash", r#"{"command":"ls"}"#), None);
     }
 
-    fn result(ok: bool, reason: Option<&str>, id: &str) -> ClaudeEvent {
-        // For the short, single-line contents these tests use, the full `output` equals the
-        // one-line `reason`.
+    /// The result of a call that printed `output`; short and on one line, it is also the
+    /// `reason` of a failed one.
+    fn result(ok: bool, output: &str, id: &str) -> ClaudeEvent {
         ClaudeEvent::ToolResult {
             ok,
             server_url: None,
-            reason: reason.map(String::from),
-            output: reason.map(String::from),
+            reason: (!ok).then(|| output.into()),
+            output: Some(output.into()),
             id: Some(id.into()),
         }
     }
@@ -1804,6 +1934,34 @@ mod tests {
             r#"{"type":"system","subtype":"init","session_id":42}"#,
         ] {
             assert_eq!(parse_line(line), vec![ClaudeEvent::TurnBegan], "{line}");
+        }
+    }
+
+    #[test]
+    fn the_answer_to_initialize_gives_the_catalog() {
+        let line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"catalog","response":{"commands":[
+            {"name":"code-review","description":"A long story","menuDescription":"Review the diff","argumentHint":"[low|high]","aliases":["review"],"builtin":true},
+            {"name":"design:ux-copy","description":"Write\n  copy","argumentHint":""},{"name":"two words"},{"description":"no name"},7],
+            "agents":[{"name":"Explore","description":"Search"},{"name":""}]}}}"#
+            .replace('\n', " ");
+        let command = |name: &str, description: &str, hint: &str, aliases: &[&str]| SlashCommand {
+            name: name.into(),
+            description: description.into(),
+            hint: hint.into(),
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+        };
+        assert_eq!(
+            parse_catalog(&line),
+            Some(Catalog {
+                commands: vec![
+                    command("code-review", "Review the diff", "[low|high]", &["review"]),
+                    command("design:ux-copy", "Write copy", "", &[]),
+                ],
+                agents: vec![AgentEntry { name: "Explore".into(), description: "Search".into() }],
+            })
+        );
+        for other in ["", "no json", r#"{"type":"system","subtype":"init"}"#, r#"{"type":"control_response","response":{"subtype":"error","error":"x"}}"#] {
+            assert_eq!(parse_catalog(other), None, "{other}");
         }
     }
 
@@ -1880,8 +2038,8 @@ mod tests {
             parse_line(&assistant(&content, "null")),
             vec![
                 ClaudeEvent::Text("I'll check.".into()),
-                ClaudeEvent::ToolUse { name: "Read".into(), summary: "/p/acme/main/backend/composer.json".into(), id: Some("toolu_01".into()), parent: None, lines: None },
-                ClaudeEvent::ToolUse { name: "Bash".into(), summary: "git status".into(), id: Some("toolu_02".into()), parent: None, lines: None },
+                ClaudeEvent::ToolUse { name: "Read".into(), summary: "/p/acme/main/backend/composer.json".into(), id: Some("toolu_01".into()), parent: None, lines: None, detail: None },
+                ClaudeEvent::ToolUse { name: "Bash".into(), summary: "git status".into(), id: Some("toolu_02".into()), parent: None, lines: None, detail: Some("git status".into()) },
             ]
         );
     }
@@ -1970,7 +2128,7 @@ mod tests {
         assert_eq!(
             parse_line(created),
             vec![
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: Some("toolu_013".into()) },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: Some("Task #1 created successfully: Alpha step".into()), id: Some("toolu_013".into()) },
                 ClaudeEvent::Todo(TodoStep::Created { call: "toolu_013".into(), id: "1".into(), text: Some("Alpha step".into()) }),
             ]
         );
@@ -1991,10 +2149,10 @@ mod tests {
     #[test]
     fn tool_result_gives_tool_result() {
         let ok = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":"{\n  \"name\": \"acme/backend\"\n}"}]"#);
-        assert_eq!(parse_line(&ok), vec![result(true, None, "toolu_01")]);
+        assert_eq!(parse_line(&ok), vec![result(true, "{\n  \"name\": \"acme/backend\"\n}", "toolu_01")]);
 
         let explicit = user(r#"[{"tool_use_id":"toolu_01","type":"tool_result","content":[{"type":"text","text":"done"}],"is_error":false}]"#);
-        assert_eq!(parse_line(&explicit), vec![result(true, None, "toolu_01")]);
+        assert_eq!(parse_line(&explicit), vec![result(true, "done", "toolu_01")]);
 
         let denied = user(
             r#"[{"type":"tool_result","content":"Claude requested permissions to use Bash, but you haven't granted it yet.","is_error":true,"tool_use_id":"toolu_02"}]"#,
@@ -2016,8 +2174,8 @@ mod tests {
         assert_eq!(
             parse_line(&two),
             vec![
-                result(true, None, "a"),
-                result(false, Some("y"), "b"),
+                result(true, "x", "a"),
+                result(false, "y", "b"),
             ]
         );
     }
@@ -2034,7 +2192,7 @@ mod tests {
 
         // whitespace-only content gives no reason, not an empty one
         let blank = user(r#"[{"type":"tool_result","tool_use_id":"t","content":"   ","is_error":true}]"#);
-        assert_eq!(parse_line(&blank), vec![result(false, None, "t")]);
+        assert_eq!(parse_line(&blank), vec![ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None, output: None, id: Some("t".into()) }]);
     }
 
     #[test]
@@ -2043,12 +2201,12 @@ mod tests {
             r#"[{"tool_use_id":"t","type":"tool_result","content":"  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/\n"}]"#,
         );
         let url = Some("http://localhost:5173/".to_string());
-        assert_eq!(parse_line(&vite), vec![ClaudeEvent::ToolResult { ok: true, server_url: url.clone(), reason: None, output: None, id: Some("t".into()) }]);
+        assert_eq!(parse_line(&vite), vec![ClaudeEvent::ToolResult { ok: true, server_url: url.clone(), reason: None, output: Some("  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/".into()), id: Some("t".into()) }]);
 
         let in_parts = user(
             r#"[{"tool_use_id":"t","type":"tool_result","content":[{"type":"text","text":"<stdout>\n  ➜  Local:   http://localhost:5173/\n</stdout>"}]}]"#,
         );
-        assert_eq!(parse_line(&in_parts), vec![ClaudeEvent::ToolResult { ok: true, server_url: url, reason: None, output: None, id: Some("t".into()) }]);
+        assert_eq!(parse_line(&in_parts), vec![ClaudeEvent::ToolResult { ok: true, server_url: url, reason: None, output: Some("<stdout>\n  ➜  Local:   http://localhost:5173/\n</stdout>".into()), id: Some("t".into()) }]);
     }
 
     #[test]
@@ -2068,14 +2226,14 @@ mod tests {
         // a subagent's call names the call that started it
         assert_eq!(
             parse_line(&tools),
-            vec![ClaudeEvent::ToolUse { name: "Grep".into(), summary: "login".into(), id: Some("t".into()), parent: Some("toolu_parent".into()), lines: None }]
+            vec![ClaudeEvent::ToolUse { name: "Grep".into(), summary: "login".into(), id: Some("t".into()), parent: Some("toolu_parent".into()), lines: None, detail: Some("pattern: login".into()) }]
         );
 
         let streamed = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sub"}},"session_id":"s1","parent_tool_use_id":"toolu_parent"}"#;
         assert_eq!(parse_line(streamed), vec![]);
 
         let result = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"3 files"}]},"parent_tool_use_id":"toolu_parent","session_id":"s1"}"#;
-        assert_eq!(parse_line(result), vec![self::result(true, None, "t")]);
+        assert_eq!(parse_line(result), vec![self::result(true, "3 files", "t")]);
     }
 
     #[test]
@@ -2485,6 +2643,7 @@ mod tests {
             id: None,
             parent: parent.map(String::from),
             lines: None,
+            detail: None,
         };
         assert!(is_turn_output(&call(None)));
         assert!(!is_turn_output(&call(Some("agent"))));
@@ -2955,8 +3114,8 @@ done
                 ClaudeEvent::TextDelta("Let me look ".into()),
                 ClaudeEvent::TextDelta("at the code.".into()),
                 ClaudeEvent::Text("Let me look at the code.".into()),
-                ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into(), id: Some("t1".into()), parent: None, lines: None },
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: Some("t1".into()) },
+                ClaudeEvent::ToolUse { name: "Read".into(), summary: "backend/composer.json".into(), id: Some("t1".into()), parent: None, lines: None, detail: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: Some("{}".into()), id: Some("t1".into()) },
                 ClaudeEvent::Done { ok: true, cost_usd: Some(0.0123), denied_tools: Vec::new() },
             ]
         }
@@ -3224,7 +3383,7 @@ done
             fake.session.respond_permission(request_id, true, input);
             assert_eq!(
                 fake.until_done(),
-                vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: Some("t9".into()) }, ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: Vec::new() }]
+                vec![ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: Some("removed".into()), id: Some("t9".into()) }, ClaudeEvent::Done { ok: true, cost_usd: Some(0.001), denied_tools: Vec::new() }]
             );
 
             let stdin = fake.log("stdin.log");

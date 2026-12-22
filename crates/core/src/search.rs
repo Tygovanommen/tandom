@@ -37,6 +37,8 @@ pub struct FileHit {
     pub root: usize,
     /// The path relative to its root, with `/` separators.
     pub rel: String,
+    /// It is a folder ([`find_paths_cancellable`] and [`list_folder`] only).
+    pub is_dir: bool,
     /// Higher is better.
     pub score: i32,
     /// Character indexes into `rel` of the matched characters, ascending (for highlighting).
@@ -105,14 +107,26 @@ pub fn find_files(roots: &[PathBuf], query: &str, limit: usize) -> Vec<FileHit> 
 /// [`find_files`] that stops early (returning what it has, unsorted work is dropped) once
 /// `cancel` is set.
 pub fn find_files_cancellable(roots: &[PathBuf], query: &str, limit: usize, cancel: &AtomicBool) -> Vec<FileHit> {
+    find_entries(roots, query, limit, cancel, false)
+}
+
+/// [`find_files_cancellable`] that finds folders too.
+pub fn find_paths_cancellable(roots: &[PathBuf], query: &str, limit: usize, cancel: &AtomicBool) -> Vec<FileHit> {
+    find_entries(roots, query, limit, cancel, true)
+}
+
+fn find_entries(roots: &[PathBuf], query: &str, limit: usize, cancel: &AtomicBool, folders: bool) -> Vec<FileHit> {
     let needle: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
     if needle.is_empty() || limit == 0 {
         return Vec::new();
     }
     let mut hits = Vec::new();
-    walk(roots, cancel, |root, path, rel| {
+    walk_entries(roots, cancel, MAX_DEPTH + 1, |root, path, rel, is_dir| {
+        if is_dir && !folders {
+            return true;
+        }
         if let Some((score, positions)) = fuzzy_score(&needle, rel) {
-            hits.push(FileHit { path: path.to_path_buf(), root, rel: rel.to_string(), score, positions });
+            hits.push(FileHit { path: path.to_path_buf(), root, rel: rel.to_string(), is_dir, score, positions });
         }
         true
     });
@@ -124,6 +138,59 @@ pub fn find_files_cancellable(roots: &[PathBuf], query: &str, limit: usize, canc
     });
     hits.truncate(limit);
     hits
+}
+
+/// What is directly in `folder` and would be searched: folders first, each in name order.
+pub fn list_folder(folder: &Path) -> Vec<FileHit> {
+    let mut hits = Vec::new();
+    walk_entries(&[folder.to_path_buf()], &AtomicBool::new(false), 1, |root, path, rel, is_dir| {
+        hits.push(FileHit { path: path.to_path_buf(), root, rel: rel.to_string(), is_dir, score: 0, positions: Vec::new() });
+        true
+    });
+    // stable: the walk is in name order
+    hits.sort_by_key(|hit| !hit.is_dir);
+    hits
+}
+
+/// The files and folders to offer for a path typed so far. `base` is what the path is relative
+/// to; `roots` are the folders that are searched.
+///
+/// Nothing typed: what is in the only root, or the roots themselves when there are more. A folder
+/// (`src/`): what is in it. A folder and a part of a name (`src/us`): what matches inside that
+/// folder. Anything else, or when that finds nothing: the best matches under all roots.
+pub fn complete_path(base: &Path, roots: &[PathBuf], typed: &str, limit: usize, cancel: &AtomicBool) -> Vec<FileHit> {
+    if typed.is_empty() {
+        if let [root] = roots {
+            return list_folder(root);
+        }
+        return roots
+            .iter()
+            .enumerate()
+            .map(|(ix, root)| FileHit {
+                path: root.clone(),
+                root: ix,
+                rel: root.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                is_dir: true,
+                score: 0,
+                positions: Vec::new(),
+            })
+            .collect();
+    }
+    if let Some(slash) = typed.rfind('/') {
+        // with its slash, so that `/` is the disk's root and not nothing
+        let (folder, name) = typed.split_at(slash + 1);
+        let folder = base.join(folder);
+        // not out of the ticket: `/` or `../` would search the whole disk
+        let inside = !folder.components().any(|part| part == std::path::Component::ParentDir)
+            && std::iter::once(base).chain(roots.iter().map(PathBuf::as_path)).any(|known| folder.starts_with(known));
+        if inside && folder.is_dir() {
+            let hits = if name.is_empty() { list_folder(&folder) } else { find_paths_cancellable(&[folder], name, limit, cancel) };
+            if !hits.is_empty() || name.is_empty() {
+                return hits;
+            }
+        }
+    }
+    find_paths_cancellable(roots, typed, limit, cancel)
 }
 
 /// Lines under `roots` that contain `query` (as typed, ignoring case), in walk order so hits of
@@ -330,6 +397,16 @@ fn skip_file(name: &str) -> bool {
 /// above apply everywhere. Links to folders are not followed (no cycles, and nothing outside the
 /// roots).
 fn walk(roots: &[PathBuf], cancel: &AtomicBool, mut visit: impl FnMut(usize, &Path, &str) -> bool) {
+    walk_entries(roots, cancel, MAX_DEPTH + 1, |root, path, rel, is_dir| is_dir || visit(root, path, rel));
+}
+
+/// [`walk`] that visits the folders too (the last argument tells), `max_depth` levels deep.
+fn walk_entries(
+    roots: &[PathBuf],
+    cancel: &AtomicBool,
+    max_depth: usize,
+    mut visit: impl FnMut(usize, &Path, &str, bool) -> bool,
+) {
     for (root_ix, root) in roots.iter().enumerate() {
         let mut walked = 0usize;
         let filter_root = root.clone();
@@ -339,7 +416,7 @@ fn walk(roots: &[PathBuf], cancel: &AtomicBool, mut visit: impl FnMut(usize, &Pa
             // Only what git ignores, not ripgrep's own .ignore files.
             .ignore(false)
             .follow_links(false)
-            .max_depth(Some(MAX_DEPTH + 1))
+            .max_depth(Some(max_depth))
             .sort_by_file_name(|a, b| a.cmp(b))
             .filter_entry(move |entry| {
                 if entry.depth() == 0 || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
@@ -367,10 +444,16 @@ fn walk(roots: &[PathBuf], cancel: &AtomicBool, mut visit: impl FnMut(usize, &Pa
                 continue;
             };
             let path = entry.path();
+            if kind.is_dir() {
+                if !visit(root_ix, path, &rel_path(root, path), true) {
+                    return;
+                }
+                continue;
+            }
             if !(kind.is_file() || (kind.is_symlink() && path.is_file())) || skip_file(&entry.file_name().to_string_lossy()) {
                 continue;
             }
-            if !visit(root_ix, path, &rel_path(root, path)) {
+            if !visit(root_ix, path, &rel_path(root, path), false) {
                 return;
             }
         }
@@ -656,6 +739,29 @@ mod tests {
         }
         assert_eq!(hits.iter().find(|h| h.rel == "pages/login.vue").map(|h| h.root), Some(1));
         assert!(hits.iter().all(|h| h.path == roots[h.root].join(&h.rel)));
+    }
+
+    #[test]
+    fn a_path_is_completed_by_browsing_and_by_searching() {
+        let (tmp, roots) = fixture();
+        let complete = |roots: &[PathBuf], typed: &str| complete_path(tmp.path(), roots, typed, 30, &AtomicBool::new(false));
+        // nothing typed: the repos, or what is in the only one, folders first and no node_modules
+        assert_eq!(rels(&complete(&roots, "")), ["backend", "frontend"]);
+        assert_eq!(rels(&complete(&roots[1..], "")), ["composables", "pages", "nuxt.config.ts"]);
+        // into a folder, and a name in it
+        let inside = complete(&roots, "frontend/");
+        assert_eq!(rels(&inside), ["composables", "pages", "nuxt.config.ts"]);
+        assert!(inside[0].is_dir && !inside[2].is_dir);
+        assert_eq!(complete(&roots, "backend/app/us")[0].path, roots[0].join("app/Models/User.php"));
+        // a path relative to a repo is found too, and folders by name
+        assert_eq!(complete(&roots, "routes/api")[0].path, roots[0].join("routes/api.php"));
+        assert!(complete(&roots, "models").iter().any(|hit| hit.is_dir && hit.rel == "app/Models"));
+        // never out of the ticket
+        for typed in ["/", "../", "/etc/", "backend/../../"] {
+            assert!(complete(&roots, typed).iter().all(|hit| roots.iter().any(|root| hit.path.starts_with(root))), "{typed}");
+        }
+        // searching files still gives only files
+        assert!(find_files(&roots, "models", 30).iter().all(|hit| !hit.is_dir));
     }
 
     #[test]

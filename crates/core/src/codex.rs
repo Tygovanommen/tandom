@@ -63,9 +63,9 @@ use serde_json::Value;
 use crate::agent::{Attachment, ClaudeEvent, ClaudeOptions, PastSession, Provider, TranscriptItem};
 use crate::state::McpServerConfig;
 use crate::agent::clean_model;
-use crate::claude::{IMAGE_MEDIA_TYPES, MAX_IMAGE_BYTES};
+use crate::claude::{tool_detail, tool_result_text, IMAGE_MEDIA_TYPES, MAX_IMAGE_BYTES, OUTPUT_CHARS};
 use crate::proc::{collect_stderr, join_within, lock, signal, terminate, TERM_GRACE};
-use crate::text::{one_line, str_field};
+use crate::text::{capped, one_line, str_field};
 
 /// The error when no `codex` program can be found.
 pub const NOT_FOUND: &str =
@@ -295,7 +295,11 @@ impl Parser {
                 _ => "",
             };
             let server_url = crate::dev_server::announced_url(output);
-            events.extend((0..rows).map(|_| ClaudeEvent::ToolResult { ok, server_url: server_url.clone(), reason: None, output: None, id: None }));
+            let shown = match str_field(item, "type") {
+                Some("mcp_tool_call") => mcp_output(item),
+                _ => capped(output, OUTPUT_CHARS),
+            };
+            events.extend((0..rows).map(|_| ClaudeEvent::ToolResult { ok, server_url: server_url.clone(), reason: None, output: shown.clone(), id: None }));
             // web pages the command opened through Tandom's `open`
             events.extend(crate::browser_shim::opened_urls(output).into_iter().map(ClaudeEvent::OpenUrl));
         }
@@ -305,9 +309,13 @@ impl Parser {
 
 /// The tool rows an item gives when it starts; none for items that are not tool calls.
 fn tool_uses(item: &Value) -> Vec<ClaudeEvent> {
-    let tool = |name: &str, summary: String| ClaudeEvent::ToolUse { name: name.to_string(), summary, id: None, parent: None, lines: None };
+    let tool = |name: &str, summary: String| ClaudeEvent::ToolUse { name: name.to_string(), summary, id: None, parent: None, lines: None, detail: None };
+    let detailed = |name: &str, summary: String, detail: Option<String>| ClaudeEvent::ToolUse { name: name.to_string(), summary, id: None, parent: None, lines: None, detail };
     match str_field(item, "type") {
-        Some("command_execution") => vec![tool("Bash", one_line(&shell_command(str_field(item, "command").unwrap_or_default()), SUMMARY_CHARS))],
+        Some("command_execution") => {
+            let command = shell_command(str_field(item, "command").unwrap_or_default());
+            vec![detailed("Bash", one_line(&command, SUMMARY_CHARS), capped(&command, OUTPUT_CHARS))]
+        }
         Some("file_change") => item
             .get("changes")
             .and_then(Value::as_array)
@@ -321,11 +329,20 @@ fn tool_uses(item: &Value) -> Vec<ClaudeEvent> {
         Some("mcp_tool_call") => {
             let server = str_field(item, "server").unwrap_or_default();
             let name = str_field(item, "tool").unwrap_or_default();
-            vec![tool(&format!("mcp__{server}__{name}"), String::new())]
+            let name = format!("mcp__{server}__{name}");
+            let detail = item.get("arguments").and_then(|arguments| tool_detail(&name, arguments));
+            vec![detailed(&name, String::new(), detail)]
         }
         Some("web_search") => vec![tool("WebSearch", one_line(str_field(item, "query").unwrap_or_default(), SUMMARY_CHARS))],
         _ => Vec::new(),
     }
+}
+
+/// What an MCP call gave back: the text of its `result.content` blocks, or its `error.message`.
+fn mcp_output(item: &Value) -> Option<String> {
+    let error = item.get("error").and_then(|error| str_field(error, "message"));
+    let text = error.map(String::from).or_else(|| item.get("result").map(tool_result_text))?;
+    capped(&text, OUTPUT_CHARS)
 }
 
 /// Whether a finished tool item succeeded.
@@ -999,7 +1016,7 @@ pub fn list_past_sessions_in(sessions_dir: &Path, cwd: &Path) -> Vec<PastSession
         if !wanted.contains(&folder) || out.iter().any(|known| known.id == id) {
             continue;
         }
-        let Some(title) = first_prompt(&path) else {
+        let Some(first) = first_prompt(&path) else {
             continue;
         };
         let modified_unix = std::fs::metadata(&path)
@@ -1008,7 +1025,8 @@ pub fn list_past_sessions_in(sessions_dir: &Path, cwd: &Path) -> Vec<PastSession
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        out.push(PastSession { id, title, modified_unix, provider: Provider::Codex });
+        let latest = crate::history::find_in_tail(&path, prompt_text);
+        out.push(crate::history::past_session(Provider::Codex, id, &first, latest, modified_unix));
     }
     out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.id.cmp(&b.id)));
     out
@@ -1081,14 +1099,15 @@ fn transcript_items(line: &str, out: &mut Vec<TranscriptItem>) {
                 _ => String::new(),
             };
             let ok = item.get("exit_code").and_then(Value::as_i64) == Some(0);
-            out.push(TranscriptItem::Tool { name: "Bash".to_string(), summary: one_line(&command, SUMMARY_CHARS), ok });
+            let output = str_field(&item, "aggregated_output").and_then(|text| capped(text, OUTPUT_CHARS));
+            out.push(TranscriptItem::Tool { name: "Bash".to_string(), summary: one_line(&command, SUMMARY_CHARS), ok, detail: capped(&command, OUTPUT_CHARS), output });
         }
         Some("FileChange") => {
             let ok = str_field(&item, "status") == Some("completed");
             if let Some(changes) = item.get("changes").and_then(Value::as_object) {
                 for (path, change) in changes {
                     let name = change_tool(str_field(change, "type"));
-                    out.push(TranscriptItem::Tool { name: name.to_string(), summary: path.clone(), ok });
+                    out.push(TranscriptItem::Tool { name: name.to_string(), summary: path.clone(), ok, detail: None, output: None });
                 }
             }
         }
@@ -1189,8 +1208,7 @@ fn session_meta(path: &Path, names: Option<&[String]>) -> Option<(String, PathBu
     (!id.is_empty()).then(|| (id, crate::links::normalize(Path::new(cwd))))
 }
 
-/// The first prompt of a rollout file, on one line, at most 60 characters; `None` when there
-/// is none in its first 400 lines.
+/// The first prompt of a rollout file; `None` when there is none in its first 400 lines.
 fn first_prompt(path: &Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file);
@@ -1200,19 +1218,21 @@ fn first_prompt(path: &Path) -> Option<String> {
         if reader.read_until(b'\n', &mut line).ok()? == 0 {
             return None;
         }
-        let mut found = Vec::new();
-        transcript_items(&String::from_utf8_lossy(&line), &mut found);
-        if let Some(TranscriptItem::User(text)) = found.into_iter().next() {
-            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if line.chars().count() <= 60 {
-                return Some(line);
-            }
-            let mut cut: String = line.chars().take(59).collect();
-            cut.push('…');
-            return Some(cut);
+        if let Some(text) = prompt_text(&String::from_utf8_lossy(&line)) {
+            return Some(text);
         }
     }
     None
+}
+
+/// The prompt in one rollout line, when it is one.
+fn prompt_text(line: &str) -> Option<String> {
+    let mut found = Vec::new();
+    transcript_items(line, &mut found);
+    match found.into_iter().next() {
+        Some(TranscriptItem::User(text)) => Some(text),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1240,7 +1260,9 @@ mod tests {
     }
 
     fn tool(name: &str, summary: &str) -> ClaudeEvent {
-        ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: None, parent: None, lines: None }
+        // the commands of these tests are short: opened, the row shows the same
+        let detail = (name == "Bash").then(|| summary.to_string());
+        ClaudeEvent::ToolUse { name: name.into(), summary: summary.into(), id: None, parent: None, lines: None, detail }
     }
 
     // The published shape of the item; no run printed one (see `crate::todos`).
@@ -1267,9 +1289,9 @@ mod tests {
                 ClaudeEvent::SessionStarted { session_id: "01a28593-b11d-78f2-9c11-d96984d384d4".into(), model: None },
                 ClaudeEvent::Text("I’ll read `a.txt` and then run `ls` in the workspace.".into()),
                 tool("Bash", "cat a.txt"),
-                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: None },
+                ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: Some("hello".into()), id: None },
                 tool("Bash", "ls"),
-                ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None, output: None, id: None },
+                ClaudeEvent::ToolResult { ok: false, server_url: None, reason: None, output: Some("a.txt".into()), id: None },
                 tool("Write", "/private/tmp/codex-probe/b.txt"),
                 tool("Edit", "/private/tmp/codex-probe/a.txt"),
                 ClaudeEvent::ToolResult { ok: true, server_url: None, reason: None, output: None, id: None },
@@ -1315,7 +1337,19 @@ mod tests {
         let mut parser = Parser::default();
         parser.line(r#"{"type":"item.started","item":{"id":"c","type":"command_execution","command":"/bin/zsh -lc 'npm run dev'","status":"in_progress"}}"#);
         let done = r#"{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"/bin/zsh -lc 'npm run dev'","aggregated_output":"  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/\n","exit_code":0,"status":"completed"}}"#;
-        assert_eq!(parser.line(done), vec![ClaudeEvent::ToolResult { ok: true, server_url: Some("http://localhost:5173/".into()), reason: None, output: None, id: None }]);
+        assert_eq!(parser.line(done), vec![ClaudeEvent::ToolResult { ok: true, server_url: Some("http://localhost:5173/".into()), reason: None, output: Some("  VITE v5.0.0  ready in 300 ms\n\n  ➜  Local:   http://localhost:5173/".into()), id: None }]);
+    }
+
+    // The published shape of the item; no run printed one.
+    #[test]
+    fn an_mcp_call_keeps_its_input_and_result() {
+        let mut parser = Parser::default();
+        let started = r#"{"type":"item.started","item":{"id":"m","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"query":"gpui"},"status":"in_progress"}}"#;
+        assert!(matches!(&parser.line(started)[0], ClaudeEvent::ToolUse { detail: Some(detail), .. } if detail == "query: gpui"));
+        let done = r#"{"type":"item.completed","item":{"id":"m","type":"mcp_tool_call","server":"docs","tool":"search","result":{"content":[{"type":"text","text":"2 pages"}]},"error":null,"status":"completed"}}"#;
+        assert!(matches!(&parser.line(done)[0], ClaudeEvent::ToolResult { ok: true, output: Some(output), .. } if output == "2 pages"));
+        let failed = r#"{"type":"item.completed","item":{"id":"n","type":"mcp_tool_call","server":"docs","tool":"search","result":null,"error":{"message":"no server"},"status":"failed"}}"#;
+        assert!(matches!(&parser.line(failed)[1], ClaudeEvent::ToolResult { ok: false, output: Some(output), .. } if output == "no server"));
     }
 
     #[test]
@@ -1416,7 +1450,7 @@ mod tests {
             r#"{"type":"event_msg","payload":{"type":"task_started"}}"#.to_string(),
             r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"local_image","path":"/tmp/red.png"},{"type":"text","text":"Read a.txt and tell me\nits content\n"}]}}}"#.to_string(),
             r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"item_completed"}]}}"#.to_string(),
-            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","command":["/bin/zsh","-lc","cat a.txt"],"exit_code":0,"status":"completed"}}}"#.to_string(),
+            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","command":["/bin/zsh","-lc","cat a.txt"],"aggregated_output":"red\n","exit_code":0,"status":"completed"}}}"#.to_string(),
             r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","changes":{"/p/b.txt":{"type":"add","content":"red\n"}},"status":"completed"}}}"#.to_string(),
             r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"Text","text":"hello"}],"phase":"final_answer"}}}"#.to_string(),
         ];
@@ -1440,13 +1474,14 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].id.as_str(), found[0].title.as_str()), ("aaa-1", "Read a.txt and tell me its content"));
         assert_eq!(found[0].provider, Provider::Codex);
+        assert_eq!(found[0].last_prompt, None);
 
         assert_eq!(
             load_transcript_in(&sessions, "aaa-1"),
             vec![
                 TranscriptItem::User("Read a.txt and tell me\nits content".into()),
-                TranscriptItem::Tool { name: "Bash".into(), summary: "cat a.txt".into(), ok: true },
-                TranscriptItem::Tool { name: "Write".into(), summary: "/p/b.txt".into(), ok: true },
+                TranscriptItem::Tool { name: "Bash".into(), summary: "cat a.txt".into(), ok: true, detail: Some("cat a.txt".into()), output: Some("red".into()) },
+                TranscriptItem::Tool { name: "Write".into(), summary: "/p/b.txt".into(), ok: true, detail: None, output: None },
                 TranscriptItem::Assistant("hello".into()),
             ]
         );

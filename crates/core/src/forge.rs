@@ -4,20 +4,18 @@
 //! The account is the one of the host's own CLI, `gh` for GitHub and `glab` for GitLab: they
 //! keep their token in the keychain and work for GitHub Enterprise and self-hosted GitLab, so
 //! this app stores no tokens. Bitbucket has no such CLI: there it is the login git's credential
-//! helper keeps for bitbucket.org (see [`bitbucket`]). Without the CLI, or when it is not logged
-//! in, the user gets the command to run, and can always paste a URL instead.
+//! helper keeps for bitbucket.org (see [`bitbucket`]). The app signs in to them itself
+//! ([`login`]); without any the user can always paste a URL instead.
 
-use std::io::Read;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
-use wait_timeout::ChildExt;
 
 use crate::{env, git};
 
 pub mod bitbucket;
+pub mod login;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -226,8 +224,8 @@ pub fn list_repos(forge: Forge, host: &str) -> Result<Vec<RemoteRepo>, String> {
     if forge == Forge::Bitbucket {
         return bitbucket::list_repos();
     }
-    let cli = env::find(forge.cli()).ok_or_else(|| format!("{} is not installed ({})", forge.cli(), forge.install_hint()))?;
     let host = clean_host(forge, host);
+    let cli = env::find(forge.cli()).ok_or_else(|| format!("{} is not installed ({})", forge.cli(), forge.install_hint()))?;
     let (ok, out, err) = match forge {
         Forge::GitHub => run_cli(
             &cli,
@@ -251,7 +249,7 @@ pub fn list_repos(forge: Forge, host: &str) -> Result<Vec<RemoteRepo>, String> {
 fn parse_repos(forge: Forge, out: &str) -> Result<Vec<RemoteRepo>, String> {
     let mut repos = Vec::new();
     for page in serde_json::Deserializer::from_str(out).into_iter::<Value>() {
-        let page = page.map_err(|e| format!("Unexpected answer from {}: {e}", forge.cli()))?;
+        let page = page.map_err(|e| format!("Unexpected answer from {}: {e}", forge.label()))?;
         let Some(items) = page.as_array() else {
             continue;
         };
@@ -338,7 +336,7 @@ pub fn explain_remote_error(url: &str, message: &str) -> String {
     } else if lower.contains("could not resolve hostname") || lower.contains("could not resolve host") {
         format!("Can't find host {host}. Check the URL and your network or VPN.")
     } else if lower.contains("could not read username") || lower.contains("authentication failed") {
-        format!("{host} wants a login for HTTPS. Clone over SSH, or log in with the host's CLI (gh auth login, glab auth login) or a credential helper (a Bitbucket API token).")
+        format!("{host} wants a login for HTTPS. Sign in to it in Settings → Git accounts, or clone over SSH.")
     } else if lower.contains("repository not found") || lower.contains("does not appear to be a git repository") || lower.contains("error: 404") {
         format!("No repository at {url}, or your account can't see it. {first}")
     } else if lower.contains("connection refused") || lower.contains("connection timed out") || lower.contains("operation timed out") {
@@ -386,42 +384,19 @@ pub(crate) fn run_cli(cli: &Path, args: &[&str], gitlab_host: Option<&str>) -> (
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .env("GLAB_NO_PROMPT", "1")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("NO_COLOR", "1");
     if let Some(host) = gitlab_host {
         cmd.env("GITLAB_HOST", host);
     }
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => return (false, String::new(), format!("could not run {}: {e}", cli.display())),
-    };
-    let mut so = child.stdout.take().unwrap();
-    let mut se = child.stderr.take().unwrap();
-    let t_out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = so.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = se.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
-    let ok = match child.wait_timeout(CLI_TIMEOUT) {
-        Ok(Some(status)) => status.success(),
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            false
-        }
-    };
-    (ok, t_out.join().unwrap_or_default(), t_err.join().unwrap_or_default())
+    match crate::proc::run(cmd, None, CLI_TIMEOUT) {
+        Ok(done) => (done.ok(), done.out(), done.err()),
+        Err(e) => (false, String::new(), format!("could not run {}: {e}", cli.display())),
+    }
 }
 
+/// The first line that says something: glab puts `ERROR` on a line of its own.
 pub(crate) fn first_line(text: &str) -> String {
-    text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
+    text.lines().map(str::trim).find(|l| !l.is_empty() && *l != "ERROR").unwrap_or("").to_string()
 }
 
 /// `text` as one word for a POSIX shell.

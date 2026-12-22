@@ -111,8 +111,8 @@ pub(super) struct ToolRow {
     pub(super) pending_permission: Option<PendingPermission>,
     /// The user clicked Deny on this call's permission prompt, or skipped its questions.
     pub(super) declined: bool,
-    /// Its questions wait for the user (the session's [`questions::Asking`]).
-    pub(super) asking: bool,
+    /// Its questions wait for the user: the request id of their [`questions::Asking`].
+    pub(super) asking: Option<String>,
     /// Why it failed, one line, when `ok` is `Some(false)` and the CLI said why (not a permission
     /// denial, shown instead by `denied`/`declined`); `None` otherwise.
     pub(super) fail_reason: Option<String>,
@@ -252,8 +252,9 @@ pub(super) struct Session {
     pub(super) todos: api::TodoList,
     /// That card shows only its header.
     pub(super) todos_folded: bool,
-    /// Questions Claude waits on, for the card above the input.
-    pub(super) asking: Option<questions::Asking>,
+    /// Questions Claude waits on, for the card above the input: the first is shown, the others
+    /// (a subagent can ask as well) wait for their turn.
+    pub(super) asking: std::collections::VecDeque<questions::Asking>,
     pub(super) _input_events: Subscription,
 }
 
@@ -346,8 +347,9 @@ impl ClaudePanel {
         };
         let mut sessions_changed = false;
         let mut ended: Option<TurnEnd> = None;
-        // A tool call just asked for permission: tell the shell so it can notify.
-        let mut needs_permission: Option<ClaudePanelEvent> = None;
+        // A tool call just asked for permission, or Claude asked a question: tell the shell so
+        // it can notify.
+        let mut needs_user: Option<ClaudePanelEvent> = None;
         // only a report of a background task is owed: see if its turn comes
         let mut await_report = false;
         // A dev server Claude started, to open in a browser tab.
@@ -415,7 +417,7 @@ impl ClaudePanel {
                     denied: false,
                     pending_permission: None,
                     declined: false,
-                    asking: false,
+                    asking: None,
                     fail_reason: None,
                     fail_output: None,
                     output_open: false,
@@ -426,23 +428,21 @@ impl ClaudePanel {
                 };
                 push_call_row(&mut session.items, row);
             }
-            ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input } => {
+            ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input, tool_use_id } => {
                 session.streaming = None;
+                // What is asked, from the request itself: the card must never show another call
+                // than the one that gets the permission.
+                let line = logic::tool_line(&tool_name, &summary, &roots);
+                let action = permission_summary(&line);
                 // the row of the call that asked, if its ToolUse already arrived (the expected
-                // order); else a safety net so the ask is not silently lost
-                let open = session.items.iter_mut().rev().find_map(|item| match item {
-                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| row.ok.is_none()),
-                    _ => None,
-                });
-                let action = match open {
+                // order); else a row of its own, so the ask is not silently lost
+                match asking_row(&mut session.items, tool_use_id.as_deref(), |row| row.name == tool_name && row.line.detail == line.detail) {
                     Some(row) => {
+                        row.line = ToolLine { lines: row.line.lines, ..line };
                         row.pending_permission = Some(PendingPermission { request_id, input });
-                        permission_summary(&row.line)
                     }
                     None => {
                         let shows_output = dev_server::shows_command_output(&tool_name, &summary);
-                        let line = logic::tool_line(&tool_name, &summary, &roots);
-                        let action = permission_summary(&line);
                         let row = ToolRow {
                             name: tool_name,
                             line,
@@ -450,37 +450,32 @@ impl ClaudePanel {
                             denied: false,
                             pending_permission: Some(PendingPermission { request_id, input }),
                             declined: false,
-                            asking: false,
+                            asking: None,
                             fail_reason: None,
                             fail_output: None,
                             output_open: false,
                             started: Instant::now(),
                             shows_output,
-                            id: None,
+                            id: tool_use_id,
                             parent: None,
                         };
                         push_tool_row(&mut session.items, row);
-                        action
                     }
-                };
+                }
                 // Claude cannot go on without the user: say so at once, not only at turn's end.
                 session.mark = Some(Mark::Attention);
-                needs_permission = Some(ClaudePanelEvent::NeedsPermission {
+                needs_user = Some(ClaudePanelEvent::NeedsPermission {
                     session: session.key,
                     provider: session.info.provider,
                     session_title: tab_title(&session.info).to_string(),
                     summary: action,
                 });
             }
-            ClaudeEvent::Questions { request_id, questions, input } => {
+            ClaudeEvent::Questions { request_id, questions, input, tool_use_id } => {
                 session.streaming = None;
                 // the AskUserQuestion row, if its ToolUse already arrived (the expected order)
-                let open = session.items.iter_mut().rev().find_map(|item| match item {
-                    Item::Tools(group) => group.rows.iter_mut().rev().find(|row| row.ok.is_none() && row.name == "AskUserQuestion"),
-                    _ => None,
-                });
-                match open {
-                    Some(row) => row.asking = true,
+                match asking_row(&mut session.items, tool_use_id.as_deref(), |row| row.name == "AskUserQuestion") {
+                    Some(row) => row.asking = Some(request_id.clone()),
                     None => {
                         let line = logic::tool_line("AskUserQuestion", &questions[0].question, &roots);
                         let row = ToolRow {
@@ -490,24 +485,30 @@ impl ClaudePanel {
                             denied: false,
                             pending_permission: None,
                             declined: false,
-                            asking: true,
+                            asking: Some(request_id.clone()),
                             fail_reason: None,
                             fail_output: None,
                             output_open: false,
                             started: Instant::now(),
                             shows_output: false,
-                            id: None,
+                            id: tool_use_id,
                             parent: None,
                         };
                         push_tool_row(&mut session.items, row);
                     }
                 }
+                needs_user = Some(ClaudePanelEvent::AsksQuestion {
+                    session: session.key,
+                    provider: session.info.provider,
+                    session_title: tab_title(&session.info).to_string(),
+                    question: questions[0].question.clone(),
+                });
                 let asking = questions::Asking::new(key, request_id, questions, input, window, cx);
                 // take the keys at once, unless the user is in the middle of typing a message
-                if shown && session.input.read(cx).value().is_empty() {
+                if shown && session.asking.is_empty() && session.input.read(cx).value().is_empty() {
                     asking.focus(window, cx);
                 }
-                session.asking = Some(asking);
+                session.asking.push_back(asking);
                 session.mark = Some(Mark::Attention);
             }
             ClaudeEvent::ToolResult { ok, server_url, reason, output, id } => {
@@ -526,8 +527,8 @@ impl ClaudePanel {
                     row.ok = Some(ok);
                     row.pending_permission = None;
                     // the CLI gave up on the questions (or they were answered): the card goes
-                    if std::mem::take(&mut row.asking) {
-                        session.asking = None;
+                    if let Some(request) = row.asking.take() {
+                        session.asking.retain(|asking| asking.request_id != request);
                     }
                     row.fail_reason = reason;
                     row.fail_output = output;
@@ -611,6 +612,11 @@ impl ClaudePanel {
                 session.agents.command_started(task_id, description);
             }
             ClaudeEvent::TurnBegan => session.agents.turn_began(),
+            ClaudeEvent::ProcessReplaced => {
+                // what the old process still ran went with it, and nobody waits for an answer
+                session.agents.process_gone();
+                finish_open_tools(session);
+            }
             // handled above
             ClaudeEvent::Commands(_) => {}
             ClaudeEvent::BackgroundTasks(count) => session.agents.background_tasks(count),
@@ -650,7 +656,7 @@ impl ClaudePanel {
         if sessions_changed {
             self.emit_sessions(cx);
         }
-        if let Some(event) = needs_permission {
+        if let Some(event) = needs_user {
             cx.emit(event);
         }
         if let Some(end) = ended {
@@ -758,6 +764,8 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
     // background subagents and commands that run on (the foreground ones ended), or a turn the
     // CLI runs, or will run, on its own to report one that ended
     let tasks_running = !stopped && session.agents.busy();
+    // the next queued prompt goes out right after this (`send_from_queue`)
+    let queue_goes_on = !session.queue_paused && session.queue.first().is_some_and(|queued| !queued.editing);
     session.quiet_since = if tasks_running { started.or_else(|| Some(Instant::now())) } else { None };
     let (input, output) = std::mem::take(&mut session.turn_tokens);
     session.message_tokens.clear();
@@ -794,7 +802,7 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
             stopped,
             seconds: logic::turn_seconds(took),
             attention,
-            tasks_running,
+            tasks_running: tasks_running || queue_goes_on,
         },
     }
 }
@@ -845,7 +853,7 @@ fn permission_summary(line: &ToolLine) -> String {
 pub(super) fn finish_open_tools(session: &mut Session) {
     close_tool_group(&mut session.items);
     // a reply to the questions would reach nobody either
-    session.asking = None;
+    session.asking.clear();
     let live: Vec<String> = session.agents.running().filter(|run| run.background).filter_map(|run| run.tool_use_id.clone()).collect();
     for item in &mut session.items {
         if let Item::Tools(group) = item {
@@ -856,7 +864,7 @@ pub(super) fn finish_open_tools(session: &mut Session) {
                 row.ok = Some(false);
                 // The turn is over; a reply would reach nobody.
                 row.pending_permission = None;
-                row.asking = false;
+                row.asking = None;
             }
         }
     }
@@ -871,7 +879,68 @@ pub(super) fn finish_agent_tools(session: &mut Session, call: &str, ok: bool) {
             for row in group.rows.iter_mut().filter(|row| row.ok.is_none() && row.parent.as_deref() == Some(call)) {
                 row.ok = Some(ok);
                 row.pending_permission = None;
+                if let Some(request) = row.asking.take() {
+                    session.asking.retain(|asking| asking.request_id != request);
+                }
             }
         }
+    }
+}
+
+/// The row of the call that asks the user something: the one with its id, else (an older CLI
+/// that does not say which call it is) the latest open one that `is_same` and does not ask yet.
+fn asking_row<'a>(items: &'a mut [Item], id: Option<&str>, is_same: impl Fn(&ToolRow) -> bool) -> Option<&'a mut ToolRow> {
+    let wanted = |row: &ToolRow| {
+        row.ok.is_none()
+            && match id {
+                Some(id) => row.id.as_deref() == Some(id),
+                None => row.pending_permission.is_none() && row.asking.is_none() && is_same(row),
+            }
+    };
+    items.iter_mut().rev().find_map(|item| match item {
+        Item::Tools(group) => group.rows.iter_mut().rev().find(|row| wanted(row)),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::{asking_row, logic, push_call_row, ToolRow};
+
+    fn row(name: &str, detail: &str, id: Option<&str>) -> ToolRow {
+        ToolRow {
+            name: name.into(),
+            line: logic::tool_line(name, detail, &[]),
+            ok: None,
+            denied: false,
+            pending_permission: None,
+            declined: false,
+            asking: None,
+            fail_reason: None,
+            fail_output: None,
+            output_open: false,
+            started: Instant::now(),
+            shows_output: false,
+            id: id.map(String::from),
+            parent: None,
+        }
+    }
+
+    /// Two calls at once: the permission of the first must not land on the second, or the user
+    /// would allow another command than the card shows.
+    #[test]
+    fn a_question_goes_to_the_call_it_is_about() {
+        let mut items = Vec::new();
+        push_call_row(&mut items, row("Bash", "rm -rf build", Some("t1")));
+        push_call_row(&mut items, row("Bash", "ls", Some("t2")));
+        let id = |found: Option<&mut ToolRow>| found.and_then(|row| row.id.clone());
+        assert_eq!(id(asking_row(&mut items, Some("t1"), |_| true)).as_deref(), Some("t1"));
+        assert_eq!(id(asking_row(&mut items, Some("t3"), |_| true)), None);
+        // without an id: the same call, and only when it is not asking already
+        assert_eq!(id(asking_row(&mut items, None, |row| row.line.detail == "rm -rf build")).as_deref(), Some("t1"));
+        asking_row(&mut items, Some("t1"), |_| true).unwrap().asking = Some("r1".into());
+        assert_eq!(id(asking_row(&mut items, None, |row| row.line.detail == "rm -rf build")), None);
     }
 }

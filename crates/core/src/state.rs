@@ -54,6 +54,7 @@ pub struct AppState {
     #[serde(deserialize_with = "indexes_from_any")]
     pub active_session: BTreeMap<String, usize>,
     /// Settings of the Claude panel.
+    #[serde(deserialize_with = "lenient")]
     pub claude: ClaudeSettings,
     /// Instructions added to every session of a workspace, on top of
     /// [`ClaudeSettings::general_instructions`); the key is [`AppState::key`] of
@@ -527,9 +528,28 @@ fn move_folder(old: &Path, new: &Path) -> bool {
 }
 
 /// Loads the state from `path`. A missing, unreadable or invalid file gives the default;
-/// fields missing from the file get their default value.
+/// fields missing from the file get their default value. A file that is there but can't be used
+/// is set aside as `<name>.bad`: the next save would otherwise replace it with the defaults, and
+/// with it every remembered conversation and setting.
 pub fn load_from(path: &Path) -> AppState {
-    std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    let problem = match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(state) => return state,
+            Err(_) if text.trim().is_empty() => return AppState::default(),
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AppState::default(),
+        Err(e) => e.to_string(),
+    };
+    if path.is_file() {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".bad");
+        let aside = path.with_file_name(name);
+        let moved = std::fs::rename(path, &aside).is_ok();
+        let kept = if moved { format!("it is kept as {}", aside.display()) } else { "it could not be set aside".into() };
+        crate::log::error(&format!("could not read {} ({problem}); {kept}", path.display()));
+    }
+    AppState::default()
 }
 
 /// Saves the state to `path`, creating its folder when needed. The file is replaced in one step,
@@ -539,7 +559,8 @@ pub fn save_to(state: &AppState, path: &Path) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(state).map_err(|e| format!("Could not save the app state: {e}"))?;
-    crate::files::write_text(path, &(text + "\n"))
+    // it can hold the keys of MCP servers and the API key
+    crate::files::write_private(path, &(text + "\n"))
 }
 
 #[cfg(test)]
@@ -624,6 +645,18 @@ mod tests {
         }
         std::fs::write(&file, [0xff, 0x00, 0xfe]).unwrap();
         assert_eq!(load_from(&file), AppState::default());
+
+        // what could not be read is kept, not replaced by the next save
+        std::fs::write(&file, "{ \"projectsDir\": \"/x\", nope").unwrap();
+        load_from(&file);
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_to_string(dir.path().join("state.json.bad")).unwrap(), "{ \"projectsDir\": \"/x\", nope");
+        // one setting of the wrong kind does not take the rest along
+        std::fs::write(&file, r#"{"claude": 5, "openTabs": ["/x"]}"#).unwrap();
+        assert_eq!(load_from(&file).open_tabs.len(), 1);
+        use std::os::unix::fs::PermissionsExt as _;
+        save_to(&AppState::default(), &file).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
 
         std::fs::write(&file, r#"{"activeTab": 0, "openTabs": ["/x"], "fromNewerVersion": true}"#).unwrap();
         let state = load_from(&file);

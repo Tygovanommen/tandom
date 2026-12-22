@@ -36,6 +36,7 @@ block2 = "0.6"
 raw-window-handle = "0.6"
 futures = "0.3"
 dirs = "6"
+libc = "0.2"
 
 [features]
 # Lets a script click, type and take screenshots in the running app (debug builds only).

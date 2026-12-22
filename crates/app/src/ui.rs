@@ -768,7 +768,7 @@ pub fn set_links_in_app_browser(on: bool, cx: &mut App) {
 /// Clicked web links open in Tandom's own browser: macOS (the only place it exists) with the
 /// setting on, which it is until the settings say otherwise.
 pub fn links_in_app_browser(cx: &App) -> bool {
-    cfg!(target_os = "macos") && cx.try_global::<LinksInAppBrowser>().map_or(true, |links| links.0)
+    cfg!(target_os = "macos") && cx.try_global::<LinksInAppBrowser>().is_none_or(|links| links.0)
 }
 
 /// Opens a link that is not a web page or e-mail address (see

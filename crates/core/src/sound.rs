@@ -60,8 +60,12 @@ pub fn command_for(os: Os, sound: Sound) -> Vec<PlayCommand> {
 }
 
 /// Plays `sound` in the background and returns at once. Never panics; when no player can be
-/// started nothing happens.
+/// started nothing happens. Silent in unit tests and in a build that a script drives
+/// (`GPUI_KIT_DRIVER`): an agent testing Tandom would chime at the user all the time.
 pub fn play(sound: Sound) {
+    if cfg!(test) || std::env::var_os("GPUI_KIT_DRIVER").is_some() {
+        return;
+    }
     if Os::current() == Os::MacOs {
         play_system_sound(sound);
         return;
@@ -157,12 +161,5 @@ mod tests {
         }
         assert_eq!(command_for(Os::Linux, Sound::Done)[0].args, ["-i", "complete"]);
         assert_ne!(command_for(Os::Linux, Sound::Done), command_for(Os::Linux, Sound::Question));
-    }
-
-    #[test]
-    fn playing_never_panics() {
-        // No player is installed on the build machine; this only has to return.
-        play(Sound::Done);
-        play(Sound::Question);
     }
 }

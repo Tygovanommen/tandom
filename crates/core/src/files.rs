@@ -106,20 +106,43 @@ pub fn image_info(path: &Path) -> Result<ImageInfo, String> {
 /// that is then moved over the target, so a crash never leaves a half-written file. On unix an
 /// existing file keeps its permissions; a symlink keeps pointing at the (rewritten) file.
 pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
+    write_bytes(path, text.as_bytes())
+}
+
+/// [`write_text`] for contents that need not be text.
+pub fn write_bytes(path: &Path, contents: &[u8]) -> Result<(), String> {
+    replace(path, contents, None)
+}
+
+/// [`write_text`] for a file only the user may read (it can hold keys), also when it was readable
+/// for others before.
+pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    replace(path, text.as_bytes(), Some(0o600))
+}
+
+/// Replaces the contents of `path` in one step. The file gets `mode`, else keeps its permissions.
+fn replace(path: &Path, contents: &[u8], mode: Option<u32>) -> Result<(), String> {
     // write through a symlink instead of replacing the link itself
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let err = |e: std::io::Error| format!("Could not write {}: {e}", path.display());
     let name = target.file_name().ok_or_else(|| format!("Could not write {}: not a file path", path.display()))?;
-    let tmp: PathBuf = target.with_file_name(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id()));
+    // a number of its own: two writes of one file at the same time must not share it
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp: PathBuf = target.with_file_name(format!(".{}.{}-{next}.tmp", name.to_string_lossy(), std::process::id()));
     let result = (|| {
         use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mode = mode.or_else(|| std::fs::metadata(&target).ok().map(|meta| meta.permissions().mode() & 0o7777));
+        // never more open than the file it becomes, not even while it is written
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode.unwrap_or(0o666)).open(&tmp)?;
         // on disk before the rename: a power cut must not leave an empty file under the real name
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(text.as_bytes())?;
+        file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
-        if let Ok(meta) = std::fs::metadata(&target) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
+        if let Some(mode) = mode {
+            // what the umask took off
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
         }
         std::fs::rename(&tmp, &target)
     })();

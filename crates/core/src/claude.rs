@@ -193,6 +193,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -272,16 +273,17 @@ fn parse_control_request(value: &Value) -> Vec<ClaudeEvent> {
     let Some(request_id) = str_field(value, "request_id").map(String::from) else {
         return Vec::new();
     };
+    let tool_use_id = str_field(request, "tool_use_id").map(String::from);
     let tool_name = str_field(request, "tool_name").unwrap_or_default().to_string();
     let input = request.get("input").cloned().unwrap_or(Value::Null);
     if tool_name == "AskUserQuestion" {
         let questions = parse_questions(&input);
         if !questions.is_empty() {
-            return vec![ClaudeEvent::Questions { request_id, questions, input }];
+            return vec![ClaudeEvent::Questions { request_id, tool_use_id, questions, input }];
         }
     }
     let summary = tool_summary(&tool_name, &input);
-    vec![ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input }]
+    vec![ClaudeEvent::PermissionRequest { request_id, tool_use_id, tool_name, summary, input }]
 }
 
 /// The questions of an `AskUserQuestion` input (see the module docs' "Questions" section).
@@ -784,16 +786,16 @@ impl Launch {
 
 /// The arguments for the CLI. The permission mode goes through [`permission_mode_arg`], the
 /// effort through [`effort_arg`]. `system_prompt_addition` (trimmed; empty adds nothing) becomes
-/// `--append-system-prompt`; `mcp_servers` (empty: nothing) becomes `--mcp-config` with a JSON
-/// string in the standard `{"mcpServers": {name: {command, args, env}}}` shape, without
-/// `--strict-mcp-config` so the project's own MCP configuration still applies too. `--add-dir`
-/// comes last because it takes a list.
+/// `--append-system-prompt`. `mcp_config`, the file that holds `mcp_servers` ([`McpConfigFile`]),
+/// becomes `--mcp-config`, without `--strict-mcp-config` so the project's own MCP configuration
+/// still applies too. `--add-dir` comes last because it takes a list.
 pub fn build_args_with(
     launch: &Launch,
     resume: Option<&str>,
     add_dirs: &[PathBuf],
     system_prompt_addition: Option<&str>,
     mcp_servers: &[McpServerConfig],
+    mcp_config: Option<&Path>,
 ) -> Vec<OsString> {
     let model = launch.model.as_deref();
     let permission_mode = launch.permission_mode.as_deref();
@@ -830,7 +832,7 @@ pub fn build_args_with(
         args.push("--append-system-prompt".into());
         args.push(addition.into());
     }
-    if let Some(config) = mcp_config_json(mcp_servers) {
+    if let Some(config) = mcp_config {
         args.push("--mcp-config".into());
         args.push(config.into());
     }
@@ -846,7 +848,54 @@ pub fn build_args_with(
     args
 }
 
-/// The `--mcp-config` value for `servers` (only the enabled ones): a JSON string in the standard
+/// The MCP servers of a session as a file for `--mcp-config`, which only the user can read; it is
+/// removed when the session ends. Not passed as an argument: their environment holds API keys,
+/// and every user of the computer can see the arguments of a running program (`ps`).
+struct McpConfigFile {
+    path: PathBuf,
+    json: String,
+}
+
+impl McpConfigFile {
+    /// `None` when none of `servers` is enabled.
+    fn write(servers: &[McpServerConfig]) -> Result<Option<Self>, String> {
+        let Some(json) = mcp_config_json(servers) else {
+            return Ok(None);
+        };
+        let name = crate::app_tools::random_token().ok_or("No randomness for the name of the MCP configuration")?;
+        let path = std::env::temp_dir().join(format!("tandom-mcp-{name}.json"));
+        let file = McpConfigFile { path, json };
+        file.ensure()?;
+        Ok(Some(file))
+    }
+
+    /// Writes the file when it is not there: macOS clears the temp folder of files that were not
+    /// used for some days, and a session can start a new process after that.
+    fn ensure(&self) -> Result<(), String> {
+        if self.path.exists() {
+            return Ok(());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options
+            .open(&self.path)
+            .and_then(|mut out| out.write_all(self.json.as_bytes()))
+            .map_err(|e| format!("Could not write the MCP configuration {}: {e}", self.path.display()))
+    }
+}
+
+impl Drop for McpConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The contents of [`McpConfigFile`] for `servers` (only the enabled ones): JSON in the standard
 /// `{"mcpServers": {name: {command, args, env}}}` shape (the same shape Claude Desktop and
 /// `.mcp.json` use). `None` when there is nothing enabled, so the flag is left out entirely.
 fn mcp_config_json(servers: &[McpServerConfig]) -> Option<String> {
@@ -963,7 +1012,7 @@ pub fn attachment_from_path(path: &Path) -> Result<Attachment, String> {
     if data.len() > MAX_IMAGE_BYTES {
         return Err(image_too_large(&name, data.len() as u64));
     }
-    Ok(Attachment::Image { media_type: media_type.to_string(), data, name })
+    Ok(Attachment::Image { media_type: media_type.to_string(), data: data.into(), name })
 }
 
 /// The stdin line (without the newline) that asks the CLI to end the current turn.
@@ -1043,6 +1092,8 @@ struct Shared {
     system_prompt_addition: Option<String>,
     /// Fixed for the session's whole life, like `add_dirs`: see [`ClaudeOptions::mcp_servers`].
     mcp_servers: Vec<McpServerConfig>,
+    /// `mcp_servers` as the CLI reads them; there for as long as a process may be started.
+    mcp_config: Option<McpConfigFile>,
     on_event: Callback,
     state: Mutex<State>,
     /// Signalled whenever `state` changes in a way a waiting thread cares about.
@@ -1081,7 +1132,7 @@ struct Process {
     /// Tells this process apart from an earlier one whose reader thread is still finishing.
     generation: u64,
     child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Sender<String>,
     reader: JoinHandle<()>,
 }
 
@@ -1133,6 +1184,7 @@ impl Session {
             connection: options.connection,
             system_prompt_addition: options.system_prompt_addition.clone().filter(|a| !a.trim().is_empty()),
             mcp_servers: options.mcp_servers.clone(),
+            mcp_config: McpConfigFile::write(&options.mcp_servers)?,
             on_event,
             state: Mutex::new(State {
                 process: None,
@@ -1202,10 +1254,9 @@ impl Session {
             }
         };
         retire(retired);
-        // Written without the state lock: a full pipe must not block the reader thread.
-        write_line(&stdin, &line).map_err(|e| {
+        stdin.send(line).map_err(|_| {
             lock(&self.shared.state).busy = false;
-            format!("Could not send the prompt, Claude has exited: {e}")
+            "Could not send the prompt, Claude has exited".to_string()
         })
     }
 
@@ -1263,7 +1314,7 @@ impl Session {
             state.next_request += 1;
             (found.0, found.1, format!("ws-interrupt-{}", state.next_request))
         };
-        let asked = write_line(&stdin, &interrupt_line(&request_id)).is_ok();
+        let asked = stdin.send(interrupt_line(&request_id)).is_ok();
         let grace = if asked { shared.config.interrupt_grace } else { Duration::ZERO };
 
         let for_thread = shared.clone();
@@ -1294,7 +1345,7 @@ impl Session {
             };
             process.stdin.clone()
         };
-        let _ = write_line(&stdin, &permission_response_line(request_id, allow, input));
+        let _ = stdin.send(permission_response_line(request_id, allow, input));
     }
 
     /// Answers an `AskUserQuestion` request reported as [`ClaudeEvent::Questions`] (see the
@@ -1309,7 +1360,7 @@ impl Session {
             };
             process.stdin.clone()
         };
-        let _ = write_line(&stdin, &questions_response_line(request_id, input, answers));
+        let _ = stdin.send(questions_response_line(request_id, input, answers));
     }
 
     /// True when the CLI process is gone and the next [`Session::send`] would fail: it exited or
@@ -1397,8 +1448,10 @@ impl Shared {
                     ClaudeEvent::Error(_) if ends_interrupted_turn => {}
                     ClaudeEvent::Error(message) => out.push(ClaudeEvent::Error(message)),
                     other => {
-                        // Output means a turn runs, also one we did not start (a queued prompt).
-                        state.busy = true;
+                        // Output of the conversation means a turn runs, also one we did not start
+                        // (a queued prompt). News of a background task does not: it comes between
+                        // turns too, and a session that counts as busy keeps its old settings.
+                        state.busy |= is_turn_output(&other);
                         out.push(other);
                     }
                 }
@@ -1493,6 +1546,7 @@ impl Shared {
             self.changed.notify_all();
             state.process.take()
         };
+        (self.on_event)(ClaudeEvent::ProcessReplaced);
         (self.on_event)(ClaudeEvent::Done { ok: false, cost_usd: None, denied_tools: Vec::new() });
         drop(emit);
         if let Some(process) = process {
@@ -1501,9 +1555,22 @@ impl Shared {
     }
 }
 
+/// Whether `event` only comes while a turn runs.
+fn is_turn_output(event: &ClaudeEvent) -> bool {
+    match event {
+        ClaudeEvent::TurnBegan | ClaudeEvent::TextDelta(_) | ClaudeEvent::Text(_) => true,
+        // of a subagent, perhaps one in the background
+        ClaudeEvent::ToolUse { parent, .. } => parent.is_none(),
+        _ => false,
+    }
+}
+
 /// Starts the CLI and its reader threads, and makes it the live process in `state`.
 fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) -> Result<(), String> {
     let config = &shared.config;
+    if let Some(file) = &shared.mcp_config {
+        file.ensure()?;
+    }
     let mut command = crate::env::command(&config.program);
     command
         .args(&config.pre_args)
@@ -1513,6 +1580,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
             &shared.add_dirs,
             shared.system_prompt_addition.as_deref(),
             &shared.mcp_servers,
+            shared.mcp_config.as_ref().map(|file| file.path.as_path()),
         ))
         .current_dir(&shared.cwd)
         .stdin(Stdio::piped())
@@ -1538,6 +1606,14 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     };
     let stderr = child.stderr.take();
 
+    let stdin = match line_writer(stdin) {
+        Ok(lines) => lines,
+        Err(e) => {
+            terminate_owned(child);
+            return Err(format!("Could not start Claude: {e}"));
+        }
+    };
+
     state.next_generation += 1;
     let generation = state.next_generation;
 
@@ -1561,7 +1637,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     };
 
     // The reader thread waits for the state lock our caller holds, so it sees this process.
-    state.process = Some(Process { generation, child, stdin: Arc::new(Mutex::new(stdin)), reader });
+    state.process = Some(Process { generation, child, stdin, reader });
     state.process_launch = state.launch.clone();
     Ok(())
 }
@@ -1590,6 +1666,10 @@ fn read_stdout(
     stderr: Arc<Mutex<Vec<u8>>>,
     stderr_thread: Option<JoinHandle<()>>,
 ) {
+    // Before anything the new process says. Told from here, as `send` may be called by `on_event`.
+    if generation > 1 {
+        shared.dispatch(generation, vec![ClaudeEvent::ProcessReplaced]);
+    }
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
@@ -1608,11 +1688,21 @@ fn read_stdout(
     shared.process_ended(generation, stderr, stderr_thread);
 }
 
-fn write_line(stdin: &Mutex<ChildStdin>, line: &str) -> std::io::Result<()> {
-    let mut stdin = lock(stdin);
-    stdin.write_all(line.as_bytes())?;
-    stdin.write_all(b"\n")?;
-    stdin.flush()
+/// A thread that writes the lines it is sent to `stdin`, so that nobody who sends one waits for
+/// the CLI to read it: a prompt with a picture is far larger than a pipe holds, and a CLI that
+/// just started reads nothing yet. Stdin closes when the sender is dropped.
+fn line_writer(mut stdin: ChildStdin) -> std::io::Result<Sender<String>> {
+    let (sender, lines) = channel::<String>();
+    std::thread::Builder::new().name("claude-stdin".into()).spawn(move || {
+        for mut line in lines {
+            line.push('\n');
+            // The CLI is gone: its reader thread tells.
+            if stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).is_err() {
+                return;
+            }
+        }
+    })?;
+    Ok(sender)
 }
 
 #[cfg(test)]
@@ -1622,7 +1712,7 @@ mod tests {
 
     /// [`build_args_with`] with the default permission mode and effort.
     fn build_args(model: Option<&str>, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
-        build_args_with(&Launch { model: model.map(String::from), ..Launch::default() }, resume, add_dirs, None, &[])
+        build_args_with(&Launch { model: model.map(String::from), ..Launch::default() }, resume, add_dirs, None, &[], None)
     }
 
     // -- parser --------------------------------------------------------------------------------
@@ -2319,12 +2409,12 @@ mod tests {
             permission_mode: Some(mode.into()),
             ..Launch::default()
         };
-        let args = strings(&build_args_with(&launch(Some("opus"), "plan"), None, &[], None, &[]));
+        let args = strings(&build_args_with(&launch(Some("opus"), "plan"), None, &[], None, &[], None));
         assert_eq!(args[7..], ["--permission-mode", "plan", "--permission-prompt-tool", "stdio", "--model", "opus"]);
-        let args = strings(&build_args_with(&launch(None, "bypassPermissions"), None, &[], None, &[]));
+        let args = strings(&build_args_with(&launch(None, "bypassPermissions"), None, &[], None, &[], None));
         assert_eq!(args[7..], ["--permission-mode", "bypassPermissions", "--permission-prompt-tool", "stdio"]);
         assert!(!args.iter().any(|a| a.contains("dangerously")), "{args:?}");
-        assert_eq!(strings(&build_args_with(&launch(None, "nonsense"), None, &[], None, &[])), BASE_ARGS);
+        assert_eq!(strings(&build_args_with(&launch(None, "nonsense"), None, &[], None, &[], None)), BASE_ARGS);
     }
 
     #[test]
@@ -2337,20 +2427,20 @@ mod tests {
         assert_eq!(effort_arg(Some("bogus")), None);
         assert_eq!(effort_arg(Some("--model")), None);
         let with = |effort: &str| Launch { effort: Some(effort.into()), ..Launch::default() };
-        let args = strings(&build_args_with(&with("max"), Some("abc"), &[PathBuf::from("/p/b")], None, &[]));
+        let args = strings(&build_args_with(&with("max"), Some("abc"), &[PathBuf::from("/p/b")], None, &[], None));
         assert_eq!(args[..11], BASE_ARGS);
         assert_eq!(args[11..], ["--effort", "max", "--resume", "abc", "--add-dir", "/p/b"]);
         let both = Launch { model: Some("opus".into()), effort: Some("low".into()), ..Launch::default() };
-        assert_eq!(strings(&build_args_with(&both, None, &[], None, &[]))[11..], ["--model", "opus", "--effort", "low"]);
-        assert_eq!(strings(&build_args_with(&with("extreme"), None, &[], None, &[])), BASE_ARGS);
+        assert_eq!(strings(&build_args_with(&both, None, &[], None, &[], None))[11..], ["--model", "opus", "--effort", "low"]);
+        assert_eq!(strings(&build_args_with(&with("extreme"), None, &[], None, &[], None)), BASE_ARGS);
     }
 
     #[test]
     fn system_prompt_addition_is_appended() {
-        let args = strings(&build_args_with(&Launch::default(), None, &[], Some("  Always use tabs.  "), &[]));
+        let args = strings(&build_args_with(&Launch::default(), None, &[], Some("  Always use tabs.  "), &[], None));
         assert_eq!(args[11..], ["--append-system-prompt", "Always use tabs."]);
-        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], Some("   "), &[])), BASE_ARGS, "blank adds nothing");
-        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], None, &[])), BASE_ARGS);
+        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], Some("   "), &[], None)), BASE_ARGS, "blank adds nothing");
+        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], None, &[], None)), BASE_ARGS);
     }
 
     #[test]
@@ -2362,17 +2452,44 @@ mod tests {
             env: BTreeMap::from([("API_KEY".to_string(), "x".to_string())]),
             enabled: true,
         };
-        let args = strings(&build_args_with(&Launch::default(), None, &[], None, std::slice::from_ref(&server)));
-        assert_eq!(args[11], "--mcp-config");
-        let config: Value = serde_json::from_str(&args[12]).unwrap();
+        let file = McpConfigFile::write(std::slice::from_ref(&server)).unwrap().unwrap();
+        let path = file.path.clone();
+        // the system cleared the temp folder
+        std::fs::remove_file(&path).unwrap();
+        file.ensure().unwrap();
+        let args = strings(&build_args_with(&Launch::default(), None, &[], None, std::slice::from_ref(&server), Some(&path)));
+        assert_eq!(args[11..], ["--mcp-config".to_string(), path.display().to_string()], "nothing of the servers is in the arguments");
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(config["mcpServers"]["docs"]["command"], "npx");
         assert_eq!(config["mcpServers"]["docs"]["args"], json!(["-y", "docs-mcp"]));
         assert_eq!(config["mcpServers"]["docs"]["env"]["API_KEY"], "x");
-        assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(file);
+        assert!(!path.exists(), "the file goes with the session");
 
         // a disabled server is left out entirely, and the flag disappears with it
         let disabled = McpServerConfig { enabled: false, ..server };
-        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], None, &[disabled])), BASE_ARGS);
+        assert!(McpConfigFile::write(&[disabled]).unwrap().is_none());
+    }
+
+    #[test]
+    fn news_of_a_background_task_is_not_a_running_turn() {
+        assert!(is_turn_output(&ClaudeEvent::TurnBegan));
+        assert!(is_turn_output(&ClaudeEvent::TextDelta("a".into())));
+        let call = |parent: Option<&str>| ClaudeEvent::ToolUse {
+            name: "Bash".into(),
+            summary: String::new(),
+            id: None,
+            parent: parent.map(String::from),
+            lines: None,
+        };
+        assert!(is_turn_output(&call(None)));
+        assert!(!is_turn_output(&call(Some("agent"))));
+        assert!(!is_turn_output(&ClaudeEvent::BackgroundTasks(1)));
+        assert!(!is_turn_output(&ClaudeEvent::AgentProgress { task_id: "t".into(), activity: None, tool_uses: None, tokens: None }));
     }
 
     #[test]
@@ -2442,7 +2559,7 @@ mod tests {
     }
 
     fn png(bytes: &[u8]) -> Attachment {
-        Attachment::Image { media_type: "image/png".into(), data: bytes.to_vec(), name: "shot.png".into() }
+        Attachment::Image { media_type: "image/png".into(), data: bytes.into(), name: "shot.png".into() }
     }
 
     #[test]
@@ -2451,7 +2568,7 @@ mod tests {
             Attachment::File(PathBuf::from("/p/acme/T-1/backend/app/User.php")),
             png(b"\x89PNG\r\n\x1a\n"),
             Attachment::File(PathBuf::from("notes/todo.md")),
-            Attachment::Image { media_type: "image/jpeg".into(), data: vec![0xff, 0xd8, 0xff], name: String::new() },
+            Attachment::Image { media_type: "image/jpeg".into(), data: vec![0xff, 0xd8, 0xff].into(), name: String::new() },
         ];
         let line = user_message_line("What is wrong here?", &attachments, Path::new("/p/acme/T-1")).unwrap();
         assert!(!line.contains('\n'));
@@ -2497,7 +2614,7 @@ mod tests {
         let error = user_message_line("x", &[too_big], cwd).unwrap_err();
         assert_eq!(error, "shot.png is too large to attach (5.0 MB, the limit is 5 MB per image)");
         assert!(user_message_line("x", &[png(b"")], cwd).unwrap_err().contains("empty"));
-        let bmp = Attachment::Image { media_type: "image/bmp".into(), data: vec![1], name: "a.bmp".into() };
+        let bmp = Attachment::Image { media_type: "image/bmp".into(), data: vec![1].into(), name: "a.bmp".into() };
         assert!(user_message_line("x", &[bmp], cwd).unwrap_err().contains("image/bmp is not supported"));
     }
 
@@ -2510,7 +2627,7 @@ mod tests {
         {
             std::fs::write(p.join(file), b"bytes").unwrap();
             let expected =
-                Attachment::Image { media_type: media_type.into(), data: b"bytes".to_vec(), name: file.into() };
+                Attachment::Image { media_type: media_type.into(), data: b"bytes".to_vec().into(), name: file.into() };
             assert_eq!(attachment_from_path(&p.join(file)), Ok(expected), "{file}");
         }
         for file in ["notes.md", "Makefile", "photo.png.txt", "drawing.svg"] {
@@ -2537,11 +2654,12 @@ mod tests {
 
     #[test]
     fn can_use_tool_is_a_permission_request() {
-        let line = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf /tmp/x"}}}"#;
+        let line = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf /tmp/x"},"tool_use_id":"toolu_1"}}"#;
         assert_eq!(
             parse_line(line),
             vec![ClaudeEvent::PermissionRequest {
                 request_id: "r1".into(),
+                tool_use_id: Some("toolu_1".into()),
                 tool_name: "Bash".into(),
                 summary: "rm -rf /tmp/x".into(),
                 input: json!({"command": "rm -rf /tmp/x"}),
@@ -2556,6 +2674,7 @@ mod tests {
             parse_line(line),
             vec![ClaudeEvent::PermissionRequest {
                 request_id: "r2".into(),
+                tool_use_id: None,
                 tool_name: "AskUserQuestion".into(),
                 summary: String::new(),
                 input: Value::Null,
@@ -2568,7 +2687,7 @@ mod tests {
         // as CLI 2.1.332 sent it (2026-12-18), with one question trimmed
         let line = r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","display_name":"AskUserQuestion","input":{"questions":[{"question":"Which pets do you like?","header":"Pets","options":[{"label":"Cats","description":"Purring"},{"label":"Dogs"}],"multiSelect":true},{"question":"  ","options":[{"label":"x"}]},{"question":"No options?","options":[]}]},"tool_use_id":"toolu_1","requires_user_interaction":true}}"#;
         let events = parse_line(line);
-        let [ClaudeEvent::Questions { request_id, questions, input }] = events.as_slice() else {
+        let [ClaudeEvent::Questions { request_id, questions, input, .. }] = events.as_slice() else {
             panic!("expected Questions, got {events:?}");
         };
         assert_eq!(request_id, "q1");
@@ -2869,13 +2988,13 @@ done
         fn attachments_reach_the_cli_and_a_refused_one_sends_nothing() {
             let fake = Fake::start(None, &[], INTERRUPT_GRACE);
             let too_big =
-                Attachment::Image { media_type: "image/png".into(), data: vec![0; MAX_IMAGE_BYTES + 1], name: "big.png".into() };
+                Attachment::Image { media_type: "image/png".into(), data: vec![0; MAX_IMAGE_BYTES + 1].into(), name: "big.png".into() };
             assert!(fake.session.send("look", &[too_big]).unwrap_err().contains("too large"));
             fake.assert_quiet();
 
             let attachments = [
                 Attachment::File(PathBuf::from("src/main.rs")),
-                Attachment::Image { media_type: "image/png".into(), data: b"png".to_vec(), name: "a.png".into() },
+                Attachment::Image { media_type: "image/png".into(), data: b"png".to_vec().into(), name: "a.png".into() },
             ];
             fake.session.send("look", &attachments).unwrap();
             assert_eq!(fake.until_done(), answer("fake-1"));
@@ -2905,8 +3024,10 @@ done
             fake.session.send("again", &[]).unwrap();
             // the same session id, reported again because the model changed
             let with_model = |model: &str| {
-                let mut events =
-                    vec![ClaudeEvent::SessionStarted { session_id: "fake-1".into(), model: Some(model.into()) }];
+                let mut events = vec![
+                    ClaudeEvent::ProcessReplaced,
+                    ClaudeEvent::SessionStarted { session_id: "fake-1".into(), model: Some(model.into()) },
+                ];
                 events.extend(answer_without_init());
                 events
             };
@@ -2955,6 +3076,7 @@ done
             assert!(is_running(&first_pid));
             fake.session.send("again", &[]).unwrap();
             // the model did not change: no new SessionStarted
+            assert_eq!(fake.next(), ClaudeEvent::ProcessReplaced);
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 2, "{args:?}");
@@ -2968,6 +3090,7 @@ done
             assert_eq!(fake.session.effort(), None);
             assert_eq!(fake.session.permission_mode(), "bypassPermissions");
             fake.session.send("third", &[]).unwrap();
+            assert_eq!(fake.next(), ClaudeEvent::ProcessReplaced);
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 3, "{args:?}");
@@ -3058,11 +3181,13 @@ done
             let first_pid = fake.pid();
 
             fake.session.stop();
+            assert_eq!(fake.next(), ClaudeEvent::ProcessReplaced);
             assert_eq!(fake.next(), ClaudeEvent::Done { ok: false, cost_usd: None, denied_tools: Vec::new() });
             wait_for(|| (!is_running(&first_pid)).then_some(()));
             fake.assert_quiet(); // the kill is not reported as a crash
 
             fake.session.send("continue", &[]).unwrap();
+            assert_eq!(fake.next(), ClaudeEvent::ProcessReplaced);
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 2, "{args:?}");

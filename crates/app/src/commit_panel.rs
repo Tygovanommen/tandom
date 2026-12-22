@@ -94,7 +94,7 @@ impl Row {
 }
 
 /// The stable id of a row (its repo, or its repo and path): what a selection remembers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RowKey {
     Repo(usize),
     File(usize, String),
@@ -105,7 +105,7 @@ enum RowKey {
 /// between the anchor (the last row clicked without Shift) and the clicked one.
 #[derive(Default)]
 struct Selection {
-    keys: Vec<RowKey>,
+    keys: Rc<HashSet<RowKey>>,
     /// Where a Shift range starts.
     anchor: Option<RowKey>,
     /// The row the keyboard moves from: the last one clicked or moved to.
@@ -123,17 +123,16 @@ impl Selection {
 
     /// Only `key`.
     fn select(&mut self, key: RowKey) {
-        self.keys = vec![key.clone()];
+        self.keys = Rc::new(HashSet::from([key.clone()]));
         self.anchor = Some(key.clone());
         self.lead = Some(key);
     }
 
     /// Cmd+click: adds `key`, or takes it out when it was in.
     fn toggle(&mut self, key: RowKey) {
-        if let Some(at) = self.keys.iter().position(|k| *k == key) {
-            self.keys.remove(at);
-        } else {
-            self.keys.push(key.clone());
+        let keys = Rc::make_mut(&mut self.keys);
+        if !keys.remove(&key) {
+            keys.insert(key.clone());
         }
         self.anchor = Some(key.clone());
         self.lead = Some(key);
@@ -147,30 +146,30 @@ impl Selection {
             return;
         };
         let (start, end) = (from.min(to), from.max(to));
-        self.keys = rows[start..=end].iter().map(Row::key).collect();
+        self.keys = Rc::new(rows[start..=end].iter().map(Row::key).collect());
         self.anchor = Some(rows[from].key());
         self.lead = Some(key);
     }
 
     /// Forgets what is no longer a row (committed, rolled back, collapsed into its repo).
     fn retain(&mut self, rows: &[Row]) {
-        let shown = |k: &RowKey| rows.iter().any(|r| r.key() == *k);
-        self.keys.retain(&shown);
-        if !self.anchor.as_ref().is_some_and(&shown) {
+        let shown: HashSet<RowKey> = rows.iter().map(Row::key).collect();
+        Rc::make_mut(&mut self.keys).retain(|k| shown.contains(k));
+        if !self.anchor.as_ref().is_some_and(|k| shown.contains(k)) {
             self.anchor = None;
         }
-        if !self.lead.as_ref().is_some_and(&shown) {
-            self.lead = self.keys.last().cloned();
+        if !self.lead.as_ref().is_some_and(|k| shown.contains(k)) {
+            self.lead = rows.iter().rev().map(Row::key).find(|k| self.keys.contains(k));
         }
     }
 }
 
 pub struct CommitPanel {
     repos: Vec<RepoRoot>,
-    statuses: Vec<Option<RepoStatus>>,
+    statuses: Rc<Vec<Option<RepoStatus>>>,
     rows: Rc<Vec<Row>>,
     /// (repo index, path) of the ticked files.
-    ticked: HashSet<(usize, String)>,
+    ticked: Rc<HashSet<(usize, String)>>,
     /// Files seen before: a file that shows up for the first time gets the default tick once.
     seen: HashSet<(usize, String)>,
     collapsed: HashSet<usize>,
@@ -216,12 +215,12 @@ impl CommitPanel {
             // a change ticked or unticked in a diff tab: the file's box shows "partly"
             cx.observe_global::<hunk_choices::HunkChoices>(|_, cx| cx.notify()),
         ];
-        let statuses = vec![None; repos.len()];
+        let statuses = Rc::new(vec![None; repos.len()]);
         CommitPanel {
             repos,
             statuses,
             rows: Rc::new(Vec::new()),
-            ticked: HashSet::new(),
+            ticked: Rc::default(),
             seen: HashSet::new(),
             collapsed: HashSet::new(),
             disclosure: Disclosure::default(),
@@ -257,19 +256,19 @@ impl CommitPanel {
 
     /// Git state per repo, in the order of the repos.
     pub fn set_statuses(&mut self, statuses: Vec<Option<RepoStatus>>, cx: &mut Context<Self>) {
-        self.statuses = statuses;
+        self.statuses = Rc::new(statuses);
         let mut present = HashSet::new();
         for (repo, status) in self.statuses.iter().enumerate() {
             for file in status.iter().flat_map(|s| &s.files) {
                 let key = (repo, file.path.clone());
                 if self.seen.insert(key.clone()) && file.kind != "?" {
-                    self.ticked.insert(key.clone());
+                    Rc::make_mut(&mut self.ticked).insert(key.clone());
                 }
                 present.insert(key);
             }
         }
         // Committed or rolled back: forget them, so they start fresh when they change again.
-        self.ticked.retain(|key| present.contains(key));
+        Rc::make_mut(&mut self.ticked).retain(|key| present.contains(key));
         self.seen.retain(|key| present.contains(key));
         self.rebuild_rows();
         // Keep selected the rows that are still there.
@@ -307,8 +306,9 @@ impl CommitPanel {
             cx.notify();
             return;
         }
-        if !self.ticked.remove(&key) {
-            self.ticked.insert(key);
+        let ticked = Rc::make_mut(&mut self.ticked);
+        if !ticked.remove(&key) {
+            ticked.insert(key);
         }
         cx.notify();
     }
@@ -318,9 +318,9 @@ impl CommitPanel {
         let all = self.ticked_in(repo) == paths.len();
         for path in paths {
             if all {
-                self.ticked.remove(&(repo, path));
+                Rc::make_mut(&mut self.ticked).remove(&(repo, path));
             } else {
-                self.ticked.insert((repo, path));
+                Rc::make_mut(&mut self.ticked).insert((repo, path));
             }
         }
         cx.notify();
@@ -785,18 +785,11 @@ impl CommitPanel {
         let view = cx.entity();
         let accent = theme::active_accent(cx).color();
         let mono = cx.theme().mono_font_family.clone();
-        let selected: HashSet<usize> = self.rows.iter().enumerate().filter(|(_, r)| self.selection.contains(&r.key())).map(|(ix, _)| ix).collect();
+        let selected = self.selection.keys.clone();
         let focused = self.focus.contains_focused(window, cx);
         let repos = self.repos.clone();
         let statuses = self.statuses.clone();
         let ticked = self.ticked.clone();
-        // ticked files with changes unticked in their diff
-        let partly: HashSet<(usize, String)> = self
-            .ticked
-            .iter()
-            .filter(|(repo, path)| !hunk_choices::excluded(&self.repos[*repo].dir.join(path), cx).is_empty())
-            .cloned()
-            .collect();
         let collapsed = self.collapsed.clone();
         let busy = self.busy;
         let disclosure = self.disclosure.frame(window, cx);
@@ -808,10 +801,10 @@ impl CommitPanel {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_key(event, window, cx)))
             .child(
-                uniform_list("commit-list", rows.len(), move |range, _window, _cx| {
+                uniform_list("commit-list", rows.len(), move |range, _window, cx| {
                     // Draws a row; `ix` is its number, which ids and clicks use.
                     let draw = |ix: usize, row: &Row| -> AnyElement {
-                            let is_selected = selected.contains(&ix);
+                            let is_selected = selected.contains(&row.key());
                             let line = if is_selected {
                                 let bg = if focused { theme::selected() } else { theme::raised() };
                                 ui::fade(ui::eid("commit-row", ix), bg, bg)
@@ -840,7 +833,7 @@ impl CommitPanel {
                             let line = match row {
                                 Row::Repo(repo) => {
                                     let repo = *repo;
-                                    let files = statuses.get(repo).and_then(|s| s.as_ref()).map(|s| s.files.clone()).unwrap_or_default();
+                                    let files = statuses.get(repo).and_then(|s| s.as_ref()).map(|s| s.files.as_slice()).unwrap_or_default();
                                     let on = files.iter().filter(|f| ticked.contains(&(repo, f.path.clone()))).count();
                                     let branch = statuses.get(repo).and_then(|s| s.as_ref()).and_then(|s| s.branch.clone()).unwrap_or_default();
                                     let open = !collapsed.contains(&repo);
@@ -883,7 +876,8 @@ impl CommitPanel {
                                         ui::file_icon(file_icons::for_file(&name)).into_any_element()
                                     };
                                     let on = ticked.contains(&(repo, file.path.clone()));
-                                    let some = partly.contains(&(repo, file.path.clone()));
+                                    // some of its changes are unticked in its diff
+                                    let some = on && repos.get(repo).is_some_and(|r| !hunk_choices::excluded(&r.dir.join(&file.path), cx).is_empty());
                                     let path = file.path.clone();
                                     // Ticks line up with the repo row's tick, past its chevron.
                                     line.pl(px(REPO_INSET + CHEVRON + ROW_GAP))
@@ -1045,11 +1039,8 @@ impl Render for CommitPanel {
         let accent = theme::active_accent(cx).color();
         let busy = self.busy;
         let generating = self.generating;
-        let ticked: usize = self
-            .ticked_files()
-            .iter()
-            .map(|(_, files)| files.len())
-            .sum();
+        // only files that are listed stay ticked (`set_statuses`)
+        let ticked = self.ticked.len();
         let total = self.changed_count();
         let has_message = !self.message.read(cx).value().trim().is_empty();
         let disabled = busy || generating || ticked == 0 || !has_message;

@@ -16,7 +16,7 @@ use regex::Regex;
 
 use crate::api::HIDDEN_NAMES;
 
-/// The walk gives up after this many files and folders (per search, over all roots).
+/// The walk of a root gives up after this many files and folders; the next root still gets its own.
 pub const MAX_WALKED: usize = 60_000;
 /// Folders nested deeper than this are not entered.
 pub const MAX_DEPTH: usize = 32;
@@ -325,13 +325,13 @@ fn skip_file(name: &str) -> bool {
 }
 
 /// Calls `visit(root index, path, relative path)` for every file under the roots, in name order.
-/// Stops when `visit` returns false, `cancel` is set or [`MAX_WALKED`] is reached. In a git repo
+/// Stops when `visit` returns false, `cancel` is set; a root ends at [`MAX_WALKED`]. In a git repo
 /// what git ignores is not entered (`target/`, `coverage/`, …), as in ripgrep; the skipped names
 /// above apply everywhere. Links to folders are not followed (no cycles, and nothing outside the
 /// roots).
 fn walk(roots: &[PathBuf], cancel: &AtomicBool, mut visit: impl FnMut(usize, &Path, &str) -> bool) {
-    let mut walked = 0usize;
     for (root_ix, root) in roots.iter().enumerate() {
+        let mut walked = 0usize;
         let filter_root = root.clone();
         let entries = WalkBuilder::new(root)
             // Dot-files are searched (.env), dot-folders are not: `skip_dir` decides.
@@ -361,7 +361,7 @@ fn walk(roots: &[PathBuf], cancel: &AtomicBool, mut visit: impl FnMut(usize, &Pa
             }
             walked += 1;
             if walked > MAX_WALKED {
-                return;
+                break;
             }
             let Some(kind) = entry.file_type() else {
                 continue;

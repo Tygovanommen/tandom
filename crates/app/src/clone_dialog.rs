@@ -7,11 +7,10 @@
 //! - **GitHub / GitLab**: the repos of the account the host's CLI (`gh`, `glab`) is logged in
 //!   with, searchable; a host field for GitHub Enterprise and self-hosted GitLab; SSH or HTTPS.
 //!   The account name is a menu: `gh` keeps several accounts per host, and picking one makes it
-//!   gh's active account (`gh auth switch`), or adds one with `gh auth login`.
-//!   Without the CLI or its login the pane says what to run (and runs the login in a terminal tab).
+//!   gh's active account (`gh auth switch`), or adds one. Without a login the pane signs in with
+//!   the CLI's browser login (`sign_in.rs`; for a self-hosted GitLab in a terminal tab).
 //! - **Bitbucket** (bitbucket.org only): the same list, with the login git's credential helper
-//!   keeps for the host (an API token); without one the pane links to the token page and runs a
-//!   command that stores a token for git.
+//!   keeps for the host; without one the pane asks for an API token and gives it to git.
 
 use std::path::PathBuf;
 
@@ -25,6 +24,7 @@ use tandom_core::api::{self, Account, Forge, NewRepo, Protocol, RemoteInfo, Remo
 use tandom_core::model;
 
 use crate::theme::px;
+use crate::sign_in::{SignInEvent, SignInView};
 use crate::{assets, theme, ui};
 
 fn list_row() -> Pixels { px(30.) }
@@ -35,6 +35,8 @@ pub enum CloneEvent {
     Cloned(Workspace),
     /// Run this login command in a terminal tab (the dialog closes for it).
     Login(String),
+    /// Signed in to an account, or another one was put in use.
+    AccountChanged,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,8 @@ struct HostPane {
     scroll: UniformListScrollHandle,
     /// Answers of an older load (another host) are dropped.
     generation: u64,
+    /// The sign-in in the browser; while it runs it is all the pane shows.
+    sign_in: Entity<SignInView>,
 }
 
 enum Test {
@@ -134,6 +138,7 @@ impl CloneDialog {
             chosen: None,
             scroll: UniformListScrollHandle::new(),
             generation: 0,
+            sign_in: cx.new(|_| SignInView::new(forge)),
         };
         let github = pane(Forge::GitHub, window, cx);
         let gitlab = pane(Forge::GitLab, window, cx);
@@ -180,6 +185,15 @@ impl CloneDialog {
                 _ => {}
             }),
         ];
+        for (forge, sign_in) in [(Forge::GitHub, &github.sign_in), (Forge::GitLab, &gitlab.sign_in), (Forge::Bitbucket, &bitbucket.sign_in)] {
+            subscriptions.push(cx.subscribe_in(sign_in, window, move |this, _, event: &SignInEvent, window, cx| match event {
+                SignInEvent::SignedIn => {
+                    cx.emit(CloneEvent::AccountChanged);
+                    this.load(forge, window, cx);
+                }
+                SignInEvent::Closed => cx.notify(),
+            }));
+        }
         for forge in [Forge::GitHub, Forge::GitLab] {
             let host = if forge == Forge::GitHub { github.host.clone() } else { gitlab.host.clone() };
             subscriptions.push(cx.subscribe_in(&host, window, move |this, _, event: &InputEvent, window, cx| {
@@ -324,7 +338,10 @@ impl CloneDialog {
                     return;
                 }
                 match switched {
-                    Ok(()) => this.load(forge, window, cx),
+                    Ok(()) => {
+                        cx.emit(CloneEvent::AccountChanged);
+                        this.load(forge, window, cx)
+                    }
                     Err(error) => {
                         this.pane_mut(forge).status = HostStatus::Failed(error.into());
                         this.url_changed(window, cx);
@@ -487,6 +504,13 @@ impl CloneDialog {
     /// Workspaces a repo can be added to: real workspaces with their repos in `main/<name>`.
     fn targets(&self) -> Vec<&Workspace> {
         self.workspaces.iter().filter(|ws| !ws.folder && !ws.single_repo).collect()
+    }
+
+    /// Signs in in the browser, to the pane's host.
+    fn sign_in(&mut self, forge: Forge, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self.pane(forge).host.read(cx).value().trim().to_string();
+        self.pane(forge).sign_in.clone().update(cx, |view, cx| view.start(host, window, cx));
+        cx.notify();
     }
 
     fn login(&mut self, forge: Forge, cx: &mut Context<Self>) {
@@ -693,6 +717,7 @@ impl CloneDialog {
         let has_terminal = self.has_terminal;
         let login = forge.login_command(host);
         let multi = forge == Forge::GitHub;
+        let can_sign_in = api::can_sign_in(forge, host);
         Button::new(ui::eid("clone-account", forge as usize))
             .small()
             .label(user.clone())
@@ -708,7 +733,11 @@ impl CloneDialog {
                 });
                 let add = if multi { "Add account" } else { "Log in again" };
                 let menu = menu.separator();
-                if has_terminal {
+                if can_sign_in {
+                    menu.item(PopupMenuItem::new("Sign in with another account…").on_click(
+                        window.listener_for(&view, move |this: &mut CloneDialog, _, window, cx| this.sign_in(forge, window, cx)),
+                    ))
+                } else if has_terminal {
                     menu.item(PopupMenuItem::new(format!("{add} in terminal…")).on_click(
                         window.listener_for(&view, move |this: &mut CloneDialog, _, _, cx| this.login(forge, cx)),
                     ))
@@ -799,46 +828,42 @@ impl CloneDialog {
                 )
                 .when(runnable, |row| {
                     row.child(
-                        ui::small_button(ElementId::Name(format!("{id}-run").into()), if forge == Forge::Bitbucket { "Run in terminal" } else { "Log in in terminal" })
+                        ui::small_button(ElementId::Name(format!("{id}-run").into()), "Log in in terminal")
                             .on_click(cx.listener(move |this, _, _, cx| this.login(forge, cx))),
                     )
                 })
         };
 
+        let can_sign_in = api::can_sign_in(forge, &host);
+        let accent = theme::active_accent(cx).color();
+        let offer = |cx: &mut Context<Self>| {
+            div().flex().child(
+                ui::button(ui::eid("clone-sign-in", forge as usize), format!("Sign in with {}", forge.label()), ui::ButtonKind::Primary(accent), busy)
+                    .when(!busy, |b| b.on_click(cx.listener(move |this, _, window, cx| this.sign_in(forge, window, cx)))),
+            )
+        };
+
         let body: AnyElement = match &pane.status {
+            _ if !pane.sign_in.read(cx).is_idle() => message(Vec::new()).child(pane.sign_in.clone()).into_any_element(),
             HostStatus::Idle | HostStatus::Loading => {
                 message(vec![(format!("Loading your repositories on {host_shown}…"), theme::text_soft())]).into_any_element()
             }
             HostStatus::Switching(user) => {
                 message(vec![(format!("Switching {} to {user} on {host_shown}…", forge.cli()), theme::text_soft())]).into_any_element()
             }
-            HostStatus::NoCli => message(vec![
-                (format!("{} uses the {} command line tool for your account. Install it, log in, then Refresh:", forge.label(), forge.cli()), theme::text()),
-            ])
+            HostStatus::NoCli => message(vec![(
+                format!("Signing in to {} goes through its {} tool. Install it in a terminal, then Refresh:", forge.label(), forge.cli()),
+                theme::text(),
+            )])
             .child(command_row("clone-install", forge.install_hint().to_string(), false, cx))
-            .child(command_row("clone-login", forge.login_command(&host), false, cx))
             .child(div().text_color(theme::muted()).child("Or paste the URL under Repository URL."))
             .into_any_element(),
-            HostStatus::LoggedOut { why, .. } if forge == Forge::Bitbucket => message(vec![
-                ("Bitbucket uses the login git keeps for bitbucket.org: an API token.".to_string(), theme::text()),
-                (why.to_string(), theme::muted()),
-                (
-                    "1. Create an API token with the scopes read:user, read:repository, write:repository, read:pullrequest and write:pullrequest:"
-                        .to_string(),
-                    theme::text(),
-                ),
-            ])
-            .child(div().flex().child(
-                ui::small_button("clone-bitbucket-token", "Create API token").on_click(|_, _, cx| cx.open_url(tandom_core::forge::bitbucket::TOKEN_PAGE)),
-            ))
-            .child(div().text_color(theme::text()).child("2. Store it for git (your Keychain, through git's credential helper):"))
-            .child(command_row("clone-login", forge.login_command(&host), self.has_terminal, cx))
-            .child(div().text_color(theme::muted()).child("Refresh when it is stored."))
-            .into_any_element(),
             HostStatus::LoggedOut { why, others } => message(vec![
-                (format!("{} is not logged in to {host_shown}.", forge.cli()), theme::text()),
-                (why.to_string(), theme::muted()),
+                (format!("Not signed in to {host_shown}."), theme::text()),
+                // "run gh auth login" is what the button is for
+                (if can_sign_in && why.contains("auth login") { String::new() } else { why.to_string() }, theme::muted()),
             ])
+            .when(can_sign_in, |body| body.child(offer(cx)))
             .when(!others.is_empty(), |body| {
                 // gh's active account is the broken one: another account it holds may work
                 body.child(
@@ -856,8 +881,10 @@ impl CloneDialog {
                         })),
                 )
             })
-            .child(command_row("clone-login", forge.login_command(&host), self.has_terminal, cx))
-            .child(div().text_color(theme::muted()).child("Refresh when you are logged in."))
+            .when(!can_sign_in, |body| {
+                body.child(command_row("clone-login", forge.login_command(&host), self.has_terminal, cx))
+                    .child(div().text_color(theme::muted()).child("Refresh when you are logged in."))
+            })
             .into_any_element(),
             HostStatus::Failed(error) => message(vec![(error.to_string(), theme::red_text())]).into_any_element(),
             HostStatus::Ready { user, others, repos } => {

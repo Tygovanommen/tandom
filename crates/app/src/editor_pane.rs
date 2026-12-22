@@ -184,6 +184,8 @@ struct OpenFile {
     loading: bool,
     /// The text is being written to disk; a second save waits for the next edit.
     saving: bool,
+    /// Counts the saves, so a read of the file that began before one is not taken for news.
+    saves: usize,
     /// Close the tab once the save that is under way is done.
     close_when_saved: bool,
     /// Why the file could not be read.
@@ -441,6 +443,7 @@ impl EditorPane {
             disk_change: None,
             loading: true,
             saving: false,
+            saves: 0,
             close_when_saved: false,
             error: None,
             jump,
@@ -569,6 +572,7 @@ impl EditorPane {
                 tab.modified = false;
                 tab.on_disk = text;
                 tab.stamp = None;
+                tab.saves += 1;
                 saved = true;
             }
         }
@@ -595,6 +599,7 @@ impl EditorPane {
             return;
         }
         tab.saving = true;
+        tab.saves += 1;
         tab.close_when_saved = close_after;
         let path = tab.path.clone();
         let text = tab.editor.read(cx).value().to_string();
@@ -1154,11 +1159,11 @@ impl EditorPane {
     /// keeps its text and gets a bar that asks what to do (see [`DiskChange`]).
     /// Only files whose modification time or length changed since they were read are read.
     pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let clean: Vec<(PathBuf, Option<FileStamp>)> = self
+        let clean: Vec<(PathBuf, Option<FileStamp>, usize)> = self
             .tabs
             .iter()
             .filter(|t| !t.loading && t.error.is_none())
-            .map(|t| (t.path.clone(), t.stamp))
+            .map(|t| (t.path.clone(), t.stamp, t.saves))
             .collect();
         if clean.is_empty() {
             return;
@@ -1168,26 +1173,33 @@ impl EditorPane {
                 .background_spawn(async move {
                     clean
                         .into_iter()
-                        .filter_map(|(path, stamp)| {
+                        .filter_map(|(path, stamp, saves)| {
                             let now = FileStamp::of(&path);
                             if now.is_some() && now == stamp {
                                 return None;
                             }
-                            Some((api::read_text(&path).ok()?, now, path))
+                            Some((api::read_text(&path).ok()?, (stamp, saves), now, path))
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
+            if read.is_empty() {
+                return;
+            }
             this.update_in(cx, |this, window, cx| {
                 // Changes other programs made, for the local history: (file, text before, text now).
                 let mut outside: Vec<(PathBuf, String, String)> = Vec::new();
-                for (text, stamp, path) in read {
+                for (text, before, stamp, path) in read {
                     let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) else {
                         continue;
                     };
+                    // Saved here (or read again) since this read began: the text may be the one
+                    // from before that. The next look at the disk sees what is there now.
+                    if tab.saving || (tab.stamp, tab.saves) != before {
+                        continue;
+                    }
                     tab.stamp = stamp;
-                    // Not a save of this tab that is still under way, or just done.
-                    if !tab.saving && text != tab.on_disk {
+                    if text != tab.on_disk {
                         outside.push((path.clone(), tab.on_disk.clone(), text.clone()));
                     }
                     if tab.modified {

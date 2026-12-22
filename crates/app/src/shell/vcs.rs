@@ -110,7 +110,10 @@ impl Shell {
         let started = self.run_git_job(
             format!("Fetching {what}…"),
             "Fetch".into(),
-            move || repos.into_iter().map(|repo| (api::git_fetch(&repo.dir), repo)).map(|(r, repo)| (repo, r)).collect(),
+            move || {
+                let results = tandom_core::parallel::map(&repos, |repo| api::git_fetch(&repo.dir));
+                repos.into_iter().zip(results).collect()
+            },
             |this, _, _, cx| {
                 if let Some(popup) = this.vcs.branch_popup.clone() {
                     popup.update(cx, |popup, cx| popup.reload(cx));
@@ -341,7 +344,10 @@ impl Shell {
         self.run_git_job(
             format!("Updating {what}…"),
             "Update Project".into(),
-            move || repos.into_iter().map(|repo| (api::git_update(&repo.dir, method), repo)).map(|(r, repo)| (repo, r)).collect(),
+            move || {
+                let results = tandom_core::parallel::map(&repos, |repo| api::git_update(&repo.dir, method));
+                repos.into_iter().zip(results).collect()
+            },
             |_, _, _, _| {},
             window,
             cx,

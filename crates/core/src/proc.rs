@@ -1,17 +1,148 @@
-//! Child processes of the agent CLIs: stopping them (and what they started), their stderr, and
-//! the threads that read them.
+//! Child processes: running a program to its end ([`run`]: git, gh, curl, ...), and for the agent
+//! CLIs stopping them (and what they started), their stderr, and the threads that read them.
 
-use std::io::Read;
-use std::process::{Child, ChildStderr, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::io::{Read, Write};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use wait_timeout::ChildExt as _;
 
 /// How long a process gets to exit after SIGTERM before it is killed.
 pub(crate) const TERM_GRACE: Duration = Duration::from_secs(2);
 
 /// At most this much of stderr is kept for the error message.
 pub(crate) const STDERR_BYTES: usize = 8 * 1024;
+
+/// How long the output of a process that has ended is waited for. What it wrote itself is in the
+/// pipes already; only something it left running can keep them open longer.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// What a program that ran to its end (or was stopped) gave.
+pub(crate) struct Finished {
+    /// `None`: it did not finish in time and was stopped.
+    pub status: Option<ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Finished {
+    pub fn ok(&self) -> bool {
+        self.status.is_some_and(|status| status.success())
+    }
+    pub fn out(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    pub fn err(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+/// *blocking*. Runs `command` with `input` on its stdin (nothing: an empty stdin) and collects
+/// what it prints, for at most `timeout`. The error is that it could not be started.
+///
+/// The program gets a session, and so a process group, of its own. When the time is up the whole group is stopped,
+/// SIGTERM first, so git takes its lock files along; ending only the program would leave the ssh,
+/// hook or credential helper it started behind. Such a helper may also outlive a program that
+/// did finish, with the pipes still open: this returns [`DRAIN`] later all the same.
+pub(crate) fn run(mut command: Command, input: Option<Vec<u8>>, timeout: Duration) -> std::io::Result<Finished> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Not just a process group: when Tandom was started from a terminal that is a background
+        // job there, and whatever wants the terminal (an interactive zsh, ssh that asks for a
+        // passphrase) is stopped until the time is up. Without a terminal it goes on or fails.
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+    }
+    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    // Written from a thread: more than fits in the pipe would block this one while the program
+    // blocks on a full stdout.
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
+    let stdout = child.stdout.take().map(Collected::from);
+    let stderr = child.stderr.take().map(Collected::from);
+    let status = match child.wait_timeout(timeout) {
+        Ok(Some(status)) => Some(status),
+        _ => {
+            stop_group(&mut child);
+            None
+        }
+    };
+    let deadline = Instant::now() + DRAIN;
+    let take = |pipe: Option<Collected>| pipe.map(|pipe| pipe.take(deadline)).unwrap_or_default();
+    Ok(Finished { status, stdout: take(stdout), stderr: take(stderr) })
+}
+
+/// Stops `child` and the rest of its process group, and reaps it.
+fn stop_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let group = child.id() as libc::pid_t;
+        // SAFETY: plain system calls. `child` is not reaped yet, so the group is still its own.
+        unsafe { libc::killpg(group, libc::SIGTERM) };
+        let deadline = Instant::now() + TERM_GRACE;
+        // Not `try_wait`: that reaps the child, after which the number may be another's.
+        while !exited(group) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: as above. Also when the program itself is gone: a helper may ignore SIGTERM.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Whether child `pid` has ended, leaving it to be reaped.
+#[cfg(unix)]
+fn exited(pid: libc::pid_t) -> bool {
+    // SAFETY: `info` is plain data that waitid fills in; WNOWAIT leaves the child as it is.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let result = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT);
+        result != 0 || info.si_pid() != 0
+    }
+}
+
+/// A pipe that is read to its end on a thread of its own.
+struct Collected {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
+
+impl Collected {
+    fn from(mut pipe: impl Read + Send + 'static) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let into = bytes.clone();
+        let reader = std::thread::spawn(move || {
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => return,
+                    Ok(n) => lock(&into).extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        Collected { bytes, reader }
+    }
+
+    /// What was read, once the pipe is closed or `deadline` has passed.
+    fn take(self, deadline: Instant) -> Vec<u8> {
+        while !self.reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::mem::take(&mut lock(&self.bytes))
+    }
+}
 
 /// Ends a process, politely first: SIGTERM, then a kill when it is still there after `grace` (at
 /// once when `grace` is zero, or when the signal could not be sent). `child` is shared with
@@ -167,6 +298,57 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn a_program_gets_its_input_and_gives_its_output() {
+        // more than a pipe holds, both ways
+        let input = vec![b'x'; 300_000];
+        let done = run(sh("cat; echo oops >&2; exit 3"), Some(input.clone()), Duration::from_secs(20)).unwrap();
+        assert_eq!(done.stdout, input);
+        assert_eq!(done.err(), "oops\n");
+        assert_eq!(done.status.and_then(|s| s.code()), Some(3));
+        assert!(!done.ok());
+        assert!(run(Command::new("/no/such/program"), None, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn a_timeout_ends_what_the_program_started_too() {
+        let started = Instant::now();
+        let done = run(sh("echo $$; sleep 30 & echo $!; wait"), None, Duration::from_millis(500)).unwrap();
+        assert!(done.status.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        let out = done.out();
+        let pids: Vec<u32> = out.lines().map(|pid| pid.parse().unwrap()).collect();
+        assert_eq!(pids.len(), 2, "{out}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pids.iter().any(|pid| alive(*pid)) {
+            assert!(Instant::now() < deadline, "still running: {pids:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn something_left_running_does_not_hold_up_the_answer() {
+        let started = Instant::now();
+        let done = run(sh("sleep 20 & echo $!"), None, Duration::from_secs(15)).unwrap();
+        assert!(done.ok());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        signal(done.out().trim().parse().unwrap(), "KILL");
+    }
+
+    /// Says something only when the tests run in a terminal.
+    #[test]
+    fn a_program_has_no_terminal_to_wait_for() {
+        let done = run(sh("(: </dev/tty) 2>/dev/null && echo terminal; exit 0"), None, Duration::from_secs(10)).unwrap();
+        assert!(done.ok());
+        assert_eq!(done.out(), "");
+    }
 
     #[test]
     fn process_trees() {

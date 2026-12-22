@@ -24,7 +24,7 @@ use crate::theme::{self, px};
 
 /// The questions Claude is waiting on, kept on the session until they are answered.
 pub(super) struct Asking {
-    request_id: String,
+    pub(super) request_id: String,
     /// The tool's raw input, sent back with the answers.
     input: Value,
     questions: Vec<Question>,
@@ -38,6 +38,8 @@ pub(super) struct Asking {
     texts: Vec<Entity<TextareaState>>,
     /// Folded down to its header, to read the conversation behind it.
     folded: bool,
+    /// Of the question and its options, which scroll when they do not fit.
+    scroll: ScrollHandle,
     focus: FocusHandle,
     _events: Vec<Subscription>,
 }
@@ -73,6 +75,7 @@ impl Asking {
             page: 0,
             texts,
             folded: false,
+            scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _events: events,
         }
@@ -82,6 +85,12 @@ impl Asking {
     fn answer(&self, ix: usize, cx: &App) -> Option<String> {
         let text = self.texts[ix].read(cx).value();
         answer(&self.questions[ix], &self.picks[ix], self.own[ix].then_some(text.as_ref()))
+    }
+
+    /// Shows question `page`, from its top.
+    fn show(&mut self, page: usize) {
+        self.page = page;
+        self.scroll.set_offset(Point::default());
     }
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -142,7 +151,7 @@ pub fn summary(answers: &[(&Question, String)]) -> String {
 
 impl ClaudePanel {
     fn asking_mut(&mut self, key: u64) -> Option<&mut Asking> {
-        self.session_mut(key).and_then(|session| session.asking.as_mut())
+        self.session_mut(key).and_then(|session| session.asking.front_mut())
     }
 
     fn question_pick(&mut self, key: u64, ix: usize, cx: &mut Context<Self>) {
@@ -164,6 +173,8 @@ impl ClaudePanel {
         pick_own(&mut asking.picks[page], &mut asking.own[page], asking.questions[page].multi_select);
         if asking.own[page] {
             asking.texts[page].update(cx, |text, cx| text.focus(window, cx));
+            // the text field opens below the options, perhaps out of sight
+            asking.scroll.scroll_to_bottom();
         } else {
             asking.focus(window, cx);
         }
@@ -174,7 +185,7 @@ impl ClaudePanel {
         let Some(asking) = self.asking_mut(key) else {
             return;
         };
-        asking.page = asking.page.saturating_sub(1);
+        asking.show(asking.page.saturating_sub(1));
         asking.focus(window, cx);
         cx.notify();
     }
@@ -188,7 +199,7 @@ impl ClaudePanel {
             return;
         }
         if asking.page + 1 < asking.questions.len() {
-            asking.page += 1;
+            asking.show(asking.page + 1);
             asking.focus(window, cx);
             cx.notify();
         } else {
@@ -202,7 +213,7 @@ impl ClaudePanel {
         let Some(session) = self.session_mut(key) else {
             return;
         };
-        let Some(asking) = session.asking.take() else {
+        let Some(asking) = session.asking.pop_front() else {
             return;
         };
         let answers: Option<Vec<(String, String)>> = send.then(|| {
@@ -225,8 +236,8 @@ impl ClaudePanel {
         };
         for item in session.items.iter_mut().rev() {
             if let Item::Tools(group) = item {
-                if let Some(row) = group.rows.iter_mut().rev().find(|row| row.asking) {
-                    row.asking = false;
+                if let Some(row) = group.rows.iter_mut().rev().find(|row| row.asking.as_deref() == Some(asking.request_id.as_str())) {
+                    row.asking = None;
                     row.declined = !send;
                     if send {
                         row.line.detail = shown;
@@ -235,14 +246,17 @@ impl ClaudePanel {
                 }
             }
         }
-        session.input.update(cx, |input, cx| input.focus(window, cx));
+        match session.asking.front() {
+            Some(next) => next.focus(window, cx),
+            None => session.input.update(cx, |input, cx| input.focus(window, cx)),
+        }
         cx.notify();
     }
 
     /// The card of the shown session's questions, if Claude is waiting on any.
     pub(super) fn render_questions(&mut self, accent: Hsla, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let session = self.sessions.get(self.active)?;
-        let asking = session.asking.as_ref()?;
+        let asking = session.asking.front()?;
         let key = session.key;
         let provider: Provider = session.info.provider;
         let page = asking.page.min(asking.questions.len() - 1);
@@ -299,7 +313,8 @@ impl ClaudePanel {
         let mut card = v_flex()
             .id(SharedString::from(format!("claude-ask-{key}")))
             .track_focus(&asking.focus)
-            .flex_none()
+            // gives way when the panel is too low for it: the question and options then scroll
+            .min_h_0()
             .mx_2()
             .mb_2()
             .p(px(10.))
@@ -334,14 +349,23 @@ impl ClaudePanel {
                 }
                 cx.stop_propagation();
             }))
-            .child(header);
+            .child(header.flex_none());
         if asking.folded {
             return Some(motion::enter(card, SharedString::from(format!("claude-ask-card-{key}")), item_rise(), cx));
         }
 
         // -- the question
-        card = card.child(
+        let mut body = v_flex()
+            .id(SharedString::from(format!("claude-ask-body-{key}")))
+            .min_h_0()
+            .max_h(window.viewport_size().height * 0.5)
+            .pr(px(10.))
+            .gap(px(8.))
+            .overflow_y_scroll()
+            .track_scroll(&asking.scroll);
+        body = body.child(
             v_flex()
+                .flex_none()
                 .gap(px(4.))
                 .when(!question.header.is_empty(), |col| {
                     col.child(
@@ -403,7 +427,7 @@ impl ClaudePanel {
                 })
         };
         let picks = &asking.picks[page];
-        let mut options = v_flex().gap(px(2.));
+        let mut options = v_flex().flex_none().gap(px(2.));
         for (ix, option) in question.options.iter().enumerate() {
             let description = Some(option.description.clone()).filter(|d| !d.is_empty()).map(SharedString::from);
             let element = row(format!("claude-ask-option-{key}-{page}-{ix}"), ix + 1, picks.contains(&ix), option.label.clone().into(), description)
@@ -425,10 +449,11 @@ impl ClaudePanel {
         )
         .on_click(cx.listener(move |this, _, window, cx| this.question_own(key, window, cx)));
         options = options.child(own_row);
-        card = card.child(options);
+        body = body.child(options);
         if own {
-            card = card.child(
+            body = body.child(
                 div()
+                    .flex_none()
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme::border_input())
@@ -436,6 +461,9 @@ impl ClaudePanel {
                     .child(Textarea::new(&asking.texts[page]).appearance(false).bordered(false)),
             );
         }
+
+        // the scrollbar sits in the card's padding, clear of the text
+        card = card.child(v_flex().relative().min_h_0().mr(px(-10.)).child(body).child(crate::ui::scrollbar(&asking.scroll, true)));
 
         // -- Skip, Back, Next / Send
         let skip_id = format!("claude-ask-skip-{key}");
@@ -474,6 +502,7 @@ impl ClaudePanel {
         };
         card = card.child(
             h_flex()
+                .flex_none()
                 .gap(px(6.))
                 .text_size(theme::font_small())
                 .child(skip)

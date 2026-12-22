@@ -7,10 +7,8 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
-use wait_timeout::ChildExt;
 
 /// How a copy was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,18 +70,8 @@ pub fn copy(src: &Path, dst: &Path) -> Result<Option<Method>, String> {
 /// Runs `cp <flags> -- src dst`; output is discarded so a hung cp can't block past the timeout.
 fn run_cp(program: &Path, flags: &[&str], src: &Path, dst: &Path) -> bool {
     let mut cmd = crate::env::command(program);
-    cmd.args(flags).arg("--").arg(src).arg(dst).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else {
-        return false;
-    };
-    match child.wait_timeout(CP_TIMEOUT) {
-        Ok(Some(status)) => status.success(),
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            false
-        }
-    }
+    cmd.args(flags).arg("--").arg(src).arg(dst);
+    crate::proc::run(cmd, None, CP_TIMEOUT).is_ok_and(|done| done.ok())
 }
 
 /// Recursive copy without external programs. Symlinks are copied as symlinks, never followed.

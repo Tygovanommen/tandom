@@ -622,7 +622,7 @@ impl BrowserPanel {
             || typed.starts_with("127.")
             || typed.starts_with("0.0.0.0")
             || typed.split(['/', ':']).next().is_some_and(|host| host.ends_with(".test") || host.parse::<std::net::Ipv4Addr>().is_ok());
-        let with_scheme = if typed.contains("://") {
+        let with_scheme = if tandom_core::dev_server::split_scheme(&typed).is_some() {
             typed
         } else if local {
             format!("http://{typed}")
@@ -865,6 +865,7 @@ impl BrowserPanel {
             NativeEvent::DownloadFinished { id } => {
                 if let Some(download) = self.downloads.iter_mut().find(|d| d.id == id) {
                     download.state = DownloadState::Done;
+                    quarantine(&download.path);
                 }
             }
             NativeEvent::DownloadFailed { id, message } => {
@@ -1318,11 +1319,15 @@ fn page_name(url: &str) -> String {
     if name.is_empty() { "page".to_string() } else { name.to_string() }
 }
 
-/// Reads the icon at `href` (http, https, file or data URL). `None` when it cannot be read or
+/// Reads the icon at `href` (http, https or data URL; a page must not have us read a file). `None` when it cannot be read or
 /// is not an image (a server's 404 page for a missing `/favicon.ico`). Blocks: run it off the
 /// main thread.
 fn fetch_favicon(href: &str) -> Option<Arc<Image>> {
     let url = NSURL::URLWithString(&NSString::from_str(href))?;
+    let scheme = url.scheme()?.to_string().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "data") {
+        return None;
+    }
     let data = NSData::dataWithContentsOfURL(&url)?;
     if data.length() > MAX_FAVICON_BYTES {
         return None;
@@ -1359,13 +1364,14 @@ fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
 /// ("site (2).zip", "site (3).zip", ...). `None` when there is nowhere to put it.
 fn unique_download_path(filename: &str) -> Option<PathBuf> {
     let dir = dirs::download_dir().or_else(dirs::home_dir)?;
-    let filename = if filename.trim().is_empty() { "download" } else { filename.trim() };
+    let filename = &download_name(filename);
     let path = Path::new(filename);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
     let ext = path.extension().and_then(|s| s.to_str());
     let mut candidate = dir.join(filename);
     let mut attempt = 1;
-    while candidate.exists() {
+    // also a link that points nowhere: writing would follow it
+    while candidate.symlink_metadata().is_ok() {
         attempt += 1;
         let name = match ext {
             Some(ext) => format!("{stem} ({attempt}).{ext}"),
@@ -1374,6 +1380,29 @@ fn unique_download_path(filename: &str) -> Option<PathBuf> {
         candidate = dir.join(name);
     }
     Some(candidate)
+}
+
+/// The name a server suggests as one plain, visible file name: no folders in it, not hidden.
+fn download_name(suggested: &str) -> String {
+    let last = suggested.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name: String = last.chars().filter(|c| !c.is_control()).map(|c| if c == ':' { '-' } else { c }).collect();
+    let name = name.trim().trim_start_matches('.').trim();
+    if name.is_empty() { "download".into() } else { name.into() }
+}
+
+/// Marks a downloaded file as coming from the internet, as every browser does, so macOS checks an
+/// app or script in it before it runs. WebKit leaves that to the app. A mark that is there stays.
+fn quarantine(path: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let value = format!("0081;{now:08x};Tandom;");
+    // SAFETY: both names are NUL-terminated and `value` is valid for its length.
+    unsafe {
+        libc::setxattr(path.as_ptr(), c"com.apple.quarantine".as_ptr(), value.as_ptr().cast(), value.len(), 0, libc::XATTR_CREATE);
+    }
 }
 
 /// Domains/codes WebKit reports that are not real failures: the user clicked away before a page
@@ -2065,7 +2094,31 @@ impl Render for BrowserPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_flat_png, page_name, page_report, PageState};
+    use super::{download_name, fetch_favicon, is_flat_png, page_name, page_report, PageState};
+
+    #[test]
+    fn a_download_gets_a_plain_visible_name() {
+        for (suggested, name) in [
+            ("site.zip", "site.zip"),
+            ("../../.zshrc", "zshrc"),
+            ("a/b\\c.txt", "c.txt"),
+            (".hidden", "hidden"),
+            ("a:b\n.txt", "a-b.txt"),
+            ("..", "download"),
+            ("", "download"),
+        ] {
+            assert_eq!(download_name(suggested), name, "{suggested:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_can_not_have_a_file_read_as_its_icon() {
+        let file = std::env::temp_dir().join(format!("tandom-icon-{}.gif", std::process::id()));
+        std::fs::write(&file, b"GIF89a").unwrap();
+        assert!(fetch_favicon(&format!("file://{}", file.display())).is_none());
+        assert!(fetch_favicon("data:image/gif;base64,R0lGODlh").is_some());
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn a_blank_screenshot_is_told_by_its_size() {

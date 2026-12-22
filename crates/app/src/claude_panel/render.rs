@@ -9,12 +9,12 @@ pub(super) fn wide_column() -> Pixels { px(760.) }
 
 /// Centres `content` in a column up to [`wide_column()`] wide, for agentic mode. `grow` makes the
 /// wrapper take the remaining height (the conversation); otherwise it sizes to its content (the
-/// input).
+/// input), and only gives way when that does not fit (a long question above the input).
 pub(super) fn centered_column(content: impl IntoElement, grow: bool) -> AnyElement {
     let row = h_flex().w_full().justify_center();
-    let row = if grow { row.flex_1().min_h_0().h_full() } else { row.flex_none() };
+    let row = if grow { row.flex_1().min_h_0().h_full() } else { row.min_h_0().items_stretch() };
     let column = v_flex().w_full().max_w(wide_column()).child(content);
-    let column = if grow { column.h_full() } else { column };
+    let column = if grow { column.h_full() } else { column.min_h_0() };
     row.child(column).into_any_element()
 }
 
@@ -563,9 +563,12 @@ impl ClaudePanel {
             .flex_1()
             .min_h_0()
             .items_center()
-            .justify_center()
             .px_4()
-            .child(v_flex().w_full().max_w(px(560.)).gap(px(18.)).child(hero).children(input).child(starters))
+            // In a low panel this scrolls. The margins centre it, not `justify_center`: that
+            // would push the top out over the tabs.
+            .id("claude-empty")
+            .overflow_y_scroll()
+            .child(v_flex().flex_none().my_auto().w_full().max_w(px(560.)).gap(px(18.)).child(hero).children(input).child(starters))
             .into_any_element()
     }
 
@@ -1247,10 +1250,13 @@ impl ClaudePanel {
                     .child(action)
                     .child(self.measure_composer(cx)),
             );
-        let card = if session.running && !motion::reduced(cx) {
+        // Every step of this animation renders the whole panel again: the wave is slow enough to
+        // look the same in few steps, and it rests while the turn waits for the user.
+        let waits_for_user = permission.is_some() || questions.is_some();
+        let card = if session.running && !waits_for_user && !motion::reduced(cx) {
             card.with_animation(
                 ("claude-composer-ring", key as usize),
-                Animation::new(RING_TIME).repeat().with_max_fps(30.),
+                Animation::new(RING_TIME).repeat().with_max_fps(12.),
                 move |card, t| {
                     let wave = 0.5 - 0.5 * (t * std::f32::consts::TAU).cos();
                     card.border_color(accent.opacity(0.4 + 0.6 * wave))
@@ -1262,8 +1268,9 @@ impl ClaudePanel {
         };
         match (todos, queue, questions, permission) {
             (None, None, None, None) => card,
+            // only the questions card gives way when the panel is too low for all of these
             (todos, queue, questions, permission) => v_flex()
-                .flex_none()
+                .min_h_0()
                 .children(todos)
                 .children(queue)
                 .children(questions)

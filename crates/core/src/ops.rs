@@ -730,7 +730,10 @@ fn finish_ctx(ticket: &Ticket) -> Result<(Ctx, PathBuf), String> {
 /// is detached and has commits that no branch, tag or remote has. Nothing in the clone in `main`
 /// keeps those once the worktree is gone.
 pub(crate) fn orphan_commits(wt: &Path, st: &RepoStatus) -> Option<String> {
-    if st.error.is_some() || st.branch.as_deref() != Some("(detached)") {
+    if let Some(e) = &st.error {
+        return Some(format!("could not check for commits on no branch (git error: {e})"));
+    }
+    if st.branch.as_deref() != Some("(detached)") {
         return None;
     }
     let count = git::run(wt, &["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"]);
@@ -798,40 +801,8 @@ pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
     if worktrees.is_empty() {
         problems.push(Problem { repo: String::new(), kind: ProblemKind::Error, message: "has no worktrees".into() });
     }
-    for (name, wt) in &worktrees {
-        let st = RepoStatus::read(wt);
-        if let Some(e) = &st.error {
-            problems.push(Problem { repo: name.clone(), kind: ProblemKind::Error, message: format!("git error: {e}") });
-            continue;
-        }
-        if let Some(message) = orphan_commits(wt, &st) {
-            problems.push(Problem { repo: name.clone(), kind: ProblemKind::Error, message });
-        }
-        if st.changed > 0 {
-            problems.push(Problem {
-                repo: name.clone(),
-                kind: ProblemKind::Uncommitted,
-                message: format!("{} uncommitted change(s)", st.changed),
-            });
-        }
-        if has_shelf(wt) {
-            problems.push(Problem { repo: name.clone(), kind: ProblemKind::Uncommitted, message: SHELF_MESSAGE.into() });
-        }
-        if st.unpushed > 0 {
-            problems.push(Problem {
-                repo: name.clone(),
-                kind: ProblemKind::Unpushed,
-                message: format!("{} commit(s) not pushed to any remote", st.unpushed),
-            });
-        }
-        let ignored = ignored_local_files(wt, &ctx.main_repo_dir(name));
-        if !ignored.is_empty() {
-            problems.push(Problem {
-                repo: name.clone(),
-                kind: ProblemKind::Ignored,
-                message: format!("ignored by git, will be deleted: {}", name_list(&ignored, 5)),
-            });
-        }
+    for found in crate::parallel::map(&worktrees, |(name, wt)| worktree_problems(name, wt, &ctx.main_repo_dir(name))) {
+        problems.extend(found);
     }
     // a single-repo ticket folder is the worktree: everything in it is the repo's
     if !ctx.single_repo {
@@ -848,13 +819,43 @@ pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
     problems
 }
 
+/// What would be lost, or is worth knowing, when worktree `wt` of repo `name` is removed.
+/// `main_repo` is the clone it belongs to.
+pub(crate) fn worktree_problems(name: &str, wt: &Path, main_repo: &Path) -> Vec<Problem> {
+    let problem = |kind: ProblemKind, message: String| Problem { repo: name.to_string(), kind, message };
+    let st = RepoStatus::read(wt);
+    if let Some(e) = &st.error {
+        return vec![problem(ProblemKind::Error, format!("git error: {e}"))];
+    }
+    let mut problems = Vec::new();
+    if let Some(message) = orphan_commits(wt, &st) {
+        problems.push(problem(ProblemKind::Error, message));
+    }
+    if st.changed > 0 {
+        problems.push(problem(ProblemKind::Uncommitted, format!("{} uncommitted change(s)", st.changed)));
+    }
+    if has_shelf(wt) {
+        problems.push(problem(ProblemKind::Uncommitted, SHELF_MESSAGE.into()));
+    }
+    if st.unpushed > 0 {
+        problems.push(problem(ProblemKind::Unpushed, format!("{} commit(s) not pushed to any remote", st.unpushed)));
+    }
+    match ignored_local_files(wt, main_repo) {
+        Ok(ignored) if ignored.is_empty() => {}
+        Ok(ignored) => problems.push(problem(ProblemKind::Ignored, format!("ignored by git, will be deleted: {}", name_list(&ignored, 5)))),
+        Err(e) => problems.push(problem(ProblemKind::Ignored, format!("could not check for files that git ignores ({e}); they will be deleted"))),
+    }
+    problems
+}
+
 /// Files and folders in worktree `wt` that git ignores and that are not the same in `main_repo`
 /// (the clone the ticket's copies came from): a file that differs or is not there, a folder
-/// that is not there. Sorted, relative to `wt`, folders with a trailing `/`.
-fn ignored_local_files(wt: &Path, main_repo: &Path) -> Vec<String> {
+/// that is not there or has files (uploads, a database) that main's does not. Sorted, relative
+/// to `wt`, folders with a trailing `/`.
+fn ignored_local_files(wt: &Path, main_repo: &Path) -> Result<Vec<String>, String> {
     let listed = git::run(wt, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
     if !listed.ok() {
-        return Vec::new();
+        return Err(listed.message());
     }
     let mut found: Vec<String> = listed
         .stdout
@@ -863,7 +864,7 @@ fn ignored_local_files(wt: &Path, main_repo: &Path) -> Vec<String> {
         .filter(|entry| {
             let (here, there) = (wt.join(entry), main_repo.join(entry));
             if entry.ends_with('/') {
-                !there.is_dir()
+                !there.is_dir() || (!is_generated(entry) && has_files_of_its_own(&here, &there, &mut MAX_COMPARED.clone()))
             } else {
                 // a file that is the same in main loses nothing; a link is never followed
                 // sizes first, so a big database is only read when it may be the same
@@ -877,7 +878,46 @@ fn ignored_local_files(wt: &Path, main_repo: &Path) -> Vec<String> {
         .map(str::to_string)
         .collect();
     found.sort();
-    found
+    Ok(found)
+}
+
+/// Folders a tool fills and can fill again: they differ all the time without anything to lose.
+const GENERATED_DIRS: &[&str] = &[
+    "node_modules", "vendor", "target", "dist", "build", "out", "coverage", "cache", "tmp", "logs", "__pycache__", ".idea", ".next", ".nuxt",
+    ".output", ".cache", ".turbo", ".vite", ".gradle", ".venv", "venv", ".pytest_cache", ".phpunit.cache",
+];
+
+/// Entries of one ignored folder that are looked at for [`has_files_of_its_own`].
+const MAX_COMPARED: usize = 20_000;
+
+fn is_generated(entry: &str) -> bool {
+    entry.trim_end_matches('/').rsplit('/').next().is_some_and(|name| GENERATED_DIRS.contains(&name))
+}
+
+/// Whether folder `here` has a file that folder `there` has not, by name. `left` counts down the
+/// entries that may still be looked at; at zero the answer is no.
+fn has_files_of_its_own(here: &Path, there: &Path, left: &mut usize) -> bool {
+    for entry in fs::read_dir(here).into_iter().flatten().flatten() {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if name_text == ".DS_Store" || is_generated(&name_text) {
+            continue;
+        }
+        let other = there.join(&name);
+        let differs = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            has_files_of_its_own(&entry.path(), &other, left)
+        } else {
+            !exists_no_follow(&other)
+        };
+        if differs {
+            return true;
+        }
+    }
+    false
 }
 
 /// "a, b, c and 4 more".
@@ -954,7 +994,7 @@ pub fn finish_ticket_logged(
     let name = ticket.name.as_str();
     let mut report = FinishReport::default();
     let worktrees = worktrees_in(&ctx, &dir);
-    let statuses: Vec<RepoStatus> = worktrees.iter().map(|(_, wt)| RepoStatus::read(wt)).collect();
+    let statuses: Vec<RepoStatus> = crate::parallel::map(&worktrees, |(_, wt)| RepoStatus::read(wt));
     // commits on no branch would be gone with the worktree; `force` is only about uncommitted changes
     for ((repo, wt), st) in worktrees.iter().zip(&statuses) {
         if let Some(reason) = orphan_commits(wt, st) {
@@ -1587,7 +1627,26 @@ mod tests {
         write(&t.dir.join("backend/database.sqlite"), "db");
         write(&t.dir.join("backend/cache/a.txt"), "a");
         assert_eq!(ignored(&t), vec!["backend: ignored by git, will be deleted: .env, cache/, database.sqlite"]);
+        // a folder main has too, with a file of its own; not in what a tool fills
+        fs::create_dir_all(fx.root.join("main/backend/cache")).unwrap();
+        write(&fx.root.join("main/backend/.git/info/exclude"), ".env\n*.sqlite\nnode_modules/\ncache/\nuploads/\n");
+        write(&fx.root.join("main/backend/uploads/old.png"), "o");
+        write(&t.dir.join("backend/uploads/old.png"), "o");
+        write(&t.dir.join("backend/node_modules/x/new.js"), "n");
+        assert_eq!(ignored(&t), vec!["backend: ignored by git, will be deleted: .env, database.sqlite"]);
+        write(&t.dir.join("backend/uploads/2026/new.png"), "n");
+        assert_eq!(ignored(&t), vec!["backend: ignored by git, will be deleted: .env, database.sqlite, uploads/"]);
         assert_eq!(name_list(&["a".into(), "b".into(), "c".into()], 2), "a, b and 1 more");
+    }
+
+    #[test]
+    fn new_files_count_as_work_whatever_git_is_told_to_show() {
+        let (_fx, t) = with_ticket();
+        git::run(&t.dir.join("backend"), &["config", "status.showUntrackedFiles", "no"]);
+        write(&t.dir.join("backend/unsaved.txt"), "x");
+        assert!(check_before_finish(&t).iter().any(|p| p.kind == ProblemKind::Uncommitted));
+        assert!(finish_ticket(&t, false, false).is_err());
+        assert!(t.dir.join("backend/unsaved.txt").exists());
     }
 
     #[test]

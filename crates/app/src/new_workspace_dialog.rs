@@ -52,6 +52,9 @@ struct ExistingRow {
     /// Tickets with their own worktree of it; removing the repo removes those.
     worktrees: Vec<String>,
     removing: bool,
+    /// What git ignores in those worktrees and is deleted with them, read when the repo is marked
+    /// for removal; `None` until then.
+    losses: Option<Vec<String>>,
     /// Its setup command, run in each new worktree of it, and what it was when read.
     setup: Entity<InputState>,
     setup_was: String,
@@ -127,7 +130,7 @@ impl NewWorkspaceDialog {
                 let setup = cx.new(|cx| {
                     InputState::new(window, cx).placeholder("Runs in each new worktree, e.g. npm ci")
                 });
-                ExistingRow { name: repo.name.clone(), name_input, source, worktrees, removing: false, setup, setup_was: String::new() }
+                ExistingRow { name: repo.name.clone(), name_input, source, worktrees, removing: false, losses: None, setup, setup_was: String::new() }
             })
             .collect();
         let ws_name = ws.name.clone();
@@ -271,9 +274,27 @@ impl NewWorkspaceDialog {
 
     /// Marks a repo of the edited workspace for removal, or takes the mark back.
     fn toggle_removing(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Mode::Edit { existing, .. } = &mut self.mode {
+        if let Mode::Edit { ws, existing, .. } = &mut self.mode {
             if let Some(row) = existing.get_mut(ix) {
                 row.removing = !row.removing;
+                row.losses = None;
+                if row.removing && !row.worktrees.is_empty() {
+                    let (ws, name) = (ws.clone(), row.name.clone());
+                    cx.spawn(async move |this, cx| {
+                        let repo = name.clone();
+                        let losses = cx.background_spawn(async move { tandom_core::workspace_ops::removal_losses(&ws, &repo) }).await;
+                        this.update(cx, |this, cx| {
+                            if let Mode::Edit { existing, .. } = &mut this.mode {
+                                if let Some(row) = existing.iter_mut().find(|row| row.name == name && row.removing) {
+                                    row.losses = Some(losses);
+                                    cx.notify();
+                                }
+                            }
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
             }
         }
         self.edited(cx);
@@ -427,6 +448,9 @@ impl NewWorkspaceDialog {
                 }
                 if filled.is_empty() && removing.is_empty() && issue.is_none() && self.setup_changes(cx).is_empty() {
                     return Some("".into());
+                }
+                if existing.iter().any(|row| row.removing && !row.worktrees.is_empty() && row.losses.is_none()) {
+                    return Some("Checking what the worktrees hold…".into());
                 }
                 if self.converting(cx) {
                     let checked_out: Vec<&str> =
@@ -644,6 +668,10 @@ impl NewWorkspaceDialog {
                             }),
                     )
                     .child(Self::note(note.0, note.1))
+                    // the whole text: this is the one warning before these files are gone
+                    .children(row.losses.iter().flatten().filter(|_| row.removing).map(|loss| {
+                        div().pl(px(136.)).text_size(theme::font_tiny()).text_color(theme::red_text()).child(loss.clone())
+                    }))
                     .when(!row.removing, |col| {
                         col.child(
                             div()

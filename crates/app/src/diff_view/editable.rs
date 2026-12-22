@@ -224,10 +224,13 @@ impl SpacerProvider for Spacers {
     }
 }
 
-/// The row (counting spacers) where change `ix` starts; the same on both sides.
-fn aligned_row(changes: &[DiffChange], ix: usize) -> usize {
-    let padded: usize = changes[..ix].iter().map(|c| c.new_len.saturating_sub(c.old_len)).sum();
-    changes[ix].old_start - 1 + padded
+/// The row (counting spacers) where each change starts; the same on both sides.
+fn aligned_rows(changes: &[DiffChange]) -> impl Iterator<Item = usize> + '_ {
+    changes.iter().scan(0, |padded, change| {
+        let row = change.old_start - 1 + *padded;
+        *padded += change.new_len.saturating_sub(change.old_len);
+        Some(row)
+    })
 }
 
 /// The change at line `line` (0-based) on the right; for lines that were only deleted, the line
@@ -445,7 +448,7 @@ impl DiffView {
             return;
         };
         let line_height = pair.right.read(cx).line_height().unwrap_or(px(18.));
-        let top = aligned_row(&self.changes, ix).saturating_sub(4);
+        let top = aligned_rows(&self.changes).nth(ix).unwrap_or_default().saturating_sub(4);
         let line = (change.new_start - 1).min(pair.right.read(cx).text().lines_len().saturating_sub(1));
         pair.cursor_line = Some(line as u32);
         pair.right.update(cx, |editor, cx| editor.set_cursor_position(Position::new(line as u32, 0), window, cx));
@@ -599,12 +602,12 @@ impl DiffView {
         };
         let left = editor(&pair.left);
         let right = editor(&pair.right);
-        let strip = self.render_strip(cx);
+        let strip = self.render_strip(window, cx);
         div().flex_1().min_h_0().flex().pt(px(6.)).child(left).child(strip).child(right).into_any_element()
     }
 
     /// The strip between the editors: a band per change, with » and the commit check box.
-    fn render_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pair = self.edit.as_ref().expect("render_strip without editors");
         let line_height = pair.left.read(cx).line_height().unwrap_or(px(18.));
         let scroll_y = pair.left.read(cx).scroll_offset().y;
@@ -615,15 +618,20 @@ impl DiffView {
         let bands: Vec<AnyElement> = self
             .changes
             .iter()
+            .zip(aligned_rows(&self.changes))
             .enumerate()
-            .map(|(ix, change)| {
-                let top = scroll_y + line_height * aligned_row(&self.changes, ix) as f32;
+            .filter_map(|(ix, (change, row))| {
+                let top = scroll_y + line_height * row as f32;
                 let rows = change.old_len.max(change.new_len).max(1);
+                // out of view: the strip is never higher than the window
+                if top > window.viewport_size().height || top + line_height * rows as f32 <= px(0.) {
+                    return None;
+                }
                 let colour = if change.kind == ChangeKind::Modified { MODIFIED } else if change.new_len == 0 { DELETED } else { ADDED };
                 let selected = Some(ix) == self.current;
                 let ticked = !hunk_choices::is_excluded(&file, change, cx);
                 let (file, all, change) = (file.clone(), all.clone(), *change);
-                div()
+                Some(div()
                     .id(ElementId::NamedInteger("diff-strip-band".into(), ix as u64))
                     .absolute()
                     .top(top)
@@ -673,7 +681,7 @@ impl DiffView {
                                 )
                             }),
                     )
-                    .into_any_element()
+                    .into_any_element())
             })
             .collect();
         let right = pair.right.clone();
@@ -697,7 +705,7 @@ impl DiffView {
 
 #[cfg(test)]
 mod tests {
-    use super::{aligned_row, change_at, changed_span};
+    use super::{aligned_rows, change_at, changed_span};
     use tandom_core::api::{ChangeKind, DiffChange};
 
     fn change(kind: ChangeKind, old_start: usize, old_len: usize, new_start: usize, new_len: usize) -> DiffChange {
@@ -712,10 +720,8 @@ mod tests {
             change(ChangeKind::Deleted, 6, 1, 8, 0),
             change(ChangeKind::Added, 9, 0, 10, 1),
         ];
-        assert_eq!(aligned_row(&changes, 0), 1);
         // the left side got two blank rows after old line 2
-        assert_eq!(aligned_row(&changes, 1), 5 + 2);
-        assert_eq!(aligned_row(&changes, 2), 8 + 2);
+        assert_eq!(aligned_rows(&changes).collect::<Vec<_>>(), [1, 5 + 2, 8 + 2]);
     }
 
     #[test]

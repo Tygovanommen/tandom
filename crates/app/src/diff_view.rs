@@ -181,6 +181,8 @@ pub struct DiffView {
     edit: Option<editable::EditPair>,
     /// Versions `reload` read, for the editors at the next frame (they need the window).
     pending: Option<editable::Loaded>,
+    /// Counts the reads, so a slow one does not replace what a later one found.
+    generation: usize,
     /// Redraws the check boxes when the Commit view ticks a file again.
     _choices: Subscription,
 }
@@ -213,6 +215,7 @@ impl DiffView {
             revert_error: None,
             edit: None,
             pending: None,
+            generation: 0,
             _choices: cx.observe_global::<hunk_choices::HunkChoices>(|_, cx| cx.notify()),
         };
         this.reload(cx);
@@ -262,6 +265,8 @@ impl DiffView {
     /// Reads both versions again (after a save, a rollback, a pull).
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let source = self.source.clone();
+        self.generation += 1;
+        let generation = self.generation;
         // Before git reads it: a write in between is seen by the next refresh.
         self.stamp = if source.right == Version::WorkTree { FileStamp::of(&source.abs_path()) } else { None };
         self.spin.start();
@@ -269,6 +274,10 @@ impl DiffView {
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { load(&source) }).await;
             this.update(cx, |this, cx| {
+                // Read again since, or another file is shown: that read has the last word.
+                if this.generation != generation {
+                    return;
+                }
                 this.loading = false;
                 this.spin.stop(cx, |this| &mut this.spin);
                 match result {
@@ -655,7 +664,9 @@ fn load(source: &DiffSource) -> Result<(FileDiff, Option<editable::Loaded>), Str
         return Err(format!("{} exists in neither version.", source.path));
     }
     let diff = api::diff_versions(&source.path, old.as_deref(), new.as_deref());
-    Ok((diff, new.map(|new| editable::Loaded { old, new })))
+    // The text of a link is where it points; saving would write that into the file there.
+    let link = std::fs::symlink_metadata(source.abs_path()).is_ok_and(|meta| meta.is_symlink());
+    Ok((diff, new.filter(|_| !link).map(|new| editable::Loaded { old, new })))
 }
 
 /// The line on the new side that line `old_line` of the old side became (for a deleted line: the
@@ -804,5 +815,26 @@ impl Render for DiffView {
             .child(self.render_toolbar(cx))
             .when(self.message.is_none(), |view| view.child(self.render_sides()))
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load, DiffSource, RepoRoot};
+
+    /// Its text is where it points: saved from an editor, that would land in the file there.
+    #[test]
+    fn a_link_is_shown_but_not_edited() {
+        let dir = std::env::temp_dir().join(format!("tandom-link-diff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(tandom_core::git::run(&dir, &["init", "-q"]).ok());
+        std::fs::write(dir.join("real.txt"), "precious\n").unwrap();
+        std::os::unix::fs::symlink("real.txt", dir.join("link.txt")).unwrap();
+        let open = |path: &str| load(&DiffSource::local(RepoRoot { name: "r".into(), dir: dir.clone() }, path.into())).unwrap();
+        assert!(open("real.txt").1.is_some());
+        let (diff, editable) = open("link.txt");
+        assert!(editable.is_none());
+        assert!(diff.patch.contains("+real.txt"), "{}", diff.patch);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

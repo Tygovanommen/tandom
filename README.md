@@ -48,18 +48,16 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   description for every repo; branches that are not pushed yet are pushed first) and *Update from
   base branch…* (merge or rebase the branch each repo started from). The title bar shows the
   worktree's pull requests with their checks and review, and the worktree menu shows them for every
-  worktree, so a merged one is easy to spot before *Finish*. It works through the `gh` and `glab`
-  CLIs for GitHub and GitLab, and for Bitbucket (bitbucket.org) with the API token git keeps for
-  it. Set an issue tracker link in *Edit workspace…*
+  worktree, so a merged one is easy to spot before *Finish*. It uses your
+  git accounts (below). Set an issue tracker link in *Edit workspace…*
   (`https://acme.atlassian.net/browse/{ticket}`) and the worktree menu opens the ticket's page,
   and new pull requests link to it.
 - **Clone a repository.** Paste any git URL (HTTPS, `git@host:…`, `ssh://user@host:port/…`) or pick
   one of your repos on GitHub, GitLab or Bitbucket, including GitHub Enterprise and self-hosted
-  GitLab. The account comes from the `gh` or `glab` CLI, and for Bitbucket from the API token
-  git's credential helper keeps for bitbucket.org (the pane shows how to store one), so Tandom
-  stores no tokens. Click the account name
-  to switch between the GitHub accounts `gh` is logged in with, or to add one; the switch is
-  gh's own (`gh auth switch`), so pull requests and the terminal use that account too.
+  GitLab. Click the account name to switch to another account or add one.
+- **Git accounts.** *Settings → Git accounts* signs you in to GitHub and GitLab in the browser, and
+  to Bitbucket with an API token. The accounts are those of the `gh` and `glab` CLIs and of git's
+  credential helper, so the terminal has them too and Tandom stores no tokens.
 - **Git, PhpStorm style.** A VCS widget with the branch and incoming/outgoing commits, a branches
   popup, a Commit view with side-by-side or unified diffs, and a Git Log with the commit graph.
   See [Git in detail](#git-in-detail) below.
@@ -171,7 +169,7 @@ installs only a download whose signature matches the key built into it.
   - the [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`, or the copy
     inside the ChatGPT app, which Tandom finds by itself), logged in once with `codex login`.
 - Optional: the [`gh`](https://cli.github.com) or [`glab`](https://gitlab.com/gitlab-org/cli) CLI
-  to browse your repositories in the clone dialog, and for pull requests.
+  to browse your repositories in the clone dialog, and for pull requests. Tandom signs in to them for you.
 
 ## Build from source
 

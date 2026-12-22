@@ -97,6 +97,9 @@ impl Demo {
                 ClaudePanelEvent::NeedsPermission { session, session_title, provider, summary } => {
                     format!("NeedsPermission session={session} provider={provider:?} summary={summary:?} title={session_title:?}")
                 }
+                ClaudePanelEvent::AsksQuestion { session, session_title, provider, question } => {
+                    format!("AsksQuestion session={session} provider={provider:?} question={question:?} title={session_title:?}")
+                }
                 ClaudePanelEvent::OpenServer(url) => format!("OpenServer {url}"),
                 ClaudePanelEvent::OpenLink(url) => format!("OpenLink {url}"),
                 ClaudePanelEvent::Hide => "Hide".to_string(),

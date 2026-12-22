@@ -18,7 +18,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::git::{self, FETCH_TIMEOUT};
+use crate::git::{self, CHANGE_TIMEOUT};
 use crate::gitops::{self, GitDone, GitError, GitErrorKind, Version};
 pub use crate::merge3::Side;
 
@@ -352,7 +352,7 @@ pub fn finish(repo: &Path) -> GitDone {
     };
     // a rebase can have several empty steps in a row; each round handles one
     for _ in 0..1000 {
-        let result = git::run_with_env(repo, FETCH_TIMEOUT, &args, &env);
+        let result = git::run_with_env(repo, CHANGE_TIMEOUT, &args, &env);
         if result.ok() && self::operation(repo).is_none() {
             let done = match operation {
                 Operation::Merge => "Merge committed.".to_string(),

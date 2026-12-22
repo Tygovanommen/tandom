@@ -228,6 +228,8 @@ pub struct Shell {
     /// When coming back to the window last read workspaces, git and files again.
     activation_refresh: Option<Instant>,
     state_save: Option<Task<()>>,
+    /// The state changed since the running (or last) write of it began.
+    state_unsaved: bool,
     ui_save: Option<Task<()>>,
     dialog_subscription: Option<Subscription>,
     /// A ticket just created and the setup commands to run in its terminal once the reload that
@@ -366,6 +368,7 @@ impl Shell {
             git_again: false,
             activation_refresh: None,
             state_save: None,
+            state_unsaved: false,
             ui_save: None,
             dialog_subscription: None,
             pending_setup: None,
@@ -999,7 +1002,8 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
-                    dirs.into_iter().map(|dir| (api::repo_status(&dir), dir)).collect::<Vec<_>>()
+                    let statuses = tandom_core::parallel::map(&dirs, |dir| api::repo_status(dir));
+                    statuses.into_iter().zip(dirs).collect::<Vec<_>>()
                 })
                 .await;
             let read_dirs: Vec<PathBuf> = read.iter().map(|(_, dir)| dir.clone()).collect();
@@ -1201,7 +1205,8 @@ impl Shell {
                 tasks_running,
             } => {
                 let watched = self.session_watched(dir, *session, window, cx);
-                // Subagents or background commands run on and Claude carries on when they end:
+                // Subagents or background commands run on and Claude carries on when they end, or
+                // the next queued prompt goes out:
                 // the sound and the notification wait for the whole session to be done.
                 if *tasks_running && *ok && attention.is_none() {
                     if watched {
@@ -1247,7 +1252,8 @@ impl Shell {
                     self.claude_attention(turn, &title, None, !*ok, window, cx);
                 }
             }
-            ClaudePanelEvent::NeedsPermission { session, session_title, provider, summary } => {
+            ClaudePanelEvent::NeedsPermission { session, session_title, provider, summary: reason }
+            | ClaudePanelEvent::AsksQuestion { session, session_title, provider, question: reason } => {
                 let watched = self.session_watched(dir, *session, window, cx);
                 // The prompt is in front of a user looking at the session: no sound, card or
                 // notification. Otherwise the attention sound, as a turn that needs the user.
@@ -1260,7 +1266,11 @@ impl Shell {
                 }
                 let turn = ClaudeTurn { dir, session: *session, session_title, watched };
                 let name = provider.name();
-                self.claude_attention(turn, &format!("{name} needs your permission"), Some(summary), true, window, cx);
+                let title = match event {
+                    ClaudePanelEvent::AsksQuestion { .. } => format!("{name} has a question"),
+                    _ => format!("{name} needs your permission"),
+                };
+                self.claude_attention(turn, &title, Some(reason), true, window, cx);
             }
             // macOS shows web pages in a browser tab of the ticket; elsewhere the system
             // browser opens them.
@@ -1516,6 +1526,7 @@ impl Shell {
             SettingsEvent::Claude(settings) => this.set_claude_settings(settings.clone(), cx),
             SettingsEvent::ProjectInstructions { root, text } => this.set_project_instructions(root.clone(), text.clone(), cx),
             SettingsEvent::UpdateCli { provider, command, version } => this.update_cli(*provider, command.clone(), version.clone(), window, cx),
+            SettingsEvent::GitAccounts => this.git_account_changed(cx),
             SettingsEvent::EditWorkspace => {
                 window.close_dialog(cx);
                 // after this event: opening it replaces the subscription that delivers it
@@ -1687,11 +1698,24 @@ impl Shell {
 
     // ----- saving --------------------------------------------------------------------------
 
-    /// Writes the app state in the background. A save that has not started yet is replaced.
+    /// Writes the app state in the background: one write at a time, so an older state never lands
+    /// on top of a newer one. What changes during a write is written right after it.
     fn save_state(&mut self, cx: &mut Context<Self>) {
-        let state = self.state.clone();
-        let ui_state = self.ui_state.clone();
-        self.state_save = Some(cx.spawn(async move |this, cx| {
+        self.state_unsaved = true;
+        if self.state_save.is_some() {
+            return;
+        }
+        self.state_save = Some(cx.spawn(async move |this, cx| loop {
+            let next = this.update(cx, |this, _| {
+                if std::mem::take(&mut this.state_unsaved) {
+                    return Some((this.state.clone(), this.ui_state.clone()));
+                }
+                this.state_save = None;
+                None
+            });
+            let Ok(Some((state, ui_state))) = next else {
+                return;
+            };
             let result = cx
                 .background_spawn(async move {
                     let result = state.save();
@@ -1700,7 +1724,7 @@ impl Shell {
                 })
                 .await;
             if let Err(message) = result {
-                this.update(cx, |_, _| tandom_core::log::error(&format!("saving the app state: {message}"))).ok();
+                tandom_core::log::error(&format!("saving the app state: {message}"));
             }
         }));
     }
@@ -2202,6 +2226,7 @@ impl Shell {
                 let main = this.projects_dir.join(workspace.root.file_name().unwrap_or_default()).join(tandom_core::model::MAIN);
                 this.reload_workspaces(Some(main), window, cx);
             }
+            CloneEvent::AccountChanged => this.git_account_changed(cx),
             CloneEvent::Login(command) => {
                 // The login asks questions: it runs in a terminal tab, without the dialog over it.
                 window.close_dialog(cx);

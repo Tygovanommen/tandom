@@ -7,7 +7,7 @@
 //! The pages: Appearance (font size, reduced motion, where links open), Workspaces (the projects folder, and the
 //! open workspace's repos with a button to the Edit workspace dialog), Git accounts (signing in to
 //! GitHub, GitLab and Bitbucket),
-//! Notifications (cards, system notifications, sounds), AI agents (which agent new sessions
+//! Notifications (cards, system notifications, sounds), Extensions (`extensions_page.rs`: a catalog of add-ons for the browser tabs), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: its CLI's version with an Update
 //! button, sign-in and what a new session starts with; dev servers) with its subpages indented below it: Instructions (sent along with
 //! every session's prompt, and the commit-message prompt) and Integrations (MCP servers,
@@ -73,6 +73,8 @@ enum Page {
     Workspaces,
     GitAccounts,
     Notifications,
+    /// Add-ons for the in-app browser.
+    Extensions,
     /// AI agents: which agent new sessions use, a card per agent, and dev servers. Its
     /// subpages follow it.
     Agents,
@@ -82,11 +84,12 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 8] = [
+    const ALL: [Page; 9] = [
         Page::Appearance,
         Page::Workspaces,
         Page::GitAccounts,
         Page::Notifications,
+        Page::Extensions,
         Page::Agents,
         Page::Instructions,
         Page::Integrations,
@@ -107,6 +110,7 @@ impl Page {
             Page::Workspaces => "Workspaces",
             Page::GitAccounts => "Git accounts",
             Page::Notifications => "Notifications",
+            Page::Extensions => "Extensions",
             Page::Agents => "AI agents",
             Page::Instructions => "Instructions",
             Page::Integrations => "Integrations",
@@ -121,6 +125,7 @@ impl Page {
             Page::Workspaces => "Where Tandom finds your workspaces, and the git repos of the open one.".into(),
             Page::GitAccounts => "Sign in to the hosts of your repositories: for your repository list, pull requests, and cloning, fetching and pushing over HTTPS.".into(),
             Page::Notifications => "How you hear that a worktree is done or waiting for you.".into(),
+            Page::Extensions => "Add-ons for the browser tabs in Tandom.".into(),
             Page::Agents => "The coding agents that work in your worktrees: which one a new session talks to, how each signs in, and what a new session of it starts with.".into(),
             Page::Instructions => "What every session is told on top of what you type, and what \"Generate commit message\" asks for.".into(),
             Page::Integrations => "MCP servers every session can use, and skills Claude can call on.".into(),
@@ -134,6 +139,7 @@ impl Page {
             Page::Workspaces => assets::ICON_FOLDER,
             Page::GitAccounts => assets::ICON_GIT,
             Page::Notifications => "icons/bell.svg",
+            Page::Extensions => assets::ICON_PUZZLE,
             Page::Agents => assets::ICON_SPARKLES,
             Page::Instructions => "icons/pencil.svg",
             Page::Integrations => assets::ICON_LINK,
@@ -148,6 +154,7 @@ impl Page {
             Page::Workspaces => "settings-page-workspaces",
             Page::GitAccounts => "settings-page-git-accounts",
             Page::Notifications => "settings-page-notifications",
+            Page::Extensions => "settings-page-extensions",
             Page::Agents => "settings-page-agents",
             Page::Instructions => "settings-page-instructions",
             Page::Integrations => "settings-page-integrations",
@@ -183,6 +190,7 @@ impl Page {
                 "API token",
                 "Pull requests",
             ],
+            Page::Extensions => &["Browser", "Marketplace", "Add-ons", "plugins"],
             Page::Notifications => &[
                 "Cards in the window",
                 "System notifications",
@@ -230,6 +238,7 @@ impl Page {
         let has = |text: &str| text.to_ascii_lowercase().contains(query);
         has(self.title())
             || self.keywords().iter().any(|k| has(k))
+            || (self == Page::Extensions && tandom_core::extensions::CATALOG.iter().any(|extension| extension.matches(query)))
             || (self == Page::Agents
                 && Provider::ALL
                     .iter()
@@ -294,6 +303,8 @@ pub struct SettingsDialog {
     git_accounts: [Option<Account>; 3],
     git_asked: bool,
     git_error: Option<SharedString>,
+    #[cfg(target_os = "macos")]
+    extensions: Entity<crate::extensions_page::ExtensionsPage>,
     /// The sign-in to each of [`FORGES`].
     sign_ins: Vec<Entity<SignInView>>,
     _subscriptions: Vec<Subscription>,
@@ -464,6 +475,8 @@ impl SettingsDialog {
             git_accounts: [None, None, None],
             git_asked: false,
             git_error: None,
+            #[cfg(target_os = "macos")]
+            extensions: cx.new(|cx| crate::extensions_page::ExtensionsPage::new(window, cx)),
             sign_ins,
             _subscriptions: subscriptions,
         };
@@ -1021,6 +1034,7 @@ impl SettingsDialog {
             Page::Workspaces => self.render_workspaces(cx),
             Page::GitAccounts => self.render_git_accounts(cx),
             Page::Notifications => self.render_notifications(cx),
+            Page::Extensions => self.render_extensions(),
             Page::Agents => self.render_agents(cx),
             Page::Instructions => self.render_instructions(cx),
             Page::Integrations => self.render_integrations(cx),
@@ -1916,6 +1930,16 @@ impl SettingsDialog {
         vec![card("MCP servers", mcp_rows), card("Skills", skill_rows)]
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn render_extensions(&self) -> Vec<Div> {
+        vec![hint("The browser in Tandom is only there on macOS.", theme::muted())]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_extensions(&self) -> Vec<Div> {
+        vec![div().child(self.extensions.clone())]
+    }
+
     fn render_updates(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let accent = theme::active_accent(cx).color();
         let card = |title, rows| card(title, &self.query, accent, rows);
@@ -1986,6 +2010,7 @@ mod tests {
     fn search_finds_pages_by_title_and_words() {
         let found = |query: &str| Page::ALL.into_iter().filter(|page| page.matches(query)).collect::<Vec<_>>();
         assert_eq!(found("font"), vec![Page::Appearance]);
+        assert_eq!(found("bitwarden"), vec![Page::Extensions]);
         assert_eq!(found("sound"), vec![Page::Notifications]);
         assert_eq!(found("bitbucket"), vec![Page::GitAccounts]);
         assert_eq!(found("projects"), vec![Page::Workspaces]);

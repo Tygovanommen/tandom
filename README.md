@@ -118,6 +118,9 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   page and a report with its address, console messages and failed requests; in the terminal it
   attaches the selected text, or the last 300 lines of output. Both only fill the input, so you
   can add more and say what to do with it before you send.
+- **Browser extensions.** *Settings → Extensions* has add-ons for the browser tabs, Bitwarden
+  first. An installed one has its icon next to the address bar; you can turn it off or remove it
+  (macOS 15.4+).
 - **Works with the PhpStorm plugin.** Same folders and the same `.workspace.json` as
   [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces), so you can use both
   on the same projects.

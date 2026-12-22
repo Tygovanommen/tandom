@@ -6,6 +6,10 @@ mod branch_dialog;
 mod branch_popup;
 #[cfg(target_os = "macos")]
 mod browser_panel;
+#[cfg(target_os = "macos")]
+mod extensions;
+#[cfg(target_os = "macos")]
+mod extensions_page;
 // Parts of the contract are only used by the real Claude panel.
 #[allow(dead_code)]
 mod claude_contract;
@@ -409,6 +413,8 @@ fn main() {
         .detach_and_log_err(cx);
         // Off until the saved settings are loaded (`Shell::apply_ui_settings`).
         updater::init(cx);
+        #[cfg(target_os = "macos")]
+        extensions::init(cx);
         diagnostics::report_last_crash(cx);
         // A click on a notification shows the Claude session (or Commit view) it is about.
         let clicks = notifications::init(cx);

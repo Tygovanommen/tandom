@@ -28,6 +28,7 @@ pub mod history;
 pub mod links;
 pub mod local_history;
 pub mod dev_server;
+pub mod extensions;
 pub mod browser_shim;
 pub mod app_tools;
 pub mod weblinks;

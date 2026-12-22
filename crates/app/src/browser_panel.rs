@@ -38,7 +38,7 @@ use gpui_kit::*;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::runtime::Bool;
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message as _};
 use objc2_core_foundation::CGRect;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSImage, NSMenu, NSMenuItem, NSModalResponse,
@@ -53,12 +53,13 @@ use objc2_web_kit::{
     WKFrameInfo, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKOpenPanelParameters, WKScriptMessage, WKUIDelegate, WKWindowFeatures,
     WKContentWorld, WKScriptMessageHandler, WKSnapshotConfiguration, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView,
     WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
-    WKWebsiteDataTypeOfflineWebApplicationCache,
+    WKWebsiteDataTypeOfflineWebApplicationCache, WKWebExtensionContext, WKWebExtensionTab, WKWebExtensionWindow,
 };
 
 use crate::claude_contract::Capture;
 use crate::theme::px;
-use crate::{assets, theme, ui};
+use tandom_core::extensions::Extension;
+use crate::{assets, extensions, theme, ui};
 
 actions!(browser, [ZoomIn, ZoomOut, ZoomReset, FindOnPage, ShowDevTools]);
 
@@ -308,6 +309,8 @@ enum NativeEvent {
     Popup(WebViewParts),
     /// The page called `window.close()`.
     Closed,
+    /// An extension opens a page.
+    NewTab(String),
 }
 
 /// A webview with its delegate and the channel the delegate reports on, before a panel owns it.
@@ -325,6 +328,7 @@ impl WebViewParts {
         let (sender, receiver) = mpsc::unbounded();
         let delegate = BrowserDelegate::new(mtm, sender.clone());
         let webview = TandomWebView::new(mtm, configuration, sender.clone());
+        extensions::tab_opened(&webview);
         // SAFETY: the view is freshly made and in no view hierarchy yet; the delegate is kept
         // alive by the panel for as long as the webview (the properties are weak).
         unsafe {
@@ -342,7 +346,7 @@ impl WebViewParts {
 }
 
 pub struct BrowserPanel {
-    webview: Retained<WKWebView>,
+    webview: Retained<TandomWebView>,
     /// Kept alive for as long as the webview: its delegate properties are weak, and the user
     /// content controller's script handler would otherwise be the only other owner.
     _delegate: Retained<BrowserDelegate>,
@@ -402,8 +406,21 @@ pub struct BrowserPanel {
     can_find: bool,
     find_forward: Retained<WKFindConfiguration>,
     find_backward: Retained<WKFindConfiguration>,
+    /// The text on the extensions' icons for this page, by id.
+    badges: Vec<(&'static str, String)>,
+    /// The page a password manager was opened on: agents are kept off it (see
+    /// [`Self::holds_a_login`]).
+    login_page: Option<String>,
+    /// The page an agent typed into itself: a password there may be its own.
+    agent_typed_page: Option<String>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
+}
+
+impl Drop for BrowserPanel {
+    fn drop(&mut self) {
+        extensions::tab_closed(&self.webview);
+    }
 }
 
 impl BrowserPanel {
@@ -437,6 +454,7 @@ impl BrowserPanel {
                 true,
             );
             controller.addUserScript(&console);
+            extensions::attach(&configuration);
             // "Inspect Element" in the page's right-click menu, and the Web Inspector
             // (`show_inspector`). Not in the public API; Safari's Develop menu sets the same.
             let preferences = configuration.preferences();
@@ -519,7 +537,10 @@ impl BrowserPanel {
         };
 
         BrowserPanel {
-            webview: Retained::into_super(webview),
+            webview,
+            badges: Vec::new(),
+            login_page: None,
+            agent_typed_page: None,
             _delegate: delegate,
             sender,
             _bridge: bridge,
@@ -580,6 +601,39 @@ impl BrowserPanel {
             .filter(|s| !s.is_empty())
             .or_else(typed)
             .filter(|_| self.loaded)
+    }
+
+    /// The page shown, without the part after `#`.
+    fn page(&self, cx: &App) -> Option<String> {
+        self.url(cx).map(|url| url.split('#').next().unwrap_or_default().to_string())
+    }
+
+    /// A click on an extension's icon, at `x` in the window.
+    fn open_extension(&mut self, extension: &'static Extension, x: Pixels, cx: &mut Context<Self>) {
+        if extension.fills_logins {
+            self.login_page = self.page(cx);
+        }
+        extensions::click(extension, &self.webview, f64::from(f32::from(x)));
+    }
+
+    /// An agent types into the page.
+    pub fn agent_types(&mut self, cx: &App) {
+        self.agent_typed_page = self.page(cx);
+    }
+
+    /// Whether a password manager may have filled a login in this page: it was opened here, or a
+    /// password is filled in that no agent typed. An agent could read it out of the page.
+    pub fn holds_a_login(&self, cx: &App) -> impl std::future::Future<Output = bool> + 'static {
+        let page = self.page(cx);
+        let opened = page.is_some() && self.login_page == page;
+        let look = !opened && extensions::running().iter().any(|extension| extension.fills_logins) && self.agent_typed_page != page;
+        let filled = look.then(|| self.call_js("return String([...document.querySelectorAll('input[type=password]')].some(i => i.value))"));
+        async move {
+            match filled {
+                Some(filled) => matches!(filled.await, Ok(Ok(answer)) if answer == "true"),
+                None => opened,
+            }
+        }
     }
 
     /// Puts `url` in the address bar and loads it.
@@ -836,6 +890,11 @@ impl BrowserPanel {
                 changed = true;
             }
         }
+        let badges: Vec<_> = extensions::running().into_iter().map(|extension| (extension.id, extensions::badge(extension, &self.webview))).collect();
+        if self.badges != badges {
+            self.badges = badges;
+            changed = true;
+        }
         if self.cache_notice.as_ref().is_some_and(|(_, at)| at.elapsed() > NOTICE) {
             self.cache_notice = None;
             changed = true;
@@ -847,7 +906,11 @@ impl BrowserPanel {
 
     fn handle_native_event(&mut self, event: NativeEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            NativeEvent::NavigationStarted => self.error = None,
+            NativeEvent::NavigationStarted => {
+                self.error = None;
+                self.login_page = None;
+                self.agent_typed_page = None;
+            }
             NativeEvent::NavigationFinished => {
                 self.error = None;
                 self.look_for_favicon();
@@ -857,6 +920,7 @@ impl BrowserPanel {
             NativeEvent::Hover(href) => self.hovered_link = href,
             NativeEvent::Popup(parts) => cx.emit(BrowserEvent::Popup(Rc::new(RefCell::new(Some(parts))))),
             NativeEvent::Closed => cx.emit(BrowserEvent::Close),
+            NativeEvent::NewTab(url) => cx.emit(BrowserEvent::NewTab(Some(url))),
             NativeEvent::FindResult { found } => self.find_no_match = !found,
             NativeEvent::DownloadStarted { id, filename, path } => {
                 self.downloads.insert(0, Download { id, filename, path, state: DownloadState::InProgress });
@@ -1438,7 +1502,7 @@ fn run_sheet(web_view: &WKWebView, alert: &NSAlert, done: impl Fn(NSModalRespons
     }
 }
 
-struct WebViewIvars {
+pub struct WebViewIvars {
     /// Where the page's hover messages go ([`NativeEvent::Hover`]).
     sender: mpsc::UnboundedSender<NativeEvent>,
     /// The link the mouse is over, for the right-click menu's "Open Link in Default Browser".
@@ -1451,7 +1515,7 @@ define_class!(
     #[unsafe(super(WKWebView, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WebViewIvars]
-    struct TandomWebView;
+    pub struct TandomWebView;
 
     impl TandomWebView {
         /// WebKit's menu, with "New Window" read as "New Tab" (they open as tabs) and "Open
@@ -1471,9 +1535,29 @@ define_class!(
             }
         }
     }
+
+    unsafe impl NSObjectProtocol for TandomWebView {}
+
+    /// A tab, to browser extensions (`extensions.rs`).
+    unsafe impl WKWebExtensionTab for TandomWebView {
+        #[unsafe(method_id(windowForWebExtensionContext:))]
+        fn extension_window(&self, _context: &WKWebExtensionContext) -> Option<Retained<ProtocolObject<dyn WKWebExtensionWindow>>> {
+            extensions::window()
+        }
+
+        #[unsafe(method_id(webViewForWebExtensionContext:))]
+        fn extension_webview(&self, _context: &WKWebExtensionContext) -> Option<Retained<WKWebView>> {
+            Some(Retained::into_super(self.retain()))
+        }
+    }
 );
 
 impl TandomWebView {
+    /// Asks the panel for a new tab with `url`.
+    pub fn open_in_new_tab(&self, url: String) {
+        self.ivars().sender.unbounded_send(NativeEvent::NewTab(url)).ok();
+    }
+
     fn new(mtm: MainThreadMarker, configuration: &WKWebViewConfiguration, sender: mpsc::UnboundedSender<NativeEvent>) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(WebViewIvars { sender, hovered: RefCell::new(None) });
         // SAFETY: `WKWebView`'s designated initializer.
@@ -1889,6 +1973,39 @@ impl Render for BrowserPanel {
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
             .child(div().flex_1().min_w_0().child(Input::new(&self.address).id("browser-address")))
+            .children(extensions::running().into_iter().map(|extension| {
+                let badge = self.badges.iter().find(|(id, _)| *id == extension.id).map(|(_, text)| text.clone()).filter(|text| !text.is_empty());
+                ui::clickable(SharedString::from(format!("browser-extension-{}", extension.id)))
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(theme::radius())
+                    .tooltip(|window, cx| Tooltip::new(extension.name).build(window, cx))
+                    .child(img(extension.icon).size(px(18.)).flex_none())
+                    .children(badge.map(|text| {
+                        div()
+                            .absolute()
+                            .top(px(-3.))
+                            .right(px(-4.))
+                            .px(px(3.))
+                            .rounded(px(6.))
+                            .bg(theme::accent())
+                            .text_color(theme::on_accent())
+                            .text_size(px(9.))
+                            .line_height(px(12.))
+                            .child(text)
+                    }))
+                    // its popup hangs on the page, so there has to be one
+                    .when(!self.loaded, |b| b.opacity(0.4))
+                    .when(self.loaded, |b| {
+                        b.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            this.open_extension(extension, event.position().x, cx)
+                        }))
+                    })
+            }))
             .when(zoom_pct != 100, |bar| {
                 // only shown off 100%, like Safari and Chrome; a click goes back to 100%
                 bar.child(

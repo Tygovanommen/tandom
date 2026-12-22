@@ -6,6 +6,8 @@
 //!   `svg().path(assets::ICON_SEARCH).size(px(13.)).text_color(theme::muted())`.
 //! - `assets/file-icons/`: file-type icons from the Symbols set (MIT, see the LICENSE and NOTICE
 //!   files there), drawn in their own colours with `img(path)`. Mapped in `file_icons.rs`.
+//! - `assets/extensions/`: the browser extensions' own icons (from their releases; the marks belong
+//!   to their makers), drawn with `img(extension.icon)`.
 //! - Folders, the settings gear and a few more glyphs are Lucide icons that gpui-kit bundles
 //!   (`icons/folder.svg`, ...); they are served by the fallback to the library's assets.
 
@@ -63,10 +65,13 @@ const PROVIDER_ICONS: &[(&str, &[u8])] = embed!("icons", ["claude", "openai"]);
 
 /// More of gpui-kit's own Lucide set (ISC licence) that its default bundle leaves out, needed by
 /// the in-app browser: zoom, downloads, clearing the cache.
-const BROWSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["zoom-in", "zoom-out", "download", "trash"]);
+const BROWSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["zoom-in", "zoom-out", "download", "trash", "puzzle"]);
 
 /// "Add to Claude" in a browser tab and the terminal (Lucide, as above).
 const CLAUDE_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square-plus"]);
+
+/// The icons of `tandom_core::extensions::CATALOG`.
+const EXTENSION_ICONS: &[(&str, &[u8])] = &[("extensions/bitwarden.png", include_bytes!("../assets/extensions/bitwarden.png"))];
 
 /// The Symbols files that `file_icons.rs` maps to.
 const FILE_ICONS: &[(&str, &[u8])] = embed!(
@@ -91,6 +96,7 @@ impl AssetSource for AppAssets {
             .chain(BROWSER_ICONS)
             .chain(CLAUDE_ICONS)
             .chain(FILE_ICONS)
+            .chain(EXTENSION_ICONS)
             .find(|(p, _)| *p == path)
         {
             return Ok(Some(Cow::Borrowed(bytes)));
@@ -108,6 +114,7 @@ impl AssetSource for AppAssets {
                 .chain(BROWSER_ICONS)
             .chain(CLAUDE_ICONS)
                 .chain(FILE_ICONS)
+                .chain(EXTENSION_ICONS)
                 .filter(|(p, _)| p.starts_with(path))
                 .map(|(p, _)| SharedString::from(*p)),
         );
@@ -160,6 +167,7 @@ pub const ICON_ZOOM_OUT: &str = "icons/zoom-out.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_DOWNLOAD: &str = "icons/download.svg";
 pub const ICON_TRASH: &str = "icons/trash.svg";
+pub const ICON_PUZZLE: &str = "icons/puzzle.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_ALERT_TRIANGLE: &str = "icons/triangle-alert.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it

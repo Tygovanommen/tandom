@@ -887,9 +887,8 @@ under Xvfb unless a line says otherwise.
 - New element ids: `rail-workspace-N` (rail position, newest first), `rail-dot-N`, `rail-card`,
   `rail-close`, `all-ws-item-N` (the workspace switcher's list), `settings`, `settings-*` (the
   Settings dialog's sidebar rows are `settings-page-<name>`, the search field `settings-search`),
-  `git-repo-N`, `git-commit|push|pull|fetch|new-branch|switch-branch|show-changes|pull-all|push-all`,
-  `change-item-N`, `commit-file-N`, `commit-confirm|push|cancel|toggle-all`, `commit-error`,
-  `branch-item-N`, `branch-create|cancel`, `branch-error`, `card-N`, `card-action-N`,
+  `commit-file-N`, `commit-confirm|push|cancel|toggle-all`, `commit-error`,
+  `branch-create|cancel`, `branch-error`, `card-N`, `card-action-N`,
   `card-close-N`, `close-ws-cancel|discard`, `title-bar-left|centre`, `git-running`.
 - Merged from the Mac branch: `toggle-claude-panel` (title bar, only while the Claude panel is
   collapsed; `claude-hide` hides it; the Files panel hides with `files-hide` and comes back from

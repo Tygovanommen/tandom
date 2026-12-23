@@ -10,16 +10,23 @@ use tandom_core::log;
 /// Where "Report a problem" goes.
 pub const ISSUES_URL: &str = "https://github.com/Tygovanommen/tandom/issues/new";
 
+/// macOS writes its crash report a few seconds after the crash, which can be after the app was
+/// opened again: it is looked for once more after this long.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The id of the crash notification.
 struct CrashNote;
 
 /// Tells the user, once, that the last run ended in a crash, with a button that copies the
 /// report. Call once the main window is open.
 pub fn report_last_crash(cx: &mut App) {
-    let found = cx.background_spawn(async { log::take_crash_report() });
     cx.spawn(async move |cx| {
-        if found.await.is_none() {
-            return;
+        let look = || cx.background_spawn(async { log::take_crash_report() });
+        if look().await.is_none() {
+            cx.background_executor().timer(LOOK_AGAIN).await;
+            if look().await.is_none() {
+                return;
+            }
         }
         cx.update(|cx| {
             let note = Notification::warning(

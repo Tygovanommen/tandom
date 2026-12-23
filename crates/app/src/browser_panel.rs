@@ -15,7 +15,7 @@
 
 #![cfg(target_os = "macos")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::path::{Path, PathBuf};
@@ -112,6 +112,10 @@ const HOVER_SCRIPT: &str = r#"
 /// requests fail, for "Add to Claude" ([`PAGE_STATE_SCRIPT`] reads it). The page's own console
 /// keeps working: every call goes on to the original. The last [`MAX_LOG`] entries are kept, a
 /// repeated one is counted instead of listed again, and a long one is cut.
+///
+/// It also keeps the last fetch and XHR calls with what they sent and got, for the agent's
+/// `browser_network` (`__tandomRequests`). Values that look like a password, a token or another
+/// secret are replaced before they are kept: that tool runs without asking.
 const CONSOLE_SCRIPT: &str = r#"
 (function () {
     if (window.__tandomLog) return;
@@ -163,27 +167,132 @@ const CONSOLE_SCRIPT: &str = r#"
     window.addEventListener('unhandledrejection', function (event) {
         add('error', 'Unhandled promise rejection: ' + show(event.reason));
     });
+    var requests = [], droppedRequests = 0, lastRequest = 0, MAX_REQUESTS = 100, MAX_BODY = 20000;
+    Object.defineProperty(window, '__tandomRequests', { value: function (clear) {
+        var kept = { entries: requests, dropped: droppedRequests };
+        if (clear) { requests = []; droppedRequests = 0; }
+        return kept;
+    } });
+    var SECRET = '(?:passw|passphrase|secret|token|otp|api[_-]?key|private[_-]?key|credential|authorization|card[_-]?number|cvc|cvv)';
+    // also a value the cut went through, which has no closing quote
+    var SECRET_JSON = new RegExp('("[^"\\\\]{0,60}' + SECRET + '[^"\\\\]{0,60}"\\s*:\\s*)(?:"(?:[^"\\\\]|\\\\[^])*(?:"|\\\\?$)|-?[0-9][0-9.]*)', 'gi');
+    var SECRET_FORM = new RegExp('((?:^|[?&\\n])[^=&?\\s]{0,60}' + SECRET + '[^=&?\\s]{0,60}=)[^&#\\n]*', 'gi');
+    function hide(text) { return text.replace(SECRET_JSON, '$1"[hidden]"').replace(SECRET_FORM, '$1[hidden]'); }
+    function cut(text) {
+        var long = text.length > MAX_BODY;
+        return hide(long ? text.slice(0, MAX_BODY) : text) + (long ? '\n… (cut here)' : '');
+    }
+    function readable(type) { return /json|text|xml|javascript|urlencoded|graphql/i.test(type || '') && !/event-stream/i.test(type); }
+    // what a request sends, as text
+    function sent(body) {
+        if (body == null) return '';
+        if (typeof body === 'string') return cut(body);
+        if (body instanceof URLSearchParams) return cut(body.toString());
+        if (body instanceof FormData) {
+            var lines = [];
+            body.forEach(function (value, name) {
+                lines.push(name + '=' + (typeof value === 'string' ? value.replace(/&/g, '%26').replace(/\n/g, '%0A') : '(file ' + value.name + ', ' + value.size + ' bytes)'));
+            });
+            return cut(lines.join('\n'));
+        }
+        return '(' + (Object.prototype.toString.call(body).slice(8, -1)) + ')';
+    }
+    // None of this may break the page's own request: whatever fails here is left out.
+    function asked(method, url, body) {
+        var request = { id: ++lastRequest, at: new Date().toTimeString().slice(0, 8), method: method, url: '', started: performance.now(), status: 0, sent: '', got: '' };
+        try {
+            request.url = hide(String(url));
+            request.sent = sent(body);
+        } catch (e) {}
+        requests.push(request);
+        if (requests.length > MAX_REQUESTS) { requests.shift(); droppedRequests += 1; }
+        return request;
+    }
+    function answered(request, status, statusText, type) {
+        request.ms = Math.round(performance.now() - request.started);
+        request.status = status;
+        request.statusText = statusText;
+        request.type = String(type || '').split(';')[0];
+    }
+    // Reads a copy of the answer, and lets go of it once there is enough or it takes long: a
+    // page that cancels a stream halfway waits until the copy is let go as well. An answer that
+    // says how long it is, is no such stream.
+    function readAnswer(request, response) {
+        try {
+            if (!response.body) return;
+            if (!readable(request.type)) { request.got = '(' + (request.type || 'no type') + ', not kept)'; return; }
+            var reader = response.clone().body.getReader(), decoder = new TextDecoder(), text = '', done = false;
+            var finish = function (whole) {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                request.got = cut(text) + (whole || text.length > MAX_BODY ? '' : '\n… (the rest was not kept)');
+                if (!whole) reader.cancel().catch(function () {});
+            };
+            var timer = setTimeout(function () { finish(false); }, response.headers.has('content-length') ? 5000 : 800);
+            var next = function () {
+                reader.read().then(function (part) {
+                    if (done) return;
+                    if (part.value) text += decoder.decode(part.value, { stream: true });
+                    if (part.done || text.length > MAX_BODY) finish(!!part.done);
+                    else next();
+                }).catch(function () { finish(false); });
+            };
+            next();
+        } catch (e) {}
+    }
     var fetch0 = window.fetch;
     if (fetch0) {
         window.fetch = function (input, init) {
             var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
             var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+            var body = init && init.body;
+            var request = asked(method, url, body);
+            if (body == null && input instanceof Request && method !== 'GET' && method !== 'HEAD') {
+                try {
+                    if (readable(input.headers.get('content-type'))) input.clone().text().then(function (text) { request.sent = cut(text); }, function () {});
+                    else request.sent = '(not kept)';
+                } catch (e) {}
+            }
             return fetch0.apply(this, arguments).then(function (response) {
+                answered(request, response.status, response.statusText, response.headers.get('content-type'));
+                readAnswer(request, response);
                 if (!response.ok) add('network', method + ' ' + url + ' → ' + response.status + ' ' + response.statusText);
                 return response;
             }, function (error) {
+                answered(request, 0, '', '');
+                request.failed = String(error && error.message ? error.message : error);
                 add('network', method + ' ' + url + ' failed: ' + (error && error.message ? error.message : error));
                 throw error;
             });
         };
     }
     var open0 = XMLHttpRequest.prototype.open;
+    var opened = new WeakMap();
     XMLHttpRequest.prototype.open = function (method, url) {
+        opened.set(this, { method: String(method).toUpperCase(), url: url });
         this.addEventListener('loadend', function () {
             if (this.status === 0) add('network', String(method).toUpperCase() + ' ' + url + ' failed');
             else if (this.status >= 400) add('network', String(method).toUpperCase() + ' ' + url + ' → ' + this.status + ' ' + this.statusText);
         });
         return open0.apply(this, arguments);
+    };
+    var send0 = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (body) {
+        var to = opened.get(this);
+        if (to) {
+            var request = asked(to.method, to.url, body);
+            this.addEventListener('loadend', function (event) {
+                try {
+                    answered(request, this.status, this.statusText, this.status ? this.getResponseHeader('content-type') : '');
+                    if (!this.status) request.failed = 'no answer (network error, CORS, or aborted)';
+                    else if (this.responseType === '' || this.responseType === 'text') request.got = cut(this.responseText);
+                    else if (this.responseType === 'json' && event.loaded < 1e6) request.got = this.response == null ? '' : cut(JSON.stringify(this.response));
+                    else request.got = '(' + (request.type || this.responseType) + ', not kept)';
+                } catch (e) {}
+            }, { once: true });
+        }
+        return send0.apply(this, arguments);
     };
 })();
 "#;
@@ -389,6 +498,11 @@ pub struct BrowserPanel {
     hovered_link: Option<String>,
     /// `WKWebView.pageZoom`; shown in the toolbar when not 100%, and in the "More" menu.
     zoom: f64,
+    /// The page is this many CSS pixels wide instead of the whole tab (the agent's
+    /// `browser_resize`); shown in the toolbar, where a click ends it.
+    page_width: Option<u32>,
+    /// How wide the room for the page is, as last drawn.
+    room: Rc<Cell<Pixels>>,
     downloads: Vec<Download>,
     /// A one-line result of the last "Clear cache": shown briefly next to the "More" button.
     cache_notice: Option<(SharedString, Instant)>,
@@ -564,6 +678,8 @@ impl BrowserPanel {
             error: None,
             hovered_link: None,
             zoom: 1.0,
+            page_width: None,
+            room: Rc::default(),
             downloads: Vec::new(),
             cache_notice: None,
             clearing_cache: false,
@@ -1192,6 +1308,22 @@ impl BrowserPanel {
     /// The tab is drawn: GPUI hides the view while its tab or worktree is not shown.
     pub fn on_screen(&self) -> bool {
         !self.webview.isHiddenOrHasHiddenAncestor()
+    }
+
+    /// Makes the page `width` CSS pixels wide, at most the tab; `None` for the whole tab.
+    pub fn set_page_width(&mut self, width: Option<u32>, cx: &mut Context<Self>) {
+        self.page_width = width;
+        // The next frame lays the page out, but there is none while the window is covered or
+        // minimized: the page gets its size at once. It stays in the middle.
+        let room = f64::from(f32::from(self.room.get()));
+        if room > 0. {
+            let mut frame = self.webview.frame();
+            let wide = width.map_or(room, |width| (f64::from(width) * self.zoom).min(room));
+            frame.origin.x += (frame.size.width - wide) / 2.;
+            frame.size.width = wide;
+            self.webview.setFrame(frame);
+        }
+        cx.notify();
     }
 
     /// `back`, `forward` or `reload`; false when there is nowhere to go.
@@ -2048,6 +2180,22 @@ impl Render for BrowserPanel {
                         .on_click(cx.listener(|this, _, _, cx| this.zoom_reset(cx))),
                 )
             })
+            .children(self.page_width.map(|width| {
+                ui::clickable("browser-width-reset")
+                    .flex_none()
+                    .h(px(24.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(theme::radius())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .text_size(small_size())
+                    .text_color(theme::muted())
+                    .tooltip(|window, cx| Tooltip::new("Back to full width").build(window, cx))
+                    .child(format!("{width} px"))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_page_width(None, cx)))
+            }))
             .children(self.cache_notice.as_ref().map(|(text, _)| {
                 div().flex_none().text_size(small_size()).text_color(theme::muted()).child(text.clone())
             }))
@@ -2064,7 +2212,19 @@ impl Render for BrowserPanel {
         });
 
         let content: AnyElement = if self.loaded {
-            div().size_full().relative().child(div().size_full().child(self.native.clone())).into_any_element()
+            let page = div().h_full().max_w_full().map(|page| match self.page_width {
+                Some(width) => page.w(px((f64::from(width) * self.zoom) as f32)),
+                None => page.w_full(),
+            });
+            let room = self.room.clone();
+            div()
+                .size_full()
+                .relative()
+                .flex()
+                .justify_center()
+                .child(canvas(move |bounds, _, _| room.set(bounds.size.width), |_, _, _, _| {}).absolute().size_full())
+                .child(page.child(self.native.clone()))
+                .into_any_element()
         } else {
             div()
                 .size_full()

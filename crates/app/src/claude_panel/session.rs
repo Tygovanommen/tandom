@@ -346,6 +346,7 @@ impl Session {
         })?;
         Some(match row.name.as_str() {
             "Bash" | "mcp__tandom__terminal_run" => "Wants to run a command",
+            "mcp__tandom__terminal_input" => "Wants to answer a command",
             "mcp__tandom__terminal_stop" => "Wants to stop a command",
             "Edit" | "MultiEdit" | "NotebookEdit" | "Write" => "Wants to edit a file",
             _ => "Wants permission",

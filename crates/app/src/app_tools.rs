@@ -50,10 +50,13 @@ async fn run(shell: WeakEntity<Shell>, call: ToolCall, cx: &mut AsyncWindowConte
             Ok(reply) => reply,
             Err(error) => ToolReply::error(error),
         },
+        "terminal_input" => terminal_input(&terminal, args, cx).await.unwrap_or_else(ToolReply::error),
         "terminal_stop" => match terminal_stop(&terminal, args, cx).await {
             Ok(reply) => reply,
             Err(error) => ToolReply::error(error),
         },
+        "editor_open" => editor_open(&shell, args, &call.dir, cx).unwrap_or_else(ToolReply::error),
+        "diff_open" => diff_open(&shell, args, &call.dir, cx).await.unwrap_or_else(ToolReply::error),
         #[cfg(target_os = "macos")]
         name if name.starts_with("browser_") => browser::run(&editor, name, args, &call.dir, cx).await,
         name => {
@@ -163,6 +166,88 @@ async fn terminal_run(
     Ok(ToolReply::text(format!("Ran `{command}` in the terminal tab \"{label}\" ({}). {state}\n\nOutput so far:\n\n{output}", dir.display())))
 }
 
+/// How long `terminal_input` waits at most when not asked.
+const INPUT_WAIT: f64 = 10.;
+/// Between the text and each key: a menu reads keys that come in one piece as one.
+const KEY_PAUSE: Duration = Duration::from_millis(60);
+/// The output has come to rest when nothing was printed for this long.
+const INPUT_QUIET: Duration = Duration::from_millis(900);
+
+/// What `terminal_input` types: its text and the keys after it.
+fn input_of(args: &Value) -> Result<(String, Vec<String>), String> {
+    let text = args.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+    if text.contains(['\n', '\r']) {
+        return Err("text is one line; send the lines one by one.".into());
+    }
+    let keys = match args.get("keys").and_then(Value::as_array) {
+        Some(keys) => keys.iter().map(|key| key.as_str().unwrap_or_default().to_ascii_lowercase()).collect(),
+        None if text.is_empty() => Vec::new(),
+        None => vec!["enter".to_string()],
+    };
+    if let Some(key) = keys.iter().find(|key| !app_tools::INPUT_KEYS.contains(&key.as_str())) {
+        return Err(format!("There is no key \"{key}\". The keys: {}.", app_tools::INPUT_KEYS.join(", ")));
+    }
+    if text.is_empty() && keys.is_empty() {
+        return Err("Say what to type (text) or which keys to press (keys).".into());
+    }
+    Ok((text, keys))
+}
+
+async fn terminal_input(terminal: &Entity<TerminalPanel>, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+    // no default: it must be clear which command gets it
+    let which = tab_arg(args).filter(|tab| !tab.trim().is_empty()).ok_or("Say which tab (its name or number from terminal_tabs).")?;
+    let (text, keys) = input_of(args)?;
+    let wait = args.get("wait_seconds").and_then(Value::as_f64).unwrap_or(INPUT_WAIT).clamp(0., RUN_MAX_WAIT);
+    let (label, view) = terminal.read_with(cx, |terminal, _| terminal.agent_find(Some(&which)))?;
+    // Looked at again before every key: at the shell's prompt it would be a command of the user's.
+    let takes = |cx: &mut AsyncWindowContext| {
+        view.read_with(cx, |view, _| {
+            if view.run_pending() || !view.busy() {
+                Err(format!("No command is running in the terminal tab \"{label}\", so there is nothing to answer. terminal_run runs one."))
+            } else if view.asks_password() {
+                Err(format!("The command in the terminal tab \"{label}\" asks for a password. The user types that; ask them to."))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    takes(cx)?;
+    let mut typed = 0;
+    if !text.is_empty() {
+        view.read_with(cx, |view, _| view.type_text(&text));
+        typed += 1;
+    }
+    for key in &keys {
+        if typed > 0 {
+            cx.background_executor().timer(KEY_PAUSE).await;
+            if let Err(error) = takes(cx) {
+                let output = view.read_with(cx, |view, _| view.recent_text(RUN_LINES).unwrap_or_default());
+                return Err(format!("Stopped before pressing {key}: {error}\n\nThe last output:\n\n{output}"));
+            }
+        }
+        view.read_with(cx, |view, _| view.press_key(key));
+        typed += 1;
+    }
+
+    let begun = Instant::now();
+    let read = |cx: &mut AsyncWindowContext| view.read_with(cx, |view, _| (view.busy(), view.recent_text(RUN_LINES).unwrap_or_default()));
+    let (mut last, mut changed, mut idle) = (String::new(), Instant::now(), 0);
+    while begun.elapsed().as_secs_f64() < wait {
+        cx.background_executor().timer(RUN_POLL).await;
+        let (busy, text) = read(cx);
+        idle = if busy { 0 } else { idle + 1 };
+        if text != last {
+            (last, changed) = (text, Instant::now());
+        }
+        if idle >= 2 || changed.elapsed() >= INPUT_QUIET {
+            break;
+        }
+    }
+    let (busy, output) = read(cx);
+    let state = if busy { "The command is still running." } else { "The command has ended." };
+    Ok(ToolReply::text(format!("Typed it in the terminal tab \"{label}\". {state}\n\nThe last output:\n\n{output}")))
+}
+
 async fn terminal_stop(terminal: &Entity<TerminalPanel>, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
     // no default: it must be clear which command is stopped
     let which = tab_arg(args).filter(|tab| !tab.trim().is_empty()).ok_or("Say which tab (its name or number from terminal_tabs).")?;
@@ -187,6 +272,70 @@ async fn terminal_stop(terminal: &Entity<TerminalPanel>, args: &Value, cx: &mut 
     }
     let output = view.read_with(cx, |view, _| view.recent_text(20).unwrap_or_default());
     Ok(ToolReply::text(format!("Stopped the command in the terminal tab \"{label}\". Its last output:\n\n{output}")))
+}
+
+/// The file a call names (`path`), as the app writes it: taken from the worktree and inside it,
+/// also when a link leads there. It need not exist.
+fn file_arg(worktree: &Path, args: &Value) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let given = args.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty()).ok_or("Say which file (path).")?;
+    let outside = || format!("{given} is outside the worktree {}.", worktree.display());
+    let path = worktree.join(given);
+    // an agent may know the worktree by its real path (`/private/tmp` for `/tmp`)
+    let real_root = worktree.canonicalize().map_err(|e| format!("{}: {e}", worktree.display()))?;
+    let rest = path.strip_prefix(worktree).or_else(|_| path.strip_prefix(&real_root)).map_err(|_| outside())?;
+    let mut inside = PathBuf::new();
+    for part in rest.components() {
+        match part {
+            Component::Normal(name) => inside.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if inside.pop() => {}
+            _ => return Err(outside()),
+        }
+    }
+    let path = worktree.join(inside);
+    match path.canonicalize() {
+        Ok(real) if !real.starts_with(&real_root) => Err(outside()),
+        _ => Ok(path),
+    }
+}
+
+fn editor_open(shell: &WeakEntity<Shell>, args: &Value, worktree: &Path, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+    let path = file_arg(worktree, args)?;
+    if !path.is_file() {
+        return Err(format!("There is no file {}.", path.display()));
+    }
+    let line = args.get("line").and_then(Value::as_u64).map(|line| line.max(1) as usize);
+    let note = shell
+        .update_in(cx, |shell, window, cx| shell.show_file_for_agent(worktree, &path, line, window, cx))
+        .map_err(|_| "Tandom's window is closed.")?
+        .ok_or("This worktree is not open in Tandom.")?;
+    let at = line.map(|line| format!(" at line {line}")).unwrap_or_default();
+    Ok(ToolReply::text(format!("Opened {}{at} in the editor.{note}", path.display())))
+}
+
+async fn diff_open(shell: &WeakEntity<Shell>, args: &Value, worktree: &Path, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+    let path = file_arg(worktree, args)?;
+    let (repo, rest) = shell
+        .read_with(cx, |shell, _| shell.repo_of(worktree, &path))
+        .map_err(|_| "Tandom's window is closed.")?
+        .ok_or_else(|| format!("{} is not in one of this worktree's repos.", path.display()))?;
+    // read now: the app's own status can be some seconds old, from before the agent's last edit
+    let dir = repo.dir.clone();
+    let status = cx.background_executor().spawn(async move { tandom_core::api::repo_status(&dir) }).await;
+    let file = status.files.iter().find(|file| file.path == rest || file.path.ends_with('/') && rest.starts_with(&file.path));
+    match file {
+        None => return Err(format!("{} has no uncommitted changes. editor_open shows the file.", path.display())),
+        Some(file) if file.kind == "U" => return Err(format!("{} has a merge conflict; the user can open it from the Commit view.", path.display())),
+        Some(_) => {}
+    }
+    let shown = shell
+        .update_in(cx, |shell, window, cx| shell.show_change_for_agent(worktree, repo, rest, window, cx))
+        .map_err(|_| "Tandom's window is closed.")?;
+    if !shown {
+        return Err("The user has another worktree on screen now, so the changes can not be shown.".into());
+    }
+    Ok(ToolReply::text(format!("The user sees the changes of {} in the editor.", path.display())))
 }
 
 /// The folder `terminal_run` runs in: `dir` taken from the worktree, and inside it.
@@ -242,6 +391,7 @@ mod browser {
         let result = match name {
             "browser_tabs" => Ok(tabs(editor, cx)),
             "browser_open" => open(editor, args, dir, cx).await,
+            "browser_close" => close(editor, args, cx),
             _ => match pick(editor, args, cx) {
                 Ok(tab) => on_tab(editor, &tab, name, args, cx).await,
                 Err(error) => Err(error),
@@ -345,6 +495,51 @@ mod browser {
         Ok(ToolReply::text(format!("Opened in browser tab {}.\n{}{still}", tab.number, text_of(&status))))
     }
 
+    fn close(editor: &Entity<EditorPane>, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+        if args.get("tab").and_then(Value::as_u64).is_none() {
+            return Err("Say which tab (its number from browser_tabs).".into());
+        }
+        let number = pick(editor, args, cx)?.number;
+        let closed = cx
+            .update(|window, cx| editor.update(cx, |editor, cx| editor.close_browser_for_agent(number, window, cx)))
+            .map_err(|_| "Tandom's window is closed.")?;
+        if !closed {
+            return Err(format!("Browser tab {number} is the user's own; only tabs opened with browser_open can be closed."));
+        }
+        Ok(ToolReply::text(format!("Closed browser tab {number}.")))
+    }
+
+    /// Below this a page is no phone's any more.
+    const MIN_WIDTH: u64 = 200;
+
+    async fn resize(editor: &Entity<EditorPane>, tab: &Tab, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+        let width = match args.get("width").filter(|width| !width.is_null()) {
+            None => None,
+            Some(width) => Some(width.as_u64().filter(|w| (MIN_WIDTH..=10_000).contains(w)).ok_or("width is a number of pixels, 200 or more.")? as u32),
+        };
+        let (number, browser) = (tab.number, &tab.browser);
+        // a hidden tab is not laid out: bring it to the front, as for a screenshot
+        cx.update(|window, cx| {
+            browser.update(cx, |browser, cx| browser.set_page_width(width, cx));
+            editor.update(cx, |editor, cx| editor.show_browser_tab(number, window, cx));
+        })
+        .map_err(|_| "Tandom's window is closed.")?;
+        cx.background_executor().timer(Duration::from_millis(500)).await;
+        let now = run_js(browser, "return String(innerWidth)", cx).await?.parse::<u32>().unwrap_or(0);
+        let sized = now > 0 && width.is_none_or(|width| now.abs_diff(width) <= 2);
+        if !sized && !browser.read_with(cx, |browser, _| browser.on_screen()) {
+            return Ok(ToolReply::text(format!(
+                "Browser tab {number} is not on screen (its worktree is not the one shown, or the editor or the window is hidden); it gets this width once it is."
+            )));
+        }
+        let note = match width {
+            Some(width) if now + 2 < width => format!("The tab is narrower than {width} px, so the page is {now} px wide now. The user can make the editor wider.\n"),
+            _ => String::new(),
+        };
+        let status = agent(browser, "status", json!({}), cx).await?;
+        Ok(ToolReply::text(format!("Browser tab {number}\n{note}{}", text_of(&status))))
+    }
+
     async fn on_tab(editor: &Entity<EditorPane>, tab: &Tab, name: &str, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
         let browser = &tab.browser;
         let prefix = format!("Browser tab {}: ", tab.number);
@@ -386,6 +581,11 @@ mod browser {
                 let answer = agent(browser, "console", json!({ "errors_only": args.get("errors_only"), "clear": args.get("clear") }), cx).await?;
                 Ok(ToolReply::text(format!("{prefix}{}", text_of(&answer))))
             }
+            "browser_network" => {
+                let answer = agent(browser, "network", args.clone(), cx).await?;
+                Ok(ToolReply::text(format!("{prefix}{}", text_of(&answer))))
+            }
+            "browser_resize" => resize(editor, tab, args, cx).await,
             "browser_screenshot" => screenshot(editor, tab, args, cx).await,
             "browser_click" | "browser_type" | "browser_select" | "browser_press_key" | "browser_scroll" => {
                 let tool = &name["browser_".len()..];
@@ -589,7 +789,9 @@ mod browser {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::pick_view;
+    use serde_json::json;
+
+    use super::{file_arg, input_of, pick_view};
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -609,6 +811,39 @@ mod tests {
             assert!(may_open(bad, &dir).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_shown_file_is_in_the_worktree() {
+        let root = std::env::temp_dir().join(format!("tandom file arg {}", std::process::id()));
+        let dir = root.join("ticket");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "a").unwrap();
+        std::fs::write(root.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(root.join("secret"), dir.join("link")).unwrap();
+        let file = |path: &str| file_arg(&dir, &json!({ "path": path }));
+        assert_eq!(file("src/a.rs"), Ok(dir.join("src/a.rs")));
+        assert_eq!(file("./src/../src/a.rs"), Ok(dir.join("src/a.rs")));
+        assert_eq!(file(&dir.join("src/a.rs").display().to_string()), Ok(dir.join("src/a.rs")));
+        let real = dir.canonicalize().unwrap().join("src/a.rs").display().to_string();
+        assert_eq!(file(&real), Ok(dir.join("src/a.rs")));
+        // a deleted file still has changes to show
+        assert_eq!(file("src/gone.rs"), Ok(dir.join("src/gone.rs")));
+        for bad in ["../secret", "src/../../secret", "/etc/hosts", "link", "", " "] {
+            assert!(file(bad).is_err(), "{bad}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn input_is_one_line_and_known_keys() {
+        let keys = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+        assert_eq!(input_of(&json!({ "text": "y" })), Ok(("y".into(), keys(&["enter"]))));
+        assert_eq!(input_of(&json!({ "text": "y", "keys": [] })), Ok(("y".into(), keys(&[]))));
+        assert_eq!(input_of(&json!({ "keys": ["Down", "enter"] })), Ok((String::new(), keys(&["down", "enter"]))));
+        for bad in [json!({}), json!({ "text": "a\nb" }), json!({ "keys": ["ctrl+c"] }), json!({ "keys": [1] })] {
+            assert!(input_of(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

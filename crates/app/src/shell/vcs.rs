@@ -595,6 +595,11 @@ impl Shell {
 
     /// Opens (or shows) the diff tab of `source` in the active ticket's editor.
     pub(super) fn open_diff(&mut self, source: DiffSource, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_diff_focused(source, true, window, cx);
+    }
+
+    /// [`Self::open_diff`]; with `take_focus` false the keyboard focus stays where it is.
+    fn open_diff_focused(&mut self, source: DiffSource, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.save_open_files(cx);
         let Some(editor) = self.active_view().map(|view| view.editor.clone()) else {
@@ -603,7 +608,7 @@ impl Shell {
         let key = source.key();
         if let Some(existing) = editor.read(cx).view::<DiffView>(&key) {
             existing.update(cx, |diff, cx| diff.reload(cx));
-            editor.update(cx, |editor, cx| editor.activate_view(&key, window, cx));
+            editor.update(cx, |editor, cx| editor.show_view(&key, take_focus, window, cx));
             cx.notify();
             return;
         }
@@ -633,9 +638,37 @@ impl Shell {
         .detach();
         let focus = diff.read(cx).focus_handle();
         editor.update(cx, |editor, cx| {
-            editor.open_view(key, TabIcon::Glyph(assets::ICON_DIFF), diff, |diff, _| diff.title(), Some(focus), window, cx)
+            editor.open_view_focused(key, TabIcon::Glyph(assets::ICON_DIFF), diff, |diff, _| diff.title(), Some(focus), take_focus, window, cx)
         });
         cx.notify();
+    }
+
+    /// The repo of the worktree `dir` is in that holds `path`, and the path inside it.
+    pub(crate) fn repo_of(&self, dir: &Path, path: &Path) -> Option<(RepoRoot, String)> {
+        let worktree = crate::app_tools::pick_view(self.views.keys().map(|key| (key, key)), dir)?;
+        let (_, ticket) = self.find_ticket(worktree)?;
+        // the deepest, as a repo can sit inside the ticket folder of another
+        Self::repo_roots(ticket)
+            .into_iter()
+            .filter_map(|repo| {
+                let rest = path.strip_prefix(&repo.dir).ok()?.to_string_lossy().replace('\\', "/");
+                Some((repo, rest))
+            })
+            .filter(|(_, rest)| !rest.is_empty())
+            .max_by_key(|(repo, _)| repo.dir.components().count())
+    }
+
+    /// An agent shows the user the local changes of a file (`diff_open`), without the keyboard
+    /// focus. Only in the worktree on screen: false when `dir` is in another one.
+    pub(crate) fn show_change_for_agent(&mut self, dir: &Path, repo: RepoRoot, path: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.active.as_deref().is_some_and(|active| crate::app_tools::owns(active, dir)) {
+            return false;
+        }
+        if self.state.agentic_mode {
+            self.agentic_review = true;
+        }
+        self.open_diff_focused(DiffSource::local(repo, path), false, window, cx);
+        true
     }
 
     /// A file in the Changes card under one of Claude's answers: the local changes of `path` (a
@@ -645,18 +678,7 @@ impl Shell {
         if self.active.as_deref() != Some(dir) {
             return;
         }
-        let Some((_, ticket)) = self.find_ticket(dir) else {
-            return;
-        };
-        // the repo that holds it: the deepest, as a repo can sit inside the ticket folder of another
-        let found = Self::repo_roots(ticket)
-            .into_iter()
-            .filter_map(|repo| {
-                let rest = path.strip_prefix(&repo.dir).ok()?.to_string_lossy().replace('\\', "/");
-                Some((repo.dir.components().count(), repo, rest))
-            })
-            .max_by_key(|(depth, _, _)| *depth);
-        let Some((_, repo, rest)) = found.filter(|(_, _, rest)| !rest.is_empty()) else {
+        let Some((repo, rest)) = self.repo_of(dir, path) else {
             let about = self.active.clone();
             let text = format!("{} is not in one of this worktree's repos.", path.display());
             self.push_card(about.as_deref(), "Changes", &text, Tone::Info, None, cx);

@@ -215,6 +215,27 @@ impl TerminalView {
         !self.exited && self.pending_run.is_some()
     }
 
+    /// The command running asks for a password.
+    pub fn asks_password(&self) -> bool {
+        self.terminal.as_ref().is_some_and(|terminal| terminal.asks_password())
+    }
+
+    /// Types `text` into the running command, as the user would.
+    pub fn type_text(&self, text: &str) {
+        if let Some(terminal) = &self.terminal {
+            terminal.type_text(text);
+        }
+    }
+
+    /// Presses a key of `INPUT_KEYS` in the running command.
+    pub fn press_key(&self, key: &str) {
+        let (key, ctrl) = key.strip_prefix("ctrl+").map_or((key, false), |key| (key, true));
+        let typed = (key == "space").then_some(" ");
+        if let Some(terminal) = &self.terminal {
+            terminal.key(key, typed, KeyMods { ctrl, ..KeyMods::default() });
+        }
+    }
+
     /// Ctrl+C; what was still to be typed is not typed any more.
     pub fn interrupt(&mut self, cx: &mut Context<Self>) {
         self.pending_run = None;

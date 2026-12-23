@@ -1399,6 +1399,21 @@ impl Shell {
         crate::app_tools::pick_view(self.views.iter(), dir).map(|view| (view.editor.clone(), view.terminal.clone()))
     }
 
+    /// An agent shows the user `path` (`editor_open`): a tab in the editor of the worktree `dir` is
+    /// in, without the keyboard focus. Says what the user may have to do to see it.
+    pub(crate) fn show_file_for_agent(&mut self, dir: &Path, path: &Path, line: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> Option<&'static str> {
+        let (editor, _) = self.tool_views(dir)?;
+        editor.update(cx, |editor, cx| editor.open(path.to_path_buf(), line.map(|line| (line, 1)), false, window, cx));
+        cx.notify();
+        Some(if !self.active.as_deref().is_some_and(|active| crate::app_tools::owns(active, dir)) {
+            " The user has another worktree on screen now; it is there when they come back to this one."
+        } else if self.state.agentic_mode {
+            " The user is in agentic mode, which has no editor; they see it when they leave that mode."
+        } else {
+            ""
+        })
+    }
+
     /// "Add to Claude" in the terminal or a browser tab: what it captured goes into the Claude
     /// input of the ticket (the panel opens when it was hidden); nothing is sent.
     fn add_to_claude(&mut self, dir: &Path, captures: Vec<Capture>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1576,6 +1591,7 @@ impl Shell {
         cx.set_reduce_motion(self.state.ui.reduce_motion);
         crate::ui::set_links_in_app_browser(self.state.ui.links_in_app_browser, cx);
         crate::updater::set_enabled(self.state.ui.check_updates, cx);
+        tandom_core::links::set_enabled(self.state.ui.site_links);
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1648,8 +1664,13 @@ impl Shell {
             self.claude_session_seen(window, cx);
         }
         let zoom_ratio = settings.zoom() / self.state.ui.zoom();
+        let links_changed = settings.site_links != self.state.ui.site_links;
         self.state.ui = settings;
         self.apply_ui_settings(cx);
+        if links_changed {
+            let workspaces = self.workspaces.clone();
+            cx.background_spawn(async move { api::apply_links(&workspaces) }).detach();
+        }
         if zoom_ratio != 1. {
             self.rescale_side_panels(zoom_ratio, window, cx);
         }
@@ -2317,7 +2338,7 @@ impl Shell {
     }
 
     /// Whether a workspace has something to edit: a plain folder only when it is a checkout, for
-    /// its setup command.
+    /// what its new worktrees get.
     fn can_edit_workspace(ws: &Workspace) -> bool {
         !ws.folder || ws.has_tickets()
     }

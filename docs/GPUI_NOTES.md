@@ -33,14 +33,7 @@ and pins all 864 packages; do not run `cargo update`.
 tandom_core = { path = "../core" }
 gpui-kit = { version = "=1.0.0", features = [
     "tree-sitter",              # editor highlighting; includes JSON
-    "tree-sitter-php",
-    "tree-sitter-javascript",
-    "tree-sitter-typescript",
-    "tree-sitter-tsx",
-    "tree-sitter-markdown",
-    "tree-sitter-markdown-inline",
-    "tree-sitter-css",
-    "tree-sitter-html",
+    "tree-sitter-php",          # and one feature per language, see the file
 ] }
 async-channel = "2"
 
@@ -51,16 +44,18 @@ driver = ["gpui-kit/driver"]    # scripted clicks/typing in debug builds, see "R
 Imports: `use gpui_kit::*;` is GPUI itself. Components are under `gpui_kit::component::...`.
 Never add `gpui` or `gpui-component` as direct dependencies.
 
-Languages: PHP, JavaScript, TypeScript, TSX, JSON, Markdown, CSS (also used for `.scss`), HTML all
-highlight (checked on screen with `crates/app/fixtures/samples/*`). **Vue has no grammar** in
-gpui-kit 1.0.0, and neither have Blade or SCSS. `crates/app/src/vue.rs` registers "vue" as the HTML
-grammar with Vue injections (TypeScript/JavaScript scripts, JavaScript directive values); the
-rest of this paragraph is the history before that. More grammars exist as features and are not enabled
-yet (`tree-sitter-yaml`, `-bash`, `-sql`, `-toml`, `-diff`, ...; each adds build time). The spike
-maps `.vue` to `"html"`: tags, attributes and the `<script>` body get colours, `{{ }}` and `lang="ts"`
-do not. A real Vue grammar could be added later with
-`LanguageRegistry::singleton().register(name, &LanguageConfig::new(...))`
-(`gpui_kit::component::highlighter`, see `examples/editor/src/main.rs` in the repo); not tried.
+Languages: `language_for` in `crates/core/src/files.rs` maps a file name to a language (its `LANGUAGES`
+lists them all); the grammars are the `tree-sitter-*` features in `crates/app/Cargo.toml`.
+`crates/app/src/languages.rs` adds what gpui-kit has no grammar for (Dockerfile, INI, `.env`, XML) and
+adapts the highlight queries to our theme; `vue.rs` makes "vue" from the HTML grammar. Blade, Twig and
+ERB are shown as HTML, SCSS and Less as CSS. Pitfalls:
+
+- For the same text the FIRST rule of a query wins, so own rules go before the grammar's.
+- A capture name the theme does not have (`@conditional`, `@spell`) gives plain text, also over a
+  colour of a later rule. `languages.rs` renames them.
+- A query that does not fit its grammar falls back to plain text silently; a test in `languages.rs`
+  builds the highlighter of every language.
+- The grammars are big: together they took the release binary from 39 to 79 MB (SQL 13, Kotlin 6, C# 5).
 
 ## Rust toolchain
 
@@ -1155,7 +1150,7 @@ marked *instant*. Errors are `String`s written for the user. Nothing panics.
 | `HIDDEN_NAMES` | `.git`, `node_modules`, `vendor`, `.DS_Store`, `.idea`. |
 | `read_text(path) -> Result<String, String>` | UTF-8 text; errors on folders, binary files and files over `MAX_TEXT_BYTES` (5 MB). |
 | `write_text(path, text) -> Result<(), String>` | Replaces the file in one step; keeps permissions and symlinks. |
-| `language_for(path) -> &'static str` | *instant*. `php`, `javascript`, `typescript`, `tsx`, `json`, `markdown`, `css`, `html` (also Vue, Blade), else `text`. |
+| `language_for(path) -> &'static str` | *instant*. `php`, `javascript`, `typescript`, `tsx`, `json`, `markdown`, `css`, `html` (also Blade), `bash`, `rust`, `yaml`, ... (`files::LANGUAGES`), else `text`. |
 
 ### Tickets
 

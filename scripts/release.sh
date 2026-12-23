@@ -33,6 +33,13 @@ fi
 echo "Checking: clippy and the tests..."
 cargo clippy --quiet --locked --workspace --all-targets -- -D warnings || { echo "Clippy fails; nothing was released." >&2; exit 1; }
 cargo test --quiet --locked --workspace || { echo "Tests fail; nothing was released." >&2; exit 1; }
+# Known holes in the libraries (rustsec.org). Unmaintained ones are only listed.
+audit=target/tools/bin/cargo-audit
+if [ ! -x "$audit" ]; then
+  echo "Installing cargo-audit in target/tools (once, a few minutes)..."
+  cargo install --quiet cargo-audit --locked --root target/tools || { echo "Could not install cargo-audit; nothing was released." >&2; exit 1; }
+fi
+"$audit" audit --quiet || { echo "A library has a known hole, or the list could not be read; nothing was released." >&2; exit 1; }
 if [ -n "$(git status --porcelain)" ]; then
   echo "Files changed during the checks; nothing was released." >&2
   exit 1

@@ -5,7 +5,8 @@
 //! Past 1 MB the file moves to `tandom.log.1` (the one before that is dropped), so the folder
 //! never grows past about 2 MB. A panic also writes `crash.txt` next to it, with the message,
 //! where it happened and a backtrace; the next start sees that file and says so
-//! ([`take_crash_report`]).
+//! ([`take_crash_report`]). Crashes that are no panic come from macOS's own reports
+//! ([`crate::crash`]). A release has no function names in it: `scripts/symbolicate.py` finds them.
 //!
 //! Secrets are taken out of every entry before it is written ([`hide_secrets`]): passwords in
 //! URLs, API keys and tokens. The log ends up in bug reports.
@@ -25,6 +26,10 @@ const MAX_LOG_BYTES: u64 = 1_000_000;
 /// The name of the crash report in the log folder.
 const CRASH_FILE: &str = "crash.txt";
 const LOG_FILE: &str = "tandom.log";
+/// The crash report that was shown last.
+const LAST_CRASH_FILE: &str = "crash-last.txt";
+/// Up to when macOS's crash reports were looked at.
+const REPORTS_SEEN_FILE: &str = "crash-reports-seen";
 
 /// The log folder, set by [`init`]; `None` before that (entries then only go to stderr).
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -81,7 +86,7 @@ pub fn init(dir: &Path) {
         let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
         let backtrace = std::backtrace::Backtrace::force_capture();
         write(Level::Error, &format!("panic in thread '{thread}' at {place}: {message}"));
-        let report = crash_report(&message, &place, &thread, &backtrace.to_string());
+        let report = crash_report(&message, &place, &thread, &format!("{backtrace:#}"));
         let _ = fs::write(self::dir().join(CRASH_FILE), hide_secrets(&report));
         earlier(info);
     }));
@@ -90,10 +95,11 @@ pub fn init(dir: &Path) {
 /// The text of `crash.txt`.
 fn crash_report(message: &str, place: &str, thread: &str, backtrace: &str) -> String {
     format!(
-        "Tandom {} crashed at {} on {}.\n\nPanic in thread '{thread}' at {place}:\n{message}\n\nBacktrace:\n{backtrace}\n",
+        "Tandom {} crashed at {} on {}.\n{}\nPanic in thread '{thread}' at {place}:\n{message}\n\nBacktrace:\n{backtrace}\n",
         crate::update::CURRENT,
         timestamp(SystemTime::now()),
         platform(),
+        crate::crash::process_lines(),
     )
 }
 
@@ -132,13 +138,19 @@ fn append(dir: &Path, line: &str) {
     }
 }
 
-/// The crash report the last run left, if any; removes it (moves it to `crash-last.txt`) so it is
-/// reported once.
+/// *blocking*. The crash report the last run left, if any: ours of a panic, else the one of macOS.
+/// It is given once, and stays in `crash-last.txt` for [`diagnostics`].
 pub fn take_crash_report() -> Option<String> {
     let dir = dir();
-    let path = dir.join(CRASH_FILE);
-    let text = fs::read_to_string(&path).ok()?;
-    let _ = fs::rename(&path, dir.join("crash-last.txt"));
+    let (path, last, seen) = (dir.join(CRASH_FILE), dir.join(LAST_CRASH_FILE), dir.join(REPORTS_SEEN_FILE));
+    if let Ok(text) = fs::read_to_string(&path) {
+        let _ = fs::rename(&path, last);
+        // macOS reports the same crash, with less to go on.
+        crate::crash::skip_report_of(&text, &seen);
+        return Some(text);
+    }
+    let text = hide_secrets(&crate::crash::system_report(&seen)?);
+    let _ = fs::write(last, &text);
     Some(text)
 }
 
@@ -148,6 +160,10 @@ pub fn tail(lines: usize) -> String {
     let mut text = fs::read_to_string(dir.join(format!("{LOG_FILE}.1"))).unwrap_or_default();
     text.push_str(&fs::read_to_string(dir.join(LOG_FILE)).unwrap_or_default());
     last_lines(&text, lines)
+}
+
+fn first_lines(text: &str, lines: usize) -> String {
+    text.lines().take(lines).collect::<Vec<_>>().join("\n")
 }
 
 fn last_lines(text: &str, lines: usize) -> String {
@@ -184,7 +200,7 @@ pub fn diagnostics() -> String {
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "not found".into());
-    let last_crash = fs::read_to_string(dir().join("crash-last.txt")).ok();
+    let last_crash = fs::read_to_string(dir().join(LAST_CRASH_FILE)).ok();
     let mut out = format!(
         "(Check this for project or client names you do not want public before you post it.)\n\nTandom {}\nSystem: {}\nGit: {git_version}\nClaude CLI: {}\nCodex CLI: {}\nLog: {}\n",
         crate::update::CURRENT,
@@ -195,7 +211,8 @@ pub fn diagnostics() -> String {
     );
     if let Some(crash) = last_crash {
         out.push_str("\n--- last crash ---\n");
-        out.push_str(&last_lines(&crash, 60));
+        // what happened and the innermost frames come first
+        out.push_str(&first_lines(&crash, 90));
         out.push('\n');
     }
     out.push_str("\n--- end of the log ---\n");
@@ -351,6 +368,8 @@ mod tests {
         assert_eq!(last_lines("a\nb\nc\n", 2), "b\nc");
         assert_eq!(last_lines("a", 5), "a");
         assert_eq!(last_lines("", 5), "");
+        assert_eq!(first_lines("a\nb\nc\n", 2), "a\nb");
+        assert_eq!(first_lines("a", 5), "a");
     }
 
     #[test]

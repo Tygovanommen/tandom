@@ -120,6 +120,10 @@ pub struct UiSettings {
     /// in a browser tab of the worktree; off, the system's default browser opens them. macOS
     /// only: elsewhere there is no in-app browser and the system browser always opens them.
     pub links_in_app_browser: bool,
+    /// Links to every worktree next to its workspace, for Herd and Valet (see [`crate::links`]).
+    /// On when the file does not say: they were always made before. A first start decides by
+    /// whether one of the two is there ([`AppState::load`]).
+    pub site_links: bool,
 }
 
 impl UiSettings {
@@ -173,6 +177,7 @@ impl Default for UiSettings {
             check_updates: true,
             default_agentic_mode: false,
             links_in_app_browser: true,
+            site_links: true,
         }
     }
 }
@@ -344,7 +349,7 @@ impl Default for ClaudeSettings {
 impl Default for AppState {
     fn default() -> Self {
         AppState {
-            projects_dir: dirs::home_dir().unwrap_or_default().join("PhpstormProjects"),
+            projects_dir: default_projects_dir(&dirs::home_dir().unwrap_or_default()),
             open_tabs: Vec::new(),
             active_tab: None,
             sessions: BTreeMap::new(),
@@ -394,7 +399,13 @@ impl AppState {
     /// Loads the state from [`AppState::file`]. A missing, unreadable or invalid file gives the
     /// default; fields missing from the file get their default value. Never fails.
     pub fn load() -> AppState {
-        load_from(&AppState::file())
+        let file = AppState::file();
+        let first_start = !file.exists();
+        let mut state = load_from(&file);
+        if first_start {
+            state.ui.site_links = crate::links::has_site_server(&dirs::home_dir().unwrap_or_default());
+        }
+        state
     }
 
     /// Saves the state to [`AppState::file`], creating the folder when needed. The file is
@@ -512,6 +523,13 @@ where
 {
     let value = Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// The projects folder until another is chosen: PhpStorm's for who has one, else `~/Projects`
+/// (it need not exist yet).
+fn default_projects_dir(home: &Path) -> PathBuf {
+    let phpstorm = home.join("PhpstormProjects");
+    if phpstorm.is_dir() { phpstorm } else { home.join("Projects") }
 }
 
 /// `<OS config dir>/tandom/state.json`.
@@ -741,6 +759,7 @@ mod tests {
             check_updates: false,
             default_agentic_mode: false,
             links_in_app_browser: false,
+            site_links: false,
         };
         state.rail = vec!["/p/chat".into(), "/p/acme".into()];
         state.folders = vec!["/elsewhere/notes".into()];
@@ -768,6 +787,14 @@ mod tests {
         assert_eq!(load_from(&file).ui.zoom(), UiSettings::MAX_ZOOM);
         std::fs::write(&file, r#"{"ui": {"uiZoom": 10}}"#).unwrap();
         assert_eq!(load_from(&file).ui.zoom(), UiSettings::MIN_ZOOM);
+    }
+
+    #[test]
+    fn projects_folder_is_phpstorms_only_when_there() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(default_projects_dir(home.path()), home.path().join("Projects"));
+        std::fs::create_dir(home.path().join("PhpstormProjects")).unwrap();
+        assert_eq!(default_projects_dir(home.path()), home.path().join("PhpstormProjects"));
     }
 
     #[test]

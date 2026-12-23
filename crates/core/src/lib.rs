@@ -19,6 +19,7 @@ pub mod cli;
 pub mod commit_message;
 pub mod codex;
 pub mod copy;
+mod crash;
 pub mod diff;
 pub mod drafts;
 pub mod merge3;

@@ -7,7 +7,8 @@
 //! 1. "Tandom 0.2.0 is available" with **Update**: downloads it in the background (on macOS
 //!    the app is taken out of the disk image).
 //! 2. "Tandom 0.2.0 is ready" with **Restart**: puts it in place of the installed app, quits and
-//!    starts the new version. Refused while files have unsaved changes.
+//!    starts the new version. Refused while files have unsaved changes; asks first while an agent
+//!    or a command in a terminal is at work.
 //!
 //! A build that can not replace itself (`cargo run`), or a release without a file for this
 //! system, offers **Download** instead, which opens the release's page. So does a failed
@@ -196,8 +197,30 @@ fn notify_ready(release: &Release, warning: Option<String>, cx: &mut App) {
     notify(note, cx);
 }
 
-/// Installs the downloaded version, quits and starts it.
+/// The Restart button: restarts, after asking when that stops something.
 fn restart(cx: &mut App) {
+    let running = main_shell(cx).map(|shell| shell.read(cx).running_work(cx)).unwrap_or_default();
+    if running.is_empty() || has_unsaved_files(cx) {
+        install_and_restart(cx);
+        return;
+    }
+    // Deferred, as in [`notify`].
+    cx.defer(move |cx| {
+        let Some(window) = cx.try_global::<crate::MainShell>().map(|main| main.1) else {
+            return;
+        };
+        let _ = window.update(cx, |_, window, cx| {
+            crate::ui::confirm("Restart while work is running?", crate::shell::stops_text("Restarting", &running), "restart-cancel")
+                .cancel_label("Later")
+                .action("restart-stop", "Stop and restart", crate::ui::ButtonKind::Danger, |_, cx| install_and_restart(cx))
+                .open(window, cx);
+            window.refresh();
+        });
+    });
+}
+
+/// Installs the downloaded version, quits and starts it.
+fn install_and_restart(cx: &mut App) {
     let Some((release, prepared)) = cx.try_global::<Updater>().and_then(|u| u.ready.clone()) else {
         return;
     };
@@ -240,9 +263,11 @@ fn download_button(page: String) -> impl Fn(&mut Notification, &mut Window, &mut
 }
 
 fn has_unsaved_files(cx: &App) -> bool {
-    cx.try_global::<crate::MainShell>()
-        .and_then(|main| main.0.upgrade())
-        .is_some_and(|shell| shell.read(cx).has_unsaved_files(cx))
+    main_shell(cx).is_some_and(|shell| shell.read(cx).has_unsaved_files(cx))
+}
+
+fn main_shell(cx: &App) -> Option<Entity<crate::shell::Shell>> {
+    cx.try_global::<crate::MainShell>().and_then(|main| main.0.upgrade())
 }
 
 /// Shows `note` in the main window. Deferred: a button in a notification runs while its window

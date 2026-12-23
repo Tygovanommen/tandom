@@ -159,6 +159,18 @@ pub(super) struct Pending {
     pub(super) is_dir: bool,
 }
 
+impl Pending {
+    pub(super) fn new(name: SharedString, attachment: api::Attachment, is_dir: bool) -> Pending {
+        let thumbnail = match &attachment {
+            api::Attachment::Image { media_type, data, .. } => {
+                image_format(media_type).map(|format| Arc::new(Image::from_bytes(format, data.to_vec())))
+            }
+            api::Attachment::File(_) => None,
+        };
+        Pending { name, attachment, thumbnail, is_dir }
+    }
+}
+
 /// A prompt sent while a turn ran. It waits above the input and goes out by itself when the
 /// turn ends well; until then it can be edited, removed, or sent at once (which stops the turn).
 pub(super) struct Queued {
@@ -317,7 +329,8 @@ impl Session {
             _ => None,
         })?;
         Some(match row.name.as_str() {
-            "Bash" => "Wants to run a command",
+            "Bash" | "mcp__tandom__terminal_run" => "Wants to run a command",
+            "mcp__tandom__terminal_stop" => "Wants to stop a command",
             "Edit" | "MultiEdit" | "NotebookEdit" | "Write" => "Wants to edit a file",
             _ => "Wants permission",
         })

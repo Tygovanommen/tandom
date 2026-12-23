@@ -61,6 +61,7 @@ use tandom_core::api::{
     self, AgentOutcome, ClaudeEvent, ClaudeOptions, ClaudeSession, ClaudeSettings, ModelChoice, PastSession, Provider, RateWindow,
     SessionInfo, TranscriptItem,
 };
+use tandom_core::drafts::{DraftAttachment, DraftPrompt, SessionDraft};
 use tandom_core::{dev_server, weblinks};
 
 use crate::theme::px;
@@ -380,6 +381,78 @@ impl ClaudePanel {
     /// A turn is in progress in one of the sessions.
     pub fn is_running(&self) -> bool {
         self.sessions.iter().any(|session| session.running)
+    }
+
+    /// The sessions that quitting would stop, by the agent's name and their title: a turn runs, or
+    /// a subagent or command it left in the background.
+    pub fn busy_sessions(&self) -> Vec<(&'static str, SharedString)> {
+        self.sessions
+            .iter()
+            .filter(|session| session.running || session.agents.busy())
+            .map(|session| (session.info.provider.name(), tab_title(&session.info)))
+            .collect()
+    }
+
+    /// What was typed or queued in the sessions and not sent, for the next start.
+    pub fn drafts(&self, cx: &App) -> Vec<SessionDraft> {
+        let prompt = |text: &str, attachments: &[Pending]| DraftPrompt {
+            text: text.to_string(),
+            attachments: attachments.iter().map(|p| DraftAttachment::new(&p.name, &p.attachment, p.is_dir)).collect(),
+        };
+        let draft = |(tab, session): (usize, &Session)| {
+            // a prompt the CLI had not taken yet goes first
+            let unsent = session.unsent.iter().map(|(text, attachments)| prompt(text, attachments));
+            let queued = session.queue.iter().map(|queued| match queued.editing {
+                true => prompt(&queued.input.read(cx).value(), &queued.attachments),
+                false => prompt(&queued.text, &queued.attachments),
+            });
+            SessionDraft {
+                tab,
+                id: session.info.id.clone(),
+                input: prompt(&session.input.read(cx).value(), &session.attachments),
+                queue: unsent.chain(queued).filter(|prompt| !prompt.is_empty()).collect(),
+            }
+        };
+        self.sessions.iter().enumerate().map(draft).filter(|draft| !draft.is_empty()).collect()
+    }
+
+    /// Puts back what [`Self::drafts`] gave in the last run. Nothing is sent: the queue is on hold until
+    /// the user goes on.
+    pub fn restore_drafts(&mut self, drafts: Vec<SessionDraft>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut gone = Vec::new();
+        let mut attached = |attachments: Vec<DraftAttachment>| -> Vec<Pending> {
+            let mut pending = Vec::new();
+            for attachment in attachments {
+                match attachment.restore() {
+                    Ok((name, attachment, is_dir)) => pending.push(Pending::new(name.into(), attachment, is_dir)),
+                    Err(name) => gone.push(name),
+                }
+            }
+            pending
+        };
+        for draft in drafts {
+            let ids: Vec<Option<&str>> = self.sessions.iter().map(|session| session.info.id.as_deref()).collect();
+            let ix = draft.place(&ids);
+            let Some(session) = self.sessions.get_mut(ix) else {
+                continue;
+            };
+            let key = session.key;
+            session.input.update(cx, |input, cx| input.set_value(draft.input.text, window, cx));
+            session.attachments = attached(draft.input.attachments);
+            for prompt in draft.queue {
+                let pending = attached(prompt.attachments);
+                if !prompt.text.trim().is_empty() || !pending.is_empty() {
+                    self.enqueue(key, prompt.text, pending, window, cx);
+                }
+            }
+            if let Some(session) = self.session_mut(key) {
+                session.queue_paused = !session.queue.is_empty();
+            }
+        }
+        if !gone.is_empty() {
+            self.notice = Some(format!("No longer there, so not attached again: {}", gone.join(", ")).into());
+        }
+        cx.notify();
     }
 
     /// Every session of this ticket, in the order of the tabs.
@@ -1440,13 +1513,7 @@ impl ClaudePanel {
         if session.attachments.iter().any(|pending| pending.attachment == attachment) {
             return;
         }
-        let thumbnail = match &attachment {
-            api::Attachment::Image { media_type, data, .. } => {
-                image_format(media_type).map(|format| Arc::new(Image::from_bytes(format, data.to_vec())))
-            }
-            api::Attachment::File(_) => None,
-        };
-        session.attachments.push(Pending { name, attachment, thumbnail, is_dir });
+        session.attachments.push(Pending::new(name, attachment, is_dir));
     }
 
     fn remove_attachment(&mut self, key: u64, ix: usize, cx: &mut Context<Self>) {

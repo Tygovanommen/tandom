@@ -1297,6 +1297,7 @@ impl ClaudePanel {
         // only when it is not simply "after this turn"
         let title = match () {
             _ if session.running => None,
+            _ if session.queue_paused && session.turn == 0 => Some("On hold since Tandom was closed. Send now to go on"),
             _ if session.queue_paused => Some("On hold: the last turn was stopped or failed. Send now to go on"),
             _ if waiting => Some("Sent once you are done editing"),
             _ => None,

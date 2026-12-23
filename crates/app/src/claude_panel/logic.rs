@@ -330,6 +330,8 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
         "Grep" | "Glob" => (ToolKind::Other, "Search"),
         "Task" | "Agent" => (ToolKind::Other, "Agent"),
         "AskUserQuestion" => (ToolKind::Other, "Ask"),
+        "mcp__tandom__terminal_run" => (ToolKind::Other, "Run in terminal"),
+        "mcp__tandom__terminal_stop" => (ToolKind::Other, "Stop terminal"),
         "" => (ToolKind::Other, "Tool"),
         other => (ToolKind::Other, other),
     };
@@ -490,6 +492,8 @@ pub fn doing(verb: &str) -> &str {
         "Edit" => "Editing",
         "Create" => "Creating",
         "Run" => "Running",
+        "Run in terminal" => "Starting in terminal",
+        "Stop terminal" => "Stopping terminal",
         "Search" | "Find" => "Searching",
         "Agent" => "Subagent:",
         other => other,

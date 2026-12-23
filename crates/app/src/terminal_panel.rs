@@ -35,6 +35,8 @@ struct TerminalTab {
     /// the repo's name, or "Local" for the ticket folder.
     dir: PathBuf,
     base: String,
+    /// The command an agent started this tab for (`terminal_run`).
+    agent_command: Option<String>,
     _subscription: Subscription,
 }
 
@@ -95,7 +97,7 @@ impl TerminalPanel {
             TerminalViewEvent::Exited { quick_failure: true } => {}
             TerminalViewEvent::OpenLink(url) => cx.emit(TerminalPanelEvent::OpenLink(url.clone())),
         });
-        self.tabs.push(TerminalTab { view: view.clone(), label: label.into(), dir: cwd, base, _subscription: subscription });
+        self.tabs.push(TerminalTab { view: view.clone(), label: label.into(), dir: cwd, base, agent_command: None, _subscription: subscription });
         self.active = self.tabs.len() - 1;
         cx.notify();
         view
@@ -183,19 +185,59 @@ impl TerminalPanel {
         cx.notify();
     }
 
-    /// The tabs, for the agent's `terminal_tabs`: name, folder, whether a command runs in it
-    /// (its shell is not waiting at the prompt), and whether it is the tab shown.
+    /// The names of the tabs in which a command runs: quitting stops it.
+    pub fn busy_tabs(&self, cx: &App) -> Vec<SharedString> {
+        self.tabs.iter().filter(|tab| tab.view.read(cx).busy()).map(|tab| tab.label.clone()).collect()
+    }
+
+    /// Runs `command` in a tab of its own in `dir`, for the agent's `terminal_run`: the tab's
+    /// name, its terminal, and whether it took the place of the one an earlier run of the same command
+    /// ended in. Never a tab of the user's, where something may be typed at the prompt. The
+    /// focus stays where it is, and so does the tab shown while the user types in it.
+    pub fn agent_run(&mut self, dir: &Path, command: &str, window: &Window, cx: &mut Context<Self>) -> Result<(String, Entity<TerminalView>, bool), String> {
+        let earlier = self.tabs.iter().find(|tab| tab.dir == dir && tab.agent_command.as_deref() == Some(command));
+        if let Some(tab) = earlier.filter(|tab| tab.view.read(cx).busy()) {
+            return Err(format!(
+                "This command already runs in the terminal tab \"{}\". terminal_read shows its output; to restart it, use terminal_stop first.",
+                tab.label
+            ));
+        }
+        let earlier = earlier.map(|tab| tab.view.clone());
+        self.ensure_tab(cx);
+        let typing_in = self.is_focused(window, cx).then(|| self.tabs.get(self.active).map(|tab| tab.view.clone())).flatten();
+        // removed after the new one is there: closing the last tab hides the panel
+        let place = earlier.as_ref().and_then(|view| self.tabs.iter().position(|tab| tab.view == *view));
+        if let Some(ix) = place {
+            // its name is free for the new one
+            self.tabs[ix].label = SharedString::default();
+        }
+        let view = self.new_tab(Some(dir.to_path_buf()), Some(command_label(command)), cx);
+        let mut tab = self.tabs.pop().expect("just added");
+        tab.agent_command = Some(command.to_string());
+        let label = tab.label.to_string();
+        match place {
+            Some(ix) => self.tabs[ix] = tab,
+            None => self.tabs.push(tab),
+        }
+        let show = typing_in.filter(|typing| Some(typing) != earlier.as_ref()).unwrap_or_else(|| view.clone());
+        self.active = self.tabs.iter().position(|tab| tab.view == show).unwrap_or(0);
+        view.update(cx, |view, cx| view.run_when_ready(command.to_string(), cx));
+        cx.notify();
+        Ok((label, view, place.is_some()))
+    }
+
+    /// The tabs, for the agent's `terminal_tabs`: name, folder, whether a command runs in it,
+    /// and whether it is the tab shown.
     pub fn agent_tabs(&self, cx: &App) -> Vec<(String, PathBuf, bool, bool)> {
         self.tabs
             .iter()
             .enumerate()
-            .map(|(ix, tab)| (tab.label.to_string(), tab.dir.clone(), !tab.view.read(cx).takes_commands(), ix == self.active))
+            .map(|(ix, tab)| (tab.label.to_string(), tab.dir.clone(), tab.view.read(cx).busy(), ix == self.active))
             .collect()
     }
 
-    /// The last `lines` lines of tab `which` (its name, or its number from 1), else of the tab
-    /// shown, for the agent's `terminal_read`: the tab's name and the text.
-    pub fn agent_read(&self, which: Option<&str>, lines: usize, cx: &App) -> Result<(String, String), String> {
+    /// The tab `which` (its name, or its number from 1), else the tab shown: its name and terminal.
+    pub fn agent_find(&self, which: Option<&str>) -> Result<(String, Entity<TerminalView>), String> {
         if self.tabs.is_empty() {
             return Err("No terminal tab is open in this worktree.".into());
         }
@@ -212,9 +254,15 @@ impl TerminalPanel {
                     format!("There is no terminal tab \"{which}\". The tabs: {}.", names.join(", "))
                 })?,
         };
-        let tab = &self.tabs[ix];
-        let text = tab.view.read(cx).recent_text(lines).ok_or_else(|| format!("The terminal tab \"{}\" has no shell.", tab.label))?;
-        Ok((tab.label.to_string(), text))
+        Ok((self.tabs[ix].label.to_string(), self.tabs[ix].view.clone()))
+    }
+
+    /// The last `lines` lines of tab `which` (see [`Self::agent_find`]), for the agent's
+    /// `terminal_read`: the tab's name and the text.
+    pub fn agent_read(&self, which: Option<&str>, lines: usize, cx: &App) -> Result<(String, String), String> {
+        let (label, view) = self.agent_find(which)?;
+        let text = view.read(cx).recent_text(lines).ok_or_else(|| format!("The terminal tab \"{label}\" has no shell."))?;
+        Ok((label, text))
     }
 
     /// "Add to Claude" in the header's menu: the selection of the shown tab, else its latest output.
@@ -399,6 +447,16 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
 
+/// The name of a tab an agent runs `command` in: its first line, shortened.
+fn command_label(command: &str) -> String {
+    const MAX: usize = 32;
+    let line = command.trim().lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= MAX {
+        return line.to_string();
+    }
+    format!("{}…", line.chars().take(MAX - 1).collect::<String>().trim_end())
+}
+
 /// `base` when no tab is named that, else `base 2`, `base 3`, ... (the first one free).
 fn unique_label<'a>(base: &str, taken: impl Iterator<Item = &'a str> + Clone) -> String {
     if !taken.clone().any(|label| label == base) {
@@ -411,7 +469,7 @@ fn unique_label<'a>(base: &str, taken: impl Iterator<Item = &'a str> + Clone) ->
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{capture_text, repo_of, shell_quote, unique_label};
+    use super::{capture_text, command_label, repo_of, shell_quote, unique_label};
     use crate::file_tree::RepoRoot;
 
     fn root(name: &str, dir: &str) -> RepoRoot {
@@ -441,6 +499,13 @@ mod tests {
     fn paths_are_quoted_for_the_shell() {
         assert_eq!(shell_quote(Path::new("/a b/c")), "'/a b/c'");
         assert_eq!(shell_quote(Path::new("/it's")), r"'/it'\''s'");
+    }
+
+    #[test]
+    fn an_agents_tab_is_named_after_its_command() {
+        assert_eq!(command_label(" npm run dev \n"), "npm run dev");
+        assert_eq!(command_label("cd api\nphp artisan serve"), "cd api");
+        assert_eq!(command_label("php artisan serve --host=0.0.0.0 --port=8001"), "php artisan serve --host=0.0.0.…");
     }
 
     #[test]

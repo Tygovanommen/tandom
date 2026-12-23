@@ -766,6 +766,8 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
         "Bash" => "command",
         "Grep" | "Glob" => "pattern",
         "Task" | "Agent" => "description",
+        "mcp__tandom__terminal_run" => "command",
+        "mcp__tandom__terminal_stop" => "tab",
         _ => return String::new(),
     };
     let text = str_field(input, key).unwrap_or_default();

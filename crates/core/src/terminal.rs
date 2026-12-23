@@ -319,6 +319,9 @@ pub struct Terminal {
     size: Arc<Mutex<Size>>,
     pending: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    /// The shell's process and a handle on its PTY of our own, to see what runs in front.
+    shell_pid: libc::pid_t,
+    master: std::fs::File,
 }
 
 impl Terminal {
@@ -362,6 +365,8 @@ impl Terminal {
             env: shell_env(),
         };
         let pty = tty::new(&pty_options, size.window_size(), 0).map_err(|e| format!("Could not start the terminal: {e}"))?;
+        let shell_pid = pty.child().id() as libc::pid_t;
+        let master = pty.file().try_clone().map_err(|e| format!("Could not start the terminal: {e}"))?;
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)
             .map_err(|e| format!("Could not start the terminal: {e}"))?;
         let sender = event_loop.channel();
@@ -378,7 +383,27 @@ impl Terminal {
             size: listener.size.clone(),
             pending: listener.pending.clone(),
             exited,
+            shell_pid,
+            master,
         })
+    }
+
+    /// A command runs in front (a dev server, vim, a test run): the terminal's foreground
+    /// process group is not the shell's own. Unlike [`Self::accepts_paste`] this is also right for a
+    /// shell without bracketed paste. A job put in the background (`&`) is not seen.
+    pub fn command_running(&self) -> bool {
+        use std::os::fd::AsRawFd as _;
+        if self.has_exited() {
+            return false;
+        }
+        // SAFETY: only reads the foreground group of a descriptor this terminal owns.
+        let front = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+        front > 0 && front != self.shell_pid
+    }
+
+    /// Ctrl+C, as if typed.
+    pub fn interrupt(&self) {
+        self.input_typed(vec![0x03]);
     }
 
     /// The shell has exited.
@@ -1086,6 +1111,32 @@ mod tests {
     }
 
     /// Waits until `check` holds for the screen, or fails after a few seconds.
+    /// A command in front is seen, also one that a Ctrl+C has to end, and the prompt after it.
+    #[test]
+    fn a_running_command_is_seen_until_it_ends() {
+        // bash as macOS ships it has no bracketed paste: only the process group tells
+        let options = TerminalOptions {
+            cwd: std::env::temp_dir(),
+            program: Some(("/bin/bash".into(), vec!["--norc".into(), "--noprofile".into(), "-i".into()])),
+            columns: 80,
+            lines: 24,
+            palette: Palette::default(),
+        };
+        let terminal = Terminal::start(options, |_| {}).unwrap();
+        let until = |running: bool| {
+            let start = Instant::now();
+            while terminal.command_running() != running {
+                assert!(start.elapsed() < Duration::from_secs(10), "command_running stays {}", !running);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until(false);
+        terminal.run("sleep 60");
+        until(true);
+        terminal.interrupt();
+        until(false);
+    }
+
     fn wait_for(terminal: &Terminal, check: impl Fn(&Screen) -> bool) -> Screen {
         let start = Instant::now();
         loop {

@@ -27,8 +27,14 @@
 //!
 //! Claude asks before an MCP tool runs unless a rule allows it. [`AUTO_ALLOWED`] (reading the
 //! page, clicking, typing, the terminals) is passed as `--allowedTools`: asking for every click
-//! would make the tools useless. `browser_evaluate` (any script in the page) is left to the
-//! session's permission mode.
+//! would make the tools useless. `browser_evaluate` (any script in the page) and the
+//! [`COMMAND_TOOLS`] (they run and stop commands in the user's shell) are left to the session's
+//! permission mode.
+//!
+//! Codex can not ask: it runs every tool it is given, and a command in one of our terminals is
+//! outside its sandbox. So a sandboxed Codex gets a server without the command tools
+//! ([`without_commands`]): its bridge holds another token, and the app knows by the token what a
+//! connection may do.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -70,6 +76,9 @@ pub const AUTO_ALLOWED: &[&str] = &[
     "terminal_read",
 ];
 
+/// Tools that act on the user's shell: they ask first, and a sandboxed agent does not get them.
+pub const COMMAND_TOOLS: &[&str] = &["terminal_run", "terminal_stop"];
+
 /// What the server tells the agent about itself (MCP `instructions`).
 const INSTRUCTIONS: &str = "Tandom is the app the user runs you in. These tools use its in-app browser tabs and terminal tabs \
 of the worktree you work in, which the user sees too. Use them to check a frontend change yourself instead of asking \
@@ -77,6 +86,11 @@ the user to look: open the page (browser_open), read it (browser_snapshot gives 
 elements to click or type into), act on it, and look at browser_console for errors and failed requests. A \
 screenshot (browser_screenshot) shows how it looks. A dev server the user started runs in a terminal tab: \
 terminal_read shows what it printed.";
+/// The same about [`COMMAND_TOOLS`], for an agent that has them.
+const COMMAND_INSTRUCTIONS: &str = " Start a dev server, a watcher or another long-running command the user should see with \
+terminal_run instead of in the background of your own shell: it runs in a terminal tab, outlives your turn, and \
+the user can stop it. First look in terminal_tabs whether it runs already. To restart one: terminal_stop, then \
+terminal_run. Run short commands (tests, git, builds) in your own shell.";
 
 /// A tool call for the app: which tool, with what, for the worktree in `dir`.
 #[derive(Debug, Clone)]
@@ -125,10 +139,17 @@ impl Replier {
 
 type OnCall = Arc<dyn Fn(ToolCall, Replier) + Send + Sync>;
 
-/// The socket the app listens on and the token a bridge must show.
+/// The socket the app listens on and the tokens a bridge can show.
 struct Serving {
     socket: PathBuf,
-    token: String,
+    tokens: Tokens,
+}
+
+/// A bridge must show one of these; which one says whether it has the [`COMMAND_TOOLS`].
+#[derive(Clone)]
+struct Tokens {
+    all: String,
+    without_commands: String,
 }
 
 static SERVING: OnceLock<Serving> = OnceLock::new();
@@ -153,9 +174,10 @@ pub fn serve(on_call: impl Fn(ToolCall, Replier) + Send + Sync + 'static) -> Res
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
         }
-        let token = random_token().ok_or("No randomness for the tool socket's token")?;
+        let token = || random_token().ok_or("No randomness for the tool socket's token");
+        let tokens = Tokens { all: token()?, without_commands: token()? };
         let on_call: OnCall = Arc::new(on_call);
-        let expected = token.clone();
+        let expected = tokens.clone();
         std::thread::Builder::new()
             .name("app-tools".into())
             .spawn(move || {
@@ -166,7 +188,7 @@ pub fn serve(on_call: impl Fn(ToolCall, Replier) + Send + Sync + 'static) -> Res
                 }
             })
             .map_err(|e| format!("Could not start the tool server: {e}"))?;
-        let _ = SERVING.set(Serving { socket, token });
+        let _ = SERVING.set(Serving { socket, tokens });
         Ok(())
     }
     #[cfg(not(unix))]
@@ -184,13 +206,14 @@ pub fn stop_serving() {
 }
 
 /// The MCP server to add to a session that runs in `dir`: this program as the bridge. `None`
-/// when the app does not serve (yet), or its own program can not be found.
+/// when the app does not serve (yet), or its own program can not be found. It has every tool; see
+/// [`without_commands`].
 pub fn server_config(dir: &Path) -> Option<McpServerConfig> {
     let serving = SERVING.get()?;
     let program = std::env::current_exe().ok()?;
     let mut env = std::collections::BTreeMap::new();
     env.insert(SOCKET_VAR.to_string(), serving.socket.display().to_string());
-    env.insert(TOKEN_VAR.to_string(), serving.token.clone());
+    env.insert(TOKEN_VAR.to_string(), serving.tokens.all.clone());
     env.insert(DIR_VAR.to_string(), dir.display().to_string());
     Some(McpServerConfig {
         name: SERVER_NAME.to_string(),
@@ -199,6 +222,22 @@ pub fn server_config(dir: &Path) -> Option<McpServerConfig> {
         env,
         enabled: true,
     })
+}
+
+/// `server` for an agent that runs in a sandbox and can not ask: when it is Tandom's own, without
+/// the [`COMMAND_TOOLS`]. Any other server is left as it is.
+pub fn without_commands(server: &McpServerConfig) -> McpServerConfig {
+    let mut server = server.clone();
+    if let Some(serving) = SERVING.get() {
+        limit_token(&mut server, &serving.tokens);
+    }
+    server
+}
+
+fn limit_token(server: &mut McpServerConfig, tokens: &Tokens) {
+    if let Some(token) = server.env.get_mut(TOKEN_VAR).filter(|token| **token == tokens.all) {
+        *token = tokens.without_commands.clone();
+    }
 }
 
 /// The `--allowedTools` value for [`AUTO_ALLOWED`]: `mcp__tandom__browser_tabs,...`.
@@ -214,7 +253,7 @@ pub(crate) fn random_token() -> Option<String> {
 
 /// One bridge: checks its hello line, then answers its messages until it hangs up.
 #[cfg(unix)]
-fn connection(stream: std::os::unix::net::UnixStream, token: &str, on_call: OnCall) {
+fn connection(stream: std::os::unix::net::UnixStream, tokens: &Tokens, on_call: OnCall) {
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
@@ -223,7 +262,7 @@ fn connection(stream: std::os::unix::net::UnixStream, token: &str, on_call: OnCa
     let Some(Ok(hello)) = lines.next() else {
         return;
     };
-    let Some(dir) = check_hello(&hello, token) else {
+    let Some((dir, commands)) = check_hello(&hello, tokens) else {
         return;
     };
     for line in lines {
@@ -238,26 +277,28 @@ fn connection(stream: std::os::unix::net::UnixStream, token: &str, on_call: OnCa
             // A call may take a while (a page loading): others are answered meanwhile.
             let (writer, dir, on_call) = (writer.clone(), dir.clone(), on_call.clone());
             let _ = std::thread::Builder::new().name("app-tools-call".into()).spawn(move || {
-                if let Some(answer) = handle_message(&message, &dir, &|call| ask_app(&on_call, call)) {
+                if let Some(answer) = handle_message(&message, &dir, commands, &|call| ask_app(&on_call, call)) {
                     write_message(&writer, &answer);
                 }
             });
-        } else if let Some(answer) = handle_message(&message, &dir, &|_| ToolReply::error("unreachable")) {
+        } else if let Some(answer) = handle_message(&message, &dir, commands, &|_| ToolReply::error("unreachable")) {
             write_message(&writer, &answer);
         }
     }
 }
 
-/// The folder of a bridge's hello line `{"token": ..., "dir": ...}`, when its token is right.
-fn check_hello(line: &str, token: &str) -> Option<PathBuf> {
+/// The folder of a bridge's hello line `{"token": ..., "dir": ...}`, when its token is right, and
+/// whether that token gives the [`COMMAND_TOOLS`].
+fn check_hello(line: &str, tokens: &Tokens) -> Option<(PathBuf, bool)> {
     let hello: Value = serde_json::from_str(line).ok()?;
     let given = hello.get("token")?.as_str()?;
     // the same time whatever the token: compare every byte
-    let same = given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
-    if !same {
+    let is = |token: &str| given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    let (all, limited) = (is(&tokens.all), is(&tokens.without_commands));
+    if !all && !limited {
         return None;
     }
-    Some(PathBuf::from(hello.get("dir")?.as_str()?))
+    Some((PathBuf::from(hello.get("dir")?.as_str()?), all))
 }
 
 #[cfg(unix)]
@@ -281,8 +322,8 @@ fn ask_app(on_call: &OnCall, call: ToolCall) -> ToolReply {
 }
 
 /// The answer to one JSON-RPC message of the agent; `None` for a notification. `call` runs a
-/// tool call.
-pub fn handle_message(message: &Value, dir: &Path, call: &dyn Fn(ToolCall) -> ToolReply) -> Option<Value> {
+/// tool call. `commands`: this agent has the [`COMMAND_TOOLS`].
+pub fn handle_message(message: &Value, dir: &Path, commands: bool, call: &dyn Fn(ToolCall) -> ToolReply) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
     // notifications (`notifications/initialized`, `notifications/cancelled`) and answers to
@@ -297,14 +338,14 @@ pub fn handle_message(message: &Value, dir: &Path, call: &dyn Fn(ToolCall) -> To
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": SERVER_NAME, "title": "Tandom", "version": crate::update::CURRENT },
-                "instructions": INSTRUCTIONS,
+                "instructions": if commands { format!("{INSTRUCTIONS}{COMMAND_INSTRUCTIONS}") } else { INSTRUCTIONS.to_string() },
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tool_definitions() }),
+        "tools/list" => json!({ "tools": tools_for(commands) }),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-            if !tool_definitions().iter().any(|tool| tool["name"] == name.as_str()) {
+            if !tools_for(commands).iter().any(|tool| tool["name"] == name.as_str()) {
                 return Some(error_answer(id, -32602, &format!("Unknown tool: {name}")));
             }
             let args = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
@@ -352,6 +393,13 @@ fn target_properties(required: bool) -> (Value, Option<&'static str>) {
 }
 
 const TAB: &str = "The browser tab's number from browser_tabs. Default: the tab shown, else the last one opened.";
+
+/// The tools an agent has: all of them, or without the [`COMMAND_TOOLS`].
+fn tools_for(commands: bool) -> Vec<Value> {
+    let mut tools = tool_definitions();
+    tools.retain(|tool| commands || !tool["name"].as_str().is_some_and(|name| COMMAND_TOOLS.contains(&name)));
+    tools
+}
 
 /// The tools, as `tools/list` gives them.
 pub fn tool_definitions() -> Vec<Value> {
@@ -541,6 +589,34 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": read_only,
         }),
+        json!({
+            "name": "terminal_run",
+            "title": "Run a command in a terminal tab",
+            "description": "Runs a command in a terminal tab of its own in Tandom, which the user sees and can stop, and which keeps running after your turn. For dev servers, watchers and other long-running commands. Waits until a server says its address, the command ends, or wait_seconds passed, then returns the output so far; terminal_read gives more later. Running the same command in the same folder again replaces its tab when it has ended, and is refused while it still runs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "The command, as typed in the user's login shell, e.g. \"npm run dev\"." },
+                    "dir": { "type": "string", "description": "The folder to run it in: a path inside the worktree, relative to it (\"frontend\") or absolute. Default: the worktree folder." },
+                    "wait_seconds": { "type": "number", "description": "How long to wait for the address or the end (default 15, at most 60)." },
+                },
+                "required": ["command"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
+        }),
+        json!({
+            "name": "terminal_stop",
+            "title": "Stop the command in a terminal tab",
+            "description": "Presses Ctrl+C in a terminal tab and waits until the command running there has ended. The tab and its output stay. The user may have started it: stop only what the task needs stopped.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": { "type": "string", "description": "The tab's name or number from terminal_tabs." },
+                },
+                "required": ["tab"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
+        }),
     ]
 }
 
@@ -606,7 +682,7 @@ mod tests {
     use super::*;
 
     fn ask(message: Value) -> Option<Value> {
-        handle_message(&message, Path::new("/w/LOGIN-42"), &|call| {
+        handle_message(&message, Path::new("/w/LOGIN-42"), true, &|call| {
             ToolReply::text(format!("{} in {} with {}", call.name, call.dir.display(), call.args))
         })
     }
@@ -642,6 +718,40 @@ mod tests {
         }
         assert!(names.contains(&"browser_evaluate"));
         assert!(!AUTO_ALLOWED.contains(&"browser_evaluate"));
+        for command in COMMAND_TOOLS {
+            assert!(names.contains(command) && !AUTO_ALLOWED.contains(command), "{command}");
+        }
+    }
+
+    /// An agent that can not ask neither sees the command tools nor can call them.
+    #[test]
+    fn a_limited_agent_has_no_command_tools() {
+        let ask = |message: Value| handle_message(&message, Path::new("/w"), false, &|_| ToolReply::text("ran")).unwrap();
+        let answer = ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        let names: Vec<&str> = answer["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(names.contains(&"terminal_read"));
+        for command in COMMAND_TOOLS {
+            assert!(!names.contains(command), "{command}");
+            let answer = ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": command, "arguments": {} } }));
+            assert_eq!(answer["error"]["code"], -32602);
+        }
+        let answer = ask(json!({ "jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {} }));
+        assert!(!answer["result"]["instructions"].as_str().unwrap().contains("terminal_run"));
+    }
+
+    fn tokens() -> Tokens {
+        Tokens { all: "abc".into(), without_commands: "xyz".into() }
+    }
+
+    #[test]
+    fn limiting_a_server_swaps_only_our_token() {
+        let mut server = McpServerConfig { name: SERVER_NAME.into(), ..Default::default() };
+        server.env.insert(TOKEN_VAR.into(), "abc".into());
+        limit_token(&mut server, &tokens());
+        assert_eq!(server.env[TOKEN_VAR], "xyz");
+        server.env.insert(TOKEN_VAR.into(), "theirs".into());
+        limit_token(&mut server, &tokens());
+        assert_eq!(server.env[TOKEN_VAR], "theirs");
     }
 
     #[test]
@@ -666,11 +776,13 @@ mod tests {
 
     #[test]
     fn hello_needs_the_token() {
-        assert_eq!(check_hello(r#"{"token":"abc","dir":"/w/x"}"#, "abc"), Some(PathBuf::from("/w/x")));
-        assert_eq!(check_hello(r#"{"token":"abd","dir":"/w/x"}"#, "abc"), None);
-        assert_eq!(check_hello(r#"{"token":"ab","dir":"/w/x"}"#, "abc"), None);
-        assert_eq!(check_hello(r#"{"dir":"/w/x"}"#, "abc"), None);
-        assert_eq!(check_hello("nonsense", "abc"), None);
+        let check = |line: &str| check_hello(line, &tokens());
+        assert_eq!(check(r#"{"token":"abc","dir":"/w/x"}"#), Some((PathBuf::from("/w/x"), true)));
+        assert_eq!(check(r#"{"token":"xyz","dir":"/w/x"}"#), Some((PathBuf::from("/w/x"), false)));
+        assert_eq!(check(r#"{"token":"abd","dir":"/w/x"}"#), None);
+        assert_eq!(check(r#"{"token":"ab","dir":"/w/x"}"#), None);
+        assert_eq!(check(r#"{"dir":"/w/x"}"#), None);
+        assert_eq!(check("nonsense"), None);
     }
 
     #[test]
@@ -685,8 +797,8 @@ mod tests {
         use std::os::unix::net::UnixStream;
         let (app, mut bridge) = UnixStream::pair().unwrap();
         let on_call: OnCall = Arc::new(|call: ToolCall, replier: Replier| replier.send(ToolReply::text(format!("did {}", call.name))));
-        let server = std::thread::spawn(move || connection(app, "t0k", on_call));
-        writeln!(bridge, r#"{{"token":"t0k","dir":"/w/a"}}"#).unwrap();
+        let server = std::thread::spawn(move || connection(app, &tokens(), on_call));
+        writeln!(bridge, r#"{{"token":"abc","dir":"/w/a"}}"#).unwrap();
         writeln!(bridge, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"terminal_tabs"}}}}"#).unwrap();
         let mut lines = BufReader::new(bridge.try_clone().unwrap()).lines();
         let answer: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();

@@ -674,7 +674,7 @@ impl Shell {
         };
         let ticket = ticket.clone();
         let ws_root = self.workspaces[ws_ix].root.clone();
-        let accent = WorkspaceAccent::for_index(ws_ix);
+        let accent = self.workspace_accent(ws_ix);
         theme::set_active_accent(accent, cx);
         if !self.views.contains_key(&dir) {
             let view = self.build_view(&ticket, &ws_root, accent, window, cx);
@@ -874,7 +874,8 @@ impl Shell {
             self.rail_closes += 1;
             // Badges closed earlier that sit lower now count from one place higher.
             let rail = rail + self.rail_closing.iter().filter(|closing| closing.rail <= rail).count();
-            self.rail_closing.push(ClosingBadge { id, rail, name, accent: WorkspaceAccent::for_index(ws_ix) });
+            let accent = self.workspace_accent(ws_ix);
+            self.rail_closing.push(ClosingBadge { id, rail, name, accent });
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(rail::CLOSE_BADGE).await;
                 this.update(cx, |this, cx| {
@@ -1591,6 +1592,7 @@ impl Shell {
             folder: ws.folder,
             repos: ws.tickets.iter().find(|t| t.is_main).map(|t| t.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default(),
             issue_url: ws.issue_url.clone(),
+            colour: theme::active_accent(cx).name,
         });
         dialog.update(cx, |dialog, cx| dialog.set_open_workspace(open, cx));
         self.settings_dialog = Some(dialog.downgrade());
@@ -1600,6 +1602,7 @@ impl Shell {
             SettingsEvent::Claude(settings) => this.set_claude_settings(settings.clone(), cx),
             SettingsEvent::ProjectInstructions { root, text } => this.set_project_instructions(root.clone(), text.clone(), cx),
             SettingsEvent::UpdateCli { provider, command, version } => this.update_cli(*provider, command.clone(), version.clone(), window, cx),
+            SettingsEvent::WorkspaceColour(name) => this.set_workspace_colour(name, cx),
             SettingsEvent::GitAccounts => this.git_account_changed(cx),
             SettingsEvent::EditWorkspace => {
                 window.close_dialog(cx);
@@ -1698,6 +1701,28 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    /// The colour of a workspace: the one picked in Settings, else that of its place in the list.
+    fn workspace_accent(&self, ws_ix: usize) -> WorkspaceAccent {
+        let picked = self.workspaces.get(ws_ix).and_then(|ws| self.state.workspace_colour_for(&ws.root)).and_then(WorkspaceAccent::named);
+        picked.unwrap_or_else(|| WorkspaceAccent::for_index(ws_ix))
+    }
+
+    /// Another colour for the open workspace, picked in Settings: saved, and shown everywhere at once.
+    fn set_workspace_colour(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some((accent, ws)) = WorkspaceAccent::named(name).zip(self.active_workspace().map(|(_, ws)| ws)) else {
+            return;
+        };
+        let key = tandom_core::api::AppState::key(&ws.root);
+        let dirs: Vec<PathBuf> = ws.tickets.iter().map(|ticket| ticket.dir.clone()).collect();
+        self.state.workspace_colours.insert(key, name.to_string());
+        self.save_state(cx);
+        for view in dirs.iter().filter_map(|dir| self.views.get(dir)) {
+            view.claude.update(cx, |panel, cx| panel.set_accent(accent.color, cx));
+        }
+        theme::set_active_accent(accent, cx);
+        cx.refresh_windows();
     }
 
     /// A workspace's instructions changed in the Settings dialog: saved (keyed by

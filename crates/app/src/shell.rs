@@ -1602,12 +1602,20 @@ impl Shell {
             SettingsEvent::Claude(settings) => this.set_claude_settings(settings.clone(), cx),
             SettingsEvent::ProjectInstructions { root, text } => this.set_project_instructions(root.clone(), text.clone(), cx),
             SettingsEvent::UpdateCli { provider, command, version } => this.update_cli(*provider, command.clone(), version.clone(), window, cx),
-            SettingsEvent::WorkspaceColour(name) => this.set_workspace_colour(name, cx),
+            SettingsEvent::WorkspaceColour(name) => {
+                if let Some((ws_ix, _)) = this.active_workspace() {
+                    this.set_workspace_colour(ws_ix, name, cx);
+                }
+            }
             SettingsEvent::GitAccounts => this.git_account_changed(cx),
             SettingsEvent::EditWorkspace => {
                 window.close_dialog(cx);
                 // after this event: opening it replaces the subscription that delivers it
-                cx.defer_in(window, |this, window, cx| this.open_edit_workspace(window, cx));
+                cx.defer_in(window, |this, window, cx| {
+                    if let Some((ws_ix, _)) = this.active_workspace() {
+                        this.open_edit_workspace(ws_ix, window, cx);
+                    }
+                });
             }
         }));
         // `on_ok` false: Enter in the folder field applies the folder, it does not close the dialog.
@@ -1703,15 +1711,17 @@ impl Shell {
         .detach();
     }
 
-    /// The colour of a workspace: the one picked in Settings, else that of its place in the list.
+    /// The colour of a workspace: the one picked in Settings or from its badge, else that of its place in the list.
     fn workspace_accent(&self, ws_ix: usize) -> WorkspaceAccent {
         let picked = self.workspaces.get(ws_ix).and_then(|ws| self.state.workspace_colour_for(&ws.root)).and_then(WorkspaceAccent::named);
         picked.unwrap_or_else(|| WorkspaceAccent::for_index(ws_ix))
     }
 
-    /// Another colour for the open workspace, picked in Settings: saved, and shown everywhere at once.
-    fn set_workspace_colour(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some((accent, ws)) = WorkspaceAccent::named(name).zip(self.active_workspace().map(|(_, ws)| ws)) else {
+    /// Another colour for a workspace, picked in Settings or from its badge's right-click menu:
+    /// saved, and shown everywhere at once.
+    fn set_workspace_colour(&mut self, ws_ix: usize, name: &str, cx: &mut Context<Self>) {
+        let is_active = self.active_workspace().is_some_and(|(ix, _)| ix == ws_ix);
+        let Some((accent, ws)) = WorkspaceAccent::named(name).zip(self.workspaces.get(ws_ix)) else {
             return;
         };
         let key = tandom_core::api::AppState::key(&ws.root);
@@ -1721,7 +1731,9 @@ impl Shell {
         for view in dirs.iter().filter_map(|dir| self.views.get(dir)) {
             view.claude.update(cx, |panel, cx| panel.set_accent(accent.color, cx));
         }
-        theme::set_active_accent(accent, cx);
+        if is_active {
+            theme::set_active_accent(accent, cx);
+        }
         cx.refresh_windows();
     }
 
@@ -2304,15 +2316,20 @@ impl Shell {
         cx.notify();
     }
 
-    /// Edit workspace (workspace menu): the New workspace screen for the active workspace, to
-    /// add and remove its repos. Refused while one of its tickets has unsaved files: a removed
+    /// Whether a workspace has something to edit: a plain folder only when it is a checkout, for
+    /// its setup command.
+    fn can_edit_workspace(ws: &Workspace) -> bool {
+        !ws.folder || ws.has_tickets()
+    }
+
+    /// Edit workspace (workspace menu, a badge's right-click menu, Settings): the New workspace
+    /// screen for an existing workspace, to add and remove its repos. Refused while one of its tickets has unsaved files: a removed
     /// repo would take their folder away.
-    pub(super) fn open_edit_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_edit_workspace(&mut self, ws_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.save_open_files(cx);
         self.rail_hover = None;
-        // a plain folder that is a checkout: for its setup command
-        let Some((_, ws)) = self.active_workspace().filter(|(_, ws)| !ws.folder || ws.has_tickets()) else {
+        let Some(ws) = self.workspaces.get(ws_ix).filter(|ws| Self::can_edit_workspace(ws)) else {
             return;
         };
         let ws = ws.clone();

@@ -1362,28 +1362,16 @@ impl SettingsDialog {
 
     /// The colours the open workspace can have, a ring around the one it has.
     fn colour_row(&self, current: &'static str, cx: &mut Context<Self>) -> AnyElement {
-        let dots = theme::ACCENTS.iter().map(|accent| {
-            let name = accent.name;
-            ui::clickable(SharedString::from(format!("settings-colour-{}", name.to_ascii_lowercase())))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(26.))
-                .rounded_full()
-                .border_2()
-                .border_color(if name == current { theme::text() } else { gpui_kit::transparent_black() })
-                .cursor_pointer()
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx))
-                .child(div().size(px(18.)).rounded_full().bg(accent.color()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(open) = &mut this.open_workspace {
-                        open.colour = name;
-                    }
-                    cx.emit(SettingsEvent::WorkspaceColour(name));
-                    cx.notify();
-                }))
+        let view = cx.entity();
+        let dots = ui::colour_dots("settings-colour", current, move |name, _, cx| {
+            view.update(cx, |this, cx| {
+                if let Some(open) = &mut this.open_workspace {
+                    open.colour = name;
+                }
+                cx.emit(SettingsEvent::WorkspaceColour(name));
+                cx.notify();
+            })
         });
-        let dots = div().flex().items_center().gap(px(4.)).children(dots);
         setting_row("Colour", "Marks the workspace in the rail and on the main button.", dots)
     }
 

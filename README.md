@@ -34,7 +34,8 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 
 - **Workspaces in one window.** A coloured badge in the left rail for each workspace you open
   in a session; the others are a click away in the workspace switcher. Click a badge to switch;
-  open files and Claude sessions stay as you left them.
+  open files and Claude sessions stay as you left them. Right-click a badge to change its colour,
+  edit the workspace or close it.
 - **Several repos per workspace.** One file tree, one search and one Claude conversation across
   backend and frontend. Add or remove repos later with *Edit workspace…* in the workspace
   switcher.

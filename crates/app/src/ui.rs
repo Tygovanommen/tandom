@@ -414,6 +414,28 @@ pub fn menu_hint(text: impl Into<SharedString>) -> Div {
     div().flex_none().text_size(theme::font_small()).font_weight(FontWeight::NORMAL).text_color(theme::muted()).child(text.into())
 }
 
+/// The colours a workspace can have, a ring around the one called `current`; a click gives `pick`
+/// the name of the colour. The dots' ids are `<id>-<colour>`, in lower case.
+pub fn colour_dots(id: &'static str, current: &'static str, pick: impl Fn(&'static str, &mut Window, &mut App) + 'static) -> Div {
+    let pick = std::rc::Rc::new(pick);
+    div().flex().items_center().gap(px(4.)).children(theme::ACCENTS.iter().map(|accent| {
+        let name = accent.name;
+        let pick = pick.clone();
+        clickable(SharedString::from(format!("{id}-{}", name.to_ascii_lowercase())))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(26.))
+            .rounded_full()
+            .border_2()
+            .border_color(if name == current { theme::text() } else { gpui_kit::transparent_black() })
+            .cursor_pointer()
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx))
+            .child(div().size(px(18.)).rounded_full().bg(accent.color()))
+            .on_click(move |_, window, cx| pick(name, window, cx))
+    }))
+}
+
 /// A view with a right-click menu: what closes it (a click outside, a click on a row).
 pub trait MenuOwner: Sized + 'static {
     fn close_menu(&mut self);

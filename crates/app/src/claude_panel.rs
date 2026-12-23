@@ -754,6 +754,7 @@ impl ClaudePanel {
             unsent: None,
             queue: Vec::new(),
             queue_paused: false,
+            limit: None,
             placeholder: String::new(),
             send_next: false,
             queue_scroll: ScrollHandle::new(),
@@ -796,7 +797,7 @@ impl ClaudePanel {
         let model = self
             .settings
             .default_model_for(provider)
-            .or_else(|| (provider == Provider::Claude).then(|| api::default_claude_model()));
+            .or_else(|| (provider == Provider::Claude).then(api::default_claude_model));
         SessionInfo {
             provider,
             model,
@@ -1297,6 +1298,7 @@ impl ClaudePanel {
         let session = &mut self.sessions[ix];
         // a prompt sent by hand (or "Send now") lets a paused queue go on after it
         session.queue_paused = false;
+        session.limit = None;
         session.send_next = false;
         let names: Vec<SharedString> = pending.iter().map(|p| p.name.clone()).collect();
         let attachments: Vec<api::Attachment> = pending.iter().map(|p| p.attachment.clone()).collect();

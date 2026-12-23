@@ -39,6 +39,9 @@ const LOG_LINES: usize = 400;
 /// The list of files is shown from this width on; in a narrower tab the code needs all of it.
 const LIST_FROM: f32 = 600.;
 
+/// What an entry of the ⋯ menu does.
+type MenuAction = Box<dyn Fn(&mut PullView, &mut Window, &mut Context<PullView>)>;
+
 pub enum PullViewEvent {
     OpenUrl(String),
     AddToClaude(Vec<Capture>),
@@ -796,7 +799,7 @@ impl PullView {
         let more = ui::MenuTrigger(quiet_icon("pull-more", assets::ICON_MORE).tooltip(|window, cx| Tooltip::new("More").build(window, cx))).dropdown_menu_with_anchor(
             Anchor::TopRight,
             move |menu, window, _| {
-                let item = |label: &str, run: Box<dyn Fn(&mut PullView, &mut Window, &mut Context<PullView>)>| {
+                let item = |label: &str, run: MenuAction| {
                     PopupMenuItem::new(label.to_string()).on_click(window.listener_for(&view, move |this: &mut PullView, _, window, cx| run(this, window, cx)))
                 };
                 let act = |label: &str, doing: &'static str, action: PullAction| item(label, Box::new(move |this, _, cx| this.run(doing, action.clone(), None, cx))).disabled(busy);

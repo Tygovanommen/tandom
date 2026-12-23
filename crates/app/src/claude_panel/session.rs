@@ -241,6 +241,8 @@ pub(super) struct Session {
     /// The last turn was stopped or failed: the queue waits until a prompt is sent by hand (or
     /// "Send now" is clicked) and that turn ends well.
     pub(super) queue_paused: bool,
+    /// The usage limit the last turn failed on, until the next prompt goes out.
+    pub(super) limit: Option<LimitWait>,
     /// What the input says while it is empty.
     pub(super) placeholder: String,
     /// "Send now" was clicked on a queued prompt: it goes out as soon as the turn has stopped.
@@ -281,6 +283,20 @@ pub(super) struct Session {
     /// (a subagent can ask as well) wait for their turn.
     pub(super) asking: std::collections::VecDeque<questions::Asking>,
     pub(super) _input_events: Subscription,
+}
+
+/// A turn failed on a usage limit; it can go on once that starts over.
+pub(super) struct LimitWait {
+    /// "5-hour limit".
+    pub(super) label: String,
+    /// When it starts over, in Unix seconds.
+    pub(super) resets_at: u64,
+    /// The user asked to go on by itself at that moment.
+    pub(super) go_on: bool,
+    /// It has started over.
+    pub(super) over: bool,
+    /// Waits for that moment ([`ClaudePanel::wait_for_limit`]).
+    pub(super) waiting: Task<()>,
 }
 
 /// Which messages fade in: each new one when it is first drawn, and those on screen when the
@@ -403,6 +419,7 @@ impl ClaudePanel {
         let mut needs_user: Option<ClaudePanelEvent> = None;
         // only a report of a background task is owed: see if its turn comes
         let mut await_report = false;
+        let mut limit_hit: Option<(String, u64)> = None;
         // A dev server Claude started, to open in a browser tab.
         let mut server: Option<String> = None;
         // Web pages a command opened through Tandom's `open`, for browser tabs.
@@ -598,6 +615,8 @@ impl ClaudePanel {
                 if logic::login_needed(&message) {
                     session.attention = Some(logic::login_reason(session.info.provider).to_string());
                 }
+                let known = cx.try_global::<ClaudeUsage>().map(|usage| usage.limits.as_slice()).unwrap_or_default();
+                limit_hit = logic::limit_hit(&message, known, now_unix());
                 // A Claude Code too old for the model refuses it only once the turn is under
                 // way. Remember what it asked for, so the picker greys that model out from now
                 // on instead of letting it be chosen into the same error again.
@@ -715,6 +734,9 @@ impl ClaudePanel {
         if let Some(event) = needs_user {
             cx.emit(event);
         }
+        if let Some((label, resets_at)) = limit_hit {
+            self.wait_for_limit(key, label, resets_at, window, cx);
+        }
         if let Some(end) = ended {
             self.emit_turn_end(end, cx);
             self.send_from_queue(key, window, cx);
@@ -723,6 +745,47 @@ impl ClaudePanel {
             self.await_report(key, window, cx);
         }
         redraw
+    }
+
+    /// The turn of session `key` failed on a usage limit: waits until that starts over, then goes
+    /// on when the user asked for it, else only says so.
+    fn wait_for_limit(&mut self, key: u64, label: String, resets_at: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = cx.spawn_in(window, async move |this, cx| {
+            // in short steps by the clock on the wall: a timer stands still while the Mac sleeps
+            loop {
+                let left = (resets_at + LIMIT_MARGIN).saturating_sub(now_unix());
+                if left == 0 {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(left.min(LIMIT_STEP))).await;
+            }
+            this.update_in(cx, |this, window, cx| {
+                let Some(limit) = this.session_mut(key).and_then(|session| session.limit.as_mut()) else {
+                    return;
+                };
+                limit.over = true;
+                if limit.go_on {
+                    this.continue_after_limit(key, window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(session) = self.session_mut(key) {
+            session.limit = Some(LimitWait { label, resets_at, go_on: false, over: false, waiting });
+        }
+    }
+
+    /// Picks up the turn that a usage limit ended; the queue follows when it ends well.
+    pub(super) fn continue_after_limit(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut(key).filter(|session| !session.running) else {
+            return;
+        };
+        if let Some(limit) = session.limit.take() {
+            // this can be that very task
+            limit.waiting.detach();
+            self.dispatch(key, CONTINUE_PROMPT.to_string(), Vec::new(), window, cx);
+        }
     }
 
     /// A background task ended and the CLI usually begins a turn of its own to report it, just
@@ -753,6 +816,13 @@ impl ClaudePanel {
 
 /// How long to wait for the turn the CLI runs to report a background task that ended.
 const REPORT_WAIT: Duration = Duration::from_secs(3);
+
+/// How long after a usage limit starts over to go on, in seconds: the clocks can differ a bit.
+const LIMIT_MARGIN: u64 = 30;
+/// How often to look at the clock while waiting for that, in seconds.
+const LIMIT_STEP: u64 = 20;
+/// The conversation has the prompt that failed already.
+const CONTINUE_PROMPT: &str = "Continue where you left off.";
 
 /// What the shell is told when a turn ends.
 pub(super) struct TurnEnd {

@@ -90,6 +90,10 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
 - **Quit without losing work.** While an agent works or a command runs in a terminal, Quit and the
   restart after an update say what they would stop and ask first. Text you had not sent, its
   attachments and queued prompts are back when Tandom starts; queued ones wait for you to go on.
+- **Go on when the usage limit resets.** When a turn fails on Claude's 5-hour or weekly limit, a bar
+  above the input offers to continue at the time it resets. Click it and the session picks up by
+  itself, then sends its queue. Tandom has to stay open for that; a Mac that slept goes on once it
+  wakes.
 - **Markdown preview with Run buttons.** A `.md` file opens as a preview (switch to Editor or Split
   at the top right). Code blocks tagged `bash`, `sh`, `zsh`, `shell` or `console` get a **Run**
   button that types them into the terminal of the repo the file is in (a new tab for that repo when
@@ -314,6 +318,8 @@ scripts/pulls-demo.sh                                  # demo projects with pull
 ```bash
 scripts/release.sh 1.0.0    # sets the version, commits, tags v1.0.0 and offers to push
 ```
+
+It runs clippy and all tests first, and stops when one fails.
 
 Pushing the tag makes CI (`.github/workflows/build.yml`) build the macOS disk image and
 publish it as a GitHub release, where the in-app updater finds it. When CI can not run, build

@@ -214,6 +214,9 @@ pub struct EditorPane {
     /// Numbers the browser tabs, so each gets its own key.
     #[cfg(target_os = "macos")]
     next_browser: u32,
+    /// The browser tabs an agent opened, by number: the only ones it may close.
+    #[cfg(target_os = "macos")]
+    agent_browsers: Vec<u32>,
     /// Editor / Split / Preview per Markdown file, for this session (kept when its tab closes).
     md_modes: HashMap<PathBuf, MdMode>,
     /// Where the Markdown previews put their clicks; made with the first Markdown tab.
@@ -290,6 +293,8 @@ impl EditorPane {
             closed: Vec::new(),
             #[cfg(target_os = "macos")]
             next_browser: 0,
+            #[cfg(target_os = "macos")]
+            agent_browsers: Vec::new(),
             md_modes: HashMap::new(),
             preview_actions: None,
             _preview_actions: None,
@@ -482,8 +487,15 @@ impl EditorPane {
         .detach();
     }
 
+    /// Puts the cursor there. Setting it takes the keyboard focus, which is given back: whoever
+    /// opens the file decides about that ([`Self::activate`]).
     fn jump_to(editor: &Entity<EditorState>, (line, character): (u32, u32), window: &mut Window, cx: &mut App) {
+        let focused = window.focused(cx);
         editor.update(cx, |editor, cx| editor.set_cursor_position(Position { line, character }, window, cx));
+        match focused {
+            Some(focused) => focused.focus(window, cx),
+            None => window.blur(cx),
+        }
     }
 
     fn activate(&mut self, ix: usize, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -775,9 +787,14 @@ impl EditorPane {
 
     /// Shows the open view tab with `key`; false when there is none.
     pub fn activate_view(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.show_view(key, true, window, cx)
+    }
+
+    /// [`Self::activate_view`]; with `take_focus` false the keyboard focus stays where it is.
+    pub fn show_view(&mut self, key: &str, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match self.views.iter().position(|v| v.key.as_ref() == key) {
             Some(ix) => {
-                self.activate_tab(Tab::View(ix), true, window, cx);
+                self.activate_tab(Tab::View(ix), take_focus, window, cx);
                 true
             }
             None => false,
@@ -1071,7 +1088,26 @@ impl EditorPane {
         let browser = cx.new(|cx| BrowserPanel::new(window, cx));
         browser.update(cx, |browser, cx| browser.open_url(url, window, cx));
         let number = self.add_browser_tab(browser.clone(), false, window, cx);
+        self.agent_browsers.push(number);
         (number, browser)
+    }
+
+    /// Closes browser tab `number` for the agent; false when it is not one an agent opened. The
+    /// keyboard focus stays where it is, unless it was in that tab.
+    #[cfg(target_os = "macos")]
+    pub fn close_browser_for_agent(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = format!("browser-{number}");
+        let Some(ix) = self.views.iter().position(|v| v.key.as_ref() == key).filter(|_| self.agent_browsers.contains(&number)) else {
+            return false;
+        };
+        let inside = self.views[ix].focus.as_ref().is_some_and(|focus| focus.contains_focused(window, cx));
+        let focused = window.focused(cx).filter(|_| !inside);
+        self.agent_browsers.retain(|n| *n != number);
+        self.remove_view(ix, window, cx);
+        if let Some(focused) = focused {
+            focused.focus(window, cx);
+        }
+        true
     }
 
     /// Brings browser tab `number` to the front, without the keyboard focus.
@@ -2014,11 +2050,17 @@ impl EditorPane {
 /// What a language of the highlighter is called.
 fn language_label(id: &str) -> SharedString {
     match id {
-        "php" | "html" | "css" | "scss" | "json" | "yaml" | "toml" | "sql" | "xml" => id.to_uppercase().into(),
+        "php" | "html" | "css" | "scss" | "json" | "yaml" | "toml" | "sql" | "xml" | "ini" | "tsx" => id.to_uppercase().into(),
         "javascript" => "JavaScript".into(),
         "typescript" => "TypeScript".into(),
         "csharp" => "C#".into(),
         "cpp" => "C++".into(),
+        "bash" => "Shell".into(),
+        "env" => ".env".into(),
+        "cmake" => "CMake".into(),
+        "graphql" => "GraphQL".into(),
+        "make" => "Makefile".into(),
+        "proto" => "Protobuf".into(),
         "text" | "plain" | "" => "Text".into(),
         _ => {
             let mut letters = id.chars();

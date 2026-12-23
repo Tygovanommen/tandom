@@ -183,7 +183,11 @@ impl Page {
                 "Clone",
                 "Remote",
                 "Setup command",
+                "Branch name",
+                "Copied files",
                 "Issue tracker",
+                "Links for Herd and Valet",
+                "symlinks",
             ],
             Page::GitAccounts => &[
                 "GitHub",
@@ -236,7 +240,7 @@ impl Page {
                 "CLAUDE.md",
             ],
             Page::Integrations => &["MCP", "MCP servers", "Skills", "SKILL.md", "plugins", "tools"],
-            Page::Updates => &["Updates", "Check automatically", "Check now", "version", "GitHub", "Diagnostics", "log", "crash", "bug", "Report a problem", "issue"],
+            Page::Updates => &["Updates", "Check automatically", "Check now", "version", "GitHub", "Diagnostics", "log", "crash", "bug", "Report a problem", "issue", "Licences", "Third-party", "trademarks"],
         }
     }
 
@@ -1328,7 +1332,15 @@ impl SettingsDialog {
             Some(open) => format!("This workspace, {}", open.name).into(),
             None => "This workspace".into(),
         };
-        vec![card("Projects folder", vec![folder.into_any_element()]), titled(title, self.open_workspace_rows(cx))]
+        let links = self.ui_switch(
+            "settings-site-links",
+            self.settings.site_links,
+            "Links for Herd and Valet",
+            "A link to each repo and worktree in this folder, so they get a .test site. Off removes the links.",
+            |s| s.site_links = !s.site_links,
+            cx,
+        );
+        vec![card("Projects folder", vec![folder.into_any_element(), links]), titled(title, self.open_workspace_rows(cx))]
     }
 
     /// The open workspace's git repos (and issue tracker link) with a button to the Edit
@@ -1338,15 +1350,15 @@ impl SettingsDialog {
             return vec![div()
                 .px(px(14.))
                 .py(px(12.))
-                .child(hint("Open a workspace to edit its repos, their setup commands and its issue tracker here.", theme::muted()))
+                .child(hint("Open a workspace to edit its repos, its issue tracker and what new worktrees get.", theme::muted()))
                 .into_any_element()];
         };
         let edit = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
             ui::button(id, label, ui::ButtonKind::Secondary, false).on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::EditWorkspace)))
         };
         if open.folder {
-            let about = hint("A git checkout opened as a folder. Its setup command runs in each new worktree.", theme::muted());
-            return vec![self.colour_row(open.colour, cx), line("Setup command", about, edit("settings-edit-workspace", "Edit workspace…", cx))];
+            let about = hint("Their branch name, copied files and setup command.", theme::muted());
+            return vec![self.colour_row(open.colour, cx), line("New worktrees", about, edit("settings-edit-workspace", "Edit workspace…", cx))];
         }
         let repos = if open.repos.is_empty() { "None yet.".to_string() } else { open.repos.join(", ") };
         let (issue, change) = match &open.issue_url {
@@ -2015,6 +2027,25 @@ impl SettingsDialog {
                     .on_click(move |_, _, cx| cx.reveal_path(&log_dir.join("tandom.log"))),
             ),
         ];
+        let licences = match tandom_core::update::licences_file() {
+            Some(file) => setting_row(
+                "Third-party licences",
+                "Of the fonts, icons and libraries in Tandom.",
+                ui::button("settings-open-licences", "Open", ui::ButtonKind::Secondary, false)
+                    .on_click(move |_, _, cx| cx.open_with_system(&file)),
+            ),
+            None => setting_row("Third-party licences", "They come with the packaged macOS app; this is another build.", div()),
+        };
+        let trademarks = div()
+            .px(px(14.))
+            .py(px(10.))
+            .child(hint(
+                "Tandom is an independent project. It is not affiliated with, endorsed by or sponsored by Anthropic, OpenAI, \
+                 JetBrains, GitHub, GitLab, Atlassian, Bitwarden, 1Password or Proton. Their names and logos are \
+                 trademarks of their owners, and only show which product is meant.",
+                theme::muted(),
+            ))
+            .into_any_element();
         vec![
             card(
                 "Version",
@@ -2031,6 +2062,7 @@ impl SettingsDialog {
                 ],
             ),
             card("When something goes wrong", diagnostics),
+            card("Legal", vec![licences, trademarks]),
         ]
     }
 }
@@ -2049,6 +2081,8 @@ mod tests {
         assert_eq!(found("projects"), vec![Page::Workspaces]);
         assert_eq!(found("setup command"), vec![Page::Workspaces]);
         assert_eq!(found("repos"), vec![Page::Workspaces]);
+        assert_eq!(found("branch name"), vec![Page::Workspaces]);
+        assert_eq!(found("herd"), vec![Page::Workspaces]);
         assert_eq!(found("model"), vec![Page::Agents]);
         assert_eq!(found("openai"), vec![Page::Agents]);
         assert_eq!(found("commit message"), vec![Page::Instructions]);

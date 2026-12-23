@@ -14,6 +14,8 @@ rm -rf "$app"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/tandom"
 chmod +x "$app/Contents/MacOS/tandom"
 cp "$(dirname "$0")/../crates/app/assets/app-icon/icon.icns" "$app/Contents/Resources/icon.icns"
+# Before the signature, which covers it. Settings -> About opens it (crates/core/src/update.rs).
+"$(dirname "$0")/third-party-licenses.py" "$app/Contents/Resources/THIRD-PARTY-LICENSES.txt"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

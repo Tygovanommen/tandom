@@ -760,6 +760,13 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
         let first = parse_questions(input).into_iter().next().map(|q| q.question).unwrap_or_default();
         return one_line(&first, SUMMARY_CHARS);
     }
+    if name == "mcp__tandom__terminal_input" {
+        // what is typed: the text, then the keys pressed after it
+        let keys = input.get("keys").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let keys = keys.iter().filter_map(Value::as_str).map(|key| format!("[{key}]"));
+        let parts: Vec<String> = str_field(input, "text").map(str::to_string).into_iter().chain(keys).collect();
+        return one_line(&parts.join(" "), SUMMARY_CHARS);
+    }
     let key = match name {
         "Read" | "Edit" | "Write" | "MultiEdit" => "file_path",
         "NotebookEdit" => "notebook_path",
@@ -768,6 +775,7 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
         "Task" | "Agent" => "description",
         "mcp__tandom__terminal_run" => "command",
         "mcp__tandom__terminal_stop" => "tab",
+        "mcp__tandom__editor_open" | "mcp__tandom__diff_open" => "path",
         _ => return String::new(),
     };
     let text = str_field(input, key).unwrap_or_default();
@@ -2081,6 +2089,10 @@ mod tests {
         assert_eq!(tool_use("Write", r#"{"file_path":"/p/c.md","content":"x"}"#), edited("Write", "/p/c.md", (1, 0)));
         assert_eq!(tool_use("NotebookEdit", r#"{"notebook_path":"/p/n.ipynb"}"#), tool("NotebookEdit", "/p/n.ipynb"));
         assert_eq!(tool_use("Bash", r#"{"command":"php artisan test"}"#), tool("Bash", "php artisan test"));
+        let input = "mcp__tandom__terminal_input";
+        assert_eq!(tool_use(input, r#"{"tab":"dev","text":"y"}"#), tool(input, "y"));
+        assert_eq!(tool_use(input, r#"{"tab":"dev","text":"y","keys":["down","enter"]}"#), tool(input, "y [down] [enter]"));
+        assert_eq!(tool_use("mcp__tandom__editor_open", r#"{"path":"src/a.rs","line":3}"#), tool("mcp__tandom__editor_open", "src/a.rs"));
         assert_eq!(tool_use("Grep", r#"{"pattern":"fn \\w+\\(","path":"src"}"#), tool("Grep", r"fn \w+\("));
         assert_eq!(tool_use("Glob", r#"{"pattern":"**/*.vue"}"#), tool("Glob", "**/*.vue"));
         assert_eq!(

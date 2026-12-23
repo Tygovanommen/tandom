@@ -8,13 +8,30 @@
 //! ```
 //! Never replaces anything that is already there; only removes links into a finished ticket, or
 //! links of this workspace whose target is gone. When creating a link fails the caller gets a
-//! warning, never an error.
+//! warning, never an error. Switched off in Settings ([`set_enabled`]) none are made.
 
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::copy::{exists_no_follow, remove_link};
+
+/// The switch in Settings ([`crate::state::UiSettings::site_links`]).
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// Whether Herd or Valet is set up for the user with this home folder: what the links are for.
+pub fn has_site_server(home: &Path) -> bool {
+    ["Library/Application Support/Herd", ".config/valet", ".valet"].iter().any(|dir| home.join(dir).is_dir())
+}
 
 /// The workspace the links belong to. Links live in `root`'s parent folder.
 #[derive(Debug, Clone, Copy)]
@@ -103,8 +120,12 @@ pub fn resolve(link: &Path) -> io::Result<PathBuf> {
 }
 
 /// Links `<ticket>/<repo>`. Returns the link's name, or `None` when it was already there or could
-/// not be made; `warn` is told why when that needs attention. Never replaces anything.
+/// not be made; `warn` is told why when that needs attention. Never replaces anything. Does
+/// nothing while the links are off.
 pub fn create(scope: &LinkScope, ticket: &str, repo: &str, warn: &mut dyn FnMut(String)) -> Option<String> {
+    if !enabled() {
+        return None;
+    }
     let parent = links_dir(scope)?;
     let target = checkout_dir(scope, ticket, repo);
     if !crate::fsutil::is_real_dir(&target) {
@@ -191,6 +212,14 @@ mod tests {
         let single = LinkScope { root: Path::new("/p/solo"), name: "solo", single_repo: true };
         assert_eq!(link_name(&single, "main", "solo"), "solo-main");
         assert_eq!(link_name(&single, "T-1", "solo"), "solo-t-1");
+    }
+
+    #[test]
+    fn finds_herd_and_valet() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!has_site_server(home.path()));
+        fs::create_dir_all(home.path().join(".config/valet")).unwrap();
+        assert!(has_site_server(home.path()));
     }
 
     #[test]

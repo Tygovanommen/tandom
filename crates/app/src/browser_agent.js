@@ -6,7 +6,7 @@
 // `{ error }` when it could not, actions also `{ did, mark }` (the console's position before
 // the action, for `after`).
 (function () {
-    var VERSION = 3;
+    var VERSION = 4;
     if (window.__tandomAgent && window.__tandomAgent.version === VERSION) return;
 
     var doc = Math.random().toString(36).slice(2);
@@ -402,6 +402,37 @@
         text += ':\n\n' + entryLines(entries);
         if (args.clear) text += '\n\n(The list is empty now.)';
         return { text: text };
+    }
+
+    // --- the requests ------------------------------------------------------------------------
+
+    function network(args) {
+        var log = window.__tandomRequests ? window.__tandomRequests(!!args.clear) : null;
+        if (!log) return { text: 'The requests of this page could not be read (it ran no script of Tandom\'s: a PDF, or an error page).' };
+        function answer(r) {
+            if (r.status) return r.status + (r.statusText ? ' ' + r.statusText : '');
+            return r.failed ? 'failed: ' + r.failed : 'no answer yet';
+        }
+        function line(r) {
+            return '#' + r.id + ' ' + r.at + ' ' + r.method + ' ' + clean(r.url, 500) + ' → ' + answer(r)
+                + (r.ms == null ? '' : ', ' + r.ms + ' ms') + (r.type ? ', ' + r.type : '');
+        }
+        if (args.id != null) {
+            var found = log.entries.filter(function (r) { return r.id === Number(args.id); })[0];
+            if (!found) return { error: 'There is no request #' + args.id + ' (any more). browser_network without id lists them.' };
+            return { text: line(found) + '\n\nSent:\n' + (found.sent || '(nothing)') + '\n\nGot:\n' + (found.got || '(nothing)') };
+        }
+        var want = String(args.filter || '').toLowerCase();
+        var entries = log.entries.filter(function (r) {
+            return (!want || (r.method + ' ' + r.url).toLowerCase().indexOf(want) >= 0) && (!args.failed_only || r.failed || r.status >= 400);
+        });
+        var text;
+        if (!entries.length) {
+            text = log.entries.length ? 'None of the ' + plural(log.entries.length, 'request') + ' match.' : 'The page made no fetch or XMLHttpRequest calls since it loaded (or since the list was last emptied).';
+        } else {
+            text = plural(entries.length, 'request') + ', oldest first' + (log.dropped ? ' (' + log.dropped + ' older ones are not kept)' : '') + ':\n\n' + entries.map(line).join('\n');
+        }
+        return { text: text + (args.clear ? '\n\n(The list is empty now.)' : '') };
     }
 
     function mark() {
@@ -813,6 +844,7 @@
         snapshot: snapshot,
         status: function () { return { text: status() }; },
         console: consoleText,
+        network: network,
         mark: mark,
         after: after,
         click: click,

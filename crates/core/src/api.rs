@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 pub use crate::files::{FileEntry, ImageInfo, HIDDEN_NAMES, IMAGE_EXTENSIONS, MAX_IMAGE_DIFF_BYTES, MAX_TEXT_BYTES};
 pub use crate::git::{FileChange, RepoStatus};
 pub use crate::model::{RepoKind, Ticket, TicketRepo, Workspace};
-pub use crate::ops::{FinishResult, Problem, ProblemKind, RepoChoice, SetupRun};
+pub use crate::ops::{apply_links, check_branch_pattern, check_copy_entry, FinishResult, Problem, ProblemKind, RepoChoice, SetupRun};
 pub use crate::state::{AppState, ClaudeConnection, ClaudeSettings, McpServerConfig, ProviderDefaults, SessionInfo, UiSettings};
 
 // ---------------------------------------------------------------------------------------------
@@ -480,9 +480,40 @@ pub fn set_issue_url(root: &Path, url: &str) -> Result<(), String> {
 /// The setup command of each repo of `ws` (`setup` in `.workspace.json`), as (repo, command) in
 /// the order of its main folder; an empty string when a repo has none. Reads the file.
 pub fn setup_commands(ws: &Workspace) -> Vec<(String, String)> {
-    let repos: Vec<String> =
-        ws.tickets.iter().find(|t| t.is_main).map(|main| main.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
-    crate::ops::setup_commands(&ws.tickets_root, &repos)
+    crate::ops::setup_commands(&ws.tickets_root, &main_repos(ws))
+}
+
+fn main_repos(ws: &Workspace) -> Vec<String> {
+    ws.tickets.iter().find(|t| t.is_main).map(|main| main.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default()
+}
+
+/// What new worktrees of each repo of `ws` get copied from main (`copy` in `.workspace.json`),
+/// as (repo, entries) in the order of its main folder. Reads the file.
+pub fn copy_lists(ws: &Workspace) -> Vec<(String, Vec<String>)> {
+    crate::ops::copy_lists(&ws.tickets_root, &main_repos(ws))
+}
+
+/// Saves copy lists of `ws` as (repo, entries); errors as [`set_setup_commands`], and for an
+/// entry that leads out of the repo ([`check_copy_entry`]).
+pub fn set_copy_lists(ws: &Workspace, lists: &[(String, Vec<String>)]) -> Result<(), String> {
+    if ws.folder {
+        crate::ops::prepare_folder_tickets_root(ws)?;
+    }
+    crate::ops::set_copy_lists(&ws.tickets_root, lists)
+}
+
+/// The branch a new worktree of `ws` gets, with `{ticket}` for its name. Reads the file.
+pub fn branch_pattern(ws: &Workspace) -> String {
+    crate::ops::branch_pattern(&ws.tickets_root)
+}
+
+/// Saves the [`branch_pattern`]; empty goes back to `feature/{ticket}`. Errors as
+/// [`set_setup_commands`], and when it has no `{ticket}` or git allows no such branch.
+pub fn set_branch_pattern(ws: &Workspace, pattern: &str) -> Result<(), String> {
+    if ws.folder {
+        crate::ops::prepare_folder_tickets_root(ws)?;
+    }
+    crate::ops::set_branch_pattern(&ws.tickets_root, pattern)
 }
 
 /// Saves setup commands of `ws` as (repo, command), run in each new worktree of that repo; an

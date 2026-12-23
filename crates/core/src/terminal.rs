@@ -401,6 +401,25 @@ impl Terminal {
         front > 0 && front != self.shell_pid
     }
 
+    /// The program in front reads a line without showing what is typed: it asks for a password
+    /// (`sudo`, `ssh`). A shell's or a menu's own line editing hides it too, but reads key by key.
+    pub fn asks_password(&self) -> bool {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: only reads the settings of a descriptor this terminal owns, into a value that
+        // is used when the call says it filled it.
+        let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+        if self.has_exited() || unsafe { libc::tcgetattr(self.master.as_raw_fd(), &mut settings) } != 0 {
+            return false;
+        }
+        settings.c_lflag & libc::ECHO == 0 && settings.c_lflag & libc::ICANON != 0
+    }
+
+    /// `text` typed key by key (not pasted), on one line: control characters are left out.
+    pub fn type_text(&self, text: &str) {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        self.input_typed(text.into_bytes());
+    }
+
     /// Ctrl+C, as if typed.
     pub fn interrupt(&self) {
         self.input_typed(vec![0x03]);
@@ -1135,6 +1154,38 @@ mod tests {
         until(true);
         terminal.interrupt();
         until(false);
+    }
+
+    /// A question is answered as typed; one for a password is told apart from it.
+    #[test]
+    fn a_question_is_answered_and_a_password_is_seen() {
+        let script = "read -r -p 'name? ' name; echo \"got <$name>\"; read -r -s -p 'password? ' x; echo; read -r -n 1 -s -p 'key? ' key; echo; echo \"key <$key>\"";
+        let options = TerminalOptions {
+            cwd: std::env::temp_dir(),
+            program: Some(("/bin/bash".into(), vec!["-c".into(), script.into()])),
+            columns: 80,
+            lines: 24,
+            palette: Palette::default(),
+        };
+        let terminal = Terminal::start(options, |_| {}).unwrap();
+        let shows = |text: &str| {
+            wait_for(&terminal, |s| s.text_lines().iter().any(|line| line.contains(text)));
+        };
+        let enter = || assert!(terminal.key("enter", None, KeyMods::default()));
+        shows("name?");
+        assert!(!terminal.asks_password());
+        terminal.type_text("a\x03b\nc");
+        enter();
+        shows("got <abc>");
+        shows("password?");
+        assert!(terminal.asks_password());
+        terminal.type_text("x");
+        enter();
+        // one key, read as it is pressed: hidden too, but not a password
+        shows("key?");
+        assert!(!terminal.asks_password());
+        terminal.type_text("y");
+        shows("key <y>");
     }
 
     fn wait_for(terminal: &Terminal, check: impl Fn(&Screen) -> bool) -> Screen {

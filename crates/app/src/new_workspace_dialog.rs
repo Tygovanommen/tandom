@@ -4,9 +4,10 @@
 //!
 //! The same screen edits a workspace (workspace menu > Edit workspace…): its name is fixed, the
 //! repos it has are listed read-only and can be marked for removal (their clone is moved out of
-//! the workspace, never deleted), and new ones are added as above. Each repo it has also gets
-//! its setup command there: what runs in a new worktree of it (`composer install`). A plain
-//! folder that is a git checkout gets only that: it has no repos to add or remove.
+//! the workspace, never deleted), and new ones are added as above. It also has what a new worktree
+//! gets: the name of its branch, and per repo the files copied from main and the setup command
+//! that runs in it (`composer install`). A plain folder that is a git checkout gets only that: it
+//! has no repos to add or remove.
 
 use std::path::PathBuf;
 
@@ -15,6 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, NewRepo, RepoKind, RepoSource, Workspace};
+use tandom_core::config::DEFAULT_BRANCH_PATTERN;
 
 use crate::theme::px;
 use crate::{assets, theme, ui};
@@ -27,6 +29,8 @@ pub enum NewWorkspaceEvent {
     Edited,
 }
 
+// one per dialog: its size does not matter
+#[allow(clippy::large_enum_variant)]
 enum Mode {
     Create {
         projects_dir: PathBuf,
@@ -40,6 +44,9 @@ enum Mode {
         /// The issue tracker link (`issueUrl`), and what it was when the dialog opened.
         issue: Entity<InputState>,
         issue_was: String,
+        /// The branch of new worktrees (`branchPattern`), and what it was; `None` until read.
+        branch: Entity<InputState>,
+        branch_was: Option<String>,
     },
 }
 
@@ -57,6 +64,10 @@ struct ExistingRow {
     /// Its setup command, run in each new worktree of it, and what it was when read.
     setup: Entity<InputState>,
     setup_was: String,
+    /// What each new worktree of it gets copied from main, with commas between, and what it was;
+    /// `None` until read.
+    copy: Entity<InputState>,
+    copy_was: Option<String>,
 }
 
 struct RepoRow {
@@ -106,7 +117,7 @@ impl NewWorkspaceDialog {
     }
 
     /// Edit workspace: `ws` is a workspace, or a plain folder that can have worktrees (then only
-    /// its setup command can be edited).
+    /// what its new worktrees get can be edited).
     pub fn edit(ws: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let main = ws.tickets.iter().find(|t| t.is_main);
         let existing: Vec<ExistingRow> = main
@@ -124,10 +135,19 @@ impl NewWorkspaceDialog {
                     })
                     .map(|t| t.name.clone())
                     .collect();
-                let setup = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("npm ci")
-                });
-                ExistingRow { name: repo.name.clone(), source, worktrees, removing: false, losses: None, setup, setup_was: String::new() }
+                let setup = cx.new(|cx| InputState::new(window, cx).placeholder("npm ci"));
+                let copy = cx.new(|cx| InputState::new(window, cx).placeholder("Nothing"));
+                ExistingRow {
+                    name: repo.name.clone(),
+                    source,
+                    worktrees,
+                    removing: false,
+                    losses: None,
+                    setup,
+                    setup_was: String::new(),
+                    copy,
+                    copy_was: None,
+                }
             })
             .collect();
         let ws_name = ws.name.clone();
@@ -140,26 +160,46 @@ impl NewWorkspaceDialog {
                 this.edited(cx);
             }
         });
-        let setup_changed: Vec<Subscription> = existing
+        let branch = cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_BRANCH_PATTERN));
+        let fields_changed: Vec<Subscription> = existing
             .iter()
-            .map(|row| {
-                cx.subscribe_in(&row.setup, window, |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+            .flat_map(|row| [&row.setup, &row.copy])
+            .chain([&branch])
+            .map(|input| {
+                cx.subscribe_in(input, window, |this: &mut Self, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => this.edited(cx),
                     InputEvent::PressEnter { .. } => this.submit(window, cx),
                     _ => {}
                 })
             })
             .collect();
-        let mut this = Self::with_mode(Mode::Edit { ws, existing, issue, issue_was }, window, cx);
+        let mut this = Self::with_mode(Mode::Edit { ws, existing, issue, issue_was, branch, branch_was: None }, window, cx);
         this._subscriptions.push(issue_changed);
-        this._subscriptions.extend(setup_changed);
+        this._subscriptions.extend(fields_changed);
         this.name.update(cx, |input, cx| input.set_value(ws_name, window, cx));
         this.name_touched = true;
         // URLs come from the config or git: off the UI thread.
         cx.spawn_in(window, async move |this, cx| {
-            let (sources, setups) = cx.background_spawn(async move { (api::repo_sources(&read), api::setup_commands(&read)) }).await;
+            let (sources, setups, copies, pattern) = cx
+                .background_spawn(async move {
+                    (api::repo_sources(&read), api::setup_commands(&read), api::copy_lists(&read), api::branch_pattern(&read))
+                })
+                .await;
             this.update_in(cx, |this, window, cx| {
-                if let Mode::Edit { existing, .. } = &mut this.mode {
+                if let Mode::Edit { existing, branch, branch_was, .. } = &mut this.mode {
+                    if branch.read(cx).value().trim().is_empty() {
+                        branch.update(cx, |input, cx| input.set_value(pattern.clone(), window, cx));
+                    }
+                    *branch_was = Some(pattern);
+                    for (name, list) in copies {
+                        if let Some(row) = existing.iter_mut().find(|row| row.name == name) {
+                            let list = list.join(", ");
+                            if row.copy.read(cx).value().trim().is_empty() {
+                                row.copy.update(cx, |input, cx| input.set_value(list.clone(), window, cx));
+                            }
+                            row.copy_was = Some(list);
+                        }
+                    }
                     for (name, source) in sources {
                         if let Some(row) = existing.iter().find(|row| row.name == name) {
                             row.source.update(cx, |input, cx| input.set_value(source, window, cx));
@@ -184,7 +224,7 @@ impl NewWorkspaceDialog {
     }
 
     fn with_mode(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let name = cx.new(|cx| InputState::new(window, cx).placeholder("klant-x"));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("acme"));
         let subscriptions =
             vec![cx.subscribe_in(&name, window, |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
@@ -405,6 +445,31 @@ impl NewWorkspaceDialog {
             .collect()
     }
 
+    /// The copy lists that were changed, as (repo, entries). Not those of repos marked for removal.
+    fn copy_changes(&self, cx: &App) -> Vec<(String, Vec<String>)> {
+        let Some((_, existing)) = self.editing() else {
+            return Vec::new();
+        };
+        existing
+            .iter()
+            .filter(|row| !row.removing)
+            .filter_map(|row| {
+                let now = copy_entries(&row.copy.read(cx).value());
+                (now != copy_entries(row.copy_was.as_deref()?)).then(|| (row.name.clone(), now))
+            })
+            .collect()
+    }
+
+    /// The new branch name of worktrees, when it was changed (empty: back to the default).
+    fn branch_change(&self, cx: &App) -> Option<String> {
+        let Mode::Edit { branch, branch_was: Some(was), .. } = &self.mode else {
+            return None;
+        };
+        let now = branch.read(cx).value().trim().to_string();
+        let same = now == was.trim() || (now.is_empty() && was.trim() == DEFAULT_BRANCH_PATTERN);
+        (!same).then_some(now)
+    }
+
     /// The edited workspace's repos marked for removal.
     fn removing(&self) -> Vec<String> {
         self.editing()
@@ -443,7 +508,15 @@ impl NewWorkspaceDialog {
                         return Some("The tracker link must start with https://.".into());
                     }
                 }
-                if filled.is_empty() && removing.is_empty() && issue.is_none() && self.setup_changes(cx).is_empty() {
+                let (branch, copies) = (self.branch_change(cx), self.copy_changes(cx));
+                if let Some(Err(problem)) = branch.as_deref().filter(|b| !b.is_empty()).map(api::check_branch_pattern) {
+                    return Some(problem.into());
+                }
+                if let Some(problem) = copies.iter().flat_map(|(_, list)| list).find_map(|entry| api::check_copy_entry(entry).err()) {
+                    return Some(problem.into());
+                }
+                let same = issue.is_none() && branch.is_none() && copies.is_empty() && self.setup_changes(cx).is_empty();
+                if filled.is_empty() && removing.is_empty() && same {
                     return Some("".into());
                 }
                 if existing.iter().any(|row| row.removing && !row.worktrees.is_empty() && row.losses.is_none()) {
@@ -510,6 +583,8 @@ impl NewWorkspaceDialog {
         let removing = self.removing();
         let issue = self.issue_change(cx);
         let setups = self.setup_changes(cx);
+        let copies = self.copy_changes(cx);
+        let branch = self.branch_change(cx);
         let job = match &self.mode {
             Mode::Create { projects_dir, .. } => Err(projects_dir.clone()),
             Mode::Edit { ws, .. } => Ok(ws.clone()),
@@ -544,11 +619,18 @@ impl NewWorkspaceDialog {
                                 .map(|done| (NewWorkspaceEvent::Created(done.workspace), Vec::new(), done.warnings))
                         }
                         Ok(ws) => {
+                            // first: git may refuse it, and then nothing was saved yet
+                            if let Some(pattern) = &branch {
+                                api::set_branch_pattern(&ws, pattern)?;
+                            }
                             if let Some(url) = &issue {
                                 api::set_issue_url(&ws.root, url)?;
                             }
                             if !setups.is_empty() {
                                 api::set_setup_commands(&ws, &setups)?;
+                            }
+                            if !copies.is_empty() {
+                                api::set_copy_lists(&ws, &copies)?;
                             }
                             if removing.is_empty() && repos.is_empty() {
                                 return Ok((NewWorkspaceEvent::Edited, Vec::new(), Vec::new()));
@@ -590,7 +672,14 @@ impl NewWorkspaceDialog {
         }
     }
 
-    /// Editing a plain folder: only its setup command can change.
+    fn branch_input(&self) -> Option<Entity<InputState>> {
+        match &self.mode {
+            Mode::Edit { branch, .. } => Some(branch.clone()),
+            Mode::Create { .. } => None,
+        }
+    }
+
+    /// Editing a plain folder: only what its new worktrees get can change.
     fn folder(&self) -> bool {
         self.editing().is_some_and(|(ws, _)| ws.folder)
     }
@@ -660,16 +749,6 @@ impl NewWorkspaceDialog {
                                             .child(row.source.read(cx).value().to_string()),
                                     ),
                             )
-                            .when(!row.removing, |line| {
-                                line.child(div().w(px(330.)).flex_none().child(
-                                    Input::new(&row.setup)
-                                        .text_size(theme::font_size())
-                                        .bg(theme::input_bg())
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .id(ui::eid("edit-ws-setup", ix))
-                                        .disabled(busy),
-                                ))
-                            })
                             .when(!ws.folder, |line| {
                                 line.child(quiet(ui::eid(tooltip_id, ix), icon, busy).when(!busy, |b| {
                                     b.on_click(cx.listener(move |this, _, _, cx| this.toggle_removing(ix, cx)))
@@ -677,6 +756,34 @@ impl NewWorkspaceDialog {
                             }),
                     )
                     .children(note.map(|(text, colour)| Self::note(text, colour)))
+                    .when(!row.removing, |col| {
+                        let field = |label: &'static str, id: ElementId, input: &Entity<InputState>| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(4.))
+                                .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(label))
+                                .child(
+                                    Input::new(input)
+                                        .text_size(theme::font_size())
+                                        .bg(theme::input_bg())
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .id(id)
+                                        .disabled(busy),
+                                )
+                        };
+                        col.child(
+                            div()
+                                .flex()
+                                .gap(px(10.))
+                                .pl(px(24.))
+                                .pt(px(4.))
+                                .child(field("Copied to new worktrees", ui::eid("edit-ws-copy", ix), &row.copy))
+                                .child(field("Runs in new worktrees", ui::eid("edit-ws-setup", ix), &row.setup)),
+                        )
+                    })
                     // the whole text: this is the one warning before these files are gone
                     .children(row.losses.iter().flatten().filter(|_| row.removing).map(|loss| {
                         div().pl(px(24.)).text_size(theme::font_tiny()).text_color(theme::red_text()).child(loss.clone())
@@ -684,6 +791,17 @@ impl NewWorkspaceDialog {
             })
             .collect()
     }
+}
+
+/// The files and folders of a copy field, which has commas between them.
+fn copy_entries(text: &str) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    for entry in text.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
+        if !entries.iter().any(|have| have == entry) {
+            entries.push(entry.to_string());
+        }
+    }
+    entries
 }
 
 /// A button of a repo's row: only its icon.
@@ -851,13 +969,7 @@ impl Render for NewWorkspaceDialog {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(ui::field_label(if folder { "Project" } else { "Repos" }).flex_1())
-                            .when(editing, |line| line.child(div().w(px(378.)).text_size(theme::font_small()).text_color(theme::muted()).child("Runs in each new worktree"))),
-                    )
+                    .child(ui::field_label(if folder { "Project" } else { "Repos" }))
                     .when(!rows.is_empty(), |col| col.child(ui::rows_box(rows)))
                     .when(!folder, |col| {
                         col.child(
@@ -869,6 +981,22 @@ impl Render for NewWorkspaceDialog {
                     })
                     .when(!folder, |col| col.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(hint))),
             )
+            .when_some(self.branch_input(), |col, branch| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(ui::field_label("Branch of new worktrees"))
+                        .child(Input::new(&branch).bg(theme::input_bg()).id("edit-ws-branch").disabled(busy))
+                        .child(
+                            div()
+                                .text_size(theme::font_small())
+                                .text_color(theme::muted())
+                                .child("{ticket} becomes the worktree's name. Worktrees you have keep their branch."),
+                        ),
+                )
+            })
             .when_some(self.issue_input(), |col, issue| {
                 col.child(
                     div()
@@ -917,5 +1045,16 @@ impl Render for NewWorkspaceDialog {
                     }),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_entries;
+
+    #[test]
+    fn copy_field_is_split_on_commas() {
+        assert_eq!(copy_entries(" .env,vendor , ,storage/my app,.env"), [".env", "vendor", "storage/my app"]);
+        assert!(copy_entries(" , ").is_empty());
     }
 }

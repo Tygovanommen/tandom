@@ -65,6 +65,7 @@ jobs:
           path: |
             dist/*.dmg
             dist/*.dmg.sig
+            dist/*.dSYM.zip
 
   # A v* tag (scripts/release.sh) publishes the builds as a GitHub release, which is where the
   # app's "Check for updates" looks.

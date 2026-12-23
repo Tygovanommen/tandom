@@ -331,7 +331,10 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
         "Task" | "Agent" => (ToolKind::Other, "Agent"),
         "AskUserQuestion" => (ToolKind::Other, "Ask"),
         "mcp__tandom__terminal_run" => (ToolKind::Other, "Run in terminal"),
+        "mcp__tandom__terminal_input" => (ToolKind::Other, "Type in terminal"),
         "mcp__tandom__terminal_stop" => (ToolKind::Other, "Stop terminal"),
+        "mcp__tandom__editor_open" => (ToolKind::Other, "Show file"),
+        "mcp__tandom__diff_open" => (ToolKind::Other, "Show changes"),
         "" => (ToolKind::Other, "Tool"),
         other => (ToolKind::Other, other),
     };

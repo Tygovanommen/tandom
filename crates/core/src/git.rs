@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 
@@ -189,9 +189,12 @@ fn run_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) 
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C");
+    let started = Instant::now();
     match crate::proc::run(cmd, None, timeout) {
         Ok(done) => {
-            if done.status.is_none() {
+            if done.status.is_some() {
+                note_slow(dir, args, started.elapsed());
+            } else {
                 crate::log::warn(&format!("git {} timed out after {} s in {}", args.join(" "), timeout.as_secs(), dir.display()));
             }
             GitResult { code: done.status.map(|status| status.code().unwrap_or(-1)), stdout: done.out(), stderr: done.err() }
@@ -201,6 +204,41 @@ fn run_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) 
             GitResult { code: Some(-1), stdout: String::new(), stderr: format!("could not run git: {e}") }
         }
     }
+}
+
+/// A git command that takes this long is noted in the log, and one that talks to a remote (or runs
+/// what the user has it run, such as the hooks of a commit) at [`SLOW_REMOTE`].
+const SLOW: Duration = Duration::from_secs(2);
+const SLOW_REMOTE: Duration = Duration::from_secs(20);
+const REMOTE: &[&str] = &["fetch", "pull", "push", "clone", "ls-remote", "submodule", "commit"];
+/// The same command in the same folder is noted again after this long: the status is read every few
+/// seconds.
+const SLOW_AGAIN: Duration = Duration::from_secs(10 * 60);
+
+fn is_slow(command: &str, took: Duration) -> bool {
+    took >= if REMOTE.contains(&command) { SLOW_REMOTE } else { SLOW }
+}
+
+/// Notes a slow command by its name only: the rest can be a commit message.
+fn note_slow(dir: &Path, args: &[&str], took: Duration) {
+    static NOTED: Mutex<Option<HashMap<(PathBuf, String), Instant>>> = Mutex::new(None);
+    let command = command_of(args).unwrap_or("?");
+    if !is_slow(command, took) {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(HashMap::new);
+    let key = (dir.to_path_buf(), command.to_string());
+    if noted.get(&key).is_some_and(|at| at.elapsed() < SLOW_AGAIN) {
+        return;
+    }
+    noted.insert(key, Instant::now());
+    crate::log::warn(&format!("slow: git {command} took {:.1} s in {}", took.as_secs_f32(), dir.display()));
+}
+
+/// The git command in `args`: `-c name=value` can come before it.
+fn command_of<'a>(args: &[&'a str]) -> Option<&'a str> {
+    args.iter().enumerate().find(|(ix, arg)| !arg.starts_with('-') && (*ix == 0 || args[ix - 1] != "-c")).map(|(_, arg)| *arg)
 }
 
 /// The contents of `object` (`<rev>:<path>`) as they are, for a file that need not be text.
@@ -216,9 +254,7 @@ pub fn blob(dir: &Path, object: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn run(dir: &Path, args: &[&str]) -> GitResult {
-    // `-c name=value` can come before the command
-    let command = args.iter().enumerate().find(|(ix, arg)| !arg.starts_with('-') && (*ix == 0 || args[ix - 1] != "-c"));
-    let changes = command.is_some_and(|(_, command)| CHANGING.contains(command));
+    let changes = command_of(args).is_some_and(|command| CHANGING.contains(&command));
     run_timeout(dir, if changes { CHANGE_TIMEOUT } else { DEFAULT_TIMEOUT }, args)
 }
 
@@ -425,6 +461,16 @@ pub(crate) fn origin_head(repo: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_commands() {
+        let secs = Duration::from_secs;
+        assert!(is_slow("status", secs(2)) && !is_slow("status", Duration::from_millis(1999)));
+        assert!(!is_slow("fetch", secs(19)) && is_slow("fetch", secs(20)));
+        assert_eq!(command_of(&["-c", "core.quotePath=false", "status", "-z"]), Some("status"));
+        assert_eq!(command_of(&["commit", "-m", "a message"]), Some("commit"));
+        assert_eq!(command_of(&["--version"]), None);
+    }
 
     #[test]
     fn status_poll_reads_git_folders_and_keeps_unpushed_count_until_head_or_a_remote_moves() {

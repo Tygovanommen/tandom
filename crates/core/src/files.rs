@@ -271,23 +271,77 @@ pub fn paste_into(dir: &Path, sources: &[PathBuf]) -> Result<Vec<PathBuf>, Strin
     Ok(made)
 }
 
-/// The language id for syntax highlighting, by file extension; "text" when unknown.
+/// Every language `language_for` can give, except "text". The app has a highlighter for each
+/// (`crates/app/src/languages.rs`).
+pub const LANGUAGES: &[&str] = &[
+    "php", "javascript", "typescript", "tsx", "json", "markdown", "css", "html", "vue", "svelte", "astro", "bash", "yaml",
+    "toml", "ini", "env", "xml", "sql", "graphql", "diff", "dockerfile", "make", "cmake", "rust", "go", "python", "ruby",
+    "java", "kotlin", "swift", "c", "cpp", "csharp", "lua", "proto",
+];
+
+/// The language id for syntax highlighting, by file name; "text" when unknown.
 pub fn language_for(path: &Path) -> &'static str {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name == ".env" || name.starts_with(".env.") {
+        return "env";
+    }
+    // `phpunit.xml.dist`, `config.yml.example`: the language of the real file
+    let name = [".dist", ".example", ".sample"].iter().find_map(|end| name.strip_suffix(end)).unwrap_or(&name);
     if name.ends_with(".blade.php") {
         return "html";
     }
+    match name {
+        "dockerfile" | "containerfile" => return "dockerfile",
+        "makefile" | "gnumakefile" => return "make",
+        "cmakelists.txt" => return "cmake",
+        "artisan" => return "php",
+        "gemfile" | "rakefile" | "podfile" | "fastfile" | "brewfile" | "vagrantfile" => return "ruby",
+        ".bashrc" | ".bash_profile" | ".bash_aliases" | ".profile" | ".zshrc" | ".zprofile" | ".zshenv" | ".envrc" => return "bash",
+        ".editorconfig" | ".gitconfig" | ".gitmodules" | ".npmrc" => return "ini",
+        ".prettierrc" | ".eslintrc" | ".babelrc" | ".stylelintrc" | "composer.lock" => return "json",
+        "cargo.lock" | "poetry.lock" | "uv.lock" => return "toml",
+        _ => {}
+    }
+    if name.starts_with("dockerfile.") {
+        return "dockerfile";
+    }
     match name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("") {
-        "php" => "php",
-        "js" | "mjs" | "cjs" => "javascript",
-        "ts" => "typescript",
+        "php" | "phtml" => "php",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
         "tsx" => "tsx",
-        "json" => "json",
-        "md" => "markdown",
-        "css" | "scss" => "css",
-        "html" | "htm" => "html",
+        "json" | "jsonc" | "json5" | "webmanifest" => "json",
+        "md" | "mdx" | "markdown" => "markdown",
+        "css" | "scss" | "less" => "css",
+        "html" | "htm" | "erb" | "twig" => "html",
         // the app registers "vue" on top of the HTML grammar (`crates/app/src/vue.rs`)
         "vue" => "vue",
+        "svelte" => "svelte",
+        "astro" => "astro",
+        "sh" | "bash" | "zsh" | "ksh" | "command" => "bash",
+        "yml" | "yaml" => "yaml",
+        "toml" => "toml",
+        "ini" | "cfg" | "properties" => "ini",
+        "env" => "env",
+        "xml" | "svg" | "plist" | "xsd" | "xsl" | "xslt" | "xlf" | "xliff" | "wsdl" | "entitlements" | "csproj" | "iml" => "xml",
+        "sql" => "sql",
+        "graphql" | "gql" => "graphql",
+        "diff" | "patch" => "diff",
+        "dockerfile" => "dockerfile",
+        "mk" => "make",
+        "cmake" => "cmake",
+        "rs" => "rust",
+        "go" => "go",
+        "py" | "pyi" => "python",
+        "rb" | "rake" | "gemspec" => "ruby",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "swift" => "swift",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "lua" => "lua",
+        "proto" => "proto",
         _ => "text",
     }
 }
@@ -507,14 +561,33 @@ mod tests {
             ("a.html", "html"),
             ("a.htm", "html"),
             ("App.vue", "vue"),
-            ("Makefile", "text"),
-            (".env", "text"),
-            ("a.rs", "text"),
+            ("a.jsx", "javascript"),
+            ("deploy.sh", "bash"),
+            (".zshrc", "bash"),
+            ("a.rs", "rust"),
+            ("Cargo.toml", "toml"),
+            ("Cargo.lock", "toml"),
+            ("docker-compose.yml", "yaml"),
+            ("Dockerfile", "dockerfile"),
+            ("Dockerfile.dev", "dockerfile"),
+            ("php.dockerfile", "dockerfile"),
+            ("Makefile", "make"),
+            (".env", "env"),
+            (".env.example", "env"),
+            (".editorconfig", "ini"),
+            ("phpunit.xml.dist", "xml"),
+            ("icon.svg", "xml"),
+            ("dump.sql", "sql"),
+            ("artisan", "php"),
+            ("LICENSE", "text"),
+            ("notes.txt", "text"),
+            ("rs", "text"),
             ("php", "text"),
             ("", "text"),
         ];
         for (file, lang) in cases {
             assert_eq!(language_for(Path::new(file)), lang, "{file}");
+            assert!(lang == "text" || LANGUAGES.contains(&lang), "{lang}");
         }
     }
 }

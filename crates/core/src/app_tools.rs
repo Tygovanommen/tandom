@@ -3,7 +3,8 @@
 //! An agent can already open a page in the in-app browser ([`crate::browser_shim`]), but not
 //! see or use it. With these tools it can open a page, read it, click, type, take a screenshot,
 //! read the console and failed requests, and read what a dev server prints in a terminal tab:
-//! check a frontend change itself instead of asking the user to look.
+//! check a frontend change itself instead of asking the user to look. It can also put a file or
+//! its changes in front of the user, in the editor.
 //!
 //! # How it is wired
 //!
@@ -26,9 +27,9 @@
 //! # Permissions
 //!
 //! Claude asks before an MCP tool runs unless a rule allows it. [`AUTO_ALLOWED`] (reading the
-//! page, clicking, typing, the terminals) is passed as `--allowedTools`: asking for every click
+//! page, clicking, typing, reading the terminals, showing a file) is passed as `--allowedTools`: asking for every click
 //! would make the tools useless. `browser_evaluate` (any script in the page) and the
-//! [`COMMAND_TOOLS`] (they run and stop commands in the user's shell) are left to the session's
+//! [`COMMAND_TOOLS`] (they run, answer and stop commands in the user's shell) are left to the session's
 //! permission mode.
 //!
 //! Codex can not ask: it runs every tool it is given, and a command in one of our terminals is
@@ -66,6 +67,9 @@ pub const AUTO_ALLOWED: &[&str] = &[
     "browser_snapshot",
     "browser_screenshot",
     "browser_console",
+    "browser_network",
+    "browser_resize",
+    "browser_close",
     "browser_click",
     "browser_type",
     "browser_select",
@@ -74,22 +78,29 @@ pub const AUTO_ALLOWED: &[&str] = &[
     "browser_wait_for",
     "terminal_tabs",
     "terminal_read",
+    "editor_open",
+    "diff_open",
 ];
 
 /// Tools that act on the user's shell: they ask first, and a sandboxed agent does not get them.
-pub const COMMAND_TOOLS: &[&str] = &["terminal_run", "terminal_stop"];
+pub const COMMAND_TOOLS: &[&str] = &["terminal_run", "terminal_input", "terminal_stop"];
+
+/// The keys `terminal_input` presses, as the terminal names them.
+pub const INPUT_KEYS: &[&str] = &["enter", "escape", "tab", "space", "backspace", "up", "down", "left", "right", "ctrl+d"];
 
 /// What the server tells the agent about itself (MCP `instructions`).
 const INSTRUCTIONS: &str = "Tandom is the app the user runs you in. These tools use its in-app browser tabs and terminal tabs \
 of the worktree you work in, which the user sees too. Use them to check a frontend change yourself instead of asking \
 the user to look: open the page (browser_open), read it (browser_snapshot gives the text and [eN] refs of the \
-elements to click or type into), act on it, and look at browser_console for errors and failed requests. A \
+elements to click or type into), act on it, and look at browser_console for errors and failed requests and at browser_network for what the \
+page's requests sent and got. A \
 screenshot (browser_screenshot) shows how it looks. A dev server the user started runs in a terminal tab: \
-terminal_read shows what it printed.";
+terminal_read shows what it printed. When the user asks where something is or wants to see it, editor_open shows \
+them a file at a line and diff_open its changes; do not open what they did not ask to see.";
 /// The same about [`COMMAND_TOOLS`], for an agent that has them.
 const COMMAND_INSTRUCTIONS: &str = " Start a dev server, a watcher or another long-running command the user should see with \
 terminal_run instead of in the background of your own shell: it runs in a terminal tab, outlives your turn, and \
-the user can stop it. First look in terminal_tabs whether it runs already. To restart one: terminal_stop, then \
+the user can stop it. When it asks something, answer with terminal_input. First look in terminal_tabs whether it runs already. To restart one: terminal_stop, then \
 terminal_run. Run short commands (tests, git, builds) in your own shell.";
 
 /// A tool call for the app: which tool, with what, for the worktree in `dir`.
@@ -481,6 +492,42 @@ pub fn tool_definitions() -> Vec<Value> {
             "annotations": read_only,
         }),
         json!({
+            "name": "browser_network",
+            "title": "Requests of the page",
+            "description": "The fetch and XMLHttpRequest calls the page made since it loaded (the last 100), also the ones that went well or have no answer yet: number, method, address, status, time and type. With id, one of them in full: what was sent and the text that came back (at most 20000 characters each). Passwords, tokens and secrets are left out, and headers are not kept. Pages, images, scripts and WebSockets are not in it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": with(json!({
+                    "id": { "type": "integer", "description": "The number of a request in the list: show what it sent and got." },
+                    "filter": { "type": "string", "description": "Only requests with this in their method and address, e.g. \"/api/users\" or \"POST\"." },
+                    "failed_only": { "type": "boolean", "description": "Only requests with a status of 400 or higher, or no answer." },
+                    "clear": { "type": "boolean", "description": "Empty the list after reading it, so the next read shows only what is new." },
+                }), None),
+            },
+            "annotations": read_only,
+        }),
+        json!({
+            "name": "browser_resize",
+            "title": "Page width",
+            "description": "Makes the page as wide as a phone or tablet (375, 768), to check a responsive layout, or with no width, as wide as its tab again. It can not get wider than the tab. The user sees it too: put it back when you are done.",
+            "inputSchema": {
+                "type": "object",
+                "properties": with(json!({ "width": { "type": "integer", "description": "In CSS pixels, 200 or more. Leave it out for the full width." } }), None),
+            },
+            "annotations": acts,
+        }),
+        json!({
+            "name": "browser_close",
+            "title": "Close a browser tab",
+            "description": "Closes a browser tab you opened with browser_open and no longer need. The user's own tabs can not be closed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tab": { "type": "integer", "description": "The tab's number from browser_tabs." } },
+                "required": ["tab"],
+            },
+            "annotations": acts,
+        }),
+        json!({
             "name": "browser_click",
             "title": "Click",
             "description": "Clicks an element (scrolled into view first), then waits for what it started (a page load) and says where the page is now and what new errors the console got. An element covered by another one (a dialog, an overlay) is not clicked unless force is set.",
@@ -605,6 +652,26 @@ pub fn tool_definitions() -> Vec<Value> {
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
         }),
         json!({
+            "name": "terminal_input",
+            "title": "Answer a command in a terminal tab",
+            "description": "Types into the command that runs in a terminal tab, when it asks something (\"Overwrite? [y/N]\", a menu to choose from) or is interactive (a REPL). Types text, then presses keys, and returns the output that follows. Read the question with terminal_read first. Only while a command runs there: terminal_run starts one. Not for passwords: the user types those.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": { "type": "string", "description": "The tab's name or number from terminal_tabs." },
+                    "text": { "type": "string", "description": "What to type, one line." },
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": INPUT_KEYS },
+                        "description": "Keys to press after the text, in order, e.g. [\"down\", \"space\", \"enter\"]. Default: enter when there is text. Give [] to type without Enter.",
+                    },
+                    "wait_seconds": { "type": "number", "description": "How long to wait at most for the output to come to rest (default 10, at most 60)." },
+                },
+                "required": ["tab"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
+        }),
+        json!({
             "name": "terminal_stop",
             "title": "Stop the command in a terminal tab",
             "description": "Presses Ctrl+C in a terminal tab and waits until the command running there has ended. The tab and its output stay. The user may have started it: stop only what the task needs stopped.",
@@ -616,6 +683,31 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["tab"],
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
+        }),
+        json!({
+            "name": "editor_open",
+            "title": "Show a file",
+            "description": "Shows the user a file of this worktree in Tandom's editor, at a line. For when they ask where something is or want to see it. It does not give you the text: read files with your own tools.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The file, relative to the worktree folder or absolute." },
+                    "line": { "type": "integer", "description": "The line to show, from 1." },
+                },
+                "required": ["path"],
+            },
+            "annotations": acts,
+        }),
+        json!({
+            "name": "diff_open",
+            "title": "Show a file's changes",
+            "description": "Shows the user the uncommitted changes of a file (the last commit next to the file now) in Tandom's editor. For when they ask what changed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string", "description": "The file, relative to the worktree folder or absolute. It may be deleted." } },
+                "required": ["path"],
+            },
+            "annotations": acts,
         }),
     ]
 }

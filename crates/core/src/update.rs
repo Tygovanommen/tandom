@@ -339,6 +339,13 @@ pub fn installed_path() -> Option<PathBuf> {
     }
 }
 
+/// The licences of the fonts, icons and libraries in the app (`scripts/third-party-licenses.py`).
+/// Only the macOS bundle has the file.
+pub fn licences_file() -> Option<PathBuf> {
+    let file = installed_path()?.join("Contents/Resources/THIRD-PARTY-LICENSES.txt");
+    file.is_file().then_some(file)
+}
+
 /// *blocking* (copies the app). Puts `prepared` (from [`download`]) in place of the installed
 /// app. On failure the installed app is left as it was. Gives the installed path, for
 /// [`relaunch_after_exit`].

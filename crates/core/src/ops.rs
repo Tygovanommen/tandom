@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::config::{self, WorkspaceConfig, DEFAULT_COPY, FILE_NAME};
+use crate::config::{self, RepoConfig, WorkspaceConfig, DEFAULT_BRANCH_PATTERN, DEFAULT_COPY, FILE_NAME};
 use crate::copy::{self, exists_no_follow};
 use crate::fsutil::{exists_ignore_case, is_empty_dir, is_real_dir};
 use crate::git::{self, RepoStatus};
@@ -337,27 +337,97 @@ pub fn setup_commands(root: &Path, repos: &[String]) -> Vec<(String, String)> {
 /// an entry in `.workspace.json` gets one (with the default copy list, as it had before); the
 /// one repo of a single-repo workspace uses the entry it is read from, whatever its name.
 pub fn set_setup_commands(root: &Path, commands: &[(String, String)]) -> Result<(), String> {
+    change_repos(root, commands, |rc, command| {
+        let command = command.trim();
+        rc.setup = (!command.is_empty()).then(|| command.to_string());
+    })
+}
+
+/// What a new worktree of each repo in `repos` gets copied from `main` (`copy` in
+/// `.workspace.json`), as (repo, entries); the default list for a repo without an entry.
+pub fn copy_lists(root: &Path, repos: &[String]) -> Vec<(String, Vec<String>)> {
+    let ctx = load_ctx(root).ok();
+    repos
+        .iter()
+        .map(|repo| {
+            let list = ctx.as_ref().and_then(|ctx| ctx.repo_config(repo)).map(|rc| rc.copy.clone());
+            (repo.clone(), list.unwrap_or_else(|| DEFAULT_COPY.iter().map(|s| s.to_string()).collect()))
+        })
+        .collect()
+}
+
+/// Saves what new worktrees get copied, as (repo, entries); no entries: nothing is copied.
+/// Refuses an entry that leads out of the repo, and then saves none.
+pub fn set_copy_lists(root: &Path, lists: &[(String, Vec<String>)]) -> Result<(), String> {
+    for entry in lists.iter().flat_map(|(_, list)| list) {
+        check_copy_entry(entry)?;
+    }
+    change_repos(root, lists, |rc, list| rc.copy = list.clone())
+}
+
+/// Why `entry` can not be in a copy list; creating a worktree would skip it without a word.
+pub fn check_copy_entry(entry: &str) -> Result<(), String> {
+    if is_safe_copy_entry(entry) {
+        return Ok(());
+    }
+    Err(format!("{entry} can not be copied: give a file or folder inside the repo, such as .env or storage/app."))
+}
+
+/// Changes the entry of each (repo, value) in `.workspace.json`, which is written only when one
+/// is different afterwards; see [`set_setup_commands`] for which entry that is.
+fn change_repos<T>(root: &Path, changes: &[(String, T)], change: impl Fn(&mut RepoConfig, &T)) -> Result<(), String> {
     let single_repo = load_ctx(root)?.single_repo;
     crate::config::update(&root.join(FILE_NAME), |cfg| {
         let mut changed = false;
-        for (repo, command) in commands {
-            let command = command.trim();
-            let value = (!command.is_empty()).then(|| command.to_string());
+        for (repo, value) in changes {
             let key = match cfg.repos.keys().next() {
                 _ if cfg.repos.get(repo).is_some() => repo.clone(),
                 Some(first) if single_repo => first.clone(),
                 _ if is_valid_name(repo) => repo.clone(),
                 _ => continue,
             };
-            let had = cfg.repos.get(&key).and_then(|rc| rc.setup.clone());
-            if had != value {
-                cfg.repos.entry(key).setup = value;
+            let had = cfg.repos.get(&key).cloned().unwrap_or_default();
+            let mut now = had.clone();
+            change(&mut now, value);
+            if now != had {
+                *cfg.repos.entry(key) = now;
                 changed = true;
             }
         }
         changed
     })
     .map(|_| ())
+}
+
+/// The branch a new worktree gets (`branchPattern`), `{ticket}` standing for its name; the
+/// default when the file can not be read.
+pub fn branch_pattern(root: &Path) -> String {
+    WorkspaceConfig::load(&root.join(FILE_NAME)).map_or_else(|_| DEFAULT_BRANCH_PATTERN.to_string(), |cfg| cfg.branch_pattern)
+}
+
+/// Saves the [`branch_pattern`]; empty goes back to the default.
+pub fn set_branch_pattern(root: &Path, pattern: &str) -> Result<(), String> {
+    let pattern = pattern.trim();
+    let pattern = if pattern.is_empty() { DEFAULT_BRANCH_PATTERN } else { pattern };
+    check_branch_pattern(pattern)?;
+    let example = pattern.replace("{ticket}", "LOGIN-42");
+    if check_branch_name(root, &example).is_err() {
+        return Err(format!("Git does not allow a branch called {example}."));
+    }
+    crate::config::update(&root.join(FILE_NAME), |cfg| {
+        let changed = cfg.branch_pattern != pattern;
+        cfg.branch_pattern = pattern.to_string();
+        changed
+    })
+    .map(|_| ())
+}
+
+/// Whether `pattern` gives each worktree a branch of its own; *instant*.
+pub fn check_branch_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.contains("{ticket}") {
+        return Ok(());
+    }
+    Err("The branch name needs {ticket} in it, or every worktree would get the same branch.".into())
 }
 
 /// Makes the workspace that holds the tickets of plain folder `ws` ([`Workspace::tickets_root`])
@@ -534,6 +604,31 @@ fn add_worktree_in(
         links::create(&ctx.link_scope(), ticket, repo, &mut |w| log.warn(&w));
     }
     Ok(())
+}
+
+/// *blocking*. Makes the links of every worktree and main clone of `workspaces`, or removes them,
+/// as [`links::enabled`] says now: the switch in Settings was changed. One call at a time, so
+/// after a quick on and off the last one leaves them as the switch is.
+pub fn apply_links(workspaces: &[Workspace]) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for ws in workspaces.iter().filter(|ws| !ws.folder) {
+        change_links(ws, links::enabled());
+    }
+}
+
+fn change_links(ws: &Workspace, on: bool) {
+    let scope = LinkScope { root: &ws.root, name: &ws.name, single_repo: ws.single_repo };
+    for ticket in &ws.tickets {
+        // a repo a ticket has no worktree of is main's, which has its own link
+        for repo in ticket.repos.iter().filter(|r| matches!(r.kind, RepoKind::Clone | RepoKind::Worktree)) {
+            if on {
+                links::create(&scope, &ticket.name, &repo.name, &mut |w| crate::log::error(&w));
+            } else if let Err(e) = links::remove(&scope, &ticket.name, &repo.name) {
+                crate::log::error(&e);
+            }
+        }
+    }
 }
 
 /// A copy entry must stay inside the repo: no "..", no absolute path, no drive prefix.
@@ -1417,6 +1512,58 @@ mod tests {
         assert!(WorkspaceConfig::load(&fx.root.join(FILE_NAME)).unwrap().repos.get("backend").unwrap().setup.is_none());
         let t = create_ticket(&fx.ws, "S-2", "feature/S-2", &[pick("backend"), pick("frontend")]).unwrap();
         assert_eq!(setup_runs(&fx.root, &t).iter().map(|r| r.repo.as_str()).collect::<Vec<_>>(), vec!["frontend"]);
+    }
+
+    #[test]
+    fn copy_lists_are_saved_and_used() {
+        let fx = two_repos();
+        let repos = ["backend".to_string(), "frontend".to_string()];
+        assert_eq!(copy_lists(&fx.root, &repos)[0].1, vec![".env", "vendor", "../outside.txt", "missing.txt"]);
+        write(&fx.root.join("main/backend/.env"), "A=1\n");
+        write(&fx.root.join("main/backend/storage/key.pem"), "key\n");
+
+        // one bad entry: nothing is saved
+        assert!(set_copy_lists(&fx.root, &[("frontend".into(), vec![]), ("backend".into(), vec!["../x".into()])]).is_err());
+        assert!(!copy_lists(&fx.root, &repos)[1].1.is_empty());
+
+        set_setup_commands(&fx.root, &[("backend".into(), "composer install".into())]).unwrap();
+        set_copy_lists(&fx.root, &[("backend".into(), vec!["storage/key.pem".into()]), ("frontend".into(), vec![])]).unwrap();
+        assert_eq!(copy_lists(&fx.root, &repos), vec![("backend".into(), vec!["storage/key.pem".into()]), ("frontend".into(), vec![])]);
+        assert_eq!(setup_commands(&fx.root, &repos)[0].1, "composer install", "the rest of the entry is kept");
+        let t = create_ticket(&fx.ws, "C-1", "feature/C-1", &[pick("backend"), pick("frontend")]).unwrap();
+        assert!(t.dir.join("backend/storage/key.pem").is_file());
+        assert!(!t.dir.join("backend/.env").exists() && !t.dir.join("frontend/node_modules").exists());
+    }
+
+    #[test]
+    fn branch_pattern_is_checked_and_saved() {
+        let fx = two_repos();
+        assert_eq!(branch_pattern(&fx.root), "feature/{ticket}");
+        set_branch_pattern(&fx.root, " fix/{ticket} ").unwrap();
+        assert_eq!(branch_pattern(&fx.root), "fix/{ticket}");
+        for bad in ["feature", "my branch/{ticket}", "-{ticket}", "a..{ticket}"] {
+            assert!(set_branch_pattern(&fx.root, bad).is_err(), "{bad}");
+        }
+        assert_eq!(branch_pattern(&fx.root), "fix/{ticket}");
+        set_branch_pattern(&fx.root, "").unwrap();
+        assert_eq!(branch_pattern(&fx.root), DEFAULT_BRANCH_PATTERN);
+    }
+
+    #[test]
+    fn links_can_be_taken_away_and_put_back() {
+        let fx = two_repos();
+        let t = create_ticket(&fx.ws, "L-1", "feature/L-1", &[pick("backend"), skip("frontend")]).unwrap();
+        let ws = crate::model::load_workspace(&fx.root).unwrap();
+        let made = |name: &str| fx.parent.join(name).is_symlink();
+        change_links(&ws, true);
+        let names = ["acme-backend", "acme-frontend", "acme-l-1-backend"];
+        assert!(names.into_iter().all(made));
+        assert!(!made("acme-l-1-frontend"), "that one is only in main");
+        change_links(&ws, false);
+        assert!(!names.into_iter().any(made));
+        assert!(t.dir.join("backend/.git").exists() && fx.root.join("main/backend/.git").exists());
+        change_links(&ws, true);
+        assert!(names.into_iter().all(made));
     }
 
     #[test]

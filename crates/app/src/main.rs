@@ -31,6 +31,7 @@ mod git_panel;
 mod history_view;
 mod hunk_choices;
 mod image_view;
+mod languages;
 mod markdown_preview;
 mod merge_view;
 mod new_ticket_dialog;
@@ -45,6 +46,8 @@ mod search_view;
 mod settings_dialog;
 mod shell;
 mod sign_in;
+#[cfg(target_os = "macos")]
+mod stalls;
 mod terminal_panel;
 mod terminal_view;
 mod theme;
@@ -209,6 +212,7 @@ fn main() {
         // Must come first: registers the component library (theme, inputs, dialogs, ...).
         gpui_kit::init(cx);
         theme::apply(cx);
+        languages::register();
         vue::register();
 
         // Cmd on macOS, Ctrl elsewhere. ("secondary-s" is NOT accepted by KeyBinding::new: it panics.)
@@ -417,6 +421,8 @@ fn main() {
         #[cfg(target_os = "macos")]
         extensions::init(cx);
         diagnostics::report_last_crash(cx);
+        #[cfg(target_os = "macos")]
+        stalls::watch();
         // A click on a notification shows the Claude session (or Commit view) it is about.
         let clicks = notifications::init(cx);
         cx.spawn(async move |cx| {

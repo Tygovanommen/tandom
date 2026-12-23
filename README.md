@@ -82,6 +82,13 @@ a simple editor for quick changes, and opens a repo in PhpStorm or Zed for heavy
   `htop`, `npm run dev`, Ctrl+C. Opening it starts one tab per repo, already in that repo's folder
   and named after it, so you never have to `cd`; `+` opens another shell in the repo of the tab
   you're on. The tabs keep running while you look at another worktree.
+- **Claude starts your dev server.** Claude can run `npm run dev` in a terminal tab of its own,
+  which you see and can stop, and it goes on after its turn. It can stop and restart it too, and
+  asks first, unless the session has full access. Codex can do this only with full access: it has
+  no way to ask.
+- **Quit without losing work.** While an agent works or a command runs in a terminal, Quit and the
+  restart after an update say what they would stop and ask first. Text you had not sent, its
+  attachments and queued prompts are back when Tandom starts; queued ones wait for you to go on.
 - **Markdown preview with Run buttons.** A `.md` file opens as a preview (switch to Editor or Split
   at the top right). Code blocks tagged `bash`, `sh`, `zsh`, `shell` or `console` get a **Run**
   button that types them into the terminal of the repo the file is in (a new tab for that repo when

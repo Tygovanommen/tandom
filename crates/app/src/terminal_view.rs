@@ -205,6 +205,25 @@ impl TerminalView {
         terminal.accepts_paste() || (!self.seen_prompt && self.started.elapsed() < RUN_MAX_WAIT)
     }
 
+    /// A command runs in the shell, or is about to (typed once the shell is ready).
+    pub fn busy(&self) -> bool {
+        !self.exited && (self.pending_run.is_some() || self.terminal.as_ref().is_some_and(|terminal| terminal.command_running()))
+    }
+
+    /// Commands given to [`Self::run_when_ready`] are still to be typed.
+    pub fn run_pending(&self) -> bool {
+        !self.exited && self.pending_run.is_some()
+    }
+
+    /// Ctrl+C; what was still to be typed is not typed any more.
+    pub fn interrupt(&mut self, cx: &mut Context<Self>) {
+        self.pending_run = None;
+        if let Some(terminal) = &self.terminal {
+            terminal.interrupt();
+        }
+        cx.notify();
+    }
+
     /// Types `commands` (as a paste, then Enter) as soon as the shell is ready for them.
     pub fn run_when_ready(&mut self, commands: String, cx: &mut Context<Self>) {
         self.pending_run = Some(commands);

@@ -331,7 +331,8 @@ fn tool_uses(item: &Value) -> Vec<ClaudeEvent> {
             let name = str_field(item, "tool").unwrap_or_default();
             let name = format!("mcp__{server}__{name}");
             let detail = item.get("arguments").and_then(|arguments| tool_detail(&name, arguments));
-            vec![detailed(&name, String::new(), detail)]
+            let summary = item.get("arguments").map(|arguments| crate::claude::tool_summary(&name, arguments)).unwrap_or_default();
+            vec![detailed(&name, summary, detail)]
         }
         Some("web_search") => vec![tool("WebSearch", one_line(str_field(item, "query").unwrap_or_default(), SUMMARY_CHARS))],
         _ => Vec::new(),
@@ -436,7 +437,13 @@ pub fn build_args(launch: &Launch, resume: Option<&str>, add_dirs: &[PathBuf], i
     for arg in ["--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"", "-s", sandbox] {
         args.push(arg.into());
     }
-    args.extend(mcp_server_overrides(mcp_servers));
+    if sandbox == FULL_ACCESS_MODE {
+        args.extend(mcp_server_overrides(mcp_servers));
+    } else {
+        // Nobody can approve a call here, and a command in Tandom's terminals is outside the sandbox.
+        let limited: Vec<McpServerConfig> = mcp_servers.iter().map(crate::app_tools::without_commands).collect();
+        args.extend(mcp_server_overrides(&limited));
+    }
     if let Some(model) = clean_model(launch.model.as_deref()) {
         args.push("-m".into());
         args.push(model.into());

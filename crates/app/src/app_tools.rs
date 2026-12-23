@@ -6,7 +6,7 @@
 //! started (a page load), and says where the page is now.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 use serde_json::Value;
@@ -46,6 +46,14 @@ async fn run(shell: WeakEntity<Shell>, call: ToolCall, cx: &mut AsyncWindowConte
     match call.name.as_str() {
         "terminal_tabs" => terminal_tabs(&terminal, cx),
         "terminal_read" => terminal_read(&terminal, args, cx),
+        "terminal_run" => match terminal_run(&shell, &terminal, args, &call.dir, cx).await {
+            Ok(reply) => reply,
+            Err(error) => ToolReply::error(error),
+        },
+        "terminal_stop" => match terminal_stop(&terminal, args, cx).await {
+            Ok(reply) => reply,
+            Err(error) => ToolReply::error(error),
+        },
         #[cfg(target_os = "macos")]
         name if name.starts_with("browser_") => browser::run(&editor, name, args, &call.dir, cx).await,
         name => {
@@ -76,17 +84,126 @@ const TERMINAL_LINES: usize = 100;
 const TERMINAL_MAX_LINES: usize = 2000;
 
 fn terminal_read(terminal: &Entity<TerminalPanel>, args: &Value, cx: &mut AsyncWindowContext) -> ToolReply {
-    let which = match args.get("tab") {
-        Some(Value::String(name)) => Some(name.clone()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
-    };
+    let which = tab_arg(args);
     let lines = args.get("lines").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(TERMINAL_LINES).clamp(1, TERMINAL_MAX_LINES);
     match terminal.read_with(cx, |terminal, cx| terminal.agent_read(which.as_deref(), lines, cx)) {
         Ok((label, text)) if text.trim().is_empty() => ToolReply::text(format!("The terminal tab \"{label}\" shows nothing yet.")),
         Ok((label, text)) => ToolReply::text(format!("The last {lines} lines of the terminal tab \"{label}\" (at most):\n\n{text}")),
         Err(error) => ToolReply::error(error),
     }
+}
+
+/// Which terminal tab a call names, by name or number.
+fn tab_arg(args: &Value) -> Option<String> {
+    match args.get("tab") {
+        Some(Value::String(name)) => Some(name.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// How long `terminal_run` waits when not asked, and at most (well under `CALL_TIMEOUT`).
+const RUN_WAIT: f64 = 15.;
+const RUN_MAX_WAIT: f64 = 60.;
+/// How often a started or stopped command is looked at.
+const RUN_POLL: Duration = Duration::from_millis(150);
+/// A command that is not seen running this long after it was typed has ended already.
+const RUN_STARTS: Duration = Duration::from_millis(700);
+/// Lines of output `terminal_run` and `terminal_stop` give back.
+const RUN_LINES: usize = 60;
+/// Ctrl+C is given this long to end a command; pressed again halfway.
+const STOP_WAIT: Duration = Duration::from_secs(8);
+
+async fn terminal_run(
+    shell: &WeakEntity<Shell>,
+    terminal: &Entity<TerminalPanel>,
+    args: &Value,
+    worktree: &Path,
+    cx: &mut AsyncWindowContext,
+) -> Result<ToolReply, String> {
+    let command = args.get("command").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty()).ok_or("Say what to run (command).")?.to_string();
+    let dir = run_dir(worktree, args.get("dir").and_then(Value::as_str))?;
+    let wait = args.get("wait_seconds").and_then(Value::as_f64).unwrap_or(RUN_WAIT).clamp(0., RUN_MAX_WAIT);
+    let started = terminal.update_in(cx, |terminal, window, cx| terminal.agent_run(&dir, &command, window, cx)).map_err(|e| e.to_string())?;
+    let (label, view, again) = started?;
+    if !again {
+        shell.update(cx, |shell, cx| shell.reveal_terminal(worktree, cx)).ok();
+    }
+
+    let begun = Instant::now();
+    let mut typed: Option<Instant> = None;
+    let mut seen_running = false;
+    let mut idle = 0;
+    let (mut url, mut ended) = (None, false);
+    while begun.elapsed().as_secs_f64() < wait {
+        cx.background_executor().timer(RUN_POLL).await;
+        let (pending, busy, text) = view.read_with(cx, |view, _| (view.run_pending(), view.busy(), view.recent_text(RUN_LINES).unwrap_or_default()));
+        if pending {
+            continue;
+        }
+        let typed = *typed.get_or_insert_with(Instant::now);
+        seen_running |= busy;
+        // between two commands (`a && b`) the shell is in front for a moment: look twice
+        idle = if busy { 0 } else { idle + 1 };
+        if idle >= 2 && (seen_running || typed.elapsed() >= RUN_STARTS) {
+            ended = true;
+            break;
+        }
+        url = tandom_core::dev_server::announced_url(&text);
+        if busy && url.is_some() {
+            break;
+        }
+    }
+    let output = view.read_with(cx, |view, _| view.recent_text(RUN_LINES).unwrap_or_default());
+    let state = match (ended, url) {
+        (true, _) => "It has ended.".to_string(),
+        (false, Some(url)) => format!("It is running; the server says it is at {url}"),
+        (false, None) => "It is still running.".to_string(),
+    };
+    Ok(ToolReply::text(format!("Ran `{command}` in the terminal tab \"{label}\" ({}). {state}\n\nOutput so far:\n\n{output}", dir.display())))
+}
+
+async fn terminal_stop(terminal: &Entity<TerminalPanel>, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+    // no default: it must be clear which command is stopped
+    let which = tab_arg(args).filter(|tab| !tab.trim().is_empty()).ok_or("Say which tab (its name or number from terminal_tabs).")?;
+    let (label, view) = terminal.read_with(cx, |terminal, _| terminal.agent_find(Some(&which)))?;
+    if !view.read_with(cx, |view, _| view.busy()) {
+        return Ok(ToolReply::text(format!("No command is running in the terminal tab \"{label}\".")));
+    }
+    view.update(cx, |view, cx| view.interrupt(cx));
+    let begun = Instant::now();
+    let (mut again, mut idle) = (false, 0);
+    while idle < 2 {
+        cx.background_executor().timer(RUN_POLL).await;
+        idle = if view.read_with(cx, |view, _| view.busy()) { 0 } else { idle + 1 };
+        if idle == 0 && begun.elapsed() >= STOP_WAIT {
+            return Err(format!("The command in the terminal tab \"{label}\" still runs after two times Ctrl+C. The user can stop it there."));
+        }
+        // some programs ask, or finish something first, at the first one
+        if idle == 0 && !again && begun.elapsed() >= STOP_WAIT / 2 {
+            again = true;
+            view.update(cx, |view, cx| view.interrupt(cx));
+        }
+    }
+    let output = view.read_with(cx, |view, _| view.recent_text(20).unwrap_or_default());
+    Ok(ToolReply::text(format!("Stopped the command in the terminal tab \"{label}\". Its last output:\n\n{output}")))
+}
+
+/// The folder `terminal_run` runs in: `dir` taken from the worktree, and inside it.
+fn run_dir(worktree: &Path, dir: Option<&str>) -> Result<PathBuf, String> {
+    let Some(dir) = dir.map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return Ok(worktree.to_path_buf());
+    };
+    let path = worktree.join(dir);
+    let (Ok(real), Ok(root)) = (path.canonicalize(), worktree.canonicalize()) else {
+        return Err(format!("There is no folder {}.", path.display()));
+    };
+    if !real.is_dir() {
+        return Err(format!("{} is not a folder.", path.display()));
+    }
+    let rest = real.strip_prefix(&root).map_err(|_| format!("{} is outside the worktree {}.", path.display(), worktree.display()))?;
+    // as the app writes it, so that it is the same folder as a repo's or an earlier run's
+    Ok(if rest.as_os_str().is_empty() { worktree.to_path_buf() } else { worktree.join(rest) })
 }
 
 /// The folder an agent runs in, as the shell knows its worktrees: the worktree folder itself
@@ -102,8 +219,6 @@ pub fn pick_view<'a, T>(views: impl Iterator<Item = (&'a PathBuf, &'a T)>, dir: 
 
 #[cfg(target_os = "macos")]
 mod browser {
-    use std::time::Instant;
-
     use serde_json::{json, Value};
     use tandom_core::app_tools::{Content, ToolReply};
 

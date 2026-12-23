@@ -21,6 +21,7 @@ pub(crate) use git_menu::change_word;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -32,6 +33,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, SetupRun, Ticket, UiSettings, Workspace};
+use tandom_core::drafts::{self, Drafts};
 
 use crate::theme::px;
 use crate::claude_contract::{Capture, ClaudePanelEvent, PanelContext};
@@ -198,12 +200,30 @@ fn find_workspaces(projects_dir: &Path, folders: &[PathBuf]) -> Vec<Workspace> {
     workspaces
 }
 
+/// "Quitting stops:" with the first lines of [`Shell::running_work`], and what is kept.
+pub fn stops_text(doing: &str, running: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let mut text = format!("{doing} stops:");
+    for line in running.iter().take(SHOWN) {
+        text.push_str(&format!("\n•  {line}"));
+    }
+    if running.len() > SHOWN {
+        text.push_str(&format!("\n•  and {} more", running.len() - SHOWN));
+    }
+    text.push_str("\n\nConversations, unsent text and queued prompts are there again when Tandom starts.");
+    text
+}
+
 /// The size a zoom asked for a panel, and the size it got once that was laid out.
 type ZoomSize = (Pixels, Option<Pixels>);
 
 pub struct Shell {
     state: AppState,
     ui_state: UiState,
+    /// Unsent prompts of the last run, of the worktrees not opened yet in this one.
+    drafts: Drafts,
+    /// Alive while the question of [`Shell::may_close`] is open.
+    quit_asked: Option<std::rc::Weak<()>>,
     projects_dir: PathBuf,
     workspaces: Vec<Workspace>,
     /// False until the state file and the workspaces were read.
@@ -366,9 +386,17 @@ impl Shell {
             }
         });
         let app_tools = crate::app_tools::start(window, cx);
+        // Every way out (Quit, an update, the Dock, logging out) keeps what was not sent.
+        cx.on_app_quit(|this, cx| {
+            this.save_drafts(cx);
+            async {}
+        })
+        .detach();
         let this = Shell {
             state: AppState::default(),
             ui_state: UiState::new(),
+            drafts: Drafts::new(),
+            quit_asked: None,
             projects_dir: PathBuf::new(),
             workspaces: Vec::new(),
             loaded: false,
@@ -524,7 +552,7 @@ impl Shell {
     /// Reads the saved state and finds the workspaces, then shows the ticket that was active.
     fn load(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
-            let (state, ui_state, projects_dir, workspaces) = cx
+            let (state, ui_state, drafts, projects_dir, workspaces) = cx
                 .background_spawn(async move {
                     let state = AppState::load();
                     // TANDOM_PROJECTS_DIR points the app at another projects folder (tests, demos)
@@ -534,12 +562,13 @@ impl Shell {
                         .map(PathBuf::from)
                         .unwrap_or_else(|| state.projects_dir.clone());
                     let workspaces = find_workspaces(&projects_dir, &state.folders);
-                    (state, ui_state::load(), projects_dir, workspaces)
+                    (state, ui_state::load(), drafts::load(), projects_dir, workspaces)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.state = state;
                 this.ui_state = ui_state;
+                this.drafts = drafts;
                 this.projects_dir = projects_dir;
                 this.workspaces = workspaces;
                 this.loaded = true;
@@ -703,6 +732,11 @@ impl Shell {
                 cx,
             )
         });
+        if let Some(waiting) = self.drafts.remove(&AppState::key(&dir)) {
+            claude.update(cx, |claude, cx| claude.restore_drafts(waiting, window, cx));
+            // Off the disk too: after a crash a prompt that was sent since must not come back.
+            self.write_drafts(&self.drafts);
+        }
         let terminal = cx.new(|_| TerminalPanel::new(dir.clone(), roots.clone()));
         let git = cx.new(|_| GitPanel::new());
 
@@ -994,6 +1028,7 @@ impl Shell {
     fn forget_ticket(&mut self, dir: &Path, cx: &mut Context<Self>) {
         self.views.remove(dir);
         self.ui_state.remove(dir);
+        self.drafts.remove(&AppState::key(dir));
         self.last_ticket.retain(|_, last| last != dir);
         self.unread.remove(dir);
         let active_dir = self.active.clone();
@@ -1833,28 +1868,89 @@ impl Shell {
         names
     }
 
-    /// Quits the app; asks first when files have unsaved changes.
+    /// What quitting would stop, a line each: agents at work and commands in terminal tabs, over
+    /// every open worktree.
+    pub fn running_work(&self, cx: &App) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (dir, view) in &self.views {
+            let place = match self.find_ticket(dir) {
+                Some((ws, ticket)) if self.workspaces[ws].name != ticket.name => format!("{} / {}", self.workspaces[ws].name, ticket.name),
+                _ => view.ticket.name.clone(),
+            };
+            lines.extend(view.claude.read(cx).busy_sessions().into_iter().map(|(name, title)| format!("{name} in \"{title}\" ({place})")));
+            lines.extend(view.terminal.read(cx).busy_tabs(cx).into_iter().map(|tab| format!("The command in terminal tab \"{tab}\" ({place})")));
+        }
+        lines.sort();
+        lines
+    }
+
+    /// Keeps the unsent prompts of every worktree for the next start. Blocks: the app is about
+    /// to be gone.
+    fn save_drafts(&self, cx: &App) {
+        // not read yet: what is in the file is still to be put back
+        if !self.loaded {
+            return;
+        }
+        let mut drafts = self.drafts.clone();
+        for (dir, view) in &self.views {
+            let waiting = view.claude.read(cx).drafts(cx);
+            if !waiting.is_empty() {
+                drafts.insert(AppState::key(dir), waiting);
+            }
+        }
+        self.write_drafts(&drafts);
+    }
+
+    fn write_drafts(&self, drafts: &Drafts) {
+        if let Err(message) = drafts::save(drafts) {
+            tandom_core::log::error(&format!("saving the unsent prompts: {message}"));
+        }
+    }
+
+    /// Quits the app; asks first when files have unsaved changes or something still runs.
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.may_close(window, cx) {
             cx.quit();
         }
     }
 
-    /// True when the window may close now. With unsaved files it may not: a dialog asks, and
-    /// its "Discard and quit" quits.
+    /// True when the window may close now. With unsaved files, or with an agent or a command at
+    /// work, it may not: a dialog asks, and its button quits.
     pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.save_open_files(cx);
         let unsaved = self.unsaved_files(cx);
-        if unsaved.is_empty() {
+        let running = self.running_work(cx);
+        if unsaved.is_empty() && running.is_empty() {
+            // closing the window drops the shell before the app quits
+            self.save_drafts(cx);
             return true;
         }
-        let text = format!(
-            "{} file(s) have changes that are not saved: {}. Quitting discards them.",
-            unsaved.len(),
-            unsaved.join(", ")
-        );
-        crate::ui::confirm("Unsaved changes", text, "quit-cancel")
-            .action("quit-discard", "Discard and quit", crate::ui::ButtonKind::Danger, |_, cx| cx.quit())
+        // Cmd+Q again while it asks
+        if self.quit_asked.as_ref().is_some_and(|asked| asked.upgrade().is_some()) {
+            return false;
+        }
+        let mut text = String::new();
+        if !unsaved.is_empty() {
+            text = format!("{} file(s) have changes that are not saved: {}. Quitting discards them.", unsaved.len(), unsaved.join(", "));
+        }
+        if !running.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&stops_text("Quitting", &running));
+        }
+        let (title, label) = match unsaved.is_empty() {
+            true => ("Quit while work is running?", "Stop and quit"),
+            false => ("Unsaved changes", "Discard and quit"),
+        };
+        // held by the dialog, so gone when it closes
+        let asked = Rc::new(());
+        self.quit_asked = Some(Rc::downgrade(&asked));
+        crate::ui::confirm(title, text, "quit-cancel")
+            .action("quit-discard", label, crate::ui::ButtonKind::Danger, move |_, cx| {
+                let _ = &asked;
+                cx.quit()
+            })
             .open(window, cx);
         false
     }
@@ -2057,6 +2153,19 @@ impl Shell {
             self.open_terminal_panel(window, cx);
         }
         terminal.update(cx, |terminal, cx| terminal.run(cwd, title, commands, window, cx));
+        cx.notify();
+    }
+
+    /// An agent started a command in a terminal tab of `dir`: the panel opens when that worktree
+    /// is on screen, without taking the focus. Agentic mode and an open Git Log stay as they are.
+    pub(crate) fn reveal_terminal(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let shown = self.active.as_deref().is_some_and(|active| crate::app_tools::owns(active, dir));
+        if !shown || self.state.agentic_mode || self.state.terminal_open {
+            return;
+        }
+        self.bottom = BottomTool::Terminal;
+        self.state.terminal_open = true;
+        self.save_state(cx);
         cx.notify();
     }
 

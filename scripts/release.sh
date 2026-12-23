@@ -29,6 +29,15 @@ if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
   exit 1
 fi
 
+# Nothing else tests a release: CI does not run while the account is over its Actions limit.
+echo "Checking: clippy and the tests..."
+cargo clippy --quiet --locked --workspace --all-targets -- -D warnings || { echo "Clippy fails; nothing was released." >&2; exit 1; }
+cargo test --quiet --locked --workspace || { echo "Tests fail; nothing was released." >&2; exit 1; }
+if [ -n "$(git status --porcelain)" ]; then
+  echo "Files changed during the checks; nothing was released." >&2
+  exit 1
+fi
+
 # The first `version = ` is [workspace.package]'s; both crates take theirs from it.
 perl -0pi -e "s/^version = \"[^\"]*\"/version = \"$version\"/m" Cargo.toml
 if [ "$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)" != "$version" ]; then

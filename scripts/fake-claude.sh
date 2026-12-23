@@ -5,6 +5,8 @@
 #
 # The prompt text picks the scenario:
 #   ...error...   the turn fails ("Not logged in"), as a result with is_error
+#   ...hitlimit... the turn fails on the 5-hour limit, which resets FAKE_CLAUDE_RESET_IN seconds
+#                 (default 8100) from now
 #   ...crash...   the process writes to stderr and exits
 #   ...long...    streams text for about a minute; stop it with the Stop button
 #   ...deny...    a Bash call that is denied (permission_denials in the result)
@@ -99,6 +101,10 @@ while IFS= read -r line; do
     *error*)
       init
       echo '{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login","total_cost_usd":0}' ;;
+    *hitlimit*)
+      init
+      printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":%s,"status":"rejected"}}},"session_id":"%s"}\n' $(($(date +%s) + ${FAKE_CLAUDE_RESET_IN:-8100})) "$sid"
+      echo '{"type":"result","subtype":"success","is_error":true,"result":"You'"'"'ve hit your 5-hour limit · resets 12:30am (Europe/Amsterdam)","total_cost_usd":0}' ;;
     *crash*)
       init
       delta "Working "

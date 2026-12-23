@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tandom_core::api::{
-    is_command_name, local_moment, AgentEntry, ClaudeSettings, LocalMoment, ModelChoice, PastSession, Provider, SlashCommand, Sound,
+    is_command_name, local_moment, AgentEntry, ClaudeSettings, LocalMoment, ModelChoice, PastSession, Provider, RateWindow, SlashCommand, Sound,
     default_claude_model,
 };
 
@@ -880,6 +880,35 @@ pub fn resets_line(now_unix: u64, at_unix: u64) -> String {
     format!("{line} ({})", coming_label(local_moment(now_unix), local_moment(at_unix)))
 }
 
+/// When a usage limit starts over, on the user's clock: "18:30", "Fri 09:00".
+pub fn reset_clock(now_unix: u64, at_unix: u64) -> String {
+    coming_label(local_moment(now_unix), local_moment(at_unix))
+}
+
+/// The limit a turn failed on, going by the CLI's `message` ("You've hit your 5-hour limit ·
+/// resets 12:30am (Europe/Amsterdam)", v2.1.357), with when it starts over. `None` for another
+/// error, or when no window still to come fits: then there is no moment to wait for.
+pub fn limit_hit(message: &str, windows: &[RateWindow], now_unix: u64) -> Option<(String, u64)> {
+    let message = message.to_ascii_lowercase().replace('\u{2019}', "'");
+    if !message.contains("you've hit your") || !message.contains("limit") {
+        return None;
+    }
+    let coming = |window: &&RateWindow| window.resets_at.is_some_and(|at| at > now_unix);
+    let named = |window: &&RateWindow| match window.kind.as_str() {
+        "five_hour" => message.contains("5-hour"),
+        "seven_day" => message.contains("weekly"),
+        other => other.strip_prefix("seven_day_").is_some_and(|model| message.contains(model)),
+    };
+    // the week of one model goes before the week of all: "weekly" can be in both messages
+    let window = windows
+        .iter()
+        .filter(named)
+        .max_by_key(|window| window.kind.len())
+        .or_else(|| windows.iter().filter(coming).filter(|window| window.status.as_deref() == Some("rejected")).max_by_key(|window| window.resets_at))
+        .filter(coming)?;
+    Some((limit_label(&window.kind), window.resets_at?))
+}
+
 /// A moment still to come: "18:30" today, "Fri 09:00" on another day.
 fn coming_label(now: LocalMoment, at: LocalMoment) -> String {
     let clock = format!("{:02}:{:02}", at.hour, at.minute);
@@ -1058,7 +1087,7 @@ mod tests {
         sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
         CODEX_DEFAULT_MODEL_HINT, prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
     };
-    use super::{coming_label, compact_tokens, context_window, fraction, level, limit_label, percent, percent_left, resets_in, resets_line, Level};
+    use super::{coming_label, compact_tokens, context_window, fraction, level, limit_hit, limit_label, percent, percent_left, resets_in, resets_line, Level, RateWindow};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
     use super::{completion_trigger, matching_agents, matching_commands, PanelCommand, mention_path, mention_text, CompletionKind, Trigger};
     use tandom_core::api::{AgentEntry, SlashCommand};
@@ -1256,6 +1285,31 @@ mod tests {
         let at = |day, hour| LocalMoment { day, year: 1970, month: 1, date: 1, hour, minute: 5 };
         assert_eq!(coming_label(at(0, 9), at(0, 18)), "18:05");
         assert_eq!(coming_label(at(0, 22), at(1, 1)), "Fri 01:05");
+    }
+
+    #[test]
+    fn limits_that_stop_a_turn() {
+        let window = |kind: &str, resets_at, status: &str| RateWindow {
+            kind: kind.into(),
+            utilization: Some(1.),
+            resets_at,
+            status: Some(status.into()),
+        };
+        let five_hour = "You've hit your 5-hour limit · resets 12:30am (Europe/Amsterdam)";
+        let known = [window("five_hour", Some(200), "allowed"), window("seven_day", Some(900), "rejected"), window("seven_day_opus", Some(800), "allowed")];
+        // the one the message names, whatever the statuses say
+        assert_eq!(limit_hit(five_hour, &known, 100), Some(("5-hour limit".into(), 200)));
+        assert_eq!(limit_hit("You\u{2019}ve hit your weekly limit · resets Fri", &known, 100), Some(("Weekly limit".into(), 900)));
+        assert_eq!(limit_hit("You've hit your Opus weekly limit", &known, 100), Some(("Weekly limit (Opus)".into(), 800)));
+        // a name we do not know: the one that refused
+        assert_eq!(limit_hit("You've hit your usage limit", &known, 100), Some(("Weekly limit".into(), 900)));
+        // no moment to wait for
+        assert_eq!(limit_hit(five_hour, &known, 200), None);
+        assert_eq!(limit_hit(five_hour, &[window("five_hour", None, "rejected")], 100), None);
+        assert_eq!(limit_hit(five_hour, &[], 100), None);
+        // other errors
+        assert_eq!(limit_hit("Not logged in · Please run /login", &known, 100), None);
+        assert_eq!(limit_hit("Claude stopped: the turn limit was reached", &known, 100), None);
     }
 
     #[test]

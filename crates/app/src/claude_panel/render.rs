@@ -1048,6 +1048,7 @@ impl ClaudePanel {
         // -- how full the context is
         let usage = self.render_usage(session, roomy, cx);
 
+        let limit = self.render_limit(session, cx);
         let queue = self.render_queue(session, accent, cx);
         // with the changes next to the conversation, that panel has the tasks
         let todos = if self.beside.changes { None } else { self.render_todos(session, cx) };
@@ -1234,12 +1235,13 @@ impl ClaudePanel {
                     .child(action)
                     .child(self.measure_composer(cx)),
             );
-        match (todos, queue, questions, permission) {
-            (None, None, None, None) => card.into_any_element(),
+        match (todos, limit, queue, questions, permission) {
+            (None, None, None, None, None) => card.into_any_element(),
             // only the questions card gives way when the panel is too low for all of these
-            (todos, queue, questions, permission) => v_flex()
+            (todos, limit, queue, questions, permission) => v_flex()
                 .min_h_0()
                 .children(todos)
+                .children(limit)
                 .children(queue)
                 .children(questions)
                 .children(permission)
@@ -1285,6 +1287,48 @@ impl ClaudePanel {
         )
     }
 
+    /// The last turn failed on a usage limit: when that starts over, and a button to go on by
+    /// itself then.
+    fn render_limit(&self, session: &Session, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let limit = session.limit.as_ref().filter(|_| !session.running)?;
+        let key = session.key;
+        let at = logic::reset_clock(now_unix(), limit.resets_at);
+        let (text, button) = match (limit.over, limit.go_on) {
+            (true, _) => (format!("{} has reset", limit.label), "Continue".to_string()),
+            (false, true) => (format!("Continues when the {} resets at {at}", limit.label.to_lowercase()), "Cancel".to_string()),
+            (false, false) => (format!("{} reached", limit.label), format!("Continue at {at}")),
+        };
+        let button = ui::small_button("claude-limit-continue", button).on_click(cx.listener(move |this, _, window, cx| {
+            let Some(limit) = this.session_mut(key).and_then(|session| session.limit.as_mut()) else {
+                return;
+            };
+            if limit.over {
+                this.continue_after_limit(key, window, cx);
+            } else {
+                limit.go_on = !limit.go_on;
+            }
+            cx.notify();
+        }));
+        Some(
+            h_flex()
+                .id("claude-limit")
+                .flex_none()
+                .mx(self.side())
+                .mb_2()
+                .gap(px(8.))
+                .min_h(px(34.))
+                .pl(px(12.))
+                .pr(px(6.))
+                .py(px(4.))
+                .rounded(px(8.))
+                .bg(theme::raised())
+                .text_size(theme::font_small())
+                .child(div().flex_1().min_w_0().truncate().child(text))
+                .child(button)
+                .into_any_element(),
+        )
+    }
+
     /// The prompts waiting for the running turn, above the input: each can be edited in place,
     /// sent now (stopping the turn) or removed.
     pub(super) fn render_queue(&self, session: &Session, accent: Hsla, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1298,6 +1342,8 @@ impl ClaudePanel {
         let title = match () {
             _ if session.running => None,
             _ if session.queue_paused && session.turn == 0 => Some("On hold since Tandom was closed. Send now to go on"),
+            _ if session.queue_paused && session.limit.as_ref().is_some_and(|limit| limit.go_on) => Some("Sent once the usage limit has reset"),
+            _ if session.queue_paused && session.limit.is_some() => Some("On hold: the usage limit was reached"),
             _ if session.queue_paused => Some("On hold: the last turn was stopped or failed. Send now to go on"),
             _ if waiting => Some("Sent once you are done editing"),
             _ => None,

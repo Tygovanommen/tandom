@@ -631,7 +631,7 @@ impl NewWorkspaceDialog {
                     (assets::ICON_CLOSE, "edit-ws-remove")
                 };
                 // where a clone is says nothing new; what is about to happen to it does
-                let note = Some(note).filter(|_| ws.folder || row.removing || converting);
+                let note = (ws.folder || row.removing || converting).then_some(note);
                 div()
                     .flex()
                     .flex_col()

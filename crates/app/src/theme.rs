@@ -265,24 +265,31 @@ pub fn brighten(color: Hsla, factor: f32) -> Hsla {
 /// The colour that marks one workspace: its rail badge, tab underlines and primary buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceAccent {
+    /// What the picker calls it, and how a picked one is saved.
+    pub name: &'static str,
     /// Underlines, rings, primary buttons. 0xRRGGBB.
     pub color: u32,
     pub badge_bg: u32,
     pub badge_fg: u32,
 }
 
-const ACCENTS: &[WorkspaceAccent] = &[
-    WorkspaceAccent { color: AMBER, badge_bg: AMBER, badge_fg: ON_ACCENT },
-    WorkspaceAccent { color: 0xb9a5f5, badge_bg: 0x2a2440, badge_fg: 0xb9a5f5 },
-    WorkspaceAccent { color: 0x6fd0bd, badge_bg: 0x17302d, badge_fg: 0x6fd0bd },
-    WorkspaceAccent { color: 0x8dbdff, badge_bg: 0x1f3350, badge_fg: 0x8dbdff },
-    WorkspaceAccent { color: 0xf29bb0, badge_bg: 0x3d1f29, badge_fg: 0xf29bb0 },
+/// The colours a workspace can have.
+pub const ACCENTS: &[WorkspaceAccent] = &[
+    WorkspaceAccent { name: "Amber", color: AMBER, badge_bg: AMBER, badge_fg: ON_ACCENT },
+    WorkspaceAccent { name: "Violet", color: 0xb9a5f5, badge_bg: 0x2a2440, badge_fg: 0xb9a5f5 },
+    WorkspaceAccent { name: "Teal", color: 0x6fd0bd, badge_bg: 0x17302d, badge_fg: 0x6fd0bd },
+    WorkspaceAccent { name: "Blue", color: 0x8dbdff, badge_bg: 0x1f3350, badge_fg: 0x8dbdff },
+    WorkspaceAccent { name: "Rose", color: 0xf29bb0, badge_bg: 0x3d1f29, badge_fg: 0xf29bb0 },
 ];
 
 impl WorkspaceAccent {
     /// The accent of the workspace at `index` in the rail; the palette repeats.
     pub fn for_index(index: usize) -> WorkspaceAccent {
         ACCENTS[index % ACCENTS.len()]
+    }
+    /// The accent called `name`; `None` for one that does not exist.
+    pub fn named(name: &str) -> Option<WorkspaceAccent> {
+        ACCENTS.iter().copied().find(|accent| accent.name == name)
     }
     pub fn color(&self) -> Hsla {
         hsla(self.color)

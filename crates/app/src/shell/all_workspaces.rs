@@ -96,7 +96,7 @@ impl Shell {
                         n => format!("{n} worktrees"),
                     }
                 };
-                (ws_ix, ws.name.clone().into(), WorkspaceAccent::for_index(ws_ix), note.into(), active == Some(ws_ix))
+                (ws_ix, ws.name.clone().into(), self.workspace_accent(ws_ix), note.into(), active == Some(ws_ix))
             })
             .collect();
         let count = rows.len();

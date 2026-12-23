@@ -347,6 +347,12 @@ impl ClaudePanel {
         cx.notify();
     }
 
+    /// Another colour was picked for the workspace.
+    pub fn set_accent(&mut self, accent: u32, cx: &mut Context<Self>) {
+        self.ctx.accent = accent;
+        cx.notify();
+    }
+
     /// The workspace's project instructions changed; new sessions pick them up at once (an
     /// already-running session keeps whatever it was started with).
     pub fn set_project_instructions(&mut self, text: String, cx: &mut Context<Self>) {

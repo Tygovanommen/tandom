@@ -156,7 +156,7 @@ impl Shell {
     /// The badge of the workspace a ticket folder belongs to.
     pub(super) fn badge_for(&self, ticket_dir: &std::path::Path) -> Option<(SharedString, WorkspaceAccent)> {
         let (ws_ix, _) = self.find_ticket(ticket_dir)?;
-        Some((self.workspaces[ws_ix].name.clone().into(), WorkspaceAccent::for_index(ws_ix)))
+        Some((self.workspaces[ws_ix].name.clone().into(), self.workspace_accent(ws_ix)))
     }
 
     /// The card was clicked: go to the Claude session or ticket it is about, and close it.

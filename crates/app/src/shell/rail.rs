@@ -69,7 +69,7 @@ impl Shell {
         let view = cx.entity();
         let badges = self.rail_workspaces().into_iter().enumerate().map(|(rail, ws_ix)| {
             let ws = &self.workspaces[ws_ix];
-            let accent = WorkspaceAccent::for_index(ws_ix);
+            let accent = self.workspace_accent(ws_ix);
             let is_active = active == Some(ws_ix);
             let hover_view = view.clone();
             ui::fade(ui::eid("rail-workspace", rail), accent.badge_bg(), theme::brighten(accent.badge_bg(), 1.18))

@@ -29,7 +29,7 @@ pub(super) fn badge(name: &str, accent: WorkspaceAccent, size: Pixels, radius: P
 
 impl Shell {
     pub(super) fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let workspace = self.active_workspace().map(|(ix, ws)| (ws.name.clone(), WorkspaceAccent::for_index(ix)));
+        let workspace = self.active_workspace().map(|(ix, ws)| (ws.name.clone(), self.workspace_accent(ix)));
         // A plain folder that is no git checkout has no tickets: no ticket switcher, and its name
         // only once.
         let folder = self.active_workspace().is_some_and(|(_, ws)| !ws.has_tickets());

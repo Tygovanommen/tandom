@@ -61,6 +61,10 @@ pub struct AppState {
     /// [`Workspace::root`]. Missing: no project instructions for that workspace.
     #[serde(deserialize_with = "lenient")]
     pub project_instructions: BTreeMap<String, String>,
+    /// The colour picked for a workspace, by name ("Violet"); same keys. Missing: the colour of
+    /// its place in the list.
+    #[serde(deserialize_with = "lenient")]
+    pub workspace_colours: BTreeMap<String, String>,
     /// The Files panel is hidden.
     pub files_collapsed: bool,
     /// The Claude panel is hidden.
@@ -347,6 +351,7 @@ impl Default for AppState {
             active_session: BTreeMap::new(),
             claude: ClaudeSettings::default(),
             project_instructions: BTreeMap::new(),
+            workspace_colours: BTreeMap::new(),
             ui: UiSettings::default(),
             rail: Vec::new(),
             folders: Vec::new(),
@@ -414,6 +419,11 @@ impl AppState {
         let count = self.sessions_for(ticket_dir).len();
         let stored = self.active_session.get(&AppState::key(ticket_dir)).copied().unwrap_or(0);
         (count > 0).then_some(if stored < count { stored } else { 0 })
+    }
+
+    /// The colour picked for a workspace; `None` when none was.
+    pub fn workspace_colour_for(&self, workspace_root: &Path) -> Option<&str> {
+        self.workspace_colours.get(&AppState::key(workspace_root)).map(String::as_str)
     }
 
     /// The instructions added to every session of a workspace; empty when there are none.
@@ -852,6 +862,18 @@ mod tests {
         assert_eq!(load_from(&file).open_tabs.len(), 0);
         std::fs::write(&file, r#"{"terminalHeight": "tall", "openTabs": ["/x"]}"#).unwrap();
         assert_eq!(load_from(&file).open_tabs.len(), 1); // a bad value does not lose the rest
+    }
+
+    #[test]
+    fn a_picked_workspace_colour_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        let mut state = AppState::default();
+        state.workspace_colours.insert(AppState::key(Path::new("/x/acme")), "Violet".to_string());
+        save_to(&state, &file).unwrap();
+        let loaded = load_from(&file);
+        assert_eq!(loaded.workspace_colour_for(Path::new("/x/acme")), Some("Violet"));
+        assert_eq!(loaded.workspace_colour_for(Path::new("/x/other")), None);
     }
 
     #[test]

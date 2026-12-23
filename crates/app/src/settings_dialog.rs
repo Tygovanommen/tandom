@@ -45,6 +45,8 @@ pub enum SettingsEvent {
     /// "Edit workspace…" was clicked: close Settings and open the Edit workspace dialog of the
     /// open workspace (its repos, their setup commands, the issue tracker link).
     EditWorkspace,
+    /// A colour was picked for the open workspace, by name ([`theme::WorkspaceAccent::named`]).
+    WorkspaceColour(&'static str),
     /// Signed in, out or to another git account: ask about pull requests again.
     GitAccounts,
 }
@@ -57,6 +59,8 @@ pub struct OpenWorkspace {
     /// Its repos' names, in config order.
     pub repos: Vec<String>,
     pub issue_url: Option<String>,
+    /// The name of its colour.
+    pub colour: &'static str,
 }
 
 /// The dialog's size; it shrinks with a small window.
@@ -169,6 +173,9 @@ impl Page {
                 "directory",
                 "workspace.json",
                 "This workspace",
+                "Colour",
+                "Color",
+                "Finder",
                 "Edit workspace",
                 "Git",
                 "Repos",
@@ -1293,7 +1300,14 @@ impl SettingsDialog {
             .child(line(
                 ui::short_path(&self.projects_dir),
                 status,
-                ui::button("settings-browse", "Change…", ui::ButtonKind::Secondary, false).on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(
+                        ui::ghost_button("settings-reveal-dir", if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in files" })
+                            .on_click(cx.listener(|this, _, _, cx| cx.open_with_system(&this.projects_dir))),
+                    )
+                    .child(ui::button("settings-browse", "Change…", ui::ButtonKind::Secondary, false).on_click(cx.listener(|this, _, window, cx| this.browse(window, cx)))),
             ))
             .when(typing, |folder| {
                 folder.child(
@@ -1332,7 +1346,7 @@ impl SettingsDialog {
         };
         if open.folder {
             let about = hint("A git checkout opened as a folder. Its setup command runs in each new worktree.", theme::muted());
-            return vec![line("Setup command", about, edit("settings-edit-workspace", "Edit workspace…", cx))];
+            return vec![self.colour_row(open.colour, cx), line("Setup command", about, edit("settings-edit-workspace", "Edit workspace…", cx))];
         }
         let repos = if open.repos.is_empty() { "None yet.".to_string() } else { open.repos.join(", ") };
         let (issue, change) = match &open.issue_url {
@@ -1340,9 +1354,37 @@ impl SettingsDialog {
             None => ("Not set. Worktrees named after a ticket can link to it.".to_string(), "Add…"),
         };
         vec![
+            self.colour_row(open.colour, cx),
             line("Repos", hint(repos, theme::muted()).truncate(), edit("settings-edit-workspace", "Edit workspace…", cx)),
             line("Issue tracker", hint(issue, theme::muted()).truncate(), edit("settings-edit-issue", change, cx)),
         ]
+    }
+
+    /// The colours the open workspace can have, a ring around the one it has.
+    fn colour_row(&self, current: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let dots = theme::ACCENTS.iter().map(|accent| {
+            let name = accent.name;
+            ui::clickable(SharedString::from(format!("settings-colour-{}", name.to_ascii_lowercase())))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded_full()
+                .border_2()
+                .border_color(if name == current { theme::text() } else { gpui_kit::transparent_black() })
+                .cursor_pointer()
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx))
+                .child(div().size(px(18.)).rounded_full().bg(accent.color()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(open) = &mut this.open_workspace {
+                        open.colour = name;
+                    }
+                    cx.emit(SettingsEvent::WorkspaceColour(name));
+                    cx.notify();
+                }))
+        });
+        let dots = div().flex().items_center().gap(px(4.)).children(dots);
+        setting_row("Colour", "Marks the workspace in the rail and on the main button.", dots)
     }
 
     // ----- git accounts -------------------------------------------------------------------------

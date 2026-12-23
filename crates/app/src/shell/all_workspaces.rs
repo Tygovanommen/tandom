@@ -78,7 +78,7 @@ impl Shell {
         let active = self.active_workspace().map(|(ix, _)| ix);
         let selected = self.all_selected.min(hits.len().saturating_sub(1));
         let total = self.workspaces.len();
-        let editable = self.active_workspace().is_some_and(|(_, ws)| !ws.folder || ws.has_tickets());
+        let editable = self.active_workspace().is_some_and(|(_, ws)| Self::can_edit_workspace(ws));
         let rows: Vec<(usize, SharedString, WorkspaceAccent, SharedString, bool)> = hits
             .iter()
             .map(|&ws_ix| {
@@ -178,7 +178,11 @@ impl Shell {
                     ui::menu_row("workspace-edit", false)
                         .child(ui::glyph(assets::ICON_PENCIL, px(13.), theme::text_soft()))
                         .child(div().flex_1().child(format!("Edit {}…", self.active_workspace().map(|(_, ws)| ws.name.as_str()).unwrap_or("workspace"))))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_edit_workspace(window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some((ws_ix, _)) = this.active_workspace() {
+                                this.open_edit_workspace(ws_ix, window, cx);
+                            }
+                        })),
                 )
             })
             .child(

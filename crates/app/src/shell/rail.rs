@@ -2,7 +2,7 @@
 //! active one ringed, a dot when Claude finished there; clicking the active one reopens a
 //! collapsed Files panel), the "New workspace" (+), Terminal and Git buttons and the settings gear.
 //! Every workspace, Open folder and Clone repository are in the workspace switcher's menu. Hovering a badge shows a card with the workspace's name, tickets and repos;
-//! right-clicking it offers to close the workspace.
+//! right-clicking it offers its colours, Edit workspace and Close.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -320,10 +320,26 @@ impl Shell {
     pub(super) fn render_rail_menu(&self, rail: usize, at: Point<Pixels>, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ws_ix = *self.rail_workspaces().get(rail)?;
         let ws = self.workspaces.get(ws_ix)?;
+        let view = cx.entity();
+        let colours = ui::colour_dots("rail-colour", self.workspace_accent(ws_ix).name, move |name, _, cx| {
+            view.update(cx, |this, cx| {
+                this.close_menu(cx);
+                this.set_workspace_colour(ws_ix, name, cx);
+            })
+        });
         let menu = ui::popup()
             .w(px(220.))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
             .child(ui::menu_title(ws.name.clone()))
+            .child(colours.px(px(6.)).pb(px(2.)))
+            .child(ui::menu_separator())
+            .when(Self::can_edit_workspace(ws), |menu| {
+                menu.child(
+                    ui::menu_row("rail-edit", false)
+                        .child(div().flex_1().child("Edit workspace…"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_edit_workspace(ws_ix, window, cx))),
+                )
+            })
             .child(
                 ui::menu_row("rail-close", false)
                     .child(div().flex_1().child("Close"))

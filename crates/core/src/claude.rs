@@ -211,7 +211,7 @@ use wait_timeout::ChildExt;
 
 use base64::Engine;
 
-use crate::agent::{clean_model, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions, Question, QuestionOption, RateWindow};
+use crate::agent::{clean_model, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions, Provider, Question, QuestionOption, RateWindow};
 use crate::skills::{is_command_name, AgentEntry, Catalog, SlashCommand};
 use crate::proc::{collect_stderr, join_within, lock, terminate_owned, TERM_GRACE};
 use crate::state::{ClaudeConnection, McpServerConfig};
@@ -896,6 +896,20 @@ pub fn env_to_remove(connection: ClaudeConnection) -> &'static [&'static str] {
     }
 }
 
+/// Sets up who the CLI talks to and how it signs in there: Anthropic as `connection` says, or
+/// DeepSeek. Fails when the key for that is missing.
+pub(crate) fn apply_account(command: &mut std::process::Command, provider: Provider, connection: ClaudeConnection) -> Result<(), String> {
+    let deepseek = provider == Provider::DeepSeek;
+    // with Claude's own login no key may be left; the key of one is never for the other
+    for name in env_to_remove(if deepseek { ClaudeConnection::Login } else { connection }) {
+        command.env_remove(name);
+    }
+    if deepseek {
+        command.envs(crate::deepseek::environment()?);
+    }
+    Ok(())
+}
+
 /// What a CLI process is started with, apart from the conversation and the folders. A change of
 /// any of it takes a restart (with `--resume`) before the next turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1222,6 +1236,7 @@ struct Shared {
     config: Config,
     cwd: PathBuf,
     add_dirs: Vec<PathBuf>,
+    provider: Provider,
     connection: ClaudeConnection,
     /// Fixed for the session's whole life, like `add_dirs`: see [`ClaudeOptions::system_prompt_addition`].
     system_prompt_addition: Option<String>,
@@ -1316,6 +1331,7 @@ impl Session {
             config,
             cwd: cwd.to_path_buf(),
             add_dirs: options.add_dirs.clone(),
+            provider: options.provider,
             connection: options.connection,
             system_prompt_addition: options.system_prompt_addition.clone().filter(|a| !a.trim().is_empty()),
             mcp_servers: options.mcp_servers.clone(),
@@ -1510,6 +1526,10 @@ impl Session {
     /// The session id for `resume` next time: the one given to `start`, else the first one the
     /// CLI reported. `None` until it is known: for a new conversation the id arrives later, as
     /// the `SessionStarted` event.
+    pub fn provider(&self) -> Provider {
+        self.shared.provider
+    }
+
     pub fn session_id(&self) -> Option<String> {
         self.shared.first_id.get().cloned()
     }
@@ -1577,6 +1597,8 @@ impl Shared {
                     ClaudeEvent::Done { ok, cost_usd, denied_tools } => {
                         state.busy = false;
                         state.interrupted = false;
+                        // the CLI counts with Claude's prices
+                        let cost_usd = cost_usd.filter(|_| self.provider == Provider::Claude);
                         out.push(ClaudeEvent::Done { ok: ok && !ends_interrupted_turn, cost_usd, denied_tools });
                     }
                     // The error text of a turn the user stopped is not news.
@@ -1721,9 +1743,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for name in env_to_remove(shared.connection) {
-        command.env_remove(name);
-    }
+    apply_account(&mut command, shared.provider, shared.connection)?;
     // without it the CLI offers the current models no task list in a `-p` run
     command.env(crate::todos::ENABLE_ENV, "1");
     command.envs(crate::isolate::variables(&shared.cwd));
@@ -1827,7 +1847,7 @@ fn read_stdout(
 /// A thread that writes the lines it is sent to `stdin`, so that nobody who sends one waits for
 /// the CLI to read it: a prompt with a picture is far larger than a pipe holds, and a CLI that
 /// just started reads nothing yet. Stdin closes when the sender is dropped.
-fn line_writer(mut stdin: ChildStdin) -> std::io::Result<Sender<String>> {
+pub(crate) fn line_writer(mut stdin: ChildStdin) -> std::io::Result<Sender<String>> {
     let (sender, lines) = channel::<String>();
     std::thread::Builder::new().name("claude-stdin".into()).spawn(move || {
         for mut line in lines {

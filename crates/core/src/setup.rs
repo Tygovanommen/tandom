@@ -27,12 +27,14 @@ pub struct SetupCheck {
     pub git: ToolCheck,
     pub claude: ToolCheck,
     pub codex: ToolCheck,
+    /// Another agent is installed; whether it is signed in shows with its first prompt.
+    pub other_agent: bool,
 }
 
 impl SetupCheck {
     /// Git and at least one agent are ready: nothing to set up.
     pub fn complete(&self) -> bool {
-        self.git.ready() && (self.claude.ready() || self.codex.ready())
+        self.git.ready() && (self.claude.ready() || self.codex.ready() || self.other_agent)
     }
 }
 
@@ -47,6 +49,8 @@ pub fn check(connection: ClaudeConnection) -> SetupCheck {
             signed_in: claude_signed_in(&home, claude_dir.as_deref(), connection, crate::agent::api_key_in_env()),
         },
         codex: ToolCheck { program: crate::codex::find_program(), signed_in: codex_signed_in(&crate::codex::codex_home()) },
+        other_agent: crate::acp::AGENTS.iter().any(|agent| agent.provider.find_program().is_some())
+            || (crate::env::deepseek_key().is_some() && crate::env::find("claude").is_some()),
     }
 }
 
@@ -107,7 +111,7 @@ mod tests {
     #[test]
     fn complete_needs_git_and_one_ready_agent() {
         let tool = |found: bool, signed_in: bool| ToolCheck { program: found.then(|| PathBuf::from("/bin/x")), signed_in };
-        let check = |git, claude, codex| SetupCheck { git, claude, codex };
+        let check = |git, claude, codex| SetupCheck { git, claude, codex, other_agent: false };
         assert!(check(tool(true, true), tool(true, true), tool(false, false)).complete());
         assert!(check(tool(true, true), tool(false, false), tool(true, true)).complete());
         assert!(!check(tool(true, true), tool(true, false), tool(false, false)).complete());

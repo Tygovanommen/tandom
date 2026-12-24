@@ -9,7 +9,7 @@
 //!
 //! Testing hook: when the environment variable `WS_CLAUDE_CLI` holds a path, that program is run
 //! instead of the `claude` on the PATH (`scripts/fake-claude.sh` is a scripted stand-in);
-//! `WS_CODEX_CLI` does the same for `codex`.
+//! `WS_CODEX_CLI` does the same for `codex`, `WS_COPILOT_CLI` for `copilot`, and so on.
 
 #[path = "claude_panel/agents.rs"]
 mod agents;
@@ -164,8 +164,6 @@ pub struct ClaudePanel {
     next_key: u64,
     /// The CLI to run instead of the one on the PATH (`WS_CLAUDE_CLI`).
     program: Option<PathBuf>,
-    /// The same for Codex (`WS_CODEX_CLI`).
-    codex_program: Option<PathBuf>,
     /// Every agent's models (some, like Codex's, read from a file of its CLI): read off the UI
     /// thread when the panel opens and each time the model picker opens.
     agent_models: Vec<(Provider, Vec<ModelChoice>)>,
@@ -247,6 +245,11 @@ impl Drop for ClaudePanel {
     }
 }
 
+/// The program that stands in for the CLI of `provider` in tests: `WS_CODEX_CLI`, `WS_KIMI_CLI`, …
+fn stand_in(provider: Provider) -> Option<PathBuf> {
+    std::env::var_os(format!("WS_{}_CLI", provider.name().to_ascii_uppercase())).filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
 impl ClaudePanel {
     pub fn new(ctx: PanelContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut panel = ClaudePanel {
@@ -255,7 +258,6 @@ impl ClaudePanel {
             active: 0,
             next_key: 0,
             program: std::env::var_os("WS_CLAUDE_CLI").filter(|path| !path.is_empty()).map(PathBuf::from),
-            codex_program: std::env::var_os("WS_CODEX_CLI").filter(|path| !path.is_empty()).map(PathBuf::from),
             agent_models: Vec::new(),
             claude_cli_version: None,
             history: Vec::new(),
@@ -315,7 +317,7 @@ impl ClaudePanel {
         let options = ClaudeOptions { connection: self.settings.connection, program: self.program.clone(), ..Default::default() };
         cx.spawn(async move |this, cx| {
             Self::show_models(&this, cx).await;
-            cx.background_spawn(async move { api::refresh_claude_models(&options, updated) }).await;
+            cx.background_spawn(async move { api::refresh_models(&options, updated) }).await;
             Self::show_models(&this, cx).await;
         })
         .detach();
@@ -1119,10 +1121,7 @@ impl ClaudePanel {
             add_dirs: self.ctx.add_dirs.iter().cloned().chain([logic::attachments_dir()]).collect(),
             permission_mode: Some(self.mode_of(info).to_string()),
             connection: self.settings.connection,
-            program: match info.provider {
-                Provider::Claude => self.program.clone(),
-                Provider::Codex => self.codex_program.clone(),
-            },
+            program: if info.provider.runs_claude_code() { self.program.clone() } else { stand_in(info.provider) },
             system_prompt_addition: (!parts.is_empty()).then(|| parts.join("\n\n")),
             mcp_servers: {
                 // Tandom's own (its browser and terminals), when the app serves them; a server
@@ -1534,7 +1533,7 @@ impl ClaudePanel {
             }
         }
         if logic::login_needed(&message) {
-            session.attention = Some(logic::login_reason(session.info.provider).to_string());
+            session.attention = Some(logic::login_reason(session.info.provider));
         }
         session.items.push(Item::Error(message.into()));
         let end = end_turn(session, &settings, false, &[]);
@@ -1692,11 +1691,11 @@ impl ClaudePanel {
     /// so they start the new one (and resume) before their next turn. Returns whether there was
     /// such a session.
     pub fn cli_updated(&mut self, provider: Provider, cx: &mut Context<Self>) -> bool {
-        if provider == Provider::Claude {
+        if provider != Provider::Codex {
             self.refresh_models(true, cx);
         }
         let mut any = false;
-        for session in self.sessions.iter_mut().filter(|session| session.info.provider == provider && session.claude.is_some()) {
+        for session in self.sessions.iter_mut().filter(|session| (session.info.provider == provider || (provider == Provider::Claude && session.info.provider.runs_claude_code())) && session.claude.is_some()) {
             session.stale = true;
             any = true;
         }

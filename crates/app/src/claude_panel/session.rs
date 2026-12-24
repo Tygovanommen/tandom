@@ -637,7 +637,7 @@ impl ClaudePanel {
             ClaudeEvent::Error(message) => {
                 session.streaming = None;
                 if logic::login_needed(&message) {
-                    session.attention = Some(logic::login_reason(session.info.provider).to_string());
+                    session.attention = Some(logic::login_reason(session.info.provider));
                 }
                 let known = cx.try_global::<ClaudeUsage>().map(|usage| usage.limits.as_slice()).unwrap_or_default();
                 limit_hit = logic::limit_hit(&message, known, now_unix());

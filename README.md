@@ -34,8 +34,10 @@ so the project is ready to run. Give worktrees their own ports and database, and
 of them at the same time.
 
 **Build.** Ask Claude for a change and it works in backend and frontend in the same conversation. It
-runs the [Claude Code](https://code.claude.com) or [Codex](https://github.com/openai/codex) CLI you
-already have, with your own login. The terminal opens a tab in each repo, and a browser tab lets you,
+runs the agent CLI you already have, with your own login: [Claude Code](https://code.claude.com),
+[Codex](https://github.com/openai/codex), [GitHub Copilot](https://github.com/features/copilot/cli/),
+[Kimi Code](https://github.com/MoonshotAI/kimi-code), [Antigravity](https://antigravity.google/docs/cli), or
+DeepSeek in Claude Code with an API key. The terminal opens a tab in each repo, and a browser tab lets you,
 and Claude, see the result. Point at an element on the page to ask about exactly that. *Undo* on a turn puts its files back, in every repo at once.
 
 **Review.** Go through the changes side by side, leave out what does not belong, and commit. A
@@ -53,8 +55,7 @@ checks, answer comments and merge without leaving the window. *Finish* then remo
 ### 1. Install
 
 You need a Mac with Apple silicon, git, and
-[Claude Code](https://code.claude.com) or [Codex](https://github.com/openai/codex) for the Claude
-panel. Pull requests on GitHub and GitLab also need the [`gh`](https://cli.github.com) or
+at least one of the agents above for the Claude panel (`DEEPSEEK_API_KEY` in your shell profile for DeepSeek). Pull requests on GitHub and GitLab also need the [`gh`](https://cli.github.com) or
 [`glab`](https://gitlab.com/gitlab-org/cli) CLI; Tandom signs in to them for you.
 
 Download `Tandom-macos-arm64.dmg` from the
@@ -166,7 +167,7 @@ licences are next to the files in `crates/app/assets/`. The packaged app holds t
 all libraries: *Settings → About → Third-party licences*.
 
 Tandom is an independent project. It is not affiliated with, endorsed by or sponsored by Anthropic,
-OpenAI, JetBrains, GitHub, GitLab, Atlassian, Bitwarden, 1Password or Proton. Their names and logos are
+OpenAI, DeepSeek, Moonshot AI, Google, JetBrains, GitHub, GitLab, Atlassian, Bitwarden, 1Password or Proton. Their names and logos are
 trademarks of their owners, and only show which product is meant.
 
 Tandom is released under the [MIT license](LICENSE).

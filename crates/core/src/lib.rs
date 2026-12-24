@@ -1,5 +1,6 @@
 //! Logic for the Tandom app. No GUI code in this crate.
 
+pub mod acp;
 pub mod agent;
 pub mod api;
 pub mod config;
@@ -24,6 +25,7 @@ pub mod claude_models;
 pub mod cli;
 pub mod commit_message;
 pub mod codex;
+pub mod deepseek;
 pub mod copy;
 mod crash;
 pub mod diff;

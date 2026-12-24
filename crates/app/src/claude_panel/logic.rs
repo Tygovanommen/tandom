@@ -603,12 +603,9 @@ pub struct PickerLabel {
     pub hint: String,
 }
 
-/// The tooltip of a Codex session's model button on "Default": the CLI does not say which.
-pub const CODEX_DEFAULT_MODEL_HINT: &str = "Codex's own default model";
-
 /// The label of the model button: `chosen` is the session's model, `resolved` the model id the
 /// CLI last reported, `models` the provider's picker list. A Claude session always runs on a
-/// concrete model: with none chosen it is the CLI's default ([`default_claude_model`]). Only Codex keeps
+/// concrete model: with none chosen it is the CLI's default ([`default_claude_model`]). The others keep
 /// a "Default", named once the CLI reports what it stands for.
 pub fn picker_label(
     provider: Provider,
@@ -633,25 +630,16 @@ pub fn picker_label(
                 detail: resolved.map(friendly_model),
                 hint: match resolved {
                     Some(id) => format!("{}'s default model, currently {id}", provider.cli_name()),
-                    None => CODEX_DEFAULT_MODEL_HINT.to_string(),
+                    None => format!("{}'s own default model", provider.cli_name()),
                 },
             }
         }
     }
 }
 
-/// What the shell is told when the CLI says it is not signed in.
-pub const LOGIN_REASON: &str = "Claude Code is not logged in. Run claude in a terminal and use /login.";
-
-/// What the shell is told when the Codex CLI says it is not signed in.
-pub const CODEX_LOGIN_REASON: &str = "Codex is not logged in. Run codex login in a terminal.";
-
-/// [`LOGIN_REASON`] for `provider`.
-pub fn login_reason(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => LOGIN_REASON,
-        Provider::Codex => CODEX_LOGIN_REASON,
-    }
+/// What the shell is told when the CLI of `provider` says it is not signed in.
+pub fn login_reason(provider: Provider) -> String {
+    format!("{} is not logged in. {}", provider.cli_name(), provider.sign_in_hint())
 }
 
 /// Whether an error text of the CLI means that it is not signed in (or its key is refused), so
@@ -660,6 +648,8 @@ pub fn login_needed(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     [
         "not logged in",
+        "needs an api key",
+        "api key not valid",
         "/login",
         "codex login",
         "invalid api key",
@@ -686,7 +676,7 @@ pub fn turn_seconds(took: Duration) -> u64 {
     (took.as_millis() as u64 + 500) / 1000
 }
 
-/// Every provider's permission modes (their ids do not overlap).
+/// Every provider's permission modes. The same id means the same mode with each.
 fn all_permission_modes() -> impl Iterator<Item = tandom_core::api::PermissionChoice> {
     Provider::ALL.into_iter().flat_map(tandom_core::api::permission_modes_for)
 }
@@ -1095,7 +1085,7 @@ mod tests {
         history_day, history_rows, history_when, moment_label, HistoryRow, link_file, split_line, ago, denied_reason, effort_hint, effort_label, friendly_model, login_needed,
         pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
         sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
-        CODEX_DEFAULT_MODEL_HINT, prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
+        prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
     };
     use super::{coming_label, compact_tokens, context_window, fraction, level, limit_hit, limit_label, percent, percent_left, resets_in, resets_line, Level, RateWindow};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, short_changes_title, line_totals, repo_list, Change, ToolLine};
@@ -1497,7 +1487,7 @@ mod tests {
             ModelChoice { id: Some("gpt-6-luna".into()), label: "GPT-6-Luna".into() },
         ];
         let default = picker_label(Provider::Codex, &codex, None, None);
-        assert_eq!((default.main.as_str(), default.detail.as_deref(), default.hint.as_str()), ("Default", None, CODEX_DEFAULT_MODEL_HINT));
+        assert_eq!((default.main.as_str(), default.detail.as_deref(), default.hint.as_str()), ("Default", None, "Codex's own default model"));
         let resolved = picker_label(Provider::Codex, &codex, None, Some("gpt-6-luna"));
         assert_eq!((resolved.main.as_str(), resolved.detail.as_deref()), ("Default", Some("gpt-6-luna")));
         assert_eq!(picker_label(Provider::Codex, &codex, Some("gpt-6-luna"), None).main, "GPT-6-Luna");

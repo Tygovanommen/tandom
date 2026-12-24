@@ -1,6 +1,6 @@
 //! The welcome screen, in place of the ticket while no workspace is open: what Tandom is, the
 //! ways to start (new workspace, clone, open a folder, or pick one of the workspaces found), and
-//! a checklist of what it needs on this computer (git, and Claude Code or Codex signed in).
+//! a checklist of what it needs on this computer (git, and an agent such as Claude Code or Codex).
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -184,8 +184,8 @@ fn action(
 fn render_setup(setup: &SetupCheck, cx: &mut Context<Shell>) -> AnyElement {
     let rows = [
         tool_row("welcome-setup-git", "Git", &setup.git, "Tandom runs git for everything", "", "https://git-scm.com/downloads"),
-        tool_row("welcome-setup-claude", "Claude Code", &setup.claude, "You need only one of the two", "Run `claude` in a terminal, or pick the API key in Settings", "https://code.claude.com"),
-        tool_row("welcome-setup-codex", "Codex", &setup.codex, "You need only one of the two", "Run `codex login` in a terminal", "https://github.com/openai/codex"),
+        tool_row("welcome-setup-claude", "Claude Code", &setup.claude, "You need only one agent", "Run `claude` in a terminal, or pick the API key in Settings", "https://code.claude.com"),
+        tool_row("welcome-setup-codex", "Codex", &setup.codex, "You need only one agent", "Run `codex login` in a terminal", "https://github.com/openai/codex"),
     ];
     div()
         .flex()

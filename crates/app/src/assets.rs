@@ -67,10 +67,9 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
     ]
 );
 
-/// The marks of the coding agents the Claude panel runs (Claude Code, OpenAI's Codex), single
-/// colour, from `@lobehub/icons-static-svg` 1.107.0 (MIT; the marks belong to Anthropic and
-/// OpenAI). Only the path data was kept.
-const PROVIDER_ICONS: &[(&str, &[u8])] = embed!("icons", ["claude", "tandom", "openai"]);
+/// The marks of the coding agents the Claude panel runs (Claude Code, Codex, Copilot, …), single
+/// colour, from `@lobehub/icons-static-svg` 1.107.0 (MIT; the marks belong to their makers). Only the path data was kept.
+const PROVIDER_ICONS: &[(&str, &[u8])] = embed!("icons", ["claude", "tandom", "openai", "copilot", "deepseek", "kimi", "antigravity"]);
 
 /// More of gpui-kit's own Lucide set (ISC licence) that its default bundle leaves out, needed by
 /// the in-app browser: zoom, downloads, clearing the cache.
@@ -251,3 +250,8 @@ pub const ICON_CLAUDE: &str = "icons/claude.svg";
 pub const ICON_TANDOM: &str = "icons/tandom.svg";
 /// OpenAI's mark, for Codex sessions.
 pub const ICON_OPENAI: &str = "icons/openai.svg";
+/// The marks of the other agents.
+pub const ICON_COPILOT: &str = "icons/copilot.svg";
+pub const ICON_DEEPSEEK: &str = "icons/deepseek.svg";
+pub const ICON_KIMI: &str = "icons/kimi.svg";
+pub const ICON_ANTIGRAVITY: &str = "icons/antigravity.svg";

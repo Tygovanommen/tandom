@@ -1,6 +1,6 @@
 //! The coding agents a session can run (Claude Code, Codex): which one, how to start it, what it
-//! reports, and the pickers' choices. [`ClaudeSession`] runs either; the CLIs themselves are
-//! driven by [`crate::claude`] and [`crate::codex`].
+//! reports, and the pickers' choices. [`ClaudeSession`] runs any of them; the CLIs themselves are
+//! driven by [`crate::claude`] (also for DeepSeek), [`crate::codex`] and [`crate::acp`] (the rest).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,8 @@ use crate::{
 /// Which coding agent a session talks to. Each runs its own CLI with its own login; a
 /// conversation stays with the provider it was started with.
 ///
-/// To add an agent: a variant here and in [`Provider::ALL`], the match arms the compiler then
+/// To add an agent that speaks the Agent Client Protocol: a row in [`crate::acp::AGENTS`], a
+/// variant here and its texts. For any other: a variant here and in [`Provider::ALL`], the match arms the compiler then
 /// asks for (its texts below, [`models_for`], [`efforts_for`], [`permission_modes_for`],
 /// [`ClaudeSession::start`]), a module that runs its CLI and gives [`ClaudeEvent`]s (as
 /// [`crate::codex`]), and its mark in the app's assets (`provider_mark_path`). The settings page
@@ -33,81 +34,153 @@ pub enum Provider {
     Claude,
     /// OpenAI's Codex CLI (`codex`), signed in with a ChatGPT account or an OpenAI API key.
     Codex,
+    /// GitHub's Copilot CLI (`copilot`), through [`crate::acp`].
+    Copilot,
+    /// DeepSeek's models in Claude Code, see [`crate::deepseek`].
+    #[serde(rename = "deepseek")]
+    DeepSeek,
+    /// Moonshot AI's Kimi Code (`kimi`), through [`crate::acp`].
+    Kimi,
+    /// Google's Antigravity CLI (`agy`), through [`crate::acp`].
+    Antigravity,
+}
+
+/// The texts about a provider.
+struct Texts {
+    name: &'static str,
+    cli_name: &'static str,
+    vendor: &'static str,
+    about: &'static str,
+    sign_in: &'static str,
+    not_found: &'static str,
 }
 
 impl Provider {
     /// Every provider, in the order the pickers list them.
-    pub const ALL: [Provider; 2] = [Provider::Claude, Provider::Codex];
+    pub const ALL: [Provider; 6] =
+        [Provider::Claude, Provider::Codex, Provider::Copilot, Provider::DeepSeek, Provider::Kimi, Provider::Antigravity];
+
+    fn texts(self) -> Texts {
+        match self {
+            Provider::Claude => Texts {
+                name: "Claude",
+                cli_name: "Claude Code",
+                vendor: "Anthropic",
+                about: "Anthropic's Claude Code CLI, with your Claude subscription or an API key.",
+                sign_in: "Run claude once in a terminal and use /login.",
+                not_found: crate::claude::NOT_FOUND,
+            },
+            Provider::Codex => Texts {
+                name: "Codex",
+                cli_name: "Codex",
+                vendor: "OpenAI",
+                about: "OpenAI's Codex CLI, with your ChatGPT account. Install it, or use the copy in the ChatGPT app.",
+                sign_in: "Run codex login once in a terminal.",
+                not_found: crate::codex::NOT_FOUND,
+            },
+            Provider::Copilot => Texts {
+                name: "Copilot",
+                cli_name: "GitHub Copilot",
+                vendor: "GitHub",
+                about: "GitHub's Copilot CLI, with your Copilot subscription.",
+                sign_in: "Run copilot login once in a terminal.",
+                not_found: "GitHub Copilot CLI not found; install it (npm install -g @github/copilot), then run `copilot login` once",
+            },
+            Provider::DeepSeek => Texts {
+                name: "DeepSeek",
+                cli_name: "DeepSeek",
+                vendor: "DeepSeek",
+                about: "DeepSeek's models in the Claude Code CLI, with a DeepSeek API key.",
+                sign_in: "Add export DEEPSEEK_API_KEY=... to your shell profile (~/.zshrc) and restart Tandom.",
+                not_found: "DeepSeek runs in the Claude Code CLI, which was not found; install Claude Code",
+            },
+            Provider::Kimi => Texts {
+                name: "Kimi",
+                cli_name: "Kimi Code",
+                vendor: "Moonshot AI",
+                about: "Moonshot AI's Kimi Code CLI, with your Kimi account.",
+                sign_in: "Run kimi login once in a terminal.",
+                not_found: "Kimi Code CLI not found; install it (npm install -g @moonshot-ai/kimi-code), then run `kimi login` once",
+            },
+            Provider::Antigravity => Texts {
+                name: "Antigravity",
+                cli_name: "Antigravity",
+                vendor: "Google",
+                about: "Google's Antigravity CLI, with your Google account.",
+                sign_in: "Run agy login once in a terminal.",
+                not_found: "Antigravity CLI not found; install it (antigravity.google/docs/cli), then run `agy login` once",
+            },
+        }
+    }
 
     /// The short name: "Claude", "Codex".
     pub fn name(self) -> &'static str {
-        match self {
-            Provider::Claude => "Claude",
-            Provider::Codex => "Codex",
-        }
+        self.texts().name
     }
 
     /// The CLI's name in texts about it: "Claude Code", "Codex".
     pub fn cli_name(self) -> &'static str {
-        match self {
-            Provider::Claude => "Claude Code",
-            Provider::Codex => "Codex",
-        }
+        self.texts().cli_name
     }
 
     /// Who makes it: "Anthropic", "OpenAI".
     pub fn vendor(self) -> &'static str {
-        match self {
-            Provider::Claude => "Anthropic",
-            Provider::Codex => "OpenAI",
-        }
+        self.texts().vendor
     }
 
     /// One line about the agent, for the settings.
     pub fn about(self) -> &'static str {
-        match self {
-            Provider::Claude => "Anthropic's Claude Code CLI, with your Claude subscription or an API key.",
-            Provider::Codex => "OpenAI's Codex CLI, with your ChatGPT account. Install it, or use the copy in the ChatGPT app.",
-        }
+        self.texts().about
     }
 
     /// How to sign the CLI in, once.
     pub fn sign_in_hint(self) -> &'static str {
+        self.texts().sign_in
+    }
+
+    /// The error when its CLI is not installed.
+    pub fn not_found(self) -> String {
+        self.texts().not_found.to_string()
+    }
+
+    /// The CLI it runs in, as installed on this computer.
+    pub fn find_program(self) -> Option<PathBuf> {
         match self {
-            Provider::Claude => "Run claude once in a terminal and use /login.",
-            Provider::Codex => "Run codex login once in a terminal.",
+            Provider::Claude | Provider::DeepSeek => crate::env::find("claude"),
+            Provider::Codex => crate::codex::find_program(),
+            Provider::Copilot | Provider::Kimi | Provider::Antigravity => crate::env::find(crate::acp::agent(self)?.program),
         }
+    }
+
+    /// Whether Claude Code runs it: it then has Claude Code's commands, modes and efforts.
+    pub fn runs_claude_code(self) -> bool {
+        matches!(self, Provider::Claude | Provider::DeepSeek)
     }
 
     /// What its permission modes are called in the settings: "Permissions", "Sandbox".
     pub fn permission_title(self) -> &'static str {
-        match self {
-            Provider::Claude => "Permissions",
-            Provider::Codex => "Sandbox",
-        }
+        if self == Provider::Codex { "Sandbox" } else { "Permissions" }
     }
 
     /// One line about its permission modes.
-    pub fn permission_about(self) -> &'static str {
+    pub fn permission_about(self) -> String {
         match self {
-            Provider::Claude => "What Claude may do without asking first.",
-            Provider::Codex => "Where Codex may write and run commands.",
+            Provider::Codex => "Where Codex may write and run commands.".to_string(),
+            _ => format!("What {} may do without asking first.", self.name()),
         }
     }
 
     /// One line about its effort levels.
-    pub fn effort_about(self) -> &'static str {
-        match self {
-            Provider::Claude => "How hard Claude thinks before answering.",
-            Provider::Codex => "How long Codex reasons before answering.",
-        }
+    pub fn effort_about(self) -> String {
+        format!("How hard {} thinks before answering.", self.name())
     }
 
     /// The permission mode a session runs with when nothing (valid) was chosen.
     pub fn default_permission_mode(self) -> &'static str {
         match self {
-            Provider::Claude => crate::claude::DEFAULT_PERMISSION_MODE,
+            Provider::Claude | Provider::DeepSeek => crate::claude::DEFAULT_PERMISSION_MODE,
             Provider::Codex => crate::codex::DEFAULT_SANDBOX,
+            Provider::Copilot | Provider::Kimi | Provider::Antigravity => crate::acp::DEFAULT_MODE,
         }
     }
 
@@ -392,11 +465,23 @@ pub fn codex_permission_modes() -> Vec<PermissionChoice> {
     ]
 }
 
+/// The permission modes of every agent [`crate::acp`] runs. Tandom answers what the agent asks,
+/// so they mean the same for each.
+pub fn acp_permission_modes() -> Vec<PermissionChoice> {
+    vec![
+        PermissionChoice { id: crate::acp::EDITS_MODE, label: "Accept edits", hint: "Edits files in the worktree without asking, asks for the rest" },
+        PermissionChoice { id: crate::acp::ASK_MODE, label: "Ask first", hint: "Asks before it edits files or runs commands" },
+        PermissionChoice { id: crate::acp::PLAN_MODE, label: "Plan only", hint: "Reads and plans, changes nothing" },
+        PermissionChoice { id: crate::acp::FULL_ACCESS_MODE, label: "Full access", hint: "Runs every tool without asking, including shell commands" },
+    ]
+}
+
 /// The permission modes of `provider`'s sessions.
 pub fn permission_modes_for(provider: Provider) -> Vec<PermissionChoice> {
     match provider {
-        Provider::Claude => claude_permission_modes(),
+        Provider::Claude | Provider::DeepSeek => claude_permission_modes(),
         Provider::Codex => codex_permission_modes(),
+        Provider::Copilot | Provider::Kimi | Provider::Antigravity => acp_permission_modes(),
     }
 }
 
@@ -404,7 +489,7 @@ pub fn permission_modes_for(provider: Provider) -> Vec<PermissionChoice> {
 /// (`bypassPermissions`, Codex's `danger-full-access`).
 pub fn is_full_access(mode: &str) -> bool {
     crate::claude::permission_mode_arg(Some(mode)) == crate::claude::FULL_ACCESS_MODE
-        || mode.trim() == crate::codex::FULL_ACCESS_MODE
+        || [crate::codex::FULL_ACCESS_MODE, crate::acp::FULL_ACCESS_MODE].contains(&mode.trim())
 }
 
 /// One entry of the effort picker.
@@ -435,7 +520,12 @@ pub fn claude_efforts() -> Vec<EffortChoice> {
 /// as Claude's efforts (codex-cli 0.177.4 lists low, medium, high, xhigh and max).
 pub fn efforts_for(provider: Provider) -> Vec<EffortChoice> {
     match provider {
-        Provider::Claude => claude_efforts(),
+        Provider::Claude | Provider::DeepSeek => claude_efforts(),
+        // the levels the agent has for its current model; only "Default" when it has none
+        Provider::Copilot | Provider::Kimi | Provider::Antigravity => {
+            let listed = crate::acp::listed_efforts(provider);
+            claude_efforts().into_iter().filter(|e| e.id.as_ref().is_none_or(|id| listed.contains(id))).collect()
+        }
         Provider::Codex => {
             claude_efforts().into_iter().filter(|e| e.id.as_deref().is_none_or(|id| crate::codex::effort_arg(Some(id)).is_some())).collect()
         }
@@ -553,7 +643,20 @@ pub fn models_for(provider: Provider) -> Vec<ModelChoice> {
         Provider::Codex => std::iter::once(ModelChoice { id: None, label: "Default".to_string() })
             .chain(crate::codex::listed_models().into_iter().map(|(id, label)| ModelChoice { id: Some(id), label }))
             .collect(),
+        Provider::DeepSeek => crate::deepseek::models(),
+        Provider::Copilot | Provider::Kimi | Provider::Antigravity => {
+            std::iter::once(ModelChoice { id: None, label: "Default".to_string() }).chain(crate::acp::listed_models(provider)).collect()
+        }
     }
+}
+
+/// *blocking*. Has the agents that can say so list their models ([`models_for`]), unless they did
+/// a few minutes ago; `again` asks in any case. Calls no model.
+pub fn refresh_models(options: &ClaudeOptions, again: bool) {
+    std::thread::scope(|scope| {
+        scope.spawn(|| crate::acp::refresh_models(again));
+        crate::claude_models::refresh(options, again);
+    });
 }
 
 /// A model name as given by the UI: trimmed, and `None` when empty.
@@ -575,14 +678,16 @@ pub struct ClaudeSession {
 enum SessionInner {
     Claude(crate::claude::Session),
     Codex(crate::codex::Session),
+    Acp(crate::acp::Session),
 }
 
 /// Calls the same method on whichever session runs.
-macro_rules! both {
+macro_rules! each {
     ($self:ident, $session:ident => $call:expr) => {
         match &$self.inner {
             SessionInner::Claude($session) => $call,
             SessionInner::Codex($session) => $call,
+            SessionInner::Acp($session) => $call,
         }
     };
 }
@@ -600,8 +705,9 @@ impl ClaudeSession {
         on_event: impl Fn(ClaudeEvent) + Send + Sync + 'static,
     ) -> Result<ClaudeSession, String> {
         let inner = match options.provider {
-            Provider::Claude => SessionInner::Claude(crate::claude::Session::start(cwd, options, on_event)?),
+            Provider::Claude | Provider::DeepSeek => SessionInner::Claude(crate::claude::Session::start(cwd, options, on_event)?),
             Provider::Codex => SessionInner::Codex(crate::codex::Session::start(cwd, options, on_event)?),
+            Provider::Copilot | Provider::Kimi | Provider::Antigravity => SessionInner::Acp(crate::acp::Session::start(cwd, options, on_event)?),
         };
         Ok(ClaudeSession { inner })
     }
@@ -613,13 +719,13 @@ impl ClaudeSession {
     /// type), there is neither text nor attachment, or the process has exited (start a new
     /// session with `resume`). A prompt sent while a turn runs is queued by the CLI.
     pub fn send(&self, prompt: &str, attachments: &[Attachment]) -> Result<(), String> {
-        both!(self, session => session.send(prompt, attachments))
+        each!(self, session => session.send(prompt, attachments))
     }
 
     /// Interrupts the current turn (a `Done { ok: false, .. }` follows, within about 5 seconds)
     /// or does nothing when idle. Returns at once.
     pub fn stop(&self) {
-        both!(self, session => session.stop())
+        each!(self, session => session.stop())
     }
 
     /// Chooses the model for the following turns; `None` is the CLI's default. Returns at once.
@@ -627,36 +733,36 @@ impl ClaudeSession {
     /// restarted with `--resume` and the new `--model`, so the conversation continues. The session
     /// id stays the same.
     pub fn set_model(&self, model: Option<String>) {
-        both!(self, session => session.set_model(model))
+        each!(self, session => session.set_model(model))
     }
 
     /// The model chosen with `start` or `set_model`; `None` is the CLI's default.
     pub fn model(&self) -> Option<String> {
-        both!(self, session => session.model())
+        each!(self, session => session.model())
     }
 
     /// Chooses the effort for the following turns; `None` is the CLI's default. Returns at once.
     /// Like [`ClaudeSession::set_model`], the CLI restarts with `--resume` and the new `--effort`
     /// on the next send made while no turn runs.
     pub fn set_effort(&self, effort: Option<String>) {
-        both!(self, session => session.set_effort(effort))
+        each!(self, session => session.set_effort(effort))
     }
 
     /// The effort chosen with `start` or `set_effort`; `None` is the CLI's default.
     pub fn effort(&self) -> Option<String> {
-        both!(self, session => session.effort())
+        each!(self, session => session.effort())
     }
 
     /// Chooses the permission mode (one of [`claude_permission_modes`]) for the following turns.
     /// Returns at once. Like [`ClaudeSession::set_model`], the CLI restarts with `--resume` and
     /// the new `--permission-mode` on the next send made while no turn runs.
     pub fn set_permission_mode(&self, mode: Option<String>) {
-        both!(self, session => session.set_permission_mode(mode))
+        each!(self, session => session.set_permission_mode(mode))
     }
 
     /// The permission mode the following turns run with.
     pub fn permission_mode(&self) -> String {
-        both!(self, session => session.permission_mode())
+        each!(self, session => session.permission_mode())
     }
 
     /// Answers a [`ClaudeEvent::PermissionRequest`]: `allow` lets the call run, with `input` sent
@@ -664,7 +770,7 @@ impl ClaudeSession {
     /// nothing if the process has since exited or restarted (the request is then never answered).
     /// A no-op for Codex, which never sends a `PermissionRequest`.
     pub fn respond_permission(&self, request_id: &str, allow: bool, input: &Value) {
-        both!(self, session => session.respond_permission(request_id, allow, input))
+        each!(self, session => session.respond_permission(request_id, allow, input))
     }
 
     /// Answers a [`ClaudeEvent::Questions`]: `Some(answers)` gives Claude one answer per
@@ -673,7 +779,7 @@ impl ClaudeSession {
     /// [`respond_permission`](Self::respond_permission) it does nothing if the process is gone.
     /// A no-op for Codex, which never asks.
     pub fn answer_questions(&self, request_id: &str, input: &Value, answers: Option<&[(String, String)]>) {
-        both!(self, session => session.answer_questions(request_id, input, answers))
+        each!(self, session => session.answer_questions(request_id, input, answers))
     }
 
     /// True when the CLI process has exited by itself (it crashed, or quit): `send` would fail
@@ -681,21 +787,22 @@ impl ClaudeSession {
     /// runs a process per turn and ends every turn with `Done`. Returns at once. Already
     /// correct while the `Error` event that reports the exit is handled.
     pub fn has_exited(&self) -> bool {
-        both!(self, session => session.has_exited())
+        each!(self, session => session.has_exited())
     }
 
     /// Which CLI this conversation runs on.
     pub fn provider(&self) -> Provider {
-        match self.inner {
-            SessionInner::Claude(_) => Provider::Claude,
+        match &self.inner {
+            SessionInner::Claude(session) => session.provider(),
             SessionInner::Codex(_) => Provider::Codex,
+            SessionInner::Acp(session) => session.provider(),
         }
     }
 
     /// The session id, for [`ClaudeOptions::resume`] next time. `None` until it is known: for a
     /// new conversation it arrives asynchronously (see [`ClaudeEvent::SessionStarted`]).
     pub fn session_id(&self) -> Option<String> {
-        both!(self, session => session.session_id())
+        each!(self, session => session.session_id())
     }
 }
 

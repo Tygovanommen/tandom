@@ -371,7 +371,7 @@ pub use crate::model::{check_repo_name, check_workspace_name};
 pub use crate::todos::{is_todo_tool, Todo, TodoList, TodoStatus, TodoStep};
 pub use crate::claude::{read_catalog, tool_detail};
 pub use crate::claude_models::{
-    claude_model_families, claude_models, default_claude_model, refresh as refresh_claude_models, restore as restore_claude_models,
+    claude_model_families, claude_models, default_claude_model, restore as restore_claude_models,
 };
 pub use crate::skills::{AgentEntry, Catalog};
 pub use crate::skills::{claude_skills_dir, delete_skill, is_command_name, list_skills, slash_commands, write_new_skill, SkillEntry, SlashCommand};
@@ -777,12 +777,17 @@ pub fn notify_native(title: &str, body: &str) {
 // Claude and Codex
 // ---------------------------------------------------------------------------------------------
 
+/// *instant* once the PATH is known. Whether there is a DeepSeek API key ([`crate::deepseek`]).
+pub fn deepseek_ready() -> bool {
+    crate::env::deepseek_key().is_some()
+}
+
 pub use crate::cli::{
     installed as installed_cli, installed_once as installed_cli_once, latest as latest_cli,
     update_available as cli_update_available, InstalledCli, UpdateWay,
 };
 pub use crate::agent::{
-    claude_efforts, claude_permission_modes, cli_too_old_for, codex_permission_modes,
+    claude_efforts, claude_permission_modes, refresh_models, cli_too_old_for, codex_permission_modes,
     efforts_for, is_full_access, min_cli_version, models_for, note_cli_refused, permission_modes_for, api_key_in_env,
     AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions,
     ClaudeSession, EffortChoice, ModelChoice, ModelFamily, PastSession, PermissionChoice, Provider, Question, QuestionOption,
@@ -807,6 +812,9 @@ pub fn attachment_from_path(path: &Path) -> Result<Attachment, String> {
 pub fn list_past_sessions(cwd: &Path) -> Vec<PastSession> {
     let mut found = crate::history::list_past_sessions_in(&crate::history::projects_dir(), cwd);
     found.extend(crate::codex::list_past_sessions_in(&crate::codex::codex_home().join("sessions"), cwd));
+    let deepseek = crate::history::list_past_sessions_in(&crate::deepseek::projects_dir(), cwd);
+    found.extend(deepseek.into_iter().map(|past| PastSession { provider: Provider::DeepSeek, ..past }));
+    found.extend(crate::acp::list_past_sessions(cwd));
     found.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| a.id.cmp(&b.id)));
     found
 }
@@ -820,6 +828,8 @@ pub fn load_past_transcript(provider: Provider, cwd: &Path, id: &str) -> Vec<Tra
     match provider {
         Provider::Claude => crate::history::load_transcript_in(&crate::history::projects_dir(), cwd, id),
         Provider::Codex => crate::codex::load_transcript_in(&crate::codex::codex_home().join("sessions"), id),
+        Provider::DeepSeek => crate::history::load_transcript_in(&crate::deepseek::projects_dir(), cwd, id),
+        Provider::Copilot | Provider::Kimi | Provider::Antigravity => crate::acp::load_transcript(provider, cwd, id),
     }
 }
 

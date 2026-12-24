@@ -930,8 +930,8 @@ impl ClaudePanel {
                         }
                     }
                 }
-                // Codex: its own flat list, the Default row named once the CLI reports it
-                Provider::Codex => {
+                // the others: a flat list, the Default row named once the CLI reports it
+                _ => {
                     for choice in models {
                         let known = choice.id.is_none().then(|| resolved.as_deref().map(logic::friendly_model)).flatten();
                         let chosen = choice.id == current;
@@ -951,6 +951,7 @@ impl ClaudePanel {
             });
             // the levels as parts of one bar, filled up to the current one
             let levels: Vec<_> = api::efforts_for(provider).into_iter().filter(|choice| choice.id.is_some()).collect();
+            let has_efforts = !levels.is_empty();
             let at = levels.iter().position(|choice| choice.id == effort);
             let ends = [levels.first(), levels.last()].map(|level| level.map(|level| level.label.clone()).unwrap_or_default());
             let bar = levels.into_iter().enumerate().map(|(ix, choice)| {
@@ -994,8 +995,7 @@ impl ClaudePanel {
                 .w(px(256.))
                 .child(ui::menu_title("Model"))
                 .child(v_flex().id("claude-models").max_h(px(420.)).overflow_y_scroll().children(rows).children(unfold))
-                .child(ui::menu_separator())
-                .child(effort_block);
+                .when(has_efforts, |menu| menu.child(ui::menu_separator()).child(effort_block));
             popover_surface("claude-model-surface", self.opened, content, cx)
         });
         let model = picker_popover(Picker::Model, Anchor::BottomLeft, self.model_open, model_button.into_any_element(), model_menu, cx);
@@ -1503,10 +1503,7 @@ impl ClaudePanel {
         roomy: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        // Claude's number; Codex does not report it
-        if session.info.provider != Provider::Claude {
-            return None;
-        }
+        // Codex does not report it
         let context = session.context.as_ref()?;
         let window = cx.try_global::<ClaudeUsage>().and_then(|usage| logic::context_window(context.model.as_deref(), &usage.windows));
         let fraction = logic::fraction(context.tokens, window);
@@ -1675,6 +1672,10 @@ pub(crate) fn provider_mark_path(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => assets::ICON_CLAUDE,
         Provider::Codex => assets::ICON_OPENAI,
+        Provider::Copilot => assets::ICON_COPILOT,
+        Provider::DeepSeek => assets::ICON_DEEPSEEK,
+        Provider::Kimi => assets::ICON_KIMI,
+        Provider::Antigravity => assets::ICON_ANTIGRAVITY,
     }
 }
 
@@ -1682,7 +1683,7 @@ pub(crate) fn provider_mark_path(provider: Provider) -> &'static str {
 pub(crate) fn provider_mark_colour(provider: Provider) -> Hsla {
     match provider {
         Provider::Claude => hex(CLAUDE_MARK),
-        Provider::Codex => theme::text(),
+        _ => theme::text(),
     }
 }
 

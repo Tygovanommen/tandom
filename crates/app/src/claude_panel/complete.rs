@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, Provider};
+use tandom_core::api;
 use tandom_core::search;
 
 use super::logic::{self, CompletionKind, PanelCommand, Trigger};
@@ -131,7 +131,7 @@ impl ClaudePanel {
         let Some(session) = self.sessions.iter().find(|session| session.key == key) else {
             return;
         };
-        let commands = session.info.provider == Provider::Claude;
+        let commands = session.info.provider.runs_claude_code();
         let trigger = {
             let input = session.input.read(cx);
             logic::completion_trigger(&input.value(), input.cursor(), commands)
@@ -315,7 +315,7 @@ impl ClaudePanel {
         open.pick_when_found = false;
         open.searching = true;
         let key = open.session;
-        let claude = self.sessions.iter().any(|session| session.key == key && session.info.provider == Provider::Claude);
+        let claude = self.sessions.iter().any(|session| session.key == key && session.info.provider.runs_claude_code());
         let ticket_dir = self.ctx.ticket_dir.clone();
         // a plain folder has no repos: the folder itself
         let roots = if self.ctx.add_dirs.is_empty() { vec![ticket_dir.clone()] } else { self.ctx.add_dirs.clone() };
@@ -381,7 +381,7 @@ impl ClaudePanel {
         let key = session.key;
         let now = {
             let input = session.input.read(cx);
-            logic::completion_trigger(&input.value(), input.cursor(), session.info.provider == Provider::Claude)
+            logic::completion_trigger(&input.value(), input.cursor(), session.info.provider.runs_claude_code())
         };
         let known = self.completion.as_ref().filter(|open| open.session == key).map(|open| &open.trigger);
         if now.as_ref() != known {

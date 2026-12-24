@@ -3,6 +3,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -46,7 +47,20 @@ impl Finished {
 /// SIGTERM first, so git takes its lock files along; ending only the program would leave the ssh,
 /// hook or credential helper it started behind. Such a helper may also outlive a program that
 /// did finish, with the pipes still open: this returns [`DRAIN`] later all the same.
-pub(crate) fn run(mut command: Command, input: Option<Vec<u8>>, timeout: Duration) -> std::io::Result<Finished> {
+pub(crate) fn run(command: Command, input: Option<Vec<u8>>, timeout: Duration) -> std::io::Result<Finished> {
+    run_until(command, input, timeout, None)
+}
+
+/// How often [`run_until`] looks whether it has to stop.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// [`run`] that also stops the program (as when the time is up) once `cancel` is set.
+pub(crate) fn run_until(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<Finished> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -69,11 +83,17 @@ pub(crate) fn run(mut command: Command, input: Option<Vec<u8>>, timeout: Duratio
     }
     let stdout = child.stdout.take().map(Collected::from);
     let stderr = child.stderr.take().map(Collected::from);
-    let status = match child.wait_timeout(timeout) {
-        Ok(Some(status)) => Some(status),
-        _ => {
-            stop_group(&mut child);
-            None
+    let ends = Instant::now() + timeout;
+    let status = loop {
+        let left = ends.saturating_duration_since(Instant::now());
+        let step = if cancel.is_some() { left.min(CANCEL_POLL) } else { left };
+        match child.wait_timeout(step) {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < ends && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) => {}
+            _ => {
+                stop_group(&mut child);
+                break None;
+            }
         }
     };
     let deadline = Instant::now() + DRAIN;

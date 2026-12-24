@@ -48,6 +48,9 @@ tree-sitter-containerfile = "0.9"
 tree-sitter-ini = "1.4"
 tree-sitter-xml = "0.7"
 async-channel = "2"
+# What the editor's Go to Definition hook speaks (`symbols.rs`); the versions gpui-kit uses.
+lsp-types = "0.97"
+anyhow = "1"
 
 # The in-app browser panel: an embedded WKWebView. GPUI only composites native platform views on
 # macOS (`gpui::NativeView`), so the panel is macOS-only; see `browser_panel.rs`.

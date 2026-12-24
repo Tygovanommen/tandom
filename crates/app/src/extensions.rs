@@ -18,6 +18,7 @@ use gpui_kit::{App, AppContext as _, AsyncApp, BorrowAppContext as _, Global, Sh
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::NSPopover;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSError, NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSRectEdge, NSString, NSURLRequest, NSURL};
 use objc2_web_kit::{
@@ -40,6 +41,11 @@ const SCHEME: &str = "moz-extension";
 
 /// What the extensions' pages use and WebKit does not have yet.
 const POLYFILL: &str = include_str!("extension_polyfill.js");
+
+/// Whether a popup shows something, and the message when it does not ([`watch`]).
+const POPUP_SCRIPT: &str = include_str!("extension_popup.js");
+/// How long after a click on its icon a popup may take to open.
+const POPUP_OPENS: Duration = Duration::from_secs(15);
 
 /// How long after launch updates are looked for, and how often after that.
 const FIRST_CHECK: Duration = Duration::from_secs(60);
@@ -242,18 +248,23 @@ async fn trial(extension: &'static Extension, file: &Path, cx: &AsyncApp) -> Res
 }
 
 async fn is_true(page: &WKWebView, script: &str) -> bool {
+    evaluate(page, script, |result| result.downcast_ref::<NSNumber>().map(|result| result.boolValue())).await.unwrap_or(false)
+}
+
+/// What `script` gives in `page`, as `read` takes it; `None` when that is nothing, or it fails.
+async fn evaluate<T: 'static>(page: &WKWebView, script: &str, read: fn(&AnyObject) -> Option<T>) -> Option<T> {
     let (sender, receiver) = futures::channel::oneshot::channel();
     let sender = Cell::new(Some(sender));
     let done = RcBlock::new(move |result: *mut AnyObject, _: *mut NSError| {
         // SAFETY: WebKit passes a live object or null.
-        let yes = unsafe { result.as_ref() }.and_then(|result| result.downcast_ref::<NSNumber>()).is_some_and(|result| result.boolValue());
+        let result = unsafe { result.as_ref() }.and_then(read);
         if let Some(sender) = sender.take() {
-            sender.send(yes).ok();
+            sender.send(result).ok();
         }
     });
     // SAFETY: on the main thread, with a live webview.
     unsafe { page.evaluateJavaScript_completionHandler(&NSString::from_str(script), Some(&done)) };
-    receiver.await.unwrap_or(false)
+    receiver.await.ok().flatten()
 }
 
 /// Turns an installed extension on or off; off, it keeps what it stored.
@@ -333,13 +344,43 @@ pub fn window() -> Option<Retained<ExtensionWindow>> {
 
 /// Clicks an extension's icon, for the page in `webview`: its popup opens at the top of the page,
 /// under `x` in the window.
-pub fn click(extension: &Extension, webview: &TandomWebView, x: f64) {
+pub fn click(extension: &'static Extension, webview: &TandomWebView, x: f64, cx: &App) {
     let Some(host) = host() else { return };
     host.ivars().popup_x.set(webview.convertPoint_fromView(CGPoint::new(x, 0.), None).x);
     let context = host.ivars().contexts.borrow().get(extension.id).cloned();
     if let Some(context) = context {
         // SAFETY: the context is loaded and `webview` is a live tab of its controller.
         unsafe { context.performActionForTab(Some(ProtocolObject::from_ref(webview))) };
+        cx.spawn(async move |cx| watch(extension, cx).await).detach();
+    }
+}
+
+/// Says so in the popup that opens now, and in the log, when it stays empty: an extension that
+/// stops while starting shows nothing by itself.
+async fn watch(extension: &'static Extension, cx: &AsyncApp) {
+    let clicked = Instant::now();
+    let script = format!("({POPUP_SCRIPT})({})", serde_json::Value::from(extension.name));
+    let mut popup = None;
+    loop {
+        cx.background_executor().timer(Duration::from_secs(1)).await;
+        if popup.is_none() {
+            popup = host().and_then(|host| host.ivars().popup.borrow_mut().take_if(|popup| popup.id == extension.id));
+        }
+        let Some(popup) = &popup else {
+            if clicked.elapsed() > POPUP_OPENS {
+                return;
+            }
+            continue;
+        };
+        if !popup.popover.isShown() {
+            return;
+        }
+        match evaluate(&popup.page, &script, |result| result.downcast_ref::<NSString>().map(|text| text.to_string())).await {
+            Some(errors) if errors.is_empty() => return,
+            // "Try again" may fail too, so it is still watched
+            Some(errors) => tandom_core::log::warn(&format!("The {} extension: its popup stayed empty: {errors}", extension.name)),
+            None => {}
+        }
     }
 }
 
@@ -465,6 +506,13 @@ fn unload(extension: &Extension, forget: bool) -> Result<(), String> {
     }
 }
 
+/// A popup that was opened, until [`watch`] takes it.
+struct Popup {
+    id: String,
+    popover: Retained<NSPopover>,
+    page: Retained<WKWebView>,
+}
+
 pub struct HostIvars {
     controller: Retained<WKWebExtensionController>,
     created: Instant,
@@ -472,6 +520,7 @@ pub struct HostIvars {
     contexts: RefCell<HashMap<&'static str, Retained<WKWebExtensionContext>>>,
     /// Where the icon clicked last is, in its webview.
     popup_x: Cell<f64>,
+    popup: RefCell<Option<Popup>>,
     tabs: RefCell<Vec<Weak<TandomWebView>>>,
 }
 
@@ -539,7 +588,7 @@ define_class!(
             &self,
             _controller: &WKWebExtensionController,
             action: &WKWebExtensionAction,
-            _context: &WKWebExtensionContext,
+            context: &WKWebExtensionContext,
             done: &block2::DynBlock<dyn Fn(*mut NSError)>,
         ) {
             let shown = self.live_tabs().into_iter().find(|tab| !tab.isHiddenOrHasHiddenAncestor());
@@ -549,6 +598,7 @@ define_class!(
                     // under the toolbar's button; a webview's y axis points down
                     let at = CGRect::new(CGPoint::new(self.ivars().popup_x.get(), 0.), CGSize::new(1., 1.));
                     popover.showRelativeToRect_ofView_preferredEdge(at, &tab, NSRectEdge::MaxY);
+                    *self.ivars().popup.borrow_mut() = action.popupWebView().map(|page| Popup { id: context.uniqueIdentifier().to_string(), popover, page });
                 }
                 done.call((std::ptr::null_mut(),));
             }
@@ -562,7 +612,7 @@ impl Host {
         // which lives as long as the app.
         unsafe {
             let controller = controller(&WKWebExtensionControllerConfiguration::defaultConfiguration(mtm), &[POLYFILL], mtm);
-            let this = Self::alloc(mtm).set_ivars(HostIvars { controller, created: Instant::now(), contexts: RefCell::default(), popup_x: Cell::new(0.), tabs: RefCell::new(Vec::new()) });
+            let this = Self::alloc(mtm).set_ivars(HostIvars { controller, created: Instant::now(), contexts: RefCell::default(), popup_x: Cell::new(0.), popup: RefCell::default(), tabs: RefCell::new(Vec::new()) });
             let this: Retained<Self> = msg_send![super(this), init];
             this.ivars().controller.setDelegate(Some(ProtocolObject::from_ref(&*this)));
             this

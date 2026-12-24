@@ -1024,7 +1024,7 @@ on macOS with the driver.
 | `markdown::is_runnable(lang)`, `markdown::commands(lang, code)` | Only `bash sh zsh shell console`; `console` keeps the `$ ` lines without the prompt. |
 | `AppState.terminal_open`, `AppState.terminal_height` / `terminal_height()` | Panel shown, its height (clamped 100..2000, default 260). |
 
-## Round 3: PhpStorm git workflow
+## Round 3: git workflow
 
 Built and checked on macOS against `scripts/make-fixture.sh /tmp/a-projects` (screenshots via the
 driver's own `screenshot <file>`, which works on macOS).
@@ -1039,7 +1039,7 @@ driver's own `screenshot <file>`, which works on macOS).
   patch; `Some(n)` folds unchanged runs. `diff_view.rs` feeds it a patch with the whole file as
   context (`tandom_core::diff::diff_versions`), hides its file header (`header_visible(false)`),
   uses `hunk_separator(Simple)` (no `@@` line) and `change_background(false)` plus
-  `decorations(..)` to colour blocks as PhpStorm does (green added, red deleted, blue modified).
+  `decorations(..)` to colour blocks (green added, red deleted, blue modified).
   Decorations are translucent overlays (`absolute().inset_0()` over the code).
 - **Default icon bundle.** `gpui_kit::assets::Assets` only serves the ~100 icons in
   `default-icons.txt`; `arrow-down-left`, `arrow-up-right`, `file-diff`, `columns-2`, `rows-2`,
@@ -1169,9 +1169,7 @@ anything but a `Ticket` that came from `discover_workspaces` / `load_workspace` 
 
 ### New workspace
 
-Ported from the plugin's `WorkspaceOps` (`createWorkspace`, `moveAsideForWorkspace`,
-`addRepoByClone`, `adoptRepo`, `registerRepo`, `newRepoTarget`, `detectDefaultBranch`); the work is
-in `tandom_core::workspace_ops`. Same disk format: `adoptedFrom`, `url`, `baseBranch`, default `copy`.
+The work is in `tandom_core::workspace_ops`. Fields in `.workspace.json`: `adoptedFrom`, `url`, `baseBranch`, default `copy`.
 
 | Item | What it is |
 |---|---|
@@ -1182,7 +1180,7 @@ in `tandom_core::workspace_ops`. Same disk format: `adoptedFrom`, `url`, `baseBr
 | `add_repos(&Workspace, &[NewRepo], progress) -> Result<CreateWorkspaceResult, String>` | Adds repos as `main/<repo>` to an existing workspace, same checks, all or nothing. Refused for a single-repo workspace and for a name it already has. **No UI yet**: open ticket views keep the repo list they were built with, so the shell would have to rebuild them. |
 | `parse_repo_source(text) -> Option<RepoSource>` | *instant* (a stat). `Url(..)` for `https://`, `ssh://`, `git@…`, `user@host:path`, a bare repository on disk, or text ending in `.git`; `Folder(abs path)` for an existing absolute folder (`~/` expanded); `None` otherwise. |
 | `check_adoptable(path) -> Result<(), String>` | *instant* (a few stats). The refusals of adopt, to show before Create: a link, not a git checkout, a worktree (`.git` is a file), inside a workspace. |
-| `suggest_names(source) -> SuggestedNames { workspace, repo }` | *instant*. As the plugin: `…/shop-api.git` gives `shop` + `api` (split at the last `-`/`_`), else both the whole name; empty when nothing usable. |
+| `suggest_names(source) -> SuggestedNames { workspace, repo }` | *instant*. `…/shop-api.git` gives `shop` + `api` (split at the last `-`/`_`), else both the whole name; empty when nothing usable. |
 
 Refused before anything is touched: an invalid workspace or repo name, two repos with one name
 (ignoring case), an existing workspace, a non-empty folder or a link with that name (an empty
@@ -1294,3 +1292,18 @@ GPUI has no window zoom (its scale factor override is test-only), so the app doe
 - Library components size in rems: `theme::apply_rem_size(window)` in each window's root render.
 - Stored pixel sizes are kept at 100% (the terminal height is divided by the zoom when saved), and
   the resizable splits are rescaled when the zoom changes (`Shell::rescale_side_panels`).
+
+## Undo, checks and symbols
+
+- **Undo of a turn** (`core::checkpoint`, `claude_panel/undo.rs`): a snapshot is a git tree per repo,
+  written through a copy of the index, so the real index, refs and stash stay untouched. One is taken
+  before the prompt goes to the CLI (`preparing`; Stop then holds the prompt back) and one after the
+  turn. A file is only put back while it is still as the turn left it.
+- **Checks tab** (`core::checks`, `checks_view.rs`, `shell/checks.rs`): results keep the snapshot they
+  are about and are marked when the files differ. The git poll looks again while the tab is in front,
+  because a file that was already changed keeps its git status when it changes more.
+- **Symbols** (`core::search::find_definitions`, `symbols.rs`): by text, one set of patterns per
+  language family, without a language server. The editor only learns that there is a place (a made-up
+  link); `show_document` opens the real one.
+- With the driver the window is not active: the git poll does not run, Cmd+click reads the real
+  keyboard, and a webview gives no picture.

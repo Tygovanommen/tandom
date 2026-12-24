@@ -11,6 +11,8 @@ pub(super) fn render_item(
     mono: &SharedString,
     panel: &WeakEntity<ClaudePanel>,
     wide: bool,
+    // something works in the files now: they can not be put back
+    blocked: bool,
     entered: &mut Entered,
     window: &mut Window,
     cx: &mut App,
@@ -356,7 +358,7 @@ pub(super) fn render_item(
                 })
                 .into_any_element();
         }
-        Item::Changes { files, open } => {
+        Item::Changes { files, open, undo } => {
             // The Commit view's rows: the name coloured by how it changed, its folder small and
             // muted, the repo and the change on the right. A click shows the file's diff.
             let rows = files.iter().enumerate().map(|(row_ix, file)| {
@@ -402,6 +404,10 @@ pub(super) fn render_item(
             let turn = motion::ease_fold(&fold_key, "chevron", if open { 1f32 } else { 0. }, window, cx);
             let full = CHANGE_ROW * files.len() as f32 + 8.;
             let height = motion::ease_fold(&fold_key, "height", px(if open { full } else { 0. }), window, cx);
+            let title = match undo {
+                Some(undo) if !wide => logic::short_changes_title(files, !matches!(undo.state, undo::UndoState::Done | undo::UndoState::Busy)),
+                _ => logic::changes_title(files),
+            };
             let toggle = panel.clone();
             v_flex()
                 .border_1()
@@ -418,13 +424,14 @@ pub(super) fn render_item(
                         .cursor_pointer()
                         .when(open || height > px(0.5), |header| header.border_b_1().border_color(theme::border()))
                         .child(ui::status(ui::Status::Done, px(if wide { 15. } else { 14. })))
-                        .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(logic::changes_title(files)))
+                        .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
                         .child({
                             let (added, removed) = logic::line_totals(files);
                             line_counts(added, removed, mono)
                         })
                         .child(ui::glyph(assets::ICON_CHEVRON_RIGHT, px(10.), theme::muted()).with_transformation(Transformation::rotate(radians(turn * std::f32::consts::FRAC_PI_2))))
                         .child(div().flex_1())
+                        .children(undo.as_ref().map(|undo| render_undo(key, ix, undo, wide, blocked, panel)))
                         .children(files.first().map(|first| {
                             let (path, panel) = (first.path.clone(), panel.clone());
                             ui::button(SharedString::from(format!("claude-review-{key}-{ix}")), if wide { "Review diff" } else { "Review" }, ui::ButtonKind::Secondary, false)
@@ -483,6 +490,35 @@ pub(super) fn render_item(
         motion::enter(column, item_id(""), item_rise(), cx)
     } else {
         column.into_any_element()
+    }
+}
+
+/// Undo in the Changes card; for a turn that was undone, that word and Redo.
+fn render_undo(key: u64, ix: usize, undo: &undo::TurnChanges, wide: bool, blocked: bool, panel: &WeakEntity<ClaudePanel>) -> Div {
+    let turn = undo.turn;
+    let button = |label: &'static str, about: &'static str| {
+        ui::button(SharedString::from(format!("claude-undo-{key}-{ix}")), label, ui::ButtonKind::Secondary, blocked)
+            .h(px(if wide { 28. } else { 26. }))
+            .tooltip(tip(if blocked { "Wait until nothing works in these files any more" } else { about }))
+    };
+    let undone = || div().text_size(theme::font_small()).text_color(theme::muted()).child("Undone");
+    let row = h_flex().flex_none().gap(px(8.));
+    let panel = panel.clone();
+    match &undo.state {
+        undo::UndoState::Busy => row.child(ui::status(ui::Status::Working, px(12.))),
+        undo::UndoState::UndoneWith(_) => row.child(undone()),
+        undo::UndoState::Done => row.child(button("Undo", "Put the files back to how they were before the prompt").on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            if !blocked {
+                panel.update(cx, |this, cx| this.ask_undo(key, turn, window, cx)).ok();
+            }
+        })),
+        undo::UndoState::Undone { .. } => row.child(undone()).child(button("Redo", "Bring the changes of this turn back").on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            if !blocked {
+                panel.update(cx, |this, cx| this.redo(key, turn, cx)).ok();
+            }
+        })),
     }
 }
 

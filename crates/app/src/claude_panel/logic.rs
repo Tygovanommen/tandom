@@ -265,6 +265,13 @@ pub fn changes_title(files: &[ChangedFile]) -> String {
     if repos.len() > 1 { format!("{count} in {} repos", repos.len()) } else { count }
 }
 
+/// The same title in a narrow panel, beside Undo and Review: "3 files changed", and "3 files"
+/// once the card says that they were undone.
+pub fn short_changes_title(files: &[ChangedFile], undone: bool) -> String {
+    let count = if files.len() == 1 { "1 file".to_string() } else { format!("{} files", files.len()) };
+    if undone { count } else { format!("{count} changed") }
+}
+
 /// "backend", "backend and frontend", "api, web and docs": the repos a session can edit.
 pub fn repo_list(names: &[String]) -> String {
     match names {
@@ -1091,7 +1098,7 @@ mod tests {
         CODEX_DEFAULT_MODEL_HINT, prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
     };
     use super::{coming_label, compact_tokens, context_window, fraction, level, limit_hit, limit_label, percent, percent_left, resets_in, resets_line, Level, RateWindow};
-    use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, line_totals, repo_list, Change, ToolLine};
+    use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, short_changes_title, line_totals, repo_list, Change, ToolLine};
     use super::{completion_trigger, matching_agents, matching_commands, PanelCommand, mention_path, mention_text, CompletionKind, Trigger};
     use tandom_core::api::{AgentEntry, SlashCommand};
 
@@ -1208,6 +1215,8 @@ mod tests {
         assert_eq!(line_totals(&files), (16, 2));
         assert_eq!(changes_title(&files), "3 files changed in 2 repos");
         assert_eq!(changes_title(&files[..1]), "1 file changed");
+        assert_eq!(short_changes_title(&files, false), "3 files changed");
+        assert_eq!(short_changes_title(&files[..1], true), "1 file");
         // deleted and written again: it was there before, so it is modified
         let again = [tool_line("Delete", "/t/backend/a.php", &roots), tool_line("Write", "/t/backend/a.php", &roots)];
         assert_eq!(changed_files(&again)[0].change, Change::Modified);

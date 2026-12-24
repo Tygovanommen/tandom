@@ -105,6 +105,7 @@ impl Demo {
                 ClaudePanelEvent::Hide => "Hide".to_string(),
                 ClaudePanelEvent::ShowChange(path) => format!("ShowChange {}", path.display()),
                 ClaudePanelEvent::ShowCommit => "ShowCommit".to_string(),
+                ClaudePanelEvent::SaveFiles => "SaveFiles".to_string(),
                 ClaudePanelEvent::OpenFile { path, line } => format!("OpenFile {} line={line:?}", path.display()),
             };
             eprintln!("EVENT {line}");

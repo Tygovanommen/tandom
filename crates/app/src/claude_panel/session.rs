@@ -24,7 +24,12 @@ pub(super) enum Item {
     Summary { took: Duration, input: u64, output: u64 },
     /// The files a turn changed, under its answer: each opens its diff, Commit… the Commit view.
     /// Folded to its header ("3 files changed +12 −3") until clicked open (`open`).
-    Changes { files: Vec<logic::ChangedFile>, open: bool },
+    Changes {
+        files: Vec<logic::ChangedFile>,
+        open: bool,
+        /// What git saw of it, once read; without it there is nothing to undo.
+        undo: Option<undo::TurnChanges>,
+    },
 }
 
 /// A run of tool calls with no text in between. Two or more fold behind one header line that
@@ -229,6 +234,16 @@ pub(super) struct Session {
     pub(super) message_tokens: HashMap<String, (u64, u64)>,
     /// Where in `items` the running turn starts (its user message).
     pub(super) turn_first_item: usize,
+    /// The files before the running (or last) turn; `None` when they could not be read.
+    pub(super) turn_before: Option<Snapshot>,
+    /// They are being read, and the prompt waits for that.
+    pub(super) preparing: bool,
+    /// Another session of the ticket was at work during the turn.
+    pub(super) overlapped: bool,
+    /// What the last turn changed is being read.
+    pub(super) settling: Option<undo::Settling>,
+    /// What the user undid since the agent last got a prompt, by turn.
+    pub(super) undo_notes: Vec<(u64, String)>,
     /// The model the running turn was sent with; `None` is the CLI's default.
     pub(super) sent_model: Option<String>,
     /// The permission mode the running turn was sent with.
@@ -359,6 +374,14 @@ impl Session {
         self.list.reset(self.items.len() + 1);
         self.list.set_follow_mode(FollowMode::Tail);
         self.entered = Entered::new(self.items.len());
+    }
+
+    /// `items` changed in the middle: the rows at `at` became `now` others.
+    pub(super) fn list_changed(&mut self, at: std::ops::Range<usize>, now: usize) {
+        // a list that is behind catches up in `sync_list`
+        if self.list.item_count() > at.end {
+            self.list.splice(at, now);
+        }
     }
 
     /// The list has a row per message and one more at the end (the running line, the room for
@@ -740,6 +763,7 @@ impl ClaudePanel {
         }
         if let Some(end) = ended {
             self.emit_turn_end(end, cx);
+            self.settle_turn(key, cx);
             self.send_from_queue(key, window, cx);
         }
         if await_report {
@@ -805,6 +829,7 @@ impl ClaudePanel {
                 session.agents.report_owed = false;
                 if let Some(end) = end_quiet(session, true) {
                     this.emit_turn_end(end, cx);
+                    this.settle_turn(key, cx);
                     this.send_from_queue(key, window, cx);
                     cx.notify();
                 }
@@ -909,7 +934,7 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
             .flatten(),
     );
     if !changed.is_empty() {
-        session.items.push(Item::Changes { files: changed, open: false });
+        session.items.push(Item::Changes { files: changed, open: false, undo: None });
     }
     session.items.push(Item::Summary { took, input, output });
     session.mark = match () {

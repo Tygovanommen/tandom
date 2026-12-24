@@ -11,10 +11,11 @@ use std::time::Duration;
 use gpui_kit::base::input::InputContextMenuCapabilities;
 use gpui_kit::base::motion::{transition, Transition};
 use gpui_kit::component::input::{
-    Copy, Cut, Editor, EditorState, GoToDefinition, InputEvent, Paste, Position, SelectAll,
+    Copy, Cut, Editor, EditorState, InputEvent, Paste, Position, SelectAll,
     ToggleCodeActions,
 };
 use gpui_kit::component::notification::Notification;
+use crate::symbols::{self, Leads, Symbol};
 use crate::toast::{Countdown as _, LONG, SHORT};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -117,6 +118,8 @@ pub enum EditorEvent {
     /// "Add to Claude" in a browser tab: attach these to the Claude input.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the browser panel is macOS only
     AddToClaude(Vec<crate::claude_contract::Capture>),
+    /// A name in the code was followed: to the one place it is defined, or to the list.
+    Symbol(Symbol, Option<(PathBuf, (usize, usize))>),
 }
 
 /// When a file was last changed and how long it is: a refresh that finds the same skips reading it.
@@ -224,6 +227,8 @@ pub struct EditorPane {
     _preview_actions: Option<Task<()>>,
     /// Saves the edited tabs once nothing was typed for [`AUTOSAVE_IDLE`]; every edit starts it over.
     autosave: Option<Task<()>>,
+    /// The definition of a name being looked up.
+    lookup: Option<Task<()>>,
 }
 
 /// The right-click menu inside an editor: which editor, where, and what it can do then.
@@ -299,12 +304,51 @@ impl EditorPane {
             preview_actions: None,
             _preview_actions: None,
             autosave: None,
+            lookup: None,
         }
     }
 
     /// The ticket's repos changed (Edit workspace): tabs opened from now on are placed in these.
     pub fn set_repos(&mut self, repos: Vec<RepoRoot>) {
         self.repos = repos;
+    }
+
+    fn roots(&self) -> Vec<PathBuf> {
+        self.repos.iter().map(|repo| repo.dir.clone()).collect()
+    }
+
+    fn follow(&mut self, symbol: Symbol, leads: Leads, cx: &mut Context<Self>) {
+        let to = match leads {
+            Leads::To(path, at) => Some((path, at)),
+            Leads::ToList => None,
+        };
+        cx.emit(EditorEvent::Symbol(symbol, to));
+    }
+
+    /// Go to Definition, or Find Usages, of the name at the cursor of the active tab: a file, or
+    /// a diff with the keyboard.
+    pub fn look_up_symbol(&mut self, usages: bool, window: &Window, cx: &mut Context<Self>) {
+        let symbol = match self.active {
+            Some(Tab::File(ix)) => self.tabs.get(ix).and_then(|tab| Symbol::at_cursor(&tab.editor, &tab.path, cx)),
+            Some(Tab::View(ix)) => self
+                .views
+                .get(ix)
+                .and_then(|tab| tab.view.clone().downcast::<crate::diff_view::DiffView>().ok())
+                .and_then(|diff| diff.read(cx).symbol_at_cursor(window, cx)),
+            None => None,
+        };
+        let Some(symbol) = symbol else {
+            return;
+        };
+        if usages {
+            self.follow(symbol, Leads::ToList, cx);
+            return;
+        }
+        let found = symbols::definitions(symbol.clone(), self.roots(), cx);
+        self.lookup = Some(cx.spawn(async move |this, cx| {
+            let leads = symbol.leads(&found.await);
+            this.update(cx, |this, cx| this.follow(symbol, leads, cx)).ok();
+        }));
     }
 
     /// The file of the active tab; `None` when it shows something else.
@@ -374,6 +418,10 @@ impl EditorPane {
             EditorState::new(window, cx).language(language).line_number(true).soft_wrap(false).indent_guides(true)
         });
         editor.update(cx, |editor, _| editor.set_scrollbar_renderer(Some(ui::editor_scrollbars())));
+        let pane = cx.weak_entity();
+        symbols::attach(&editor, path.clone(), self.roots(), move |symbol, leads, _, cx| {
+            pane.update(cx, |this, cx| this.follow(symbol, leads, cx)).ok();
+        }, cx);
         let subscription = cx.subscribe_in(&editor, window, |this, editor, event: &InputEvent, window, cx| {
             if !matches!(event, InputEvent::Change) {
                 return;
@@ -811,6 +859,11 @@ impl EditorPane {
     /// The view of the open tab with `key`, when it is a `V`.
     pub fn view<V: 'static>(&self, key: &str) -> Option<Entity<V>> {
         self.views.iter().find(|v| v.key.as_ref() == key).and_then(|v| v.view.clone().downcast::<V>().ok())
+    }
+
+    /// The view tab in front has this key.
+    pub fn shows_view(&self, key: &str) -> bool {
+        matches!(self.active, Some(Tab::View(ix)) if self.views.get(ix).is_some_and(|v| v.key.as_ref() == key))
     }
 
     /// Keys of the open view tabs, in tab order.
@@ -1934,9 +1987,16 @@ impl EditorPane {
                     el.child(row(
                         "text-menu-definition",
                         "Go to Definition",
-                        None,
+                        Some(ui::shortcut("B")),
                         true,
-                        || Box::new(GoToDefinition),
+                        || Box::new(crate::GoToSymbol),
+                    ))
+                    .child(row(
+                        "text-menu-usages",
+                        "Find Usages",
+                        Some(if cfg!(target_os = "macos") { "⌥F7" } else { "Alt+F7" }.into()),
+                        true,
+                        || Box::new(crate::FindUsages),
                     ))
                 })
                 .when(can.has_code_actions(), |el| {

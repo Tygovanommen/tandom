@@ -29,6 +29,7 @@ use gpui_kit::*;
 use tandom_core::api::{self, ChangeKind, DiffChange, FileDiff};
 
 use super::{hunk_box, DiffView, DiffViewEvent, ADDED, DELETED, FILL, MODIFIED};
+use crate::symbols::{self, Symbol};
 use crate::theme::px;
 use crate::{assets, hunk_choices, theme, ui};
 
@@ -119,6 +120,12 @@ impl EditPair {
         };
         let left = make(true, window, cx);
         let right = make(false, window, cx);
+        for editor in [&left, &right] {
+            let diff = cx.weak_entity();
+            symbols::attach(editor, view.source.abs_path(), vec![view.source.repo.dir.clone()], move |symbol, leads, _, cx| {
+                diff.update(cx, |_, cx| cx.emit(DiffViewEvent::Symbol(symbol, leads))).ok();
+            }, cx);
+        }
         let shared = Rc::new(RefCell::new(Shared::default()));
         let decorations = [(&left, true), (&right, false)].map(|(editor, is_left)| {
             editor.update(cx, |editor, cx| {
@@ -154,6 +161,12 @@ impl EditPair {
             _decorations: decorations,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The name at the cursor of the side with the keyboard.
+    pub(super) fn symbol_at_cursor(&self, window: &Window, cx: &App) -> Option<Symbol> {
+        let editor = [&self.left, &self.right].into_iter().find(|editor| editor.read(cx).focus_handle(cx).is_focused(window))?;
+        Symbol::at_cursor(editor, &self.path, cx)
     }
 
     pub(super) fn is_dirty(&self) -> bool {

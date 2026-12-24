@@ -5,6 +5,7 @@
 mod all_workspaces;
 mod background_tasks;
 mod cards;
+mod checks;
 mod conflicts;
 mod git_menu;
 mod limits;
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
+use crate::symbols::Symbol;
 use crate::toast::{Countdown as _, LONG, SHORT};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizablePanel, ResizablePanelEvent, ResizableState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
@@ -375,6 +377,8 @@ impl Shell {
                     if let Some(view) = this.active.as_ref().and_then(|dir| this.views.get(dir)) {
                         view.editor.update(cx, |editor, cx| editor.reload_from_disk(window, cx));
                     }
+                    // for the same reason
+                    this.recheck_shown(cx);
                 }
                 // Keeps the background tasks dropdown's elapsed times ticking.
                 if !this.background_tasks(cx).is_empty() {
@@ -1204,6 +1208,7 @@ impl Shell {
             FilesEvent::OpenDiff { repo, file } => self.open_change(repo.clone(), file.clone(), window, cx),
             FilesEvent::Commit(request) => self.commit_from_panel(request.clone(), window, cx),
             FilesEvent::Rollback(files) => self.request_rollback(files.clone(), window, cx),
+            FilesEvent::OpenChecks => self.open_checks(window, cx),
             FilesEvent::RefreshGit => self.refresh_git(window, cx),
             FilesEvent::Conflicts(action) => self.conflict_action(action.clone(), window, cx),
             FilesEvent::CommitMessageGenerated(result) => self.commit_message_generated(dir, result.clone(), window, cx),
@@ -1244,6 +1249,7 @@ impl Shell {
                 self.run_in_repo_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
             }
             EditorEvent::AddToClaude(captures) => self.add_to_claude(dir, captures.clone(), window, cx),
+            EditorEvent::Symbol(symbol, to) => self.follow_symbol(symbol, to.clone(), window, cx),
         }
     }
 
@@ -1364,6 +1370,7 @@ impl Shell {
                 }
             }
             ClaudePanelEvent::ShowChange(path) => self.show_claude_change(dir, path, window, cx),
+            ClaudePanelEvent::SaveFiles => self.save_open_files(cx),
             ClaudePanelEvent::ShowCommit => {
                 if self.active.as_deref() != Some(dir) {
                     return;
@@ -2032,6 +2039,30 @@ impl Shell {
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(None, window, cx);
+    }
+
+    /// Cmd+B and Alt+F7: the definition or the usages of the name at the cursor.
+    pub fn look_up_symbol(&mut self, usages: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_view().filter(|_| !window.has_active_dialog(cx)) {
+            view.editor.clone().update(cx, |editor, cx| editor.look_up_symbol(usages, window, cx));
+        }
+    }
+
+    /// A name in the code was followed: opens the one place it is defined, else lists its
+    /// definitions and usages.
+    fn follow_symbol(&mut self, symbol: &Symbol, to: Option<(PathBuf, (usize, usize))>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, at)) = to else {
+            self.open_search(Some(symbol), window, cx);
+            return;
+        };
+        if let Some(view) = self.active_view() {
+            view.editor.clone().update(cx, |editor, cx| editor.open(path, Some(at), true, window, cx));
+        }
+    }
+
+    /// The search popup; with a `symbol` it opens on the list of its usages.
+    fn open_search(&mut self, symbol: Option<&Symbol>, window: &mut Window, cx: &mut Context<Self>) {
         // Already open: just put the cursor back in the field.
         if let Some(modal) = self.search_modal.as_ref().and_then(WeakEntity::upgrade).filter(|_| window.has_active_dialog(cx)) {
             modal.update(cx, |modal, cx| modal.focus(window, cx));
@@ -2056,7 +2087,12 @@ impl Shell {
         }));
         let content = modal.clone();
         window.open_dialog(cx, move |dialog, _, _| dialog.w(px(680.)).p_0().rounded(px(12.)).bg(theme::panel()).close_button(false).child(content.clone()));
-        modal.update(cx, |modal, cx| modal.focus(window, cx));
+        modal.update(cx, |modal, cx| {
+            if let Some(symbol) = symbol {
+                modal.show_usages(symbol, window, cx);
+            }
+            modal.focus(window, cx);
+        });
         self.search_modal = Some(modal.downgrade());
     }
 

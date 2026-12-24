@@ -61,6 +61,10 @@ pub struct RepoConfig {
     /// created (`composer install && php artisan migrate`). Tandom's own; the plugin keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<String>,
+    /// Shell command that tests the repo (`composer test`), run by the Checks tab. Without one it
+    /// is guessed from the repo's files. Tandom's own; the plugin keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -71,7 +75,7 @@ fn default_copy() -> Vec<String> {
 
 impl Default for RepoConfig {
     fn default() -> Self {
-        RepoConfig { url: None, base_branch: None, copy: default_copy(), adopted_from: None, setup: None, extra: Map::new() }
+        RepoConfig { url: None, base_branch: None, copy: default_copy(), adopted_from: None, setup: None, check: None, extra: Map::new() }
     }
 }
 

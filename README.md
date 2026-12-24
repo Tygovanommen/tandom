@@ -14,7 +14,7 @@
   <a href="#build-from-source">Build from source</a>
 </p>
 
-![Tandom with the file tree, editor and Claude panel](docs/screenshot.png)
+![One prompt to Claude changes backend and frontend while a second ticket keeps running; then the diff and the pull request](docs/demo.gif)
 
 One ticket often touches two repos. Working on three tickets then means stashing, switching
 branches and juggling a pile of editor windows.
@@ -35,13 +35,17 @@ so the project is ready to run.
 **Build.** Ask Claude for a change and it works in backend and frontend in the same conversation. It
 runs the [Claude Code](https://code.claude.com) or [Codex](https://github.com/openai/codex) CLI you
 already have, with your own login. The terminal opens a tab in each repo, and a browser tab lets you,
-and Claude, see the result.
+and Claude, see the result. *Undo* on a turn puts its files back, in every repo at once.
 
-**Review.** Go through the changes side by side, leave out what does not belong, and commit. If you
-know PhpStorm's git tools, you will know these: the branches popup, the log, the three-way merge.
+**Review.** Go through the changes side by side, leave out what does not belong, and commit. A
+branches popup, a log and a three-way merge are built in. *Checks* runs the tests of each repo, looks at
+the page in the browser tab, and can add the results to your pull requests. Cmd+click a name to go to its
+definition, or press ⌥F7 for its usages.
 
 **Ship.** Open the pull requests for all repos in one go, on GitHub, GitLab or Bitbucket. Follow
 checks, answer comments and merge without leaving the window. *Finish* then removes the worktree.
+
+![A pull request in Tandom with a failing check, a review comment and the Claude conversation](docs/screenshot.png)
 
 ## Getting started
 
@@ -72,8 +76,8 @@ repo or pick a clone you already have.
 > A clone you pick is **moved** into the workspace folder, not copied. To leave a folder where it is,
 > use *Open folder…* instead.
 
-Workspaces live in `~/Projects`, or in `~/PhpstormProjects` if you have that folder at the first
-start. You can change this in Settings. On disk a workspace is made of plain folders:
+Settings shows the folder your workspaces live in, usually `~/Projects`, and lets you change it. On
+disk a workspace is made of plain folders:
 
 ```
 ~/Projects/acme/
@@ -81,9 +85,6 @@ start. You can change this in Settings. On disk a workspace is made of plain fol
   main/backend  main/frontend  your clones
   LOGIN-42/backend  frontend   a worktree, on feature/LOGIN-42
 ```
-
-The [Worktree Workspaces](https://github.com/Tygovanommen/worktree-workspaces) plugin for PhpStorm
-uses the same layout, so you can use both on the same projects.
 
 ### 3. Create a worktree
 
@@ -94,6 +95,10 @@ Choose *New worktree*, name it after your ticket, and start working.
 - **Claude edits files without asking by default.** Change that in Settings, or per session with the
   shield button under the input. *Full access* also runs every command without asking. In the `main`
   tab, Claude works in your real clones.
+- **Undo covers files, not everything.** Commits, a database and files that git ignores stay as they
+  are, and turns from before a restart of Tandom cannot be undone.
+- **Checks never start by themselves**, because a test suite can empty a database. The command is
+  guessed; change it in the Checks tab, or as `check` per repo in `.workspace.json`.
 - **Finish deletes the worktree's folder.** It refuses while there is uncommitted work, and your
   commits stay on the branch. Files that git ignores, such as a changed `.env`, go with the folder;
   the dialog lists the ones that differ from `main/` first.

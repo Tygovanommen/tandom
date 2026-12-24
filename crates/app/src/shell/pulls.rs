@@ -206,7 +206,7 @@ impl Shell {
     }
 
     /// The open pull request tabs of a ticket read theirs again.
-    fn reload_pull_tabs(&self, ticket: &Path, cx: &mut Context<Self>) {
+    pub(super) fn reload_pull_tabs(&self, ticket: &Path, cx: &mut Context<Self>) {
         let Some(editor) = self.views.get(ticket).map(|view| view.editor.read(cx)) else {
             return;
         };
@@ -223,7 +223,7 @@ impl Shell {
     }
 
     /// The pull requests of the branches `ticket`'s own checkouts are on now, by repo name.
-    fn ticket_pulls(&self, ticket: &Ticket) -> Vec<(String, PullRequest)> {
+    pub(super) fn ticket_pulls(&self, ticket: &Ticket) -> Vec<(String, PullRequest)> {
         ticket
             .repos
             .iter()

@@ -13,6 +13,8 @@ pub mod pulls;
 pub mod review;
 pub mod model;
 pub mod notify;
+pub mod checkpoint;
+pub mod checks;
 pub mod claude;
 pub mod claude_models;
 pub mod cli;

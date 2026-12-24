@@ -118,7 +118,7 @@ pub fn run(dir: &Path, command: &str, cancel: &AtomicBool) -> CheckRun {
     // one stream, so the errors stand between the lines they belong to
     shell.current_dir(dir).arg("-c").arg(format!("exec 2>&1\n{command}"));
     // no watch mode, no questions
-    shell.env("CI", "1").env("NO_COLOR", "1");
+    shell.env("CI", "1").env("NO_COLOR", "1").envs(crate::isolate::variables(dir));
     let result = crate::proc::run_until(shell, None, TIMEOUT, Some(cancel));
     let took = started.elapsed();
     let (outcome, output) = match result {

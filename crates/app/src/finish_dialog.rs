@@ -5,7 +5,7 @@
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, FinishResult, Problem, ProblemKind, Ticket};
+use tandom_core::api::{self, FinishPlan, FinishResult, Problem, ProblemKind, Ticket};
 
 use crate::theme::px;
 use crate::{theme, ui};
@@ -32,6 +32,9 @@ pub struct FinishDialog {
     ticket: Ticket,
     problems: Vec<Problem>,
     delete_merged: bool,
+    /// The databases made for it, and the commands that run first.
+    plan: FinishPlan,
+    drop_databases: bool,
     phase: Phase,
 }
 
@@ -39,7 +42,7 @@ impl EventEmitter<FinishEvent> for FinishDialog {}
 
 impl FinishDialog {
     pub fn new(ticket: Ticket, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let this = FinishDialog { ticket, problems: Vec::new(), delete_merged: true, phase: Phase::Checking };
+        let this = FinishDialog { ticket, problems: Vec::new(), delete_merged: true, plan: FinishPlan::default(), drop_databases: true, phase: Phase::Checking };
         this.check(None, window, cx);
         this
     }
@@ -48,9 +51,10 @@ impl FinishDialog {
     fn check(&self, then: Option<Phase>, window: &mut Window, cx: &mut Context<Self>) {
         let ticket = self.ticket.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let problems = cx.background_spawn(async move { api::check_before_finish(&ticket) }).await;
+            let (problems, plan) = cx.background_spawn(async move { (api::check_before_finish(&ticket), api::finish_plan(&ticket)) }).await;
             this.update(cx, |this, cx| {
                 this.problems = problems;
+                this.plan = plan;
                 this.phase = then.unwrap_or(Phase::Ready);
                 cx.notify();
             })
@@ -76,10 +80,10 @@ impl FinishDialog {
         self.phase = Phase::Finishing;
         cx.notify();
         let ticket = self.ticket.clone();
-        let delete_merged = self.delete_merged;
+        let (delete_merged, drop_databases) = (self.delete_merged, self.drop_databases);
         cx.spawn_in(window, async move |this, cx| {
             let job_ticket = ticket.clone();
-            let result = cx.background_spawn(async move { api::finish_ticket(&job_ticket, force, delete_merged) }).await;
+            let result = cx.background_spawn(async move { api::finish_ticket(&job_ticket, force, delete_merged, drop_databases) }).await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(result) => {
                     cx.emit(FinishEvent::Finished { ticket, removed: result.removed });
@@ -154,6 +158,23 @@ impl Render for FinishDialog {
                             cx.notify();
                         })),
                 )
+                .when(!self.plan.databases.is_empty(), |body| {
+                    let names: Vec<&str> = self.plan.databases.iter().map(|made| made.name.as_str()).collect();
+                    let label = format!("Also delete {} {}", if names.len() == 1 { "its database" } else { "its databases" }, names.join(", "));
+                    body.child(
+                        ui::checkbox("finish-drop-databases", self.drop_databases, label.clone(), div().min_w_0().truncate().child(label)).on_click(cx.listener(|this, _, _, cx| {
+                            this.drop_databases = !this.drop_databases;
+                            cx.notify();
+                        })),
+                    )
+                })
+                .children(self.plan.teardowns.iter().enumerate().map(|(ix, (repo, command))| {
+                    div()
+                        .id(ui::eid("finish-teardown", ix))
+                        .text_size(theme::font_small())
+                        .text_color(theme::muted())
+                        .child(format!("First runs in {repo}: {}", command.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("; ")))
+                }))
                 .child(
                     buttons().child(cancel("Cancel")).child(
                         ui::button("finish-confirm", "Finish", ui::ButtonKind::Primary(accent), false)

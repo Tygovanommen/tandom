@@ -30,12 +30,13 @@ quick changes, but it is not a full IDE; heavy work stays in the one you have.
 
 **Start.** Create a worktree named `LOGIN-42` and Tandom checks out `feature/LOGIN-42` in every repo
 you pick. It copies your `.env`, `vendor/` and `node_modules/`, and can run a setup command per repo,
-so the project is ready to run.
+so the project is ready to run. Give worktrees their own ports and database, and you can run several
+of them at the same time.
 
 **Build.** Ask Claude for a change and it works in backend and frontend in the same conversation. It
 runs the [Claude Code](https://code.claude.com) or [Codex](https://github.com/openai/codex) CLI you
 already have, with your own login. The terminal opens a tab in each repo, and a browser tab lets you,
-and Claude, see the result. *Undo* on a turn puts its files back, in every repo at once.
+and Claude, see the result. Point at an element on the page to ask about exactly that. *Undo* on a turn puts its files back, in every repo at once.
 
 **Review.** Go through the changes side by side, leave out what does not belong, and commit. A
 branches popup, a log and a three-way merge are built in. *Checks* runs the tests of each repo, looks at
@@ -90,6 +91,12 @@ disk a workspace is made of plain folders:
 
 Choose *New worktree*, name it after your ticket, and start working.
 
+A worktree starts with the ports and the database of `main`. To run worktrees next to each other,
+click *Ports and databases…* in that dialog. Tandom reads your repos and proposes which settings in
+`.env` to change. Nothing changes until you save, and `main` itself is never changed. Per repo you
+choose the database: share the one of `main`, a new empty one, or a copy. This works with MySQL,
+MariaDB, PostgreSQL and SQLite on your own computer, also when they run in Docker.
+
 ## Good to know
 
 - **Claude edits files without asking by default.** Change that in Settings, or per session with the
@@ -101,7 +108,8 @@ Choose *New worktree*, name it after your ticket, and start working.
   guessed; change it in the Checks tab, or as `check` per repo in `.workspace.json`.
 - **Finish deletes the worktree's folder.** It refuses while there is uncommitted work, and your
   commits stay on the branch. Files that git ignores, such as a changed `.env`, go with the folder;
-  the dialog lists the ones that differ from `main/` first.
+  the dialog lists the ones that differ from `main/` first. It also deletes the database Tandom made
+  for the worktree, unless you untick that. It never touches a database Tandom did not make.
 - **Something wrong?** *Settings → About → Copy diagnostics* copies your version, system and the end
   of the log. Paste it into an [issue](https://github.com/Tygovanommen/tandom/issues).
 

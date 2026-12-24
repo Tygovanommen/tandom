@@ -685,7 +685,8 @@ impl Session {
             .current_dir(&self.shared.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .envs(crate::isolate::variables(&self.shared.cwd));
         crate::browser_shim::apply(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,

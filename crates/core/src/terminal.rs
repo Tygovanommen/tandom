@@ -358,11 +358,13 @@ impl Terminal {
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
 
         let cwd = if options.cwd.is_dir() { options.cwd.clone() } else { dirs::home_dir().unwrap_or_default() };
+        let mut env = shell_env();
+        env.extend(crate::isolate::variables(&cwd));
         let pty_options = tty::Options {
             shell: Some(shell_program(options.program.clone())).flatten(),
             working_directory: Some(cwd),
             drain_on_exit: true,
-            env: shell_env(),
+            env,
         };
         let pty = tty::new(&pty_options, size.window_size(), 0).map_err(|e| format!("Could not start the terminal: {e}"))?;
         let shell_pid = pty.child().id() as libc::pid_t;

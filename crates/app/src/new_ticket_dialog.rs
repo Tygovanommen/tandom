@@ -16,6 +16,8 @@ pub enum NewTicketEvent {
     /// The ticket exists on disk now (possibly with warnings, which the dialog keeps showing).
     /// The setup commands of its new worktrees are for the shell to run in their terminals.
     Created(Ticket, Vec<SetupRun>),
+    /// "Ports and databases…" was clicked: open that dialog on top of this one.
+    Isolate,
 }
 
 struct RepoRow {
@@ -44,8 +46,14 @@ pub struct NewTicketDialog {
     /// What creating has done so far, oldest first, as the steps come in. Only the last few are
     /// shown; the point is that the user sees it moving.
     steps: Vec<SharedString>,
+    /// What the worktree gets for itself, a line per repo, for the name and repos it was read for.
+    own: Vec<SharedString>,
+    own_for: (String, Vec<String>),
     _subscriptions: Vec<Subscription>,
 }
+
+/// The name shown in the empty field, and in what the worktree gets while there is none yet.
+const EXAMPLE: &str = "LOGIN-42";
 
 /// How many of the steps so far stay on screen: enough to see progress, few enough that the
 /// dialog does not grow while it works.
@@ -55,7 +63,7 @@ impl EventEmitter<NewTicketEvent> for NewTicketDialog {}
 
 impl NewTicketDialog {
     pub fn new(workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let key = cx.new(|cx| InputState::new(window, cx).placeholder("LOGIN-42"));
+        let key = cx.new(|cx| InputState::new(window, cx).placeholder(EXAMPLE));
         let repo_names: Vec<String> =
             workspace.tickets.first().map(|main| main.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
         let repos = repo_names
@@ -84,6 +92,8 @@ impl NewTicketDialog {
             repos,
             phase: Phase::Editing,
             steps: Vec::new(),
+            own: Vec::new(),
+            own_for: Default::default(),
             _subscriptions: subscriptions,
         };
         this.load_defaults(window, cx);
@@ -224,6 +234,36 @@ impl NewTicketDialog {
         .detach();
     }
 
+    /// "Ports and databases" was saved: what the worktree gets is read again.
+    pub fn isolation_changed(&mut self, cx: &mut Context<Self>) {
+        self.own_for = Default::default();
+        self.read_own(cx);
+    }
+
+    /// Reads [`Self::own`] again when the name or the ticked repos are others.
+    fn read_own(&mut self, cx: &mut Context<Self>) {
+        let repos: Vec<String> = self.repos.iter().filter(|row| row.worktree).map(|row| row.name.clone()).collect();
+        let key = Some(self.key_text(cx)).filter(|key| model::is_valid_ticket_key(key)).unwrap_or_else(|| EXAMPLE.into());
+        let now = (key, repos);
+        if now == self.own_for {
+            return;
+        }
+        self.own_for = now.clone();
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |this, cx| {
+            let ((key, repos), read_for) = (now.clone(), now);
+            let lines = cx.background_spawn(async move { api::preview(&workspace, &key, &repos) }).await;
+            this.update(cx, |this, cx| {
+                if this.own_for == read_for {
+                    this.own = lines.into_iter().map(Into::into).collect();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Which setup commands will run once it is created (Edit workspace sets them), or `None`.
     fn setup_note(&self) -> Option<String> {
         let runs: Vec<String> = self
@@ -277,6 +317,7 @@ impl NewTicketDialog {
 
 impl Render for NewTicketDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.read_own(cx);
         let accent = theme::active_accent(cx).color();
         let key = self.key_text(cx);
         let branch = if key.is_empty() { self.branch_pattern.clone() } else { self.branch_pattern.replace("{ticket}", &key) };
@@ -354,6 +395,33 @@ impl Render for NewTicketDialog {
                         )
                     }),
             )
+            .child({
+                let none = self.own.is_empty();
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .text_size(theme::font_small())
+                    .text_color(theme::muted())
+                    .child(
+                        div()
+                            .id("new-ticket-own")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .when(none, |col| col.child("Uses the ports and database of main."))
+                            .children(self.own.iter().map(|line| div().child(line.clone()))),
+                    )
+                    .child(
+                        ui::small_button("new-ticket-isolate", "Ports and databases…")
+                            .text_size(theme::font_small())
+                            .unusable(busy)
+                            .when(busy, |b| b.opacity(0.45))
+                            .when(!busy, |b| b.on_click(cx.listener(|_, _, _, cx| cx.emit(NewTicketEvent::Isolate)))),
+                    )
+            })
             .when_some(self.setup_note(), |col, note| {
                 col.child(
                     div().id("new-ticket-setup").text_size(theme::font_small()).text_color(theme::muted()).child(note),

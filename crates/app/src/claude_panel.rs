@@ -1106,8 +1106,9 @@ impl ClaudePanel {
     // -- sending -------------------------------------------------------------------------------
 
     fn options_for(&self, info: &SessionInfo) -> ClaudeOptions {
+        let own = tandom_core::isolate::for_agent(&self.ctx.ticket_dir).unwrap_or_default();
         let parts: Vec<&str> =
-            [self.settings.general_instructions.trim(), self.ctx.project_instructions.trim()].into_iter().filter(|s| !s.is_empty()).collect();
+            [self.settings.general_instructions.trim(), self.ctx.project_instructions.trim(), own.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
         ClaudeOptions {
             provider: info.provider,
             model: info.model.clone(),

@@ -65,8 +65,38 @@ pub struct RepoConfig {
     /// is guessed from the repo's files. Tandom's own; the plugin keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<String>,
+    /// Settings a new worktree gets another value for in its `.env`, with places to fill in
+    /// (`"APP_URL": "http://localhost:{port}"`); see `isolate.rs`. Tandom's own, as are the next two.
+    #[serde(default, skip_serializing_if = "indexmap_like::OrderedMap::is_empty")]
+    pub env: indexmap_like::OrderedMap<String>,
+    /// A database of its own for each new worktree. `None`: it uses the one of main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<DatabaseConfig>,
+    /// Shell commands run in a worktree of the repo right before it is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teardown: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// `"database": { "mode": "copy", "name": "acme_{name}" }`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseConfig {
+    pub mode: DatabaseMode,
+    /// What it is called, with places to fill in; the name of main's with the worktree's behind it
+    /// without one. SQLite has no use for it: the file gets the same place in the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DatabaseMode {
+    /// Empty.
+    New,
+    /// With everything that is in main's.
+    Copy,
 }
 
 fn default_copy() -> Vec<String> {
@@ -75,7 +105,18 @@ fn default_copy() -> Vec<String> {
 
 impl Default for RepoConfig {
     fn default() -> Self {
-        RepoConfig { url: None, base_branch: None, copy: default_copy(), adopted_from: None, setup: None, check: None, extra: Map::new() }
+        RepoConfig {
+            url: None,
+            base_branch: None,
+            copy: default_copy(),
+            adopted_from: None,
+            setup: None,
+            check: None,
+            env: Default::default(),
+            database: None,
+            teardown: None,
+            extra: Map::new(),
+        }
     }
 }
 

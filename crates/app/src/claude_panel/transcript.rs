@@ -1,6 +1,7 @@
 //! The items of a conversation: messages, notes and runs of tool calls ([`render_item`],
 //! [`tool_group_header`]).
 
+use crate::access::{self, Explained as _};
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -27,8 +28,7 @@ pub(super) fn render_item(
                 if long && !*expanded { logic::prompt_preview(text).into() } else { text.clone() };
             let toggle = long.then(|| {
                 let panel = panel.clone();
-                div()
-                    .id(item_id("-toggle"))
+                ui::clickable(item_id("-toggle"))
                     .text_size(theme::font_small())
                     .text_color(theme::text_soft())
                     .cursor_pointer()
@@ -67,21 +67,19 @@ pub(super) fn render_item(
                             };
                             let (panel, attachment, is_dir) = (panel.clone(), pending.attachment.clone(), pending.is_dir);
                             let what = if pending.thumbnail.is_some() { "Show" } else { "Open" };
-                            h_flex()
-                                .id(SharedString::from(format!("claude-sent-attachment-{key}-{ix}-{n}")))
+                            ui::press(SharedString::from(format!("claude-sent-attachment-{key}-{ix}-{n}")), h_flex())
                                 .gap(px(5.))
                                 .px(px(3.))
                                 .py(px(2.))
                                 .rounded(px(4.))
                                 .when(!is_dir, |chip| chip.cursor_pointer().hover(|chip| chip.bg(theme::hover())))
-                                .tooltip(tip(format!("{what} {}", pending.name)))
+                                .explain(format!("{what} {}", pending.name))
                                 .child(picture)
                                 .child(pending.name.clone())
                                 .on_click(move |_, window, cx| {
                                     let attachment = attachment.clone();
                                     panel.update(cx, |this, cx| this.open_attachment(attachment, is_dir, window, cx)).ok();
                                 })
-                                .test_support()
                         })),
                 )
             })
@@ -206,7 +204,7 @@ pub(super) fn render_item(
                                     .flex_none()
                                     .text_color(theme::red_text())
                                     .child("failed")
-                                    .tooltip(tip(reason))
+                                    .explain(reason)
                                     .into_any_element(),
                             ),
                             None => said("failed", theme::red_text()),
@@ -243,8 +241,8 @@ pub(super) fn render_item(
                     };
                     let chevron = row.has_details().then(|| {
                         let toggle = toggle_details.clone();
-                        div()
-                            .id(SharedString::from(format!("claude-tool-chevron-{key}-{ix}-{row_ix}")))
+                        ui::clickable(SharedString::from(format!("claude-tool-chevron-{key}-{ix}-{row_ix}")))
+                            .aria_expanded(row.details_open)
                             .flex()
                             .flex_none()
                             .items_center()
@@ -253,7 +251,7 @@ pub(super) fn render_item(
                             .rounded(px(4.))
                             .cursor_pointer()
                             .hover(|el| el.bg(theme::border_input()))
-                            .tooltip(tip(details_tip))
+                            .explain(details_tip)
                             .child(
                                 Icon::new(IconName::ChevronRight)
                                     .xsmall()
@@ -266,8 +264,18 @@ pub(super) fn render_item(
                                 toggle(cx);
                             })
                     });
-                    let line = h_flex()
-                        .id(SharedString::from(format!("claude-tool-{key}-{ix}-{row_ix}")))
+                    let state = match row.ok {
+                        _ if row.pending_permission.is_some() || row.asking.is_some() => "waiting for you",
+                        _ if row.declined => "declined",
+                        _ if row.denied => "denied",
+                        None => "running",
+                        Some(false) => "failed",
+                        Some(true) => "",
+                    };
+                    let said = [row.line.verb.as_str(), row.line.detail.as_str(), state].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+                    let line = ui::press(SharedString::from(format!("claude-tool-{key}-{ix}-{row_ix}")), h_flex())
+                        .aria_label(said)
+                        .when(!opens_file && !row.has_details(), |line| line.role(Role::Label))
                         .gap_2()
                         .px(px(10.))
                         .h(tool_row_height())
@@ -312,7 +320,7 @@ pub(super) fn render_item(
                             let panel = panel.clone();
                             el.cursor_pointer()
                                 .hover(|el| el.bg(theme::hover()))
-                                .tooltip(tip(format!("Open {}", path.display())))
+                                .explain(format!("Open {}", path.display()))
                                 .on_click(move |_, _, cx| {
                                     let path = path.clone();
                                     panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::OpenFile { path, line: None })).ok();
@@ -322,7 +330,7 @@ pub(super) fn render_item(
                         .when(row.has_details() && !opens_file, |el| {
                             el.cursor_pointer()
                                 .hover(|el| el.bg(theme::hover()))
-                                .tooltip(tip(details_tip))
+                                .explain(details_tip)
                                 .on_click(move |_, _, cx| toggle_details(cx))
                         });
                     let line = if animate {
@@ -378,8 +386,8 @@ pub(super) fn render_item(
                 };
                 let path = file.path.clone();
                 let panel = panel.clone();
-                h_flex()
-                    .id(SharedString::from(format!("claude-change-{key}-{ix}-{row_ix}")))
+                ui::press(SharedString::from(format!("claude-change-{key}-{ix}-{row_ix}")), h_flex())
+                    .aria_label(format!("{}, {side}, {} added, {} removed", file.detail, file.added, file.removed))
                     .h(px(CHANGE_ROW))
                     .px(px(6.))
                     .gap(px(6.))
@@ -391,12 +399,11 @@ pub(super) fn render_item(
                     .child(div().flex_1().min_w_0().truncate().text_size(theme::font_tiny()).text_color(theme::muted()).child(dir))
                     .child(line_counts(file.added, file.removed, mono))
                     .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(side))
-                    .tooltip(tip(format!("Show the changes of {}", file.detail)))
+                    .explain(format!("Show the changes of {}", file.detail))
                     .on_click(move |_, _, cx| {
                         let path = path.clone();
                         panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::ShowChange(path))).ok();
                     })
-                    .test_support()
             });
             // Folded to its header until clicked open; the list slides open and shut.
             let open = *open;
@@ -415,8 +422,9 @@ pub(super) fn render_item(
                 .rounded(px(10.))
                 .overflow_hidden()
                 .child(
-                    h_flex()
-                        .id(SharedString::from(format!("claude-changes-{key}-{ix}")))
+                    ui::press(SharedString::from(format!("claude-changes-{key}-{ix}")), h_flex())
+                        .aria_label(title.clone())
+                        .aria_expanded(open)
                         .h(px(if wide { 46. } else { 42. }))
                         .pl(px(if wide { 14. } else { 12. }))
                         .pr(px(if wide { 10. } else { 8. }))
@@ -442,11 +450,10 @@ pub(super) fn render_item(
                                     panel.update(cx, |_, cx| cx.emit(ClaudePanelEvent::ShowChange(path))).ok();
                                 })
                         }))
-                        .tooltip(tip("Show or hide the changed files"))
+                        .explain("Show or hide the changed files")
                         .on_click(move |_, _, cx| {
                             toggle.update(cx, |this, cx| this.toggle_changes(key, ix, cx)).ok();
-                        })
-                        .test_support(),
+                        }),
                 )
                 .when(open || height > px(0.5), |card| {
                     card.child(
@@ -464,7 +471,7 @@ pub(super) fn render_item(
                 line.push_str(" · ");
                 line.push_str(&tokens);
             }
-            div().text_size(theme::font_small()).text_color(theme::muted()).child(line).into_any_element()
+            div().text_size(theme::font_small()).text_color(theme::muted()).child(access::text(item_id("-said"), line)).into_any_element()
         }
         Item::Error(message) => h_flex()
             .items_start()
@@ -477,10 +484,10 @@ pub(super) fn render_item(
             .bg(hex(ERROR_BG))
             .text_color(theme::red_text())
             .child(Icon::new(IconName::CircleX).small().flex_none().mt(px(1.)))
-            .child(div().flex_1().min_w_0().child(message.clone()))
+            .child(div().flex_1().min_w_0().child(access::text(item_id("-said"), message.clone())))
             .into_any_element(),
         Item::Note(text) => {
-            div().text_size(theme::font_small()).text_color(theme::muted()).child(text.clone()).into_any_element()
+            div().text_size(theme::font_small()).text_color(theme::muted()).child(access::text(item_id("-said"), text.clone())).into_any_element()
         }
     };
     // Each message fades in once, when it first appears (see `Entered`). The rows of
@@ -499,7 +506,7 @@ fn render_undo(key: u64, ix: usize, undo: &undo::TurnChanges, wide: bool, blocke
     let button = |label: &'static str, about: &'static str| {
         ui::button(SharedString::from(format!("claude-undo-{key}-{ix}")), label, ui::ButtonKind::Secondary, blocked)
             .h(px(if wide { 28. } else { 26. }))
-            .tooltip(tip(if blocked { "Wait until nothing works in these files any more" } else { about }))
+            .explain(if blocked { "Wait until nothing works in these files any more" } else { about })
     };
     let undone = || div().text_size(theme::font_small()).text_color(theme::muted()).child("Undone");
     let row = h_flex().flex_none().gap(px(8.));
@@ -643,8 +650,18 @@ pub(super) fn tool_group_header(
     let took = group.elapsed();
     let stats = if took.is_zero() { String::new() } else { logic::clock(took) };
     let panel = panel.clone();
-    h_flex()
-        .id(SharedString::from(format!("claude-group-{key}-{ix}")))
+    let said = if asking {
+        "Waiting for you".to_string()
+    } else if running {
+        format!("Running, {count} steps so far")
+    } else if failed > 0 {
+        format!("{count} steps, {failed} failed")
+    } else {
+        format!("{count} steps")
+    };
+    ui::press(SharedString::from(format!("claude-group-{key}-{ix}")), h_flex())
+        .aria_label(said)
+        .aria_expanded(open)
         .gap_2()
         .px(px(10.))
         .h(px(28.))

@@ -3,10 +3,10 @@
 
 use std::path::Path;
 
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 use tandom_core::scripts::{self, Manifest, Runner, Script};
 
+use crate::access::Explained as _;
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
@@ -92,7 +92,7 @@ pub fn bar(doc: &ManifestScripts, on_run: impl Fn(usize, &mut Window, &mut App) 
             .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
             .child(ui::glyph(assets::ICON_PLAY, px(11.), theme::green_text()))
             .child(SharedString::from(script.name.clone()))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .explain(tip.clone())
             .on_click(move |_, window, cx| on_run(ix, window, cx))
     };
     div()

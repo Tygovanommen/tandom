@@ -20,6 +20,9 @@
 //! Every event the panel emits is printed on stderr as a line starting with `EVENT`. The strip
 //! under the panel has test buttons that stand in for the shell and the operating system.
 
+#[path = "../access.rs"]
+#[allow(dead_code)]
+mod access;
 #[path = "../assets.rs"]
 #[allow(dead_code)]
 mod assets;
@@ -212,6 +215,7 @@ fn main() {
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         theme::apply(cx);
+        access::bind_keys(cx);
         if std::env::var_os("WS_DEMO_REDUCE_MOTION").is_some() {
             cx.set_reduce_motion(true);
         }
@@ -226,7 +230,10 @@ fn main() {
             titlebar: Some(TitlebarOptions { title: Some("Claude demo".into()), ..Default::default() }),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Demo::new(context, attach, window, cx)))
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            access::shows_dialogs(window);
+            cx.new(|cx| Demo::new(context, attach, window, cx))
+        })
             .detach_and_log_err(cx);
         cx.activate(true);
     });

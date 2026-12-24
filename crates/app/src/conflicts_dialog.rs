@@ -8,11 +8,11 @@
 //! The dialog only reads git state and collects the choice; the shell runs git and reads the
 //! state again ([`ConflictsDialog::reload`]).
 
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ConflictFile, InProgress, MergeSide};
 
+use crate::access::Explained as _;
 use crate::file_tree::RepoRoot;
 use crate::theme::px;
 use crate::{file_icons, theme, ui};
@@ -134,7 +134,7 @@ impl ConflictsDialog {
                 ui::small_button(id("merge"), "Merge…")
                     .when(busy || !mergeable, |b| b.opacity(0.45))
                     .when(!mergeable, |b| {
-                        b.tooltip(|window, cx| Tooltip::new("One side deleted this file: accept yours or theirs").build(window, cx))
+                        b.explain("One side deleted this file: accept yours or theirs")
                     })
                     .when(!busy && mergeable, |b| b.on_click(action(ConflictAction::Merge { repo: repo_c, path: file.path.clone() }))),
             )
@@ -206,7 +206,7 @@ impl ConflictsDialog {
                     .child(
                         ui::button(ui::eid("conflict-continue", ix), continue_label(state), ui::ButtonKind::Primary(accent), busy || !done)
                             .when(!done, |b| {
-                                b.tooltip(|window, cx| Tooltip::new("Resolve every conflict first").build(window, cx))
+                                b.explain("Resolve every conflict first")
                             })
                             .when(!busy && done, |b| b.on_click(cx.listener(move |_, _, _, cx| cx.emit(ConflictAction::Continue(repo_continue.clone()))))),
                     )

@@ -191,14 +191,19 @@ pub fn border_input() -> Hsla {
 pub fn border_popover() -> Hsla {
     hsla(BORDER_POPOVER)
 }
+/// The ring around the control the keyboard is on.
+pub fn focus_ring() -> Hsla {
+    hsla(0x8dbdff)
+}
 pub fn text() -> Hsla {
     hsla(TEXT)
 }
+// With "Increase contrast" in the system's settings the two quieter kinds of text move up.
 pub fn text_soft() -> Hsla {
-    hsla(TEXT_SOFT)
+    hsla(if crate::access::more_contrast() { TEXT } else { TEXT_SOFT })
 }
 pub fn muted() -> Hsla {
-    hsla(MUTED)
+    hsla(if crate::access::more_contrast() { TEXT_SOFT } else { MUTED })
 }
 pub fn input_bg() -> Hsla {
     hsla(INPUT_BG)

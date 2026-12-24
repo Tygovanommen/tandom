@@ -25,11 +25,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight, MoveUp};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, BranchOverview, GitPrefs};
 
+use crate::access::{self, Explained as _};
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::collapse::{self, Disclosure};
@@ -166,6 +166,26 @@ struct BranchRow {
     upstream: Option<String>,
     ahead: u32,
     behind: u32,
+}
+
+impl BranchRow {
+    /// The row in words, for a screen reader.
+    fn said(&self) -> String {
+        let mut said = self.name.clone();
+        if self.current {
+            said.push_str(", current");
+        }
+        if self.favorite {
+            said.push_str(", favorite");
+        }
+        if self.ahead > 0 {
+            said.push_str(&format!(", {} to push", self.ahead));
+        }
+        if self.behind > 0 {
+            said.push_str(&format!(", {} to pull", self.behind));
+        }
+        said
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -764,6 +784,9 @@ impl BranchPopup {
                     _ => String::new(),
                 };
                 ui::menu_row(top.id(), selected)
+                    .in_list()
+                    .aria_label(top.label())
+                    .aria_description(hint.clone())
                     .child(div().flex_none().size(px(16.)).flex().items_center().justify_center().when_some(icon, |slot, icon| {
                         slot.child(ui::glyph(icon, px(13.), colour))
                     }))
@@ -773,6 +796,9 @@ impl BranchPopup {
                     .into_any_element()
             }
             Item::Group { label, depth, expanded, path, .. } => ui::menu_row(ui::eid("branch-group", ix), selected)
+                .in_list()
+                .aria_label(label.clone())
+                .aria_expanded(*expanded)
                 .h(row_height())
                 .pl(indent(*depth))
                 .child(collapse::chevron(
@@ -801,16 +827,15 @@ impl BranchPopup {
                 };
                 let tip = if row.favorite { "Remove from Favorites" } else { "Add to Favorites" };
                 let name = row.name.clone();
-                let star = div()
-                    .id(ui::eid("branch-star", ix))
-                    .test_support()
+                let star = ui::clickable(ui::eid("branch-star", ix))
+                    .in_list()
                     .flex_none()
                     .size(px(16.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .explain(tip)
                     .child(ui::glyph(icon, px(12.), colour))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -820,6 +845,8 @@ impl BranchPopup {
                 let soft = if lit { theme::text_soft() } else { theme::muted() };
                 let this = cx.entity().downgrade();
                 ui::menu_row(ui::eid("branch-row", ix), lit)
+                    .in_list()
+                    .aria_label(row.said())
                     .on_hover_change(move |hovered, _, cx| {
                         this.update(cx, |this, cx| {
                             let next = if hovered { Some(ix) } else { this.hovered.filter(|h| *h != ix) };
@@ -878,6 +905,8 @@ impl BranchPopup {
                 ix += 1;
                 let action = entry.action.clone();
                 ui::menu_row(entry.id, lit)
+                    .in_list()
+                    .aria_label(entry.label.clone())
                     .when(entry.danger && !lit, |row| row.text_color(theme::red_text()))
                     .child(div().flex_none().size(px(16.)).flex().items_center().justify_center().when_some(entry.icon, |slot, (icon, colour)| {
                         slot.child(ui::glyph(icon, px(14.), if lit { theme::text() } else { theme::hsla(colour) }))
@@ -930,6 +959,14 @@ impl Render for BranchPopup {
                     .children(rows),
             )
             .child(ui::scrollbar(&self.scroll, true));
+        let said = match (self.submenu, self.selected.and_then(|ix| items.get(ix))) {
+            (Some((item, sub)), _) => self.sub_items(item).into_iter().flatten().nth(sub).map(|entry| entry.label.to_string()),
+            (_, Some(Item::Branch(row))) => Some(row.said()),
+            (_, Some(Item::Top(top))) => Some(top.label().to_string()),
+            (_, Some(Item::Group { label, .. })) => Some(label.to_string()),
+            _ => None,
+        }
+        .unwrap_or_default();
         let fetching = self.fetching;
         let fetch = ui::clickable("branch-fetch")
             .flex()
@@ -939,8 +976,8 @@ impl Render for BranchPopup {
             .size(px(28.))
             .rounded(theme::radius())
             .when(!fetching, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())))
-            .when(fetching, |b| b.opacity(0.5))
-            .tooltip(move |window, cx| Tooltip::new(if fetching { "Fetching…" } else { "Fetch" }).build(window, cx))
+            .when(fetching, |b| b.opacity(0.5).unusable(true))
+            .explain(if fetching { "Fetching…" } else { "Fetch" })
             .child(ui::glyph(assets::ICON_FETCH, px(15.), theme::text_soft()))
             .when(!fetching, |b| b.on_click(cx.listener(|_, _, _, cx| cx.emit(BranchPopupEvent::Action(VcsAction::Fetch)))));
         // The submenu sits next to the popup in the same row, so a click on it is a click
@@ -1000,12 +1037,13 @@ impl Render for BranchPopup {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(Input::new(&self.search).px_0().text_size(theme::font_size()).id("branch-search").appearance(false).bordered(false).focus_bordered(false)),
+                                            .child(Input::new(&self.search).px_0().text_size(theme::font_size()).id("branch-search").aria_label("Search branches and actions").appearance(false).bordered(false).focus_bordered(false)),
                                     ),
                             )
                             .child(fetch),
                     )
-                    .child(list),
+                    .child(list)
+                    .child(access::announce("branch-said", said)),
             )
             .when_some(self.submenu, |el, (item, sub)| el.child(self.render_submenu(item, sub, window, cx)))
     }

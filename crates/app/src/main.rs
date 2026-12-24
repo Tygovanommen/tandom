@@ -1,5 +1,6 @@
 //! Tandom: window setup, global actions and key bindings.
 
+mod access;
 mod app_tools;
 mod assets;
 mod branch_dialog;
@@ -59,6 +60,8 @@ mod ui_state;
 mod updater;
 mod vcs_dialogs;
 mod vue;
+#[cfg(target_os = "macos")]
+mod web_access;
 mod window_state;
 
 use gpui_kit::*;
@@ -84,6 +87,8 @@ actions!(
         GitPull,
         OpenSettings,
         DebugInject,
+        NextArea,
+        PreviousArea,
         ToggleTerminal,
         OpenFolder,
         CloneRepository,
@@ -136,6 +141,8 @@ fn terminal_bindings(cx: &mut App) {
         KeyBinding::new("shift-tab", NoAction, CONTEXT),
         KeyBinding::new("escape", NoAction, CONTEXT),
         KeyBinding::new("ctrl-tab", NoAction, CONTEXT),
+        KeyBinding::new("f6", NoAction, CONTEXT),
+        KeyBinding::new("shift-f6", NoAction, CONTEXT),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -241,6 +248,8 @@ fn main() {
             KeyBinding::new(key("b"), GoToSymbol, None),
             KeyBinding::new("alt-f7", FindUsages, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("f6", NextArea, None),
+            KeyBinding::new("shift-f6", PreviousArea, None),
             KeyBinding::new(key("q"), Quit, None),
             // Git for the repo of the active file, as in the git menu.
             KeyBinding::new(key("k"), GitCommit, None),
@@ -263,6 +272,7 @@ fn main() {
         #[cfg(not(target_os = "macos"))]
         cx.bind_keys([KeyBinding::new("ctrl-k", GitCommit, Some("Input"))]);
         terminal_bindings(cx);
+        access::bind_keys(cx);
         #[cfg(target_os = "macos")]
         browser_bindings(cx);
         // In a picture the zoom keys zoom the picture, and the "reset" one fits it.
@@ -292,6 +302,8 @@ fn main() {
         cx.on_action(|_: &CloseTab, cx| with_shell(cx, |shell, window, cx| shell.close_tab(window, cx)));
         cx.on_action(|_: &ReopenClosedTab, cx| with_shell(cx, |shell, window, cx| shell.reopen_closed_tab(window, cx)));
         cx.on_action(|_: &NextTab, cx| with_shell(cx, |shell, window, cx| shell.next_tab(window, cx)));
+        cx.on_action(|_: &NextArea, cx| with_shell(cx, |shell, window, cx| shell.next_area(false, window, cx)));
+        cx.on_action(|_: &PreviousArea, cx| with_shell(cx, |shell, window, cx| shell.next_area(true, window, cx)));
         cx.on_action(|_: &FocusSearch, cx| with_shell(cx, |shell, window, cx| shell.focus_search(window, cx)));
         cx.on_action(|_: &GoToSymbol, cx| with_shell(cx, |shell, window, cx| shell.look_up_symbol(false, window, cx)));
         cx.on_action(|_: &FindUsages, cx| with_shell(cx, |shell, window, cx| shell.look_up_symbol(true, window, cx)));
@@ -418,6 +430,7 @@ fn main() {
         gpui_kit::open_window(options, cx, move |window, cx| {
             let shell = cx.new(|cx| Shell::new(window, cx));
             shell.update(cx, |_, cx| window_state::remember(window, cx));
+            access::shows_dialogs(window);
             cx.set_global(MainShell(shell.downgrade(), window.window_handle()));
             // The window's close button: the same question as Quit when files are unsaved.
             let closing = shell.downgrade();

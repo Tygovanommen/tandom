@@ -101,12 +101,16 @@ impl Shell {
             .collect();
         let count = rows.len();
         let view = cx.entity();
+        let said = rows.get(selected).map(|(_, name, _, note, _)| format!("{name}, {note}")).unwrap_or_default();
         let list = uniform_list("all-workspaces-list", count, move |range, _window, _cx| {
             range
                 .map(|ix| {
                     let (_, name, accent, note, is_active) = rows[ix].clone();
                     let view = view.clone();
                     let row = ui::menu_row(ui::eid("all-ws-item", ix), ix == selected)
+                        .in_list()
+                        .aria_label(name.clone())
+                        .aria_description(note.clone())
                         .w_full()
                         .child(badge(&name, accent, px(20.), px(5.), px(10.)))
                         .child(div().flex_1().min_w_0().truncate().when(is_active, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name))
@@ -123,6 +127,7 @@ impl Shell {
         .h(ui::list_height(ui::menu_row_height() * count.clamp(1, 12) as f32, px(222.), window));
 
         let surface = ui::popup()
+            .child(crate::access::announce("all-ws-said", said))
             .w(px(300.))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
             // Up, Down and Escape belong to the list while the search box has focus.
@@ -150,7 +155,7 @@ impl Shell {
                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.all_search).px_0().text_size(theme::font_size()).id("all-ws-search").appearance(false).bordered(false).focus_bordered(false),
+                            Input::new(&self.all_search).px_0().text_size(theme::font_size()).id("all-ws-search").aria_label("Search workspaces").appearance(false).bordered(false).focus_bordered(false),
                         ),
                     )
                     .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(
@@ -177,6 +182,7 @@ impl Shell {
                 menu.child(
                     ui::menu_row("workspace-edit", false)
                         .child(ui::glyph(assets::ICON_PENCIL, px(13.), theme::text_soft()))
+                        .aria_label("Edit this workspace…")
                         .child(div().flex_1().child(format!("Edit {}…", self.active_workspace().map(|(_, ws)| ws.name.as_str()).unwrap_or("workspace"))))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Some((ws_ix, _)) = this.active_workspace() {
@@ -187,18 +193,21 @@ impl Shell {
             })
             .child(
                 ui::menu_row("all-ws-new", false)
+                    .aria_label("New workspace…")
                     .child(ui::glyph("icons/plus.svg", px(13.), theme::text_soft()))
                     .child(div().flex_1().child("New workspace…"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx))),
             )
             .child(
                 ui::menu_row("all-ws-open-folder", false)
+                    .aria_label("Open folder…")
                     .child(ui::glyph(assets::ICON_FOLDER_OPEN, px(13.), theme::text_soft()))
                     .child(div().flex_1().child("Open folder…"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_folder(window, cx))),
             )
             .child(
                 ui::menu_row("all-ws-clone-repo", false)
+                    .aria_label("Clone repository…")
                     .child(ui::glyph(assets::ICON_GIT, px(13.), theme::text_soft()))
                     .child(div().flex_1().child("Clone repository…"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_clone_repo(window, cx))),
@@ -210,7 +219,7 @@ impl Shell {
                 .left(theme::title_bar_left())
                 // level with the menus of the other switchers (`menu_surface`)
                 .top(theme::title_bar_height() - px(4.))
-                .child(ui::pop_in("all-workspaces-menu", surface)),
+                .child(ui::pop_menu("all-workspaces-menu", surface)),
         )
         .with_priority(1)
     }

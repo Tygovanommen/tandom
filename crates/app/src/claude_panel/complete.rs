@@ -24,7 +24,7 @@ use super::logic::{self, CompletionKind, PanelCommand, Trigger};
 use super::render::popover_surface;
 use super::ClaudePanel;
 use crate::theme::px;
-use crate::{assets, file_icons, theme, ui};
+use crate::{access, assets, file_icons, theme, ui};
 
 /// How many files a search offers.
 const FILE_LIMIT: usize = 30;
@@ -488,6 +488,10 @@ impl ClaudePanel {
             let agent = |row: &Row| matches!(row.icon, Some(RowIcon::Glyph(assets::ICON_SPARKLES)));
             let title = (ix > 0 && agent(row) && !agent(&open.rows[ix - 1])).then(|| ui::menu_title("Agents"));
             let line = ui::menu_row(("claude-complete-row", ix), selected)
+                .in_list()
+                .role(Role::ListBoxOption)
+                .aria_label(row.name.clone())
+                .aria_description(row.detail.clone())
                 .h(px(ROW_HEIGHT))
                 .children(row.icon.map(|icon| match icon {
                     RowIcon::File(path) => ui::file_icon(path).into_any_element(),
@@ -540,7 +544,11 @@ impl ClaudePanel {
         let keys = (files && !open.rows.is_empty()).then(|| {
             div().px(px(10.)).pt(px(8.)).pb(px(4.)).text_size(theme::font_small()).text_color(theme::muted()).child("↩ adds the path    ⇥ opens a folder")
         });
-        let content = v_flex().w_full().child(ui::menu_title(title)).child(body).children(keys);
+        let said = match open.rows.get(open.selected) {
+            Some(row) => format!("{} {}, {} of {}", row.name, row.detail, open.selected + 1, open.rows.len()),
+            None => "No file matches".to_string(),
+        };
+        let content = v_flex().w_full().child(ui::menu_title(title)).child(body).children(keys).child(access::announce("claude-complete-said", said));
         let surface = div()
             .id("claude-complete")
             .occlude()

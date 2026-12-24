@@ -327,7 +327,7 @@ impl ChecksView {
                     .child(ui::status(status, px(14.)))
                     .child(div().flex_none().w(px(120.)).truncate().font_weight(FontWeight::SEMIBOLD).child(repo.root.name.clone()))
                     .child(div().flex_1().min_w_0().child(
-                        Input::new(&repo.command).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("check-command", ix)).disabled(running),
+                        Input::new(&repo.command).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("check-command", ix)).aria_label("Command").disabled(running),
                     ))
                     .child(action),
             )

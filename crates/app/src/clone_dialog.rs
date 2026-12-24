@@ -622,6 +622,8 @@ impl CloneDialog {
     /// A two-way switch such as SSH | HTTPS.
     fn segment(id: ElementId, label: &'static str, on: bool) -> ui::Fade {
         ui::fade(id, if on { theme::border_input() } else { theme::border_input().opacity(0.) }, theme::border_input())
+            .role(Role::RadioButton)
+            .aria_toggled(on.into())
             .flex()
             .items_center()
             .h(px(26.))
@@ -639,6 +641,7 @@ impl CloneDialog {
         let item = |id: &'static str, icon: &'static str, label: &'static str, source: Source, cx: &mut Context<Self>| {
             let on = self.source == source;
             ui::fade(id, if on { theme::border_input() } else { theme::border_input().opacity(0.) }, theme::border_input())
+                .tab(label, on)
                 .flex()
                 .items_center()
                 .gap(px(7.))
@@ -691,7 +694,7 @@ impl CloneDialog {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.url).text_size(theme::font_size()).bg(theme::input_bg()).id("clone-url").disabled(busy)))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.url).text_size(theme::font_size()).bg(theme::input_bg()).id("clone-url").aria_label("URL of the repository").disabled(busy)))
                     .child(
                         ui::button("clone-test", "Test", ui::ButtonKind::Secondary, !can_test)
                             .when(can_test, |b| b.on_click(cx.listener(|this, _, window, cx| this.test_url(window, cx)))),
@@ -774,7 +777,7 @@ impl CloneDialog {
                 .items_center()
                 .gap(px(8.))
                 .child(ui::field_label("Host"))
-                .child(div().w(px(220.)).child(Input::new(&pane.host).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("clone-host", forge as usize)).disabled(busy)))
+                .child(div().w(px(220.)).child(Input::new(&pane.host).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("clone-host", forge as usize)).aria_label("Host").disabled(busy)))
                 .child(
                     ui::ghost_button(ui::eid("clone-refresh", forge as usize), "Refresh")
                         .when(!can_refresh, |b| b.opacity(0.45))
@@ -896,6 +899,9 @@ impl CloneDialog {
                             let view = view.clone();
                             let click_name = name.clone();
                             let row = ui::menu_row(ui::eid("clone-repo", ix), selected)
+                                .role(Role::ListBoxOption)
+                                .aria_label(name.clone())
+                                .aria_description(description.clone())
                                 .w_full()
                                 .h(list_row())
                                 .px(px(12.))
@@ -934,7 +940,7 @@ impl CloneDialog {
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(Input::new(&self.search).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("clone-search", forge as usize)).prefix(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted())).disabled(busy)),
+                                    .child(Input::new(&self.search).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("clone-search", forge as usize)).aria_label("Search repositories").prefix(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted())).disabled(busy)),
                             )
                             .child(ui::field_label(if count == total { total.to_string() } else { format!("{count} of {total}") }))
 
@@ -978,6 +984,7 @@ impl CloneDialog {
         };
         let (view, into) = (cx.entity(), self.into.clone());
         let picker = Button::new("clone-into")
+            .accessibility_label("Clone into")
             .small()
             .w_full()
             .h(px(32.))
@@ -1013,12 +1020,12 @@ impl CloneDialog {
                     .when(new, |line| {
                         line.child(field(
                             "Workspace name",
-                            Input::new(&self.ws_name).text_size(theme::font_size()).bg(theme::input_bg()).id("clone-ws-name").disabled(busy).into_any_element(),
+                            Input::new(&self.ws_name).text_size(theme::font_size()).bg(theme::input_bg()).id("clone-ws-name").aria_label("Workspace name").disabled(busy).into_any_element(),
                         ))
                     })
                     .child(field(
                         "Repo name",
-                        Input::new(&self.repo_name).text_size(theme::font_size()).bg(theme::input_bg()).id("clone-repo-name").disabled(busy).into_any_element(),
+                        Input::new(&self.repo_name).text_size(theme::font_size()).bg(theme::input_bg()).id("clone-repo-name").aria_label("Repo name").disabled(busy).into_any_element(),
                     )),
             )
             .child(

@@ -29,7 +29,6 @@ use futures::StreamExt as _;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -58,6 +57,7 @@ use objc2_web_kit::{
 
 use tandom_core::checks::PageCheck;
 
+use crate::access::Explained as _;
 use crate::claude_contract::Capture;
 use crate::theme::px;
 use tandom_core::extensions::Extension;
@@ -624,6 +624,7 @@ impl BrowserPanel {
                     // GPUI hides the view's container while it is not painted.
                     let shown = !this.webview.isHiddenOrHasHiddenAncestor();
                     if shown {
+                        crate::web_access::reachable(&this.webview);
                         this.sync_from_webview(window, cx);
                     }
                     shown
@@ -2046,7 +2047,14 @@ impl BrowserDelegate {
 impl Render for BrowserPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = |id: &'static str, icon: &'static str, enabled: bool| {
+            let name = match id {
+                "browser-back" => "Back",
+                "browser-forward" => "Forward",
+                _ => "More",
+            };
             ui::clickable(id)
+                .aria_label(name)
+                .unusable(!enabled)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -2075,9 +2083,9 @@ impl Render for BrowserPanel {
         let has_page = self.url(cx).is_some();
         let can_capture = self.loaded && self.capturing.is_none();
         let more_button = nav("browser-more", assets::ICON_MORE, true)
-            .when(!self.menu_open, |b| b.tooltip(|window, cx| Tooltip::new("More").build(window, cx)))
+            .when(!self.menu_open, |b| b.explain("More"))
             .when(self.menu_open, |b| b.bg(theme::raised()));
-        let more_menu = ui::MenuTrigger(more_button)
+        let more_menu = ui::MenuTrigger(more_button.opens_popover())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
                 let item = |text: &str, icon: Option<&'static str>, run: fn(&mut BrowserPanel, &mut Window, &mut Context<BrowserPanel>)| {
                     PopupMenuItem::new(text.to_string())
@@ -2137,6 +2145,7 @@ impl Render for BrowserPanel {
             }))
             .child(
                 ui::clickable("browser-reload")
+                    .aria_label("Reload")
                     .flex()
                     .flex_none()
                     .items_center()
@@ -2148,10 +2157,12 @@ impl Render for BrowserPanel {
                     .child(self.spin.icon("browser-reload-spin", ui::glyph(assets::ICON_REFRESH, theme::icon_size(), theme::muted()), cx))
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
-            .child(div().flex_1().min_w_0().child(Input::new(&self.address).h(px(28.)).text_size(theme::font_size()).bg(theme::input_bg()).id("browser-address")))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.address).h(px(28.)).text_size(theme::font_size()).bg(theme::input_bg()).id("browser-address").aria_label("Address")))
             .children(extensions::running().into_iter().map(|extension| {
                 let badge = self.badges.iter().find(|(id, _)| *id == extension.id).map(|(_, text)| text.clone()).filter(|text| !text.is_empty());
                 ui::clickable(SharedString::from(format!("browser-extension-{}", extension.id)))
+                    .aria_label(extension.name)
+                    .unusable(!self.loaded)
                     .relative()
                     .flex()
                     .flex_none()
@@ -2159,7 +2170,7 @@ impl Render for BrowserPanel {
                     .justify_center()
                     .size(px(24.))
                     .rounded(theme::radius())
-                    .tooltip(|window, cx| Tooltip::new(extension.name).build(window, cx))
+                    .explain(extension.name)
                     .child(img(extension.icon).size(px(18.)).flex_none())
                     .children(badge.map(|text| {
                         div()
@@ -2196,7 +2207,7 @@ impl Render for BrowserPanel {
                         .hover(|s| s.bg(theme::raised()))
                         .text_size(small_size())
                         .text_color(theme::muted())
-                        .tooltip(|window, cx| Tooltip::new("Reset zoom to 100%").build(window, cx))
+                        .explain("Reset zoom to 100%")
                         .child(format!("{zoom_pct}%"))
                         .on_click(cx.listener(|this, _, _, cx| this.zoom_reset(cx))),
                 )
@@ -2213,7 +2224,7 @@ impl Render for BrowserPanel {
                     .hover(|s| s.bg(theme::raised()))
                     .text_size(small_size())
                     .text_color(theme::muted())
-                    .tooltip(|window, cx| Tooltip::new("Back to full width").build(window, cx))
+                    .explain("Back to full width")
                     .child(format!("{width} px"))
                     .on_click(cx.listener(|this, _, _, cx| this.set_page_width(None, cx)))
             }))
@@ -2323,7 +2334,7 @@ impl Render for BrowserPanel {
                 .border_1()
                 .border_color(theme::border())
                 .shadow_md()
-                .child(div().w(px(160.)).child(Input::new(&self.find_query).bg(theme::input_bg()).id("browser-find-query")))
+                .child(div().w(px(160.)).child(Input::new(&self.find_query).bg(theme::input_bg()).id("browser-find-query").aria_label("Find on the page")))
                 .when(self.find_no_match, |bar| {
                     bar.child(div().flex_none().text_size(small_size()).text_color(theme::red_text()).child("No matches"))
                 })
@@ -2359,7 +2370,7 @@ impl Render for BrowserPanel {
                         .when(done, |row| {
                             row.on_click(move |_, _, cx| cx.reveal_path(&path))
                         })
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .explain(tip.clone())
                         .child(match icon {
                             Some(icon) => ui::glyph(icon, theme::icon_size(), color).into_any_element(),
                             None => gpui_kit::component::spinner::Spinner::new().into_any_element(),

@@ -242,7 +242,7 @@ impl Render for PullDialog {
             let can_pick = row.can_pick() && !busy;
             ui::box_row()
                 .child(
-                    ui::checkbox(ui::eid("pull-repo", ix), row.picked, div().font_weight(FontWeight::MEDIUM).child(row.repo.name.clone()))
+                    ui::checkbox(ui::eid("pull-repo", ix), row.picked, row.repo.name.clone(), div().font_weight(FontWeight::MEDIUM).child(row.repo.name.clone()))
                         .flex_none()
                         .when(!can_pick, |check| check.opacity(0.55))
                         .when(can_pick, |check| {
@@ -289,7 +289,7 @@ impl Render for PullDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(ui::field_label("Title"))
-                    .child(Input::new(&self.title).text_size(theme::font_size()).bg(theme::input_bg()).id("pull-title").disabled(busy || reading)),
+                    .child(Input::new(&self.title).text_size(theme::font_size()).bg(theme::input_bg()).id("pull-title").aria_label("Title").disabled(busy || reading)),
             )
             .child(
                 div()
@@ -297,7 +297,7 @@ impl Render for PullDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(ui::field_label("Description"))
-                    .child(ui::clickable("pull-body").child(Textarea::new(&self.body).text_size(theme::font_size()).bg(theme::input_bg()).disabled(busy || reading))),
+                    .child(ui::clickable("pull-body").child(Textarea::new(&self.body).aria_label("Description").text_size(theme::font_size()).bg(theme::input_bg()).disabled(busy || reading))),
             )
             .child(repos)
             .child(match &self.phase {
@@ -311,7 +311,7 @@ impl Render for PullDialog {
             })
             .child(
                 ui::dialog_footer(
-                    ui::checkbox("pull-draft", self.draft, div().child("Open as draft"))
+                    ui::checkbox("pull-draft", self.draft, "Open as draft", div().child("Open as draft"))
                         .h(px(28.))
                         .when(!busy, |check| check.on_click(cx.listener(|this, _, _, cx| {
                             this.draft = !this.draft;

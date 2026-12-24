@@ -18,8 +18,9 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use serde_json::Value;
 use tandom_core::api::{Provider, Question};
 
+use crate::access::Explained as _;
 use super::tokens::*;
-use super::{motion, on_raised, tip, ClaudePanel, Item};
+use super::{motion, on_raised, ClaudePanel, Item};
 use crate::assets;
 use crate::theme::{self, px};
 use crate::ui;
@@ -275,7 +276,7 @@ impl ClaudePanel {
             &fold_id,
         )
         .child(ui::glyph(if asking.folded { assets::ICON_CHEVRON_RIGHT } else { assets::ICON_CHEVRON_DOWN }, px(10.), theme::muted()))
-        .tooltip(tip(if asking.folded { "Show the question" } else { "Fold away to read the conversation" }))
+        .explain(if asking.folded { "Show the question" } else { "Fold away to read the conversation" })
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(asking) = this.asking_mut(key) {
                 asking.folded = !asking.folded;
@@ -313,6 +314,8 @@ impl ClaudePanel {
 
         let mut card = v_flex()
             .id(SharedString::from(format!("claude-ask-{key}")))
+            .role(Role::Group)
+            .aria_label(question.question.clone())
             .track_focus(&asking.focus)
             // gives way when the panel is too low for it: the question and options then scroll
             .min_h_0()
@@ -383,7 +386,11 @@ impl ClaudePanel {
                 .border_color(if on { theme::text() } else { theme::border_input() })
                 .cursor_pointer();
             let base = ui::fade_on(base, SharedString::from(id.clone()), if on { theme::hover() } else { motion::clear(theme::hover()) }, theme::hover());
-            base.child(marker(on))
+            base.role(if multi { Role::CheckBox } else { Role::RadioButton })
+                .aria_label(label.clone())
+                .aria_description(description.clone().unwrap_or_default())
+                .aria_toggled(on.into())
+                .child(marker(on))
                 .child(
                     v_flex()
                         .flex_1()
@@ -428,7 +435,7 @@ impl ClaudePanel {
                     .border_1()
                     .border_color(theme::border_input())
                     .bg(theme::input_bg())
-                    .child(Textarea::new(&asking.texts[page]).text_size(theme::font_size()).appearance(false).bordered(false)),
+                    .child(Textarea::new(&asking.texts[page]).aria_label("Your answer").text_size(theme::font_size()).appearance(false).bordered(false)),
             );
         }
 
@@ -437,7 +444,7 @@ impl ClaudePanel {
 
         // -- Skip, Back, Next / Send
         let skip = ui::ghost_button(SharedString::from(format!("claude-ask-skip-{key}")), "Skip")
-            .tooltip(tip(format!("Don't answer: {} goes on without it", provider.name())))
+            .explain(format!("Don't answer: {} goes on without it", provider.name()))
             .on_click(cx.listener(move |this, _, window, cx| this.answer_questions(key, false, window, cx)));
         let back = (page > 0).then(|| {
             ui::button(SharedString::from(format!("claude-ask-back-{key}")), "Back", ui::ButtonKind::Secondary, false)
@@ -449,7 +456,7 @@ impl ClaudePanel {
             _ => "Send answer",
         };
         let next = ui::button(SharedString::from(format!("claude-ask-next-{key}")), label, ui::ButtonKind::Primary(accent), !answered).map(|next| {
-            if answered { next.on_click(cx.listener(move |this, _, window, cx| this.question_next(key, window, cx))) } else { next.tooltip(tip("Pick an answer first")) }
+            if answered { next.on_click(cx.listener(move |this, _, window, cx| this.question_next(key, window, cx))) } else { next.explain("Pick an answer first") }
         });
         card = card.child(h_flex().flex_none().gap(px(8.)).child(skip).child(div().flex_1()).children(back).child(next));
         Some(motion::enter(card, SharedString::from(format!("claude-ask-card-{key}")), item_rise(), cx))

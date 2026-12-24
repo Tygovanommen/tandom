@@ -266,7 +266,7 @@ impl Render for Toast {
                     ),
             )
             .child(
-                ui::fade_row("desktop-notification-close", theme::border_input())
+                ui::fade_row("desktop-notification-close", theme::border_input()).aria_label("Dismiss")
                     .flex()
                     .flex_none()
                     .items_center()

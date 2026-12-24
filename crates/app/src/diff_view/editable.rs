@@ -22,12 +22,12 @@ use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, LineDecoration, LineDecorationCollection, LineDecorationProvider, Position, RopeExt as _, Spacer,
     SpacerProvider,
 };
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ChangeKind, DiffChange, FileDiff};
 
+use crate::access::Explained as _;
 use super::{hunk_box, DiffView, DiffViewEvent, ADDED, DELETED, FILL, MODIFIED};
 use crate::symbols::{self, Symbol};
 use crate::theme::px;
@@ -579,14 +579,14 @@ impl DiffView {
                     ui::button("diff-overwrite", "Overwrite", ui::ButtonKind::Danger, false)
                         .h(px(22.))
                         .px(px(8.))
-                        .tooltip(|window, cx| Tooltip::new("Write the text shown here over the file on disk").build(window, cx))
+                        .explain("Write the text shown here over the file on disk")
                         .on_click(cx.listener(|this, _, _, cx| this.save_edits(true, cx))),
                 )
                 .child(
                     ui::button("diff-discard", "Reload", ui::ButtonKind::Secondary, false)
                         .h(px(22.))
                         .px(px(8.))
-                        .tooltip(|window, cx| Tooltip::new("Drop the edits made here and show the file as it is on disk").build(window, cx))
+                        .explain("Drop the edits made here and show the file as it is on disk")
                         .on_click(cx.listener(|this, _, _, cx| this.discard_edits(cx))),
                 )
                 .into_any_element(),
@@ -666,6 +666,7 @@ impl DiffView {
                             .px(px(4.))
                             .child(
                                 ui::clickable(ElementId::NamedInteger("diff-strip-revert".into(), ix as u64))
+                                    .aria_label(format!("Revert the change at line {}", change.new_start + 1))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -674,7 +675,7 @@ impl DiffView {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::raised()))
                                     .child(ui::glyph(assets::ICON_ARROW_RIGHT, px(12.), theme::text()))
-                                    .tooltip(|window, cx| Tooltip::new("Revert: put this change back as on the left").build(window, cx))
+                                    .explain("Revert: put this change back as on the left")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.revert_in_editor(ix, window, cx);
@@ -683,8 +684,8 @@ impl DiffView {
                             .when(pick, |row| {
                                 row.child(
                                     div().size(px(16.)).child(
-                                        hunk_box(ElementId::NamedInteger("diff-strip-hunk".into(), ix as u64), ticked)
-                                            .tooltip(|window, cx| Tooltip::new("Include this change in the commit").build(window, cx))
+                                        hunk_box(ElementId::NamedInteger("diff-strip-hunk".into(), ix as u64), ticked).aria_label(format!("Commit the change at line {}", change.new_start + 1))
+                                            .explain("Include this change in the commit")
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
                                                 hunk_choices::toggle(&file, change, &all, cx);

@@ -56,7 +56,6 @@ use gpui_kit::component::{
     popover::Popover,
     scroll::ScrollableElement as _,
     text::{TextView, TextViewState},
-    tooltip::Tooltip,
     v_flex, ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};

@@ -35,6 +35,7 @@ impl Shell {
             .flex_none()
             .child(
                 ui::clickable("background-tasks")
+                    .aria_label(if count == 1 { "1 background task".to_string() } else { format!("{count} background tasks") })
                     .flex()
                     .flex_none()
                     .items_center()
@@ -59,7 +60,7 @@ impl Shell {
                     .child(ui::menu_title(if count == 1 { "1 background task".to_string() } else { format!("{count} background tasks") }));
                 let rows = tasks.into_iter().enumerate().map(|(ix, task)| {
                     let dir = task.ticket_dir.clone();
-                    ui::clickable(ui::eid("background-task", ix))
+                    ui::clickable(ui::eid("background-task", ix)).role(Role::MenuItem).aria_label(format!("{}, {}", task.label, task.ticket_name))
                         .flex()
                         .flex_none()
                         .items_start()

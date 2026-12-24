@@ -166,7 +166,7 @@ impl Render for BranchDialog {
             (BranchMode::Revision, true) => "Checking out…",
         };
         let content = ui::dialog_body()
-            .child(Input::new(&self.input).bg(theme::input_bg()).id("branch-input").disabled(busy))
+            .child(Input::new(&self.input).bg(theme::input_bg()).id("branch-input").aria_label("Name").disabled(busy))
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(note))
             .when_some(self.error.clone(), |col, error| {
                 col.child(ui::error_text(error).id("branch-error").test_support())

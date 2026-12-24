@@ -1307,3 +1307,26 @@ GPUI has no window zoom (its scale factor override is test-only), so the app doe
   link); `show_document` opens the real one.
 - With the driver the window is not active: the git poll does not run, Cmd+click reads the real
   keyboard, and a webview gives no picture.
+
+## Accessibility
+
+Rule: nothing may look or act differently for who uses the mouse. `access.rs` holds the shared parts.
+
+- **Controls** come from `ui::press` and the helpers on top of it. They get a role, a name and a
+  state, and answer Return and Space. They are Tab stops only after a key press or with a screen
+  reader on, and a click never moves the focus to them. An icon button needs a name (its tooltip
+  gives one); library `Button`s take `.accessibility_label(..)`, inputs `.aria_label(..)`.
+- **Keys**: Tab and Shift+Tab walk the controls, F6 and Shift+F6 the areas of the window, Shift+F10
+  opens the context menu. The terminal keeps Tab for itself; F6 leaves it.
+- **Dialogs**: a library dialog takes the first Tab stop when it opens, and looks for the next one
+  while it fades out. Any extra Tab stop behind it steals the focus from where it was before, so
+  `access::kept_out_by_dialog` switches those off, and a list's own handle goes through
+  `access::list_focus`. A window with dialogs must call `access::shows_dialogs`.
+- **Cached panels**: GPUI leaves a panel it did not draw again out of the accessibility tree.
+  `cached` in `shell.rs` therefore draws panels each time while `window.is_a11y_active()`.
+- **Ids**: two elements with the same accessibility id panic in a debug build. `access::prose`
+  numbers equal lines for that reason.
+- **Web pages**: AccessKit answers for the whole window and hides web views. `web_access.rs` adds
+  the visible ones, except behind a dialog.
+- **Looking at the tree**: with `WS_DEBUG_INJECT` (debug build, macOS) a line `a11y<TAB><file>`
+  writes the elements at the top and the whole tree as JSON.

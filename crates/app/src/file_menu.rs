@@ -109,7 +109,7 @@ impl Render for NameDialog {
             .flex_col()
             .pt(px(6.))
             .gap(px(12.))
-            .child(Input::new(&self.input).bg(theme::input_bg()).id("new-entry-input").disabled(busy))
+            .child(Input::new(&self.input).bg(theme::input_bg()).id("new-entry-input").aria_label("Name").disabled(busy))
             .child(div().text_size(theme::font_small()).text_color(theme::muted()).truncate().child(format!("In {}", self.dir.display())))
             .when_some(self.error.clone(), |col, error| {
                 col.child(ui::error_text(error).id("new-entry-error"))

@@ -145,10 +145,13 @@ impl Render for HistoryView {
             let selected = ix == self.selected;
             let (day, time) = day_and_time(revision.time_ms, now);
             // a title above the first of each day
+            let said = format!("{day}, {time}");
             let title = (day != shown_day).then(|| ui::menu_title(day.clone()));
             shown_day = day;
-            let row = div()
-                .id(("history-row", ix))
+            let row = ui::clickable(("history-row", ix))
+                .aria_label(said)
+                .aria_description(revision.origin.label())
+                .aria_selected(selected)
                 .flex()
                 .flex_col()
                 .gap(px(2.))

@@ -1639,7 +1639,9 @@ impl EditorPane {
                     )
                 }
             };
+            let spoken = if modified { format!("{title}, not saved") } else { title.to_string() };
             ui::fade_row(id, theme::panel())
+                .tab(spoken, active)
                 .group("editor-tab")
                 .relative()
                 .flex()
@@ -1658,6 +1660,7 @@ impl EditorPane {
                 .child(
                     // The modified dot, replaced by the close button on hover.
                     ui::clickable(close_id)
+                        .aria_label("Close tab")
                         .relative()
                         .flex()
                         .flex_none()
@@ -1731,6 +1734,8 @@ impl EditorPane {
                 }
             })
             .id("editor-tabs")
+            .role(Role::TabList)
+            .aria_label("Open files")
             .relative()
             .flex()
             .items_center()
@@ -1770,6 +1775,8 @@ impl EditorPane {
                 .pr(px(6.))
                 .child(
                     ui::clickable("editor-tab-list")
+                        .aria_label("All tabs")
+                        .aria_expanded(self.tab_list_open)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1806,7 +1813,7 @@ impl EditorPane {
     /// The + after the tabs and its menu: New File, New Browser Tab.
     fn render_add_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let item = |id: &'static str, label: &'static str, hint: SharedString, action: Box<dyn Action>, cx: &mut Context<Self>| {
-            ui::menu_row(id, false).child(div().flex_1().child(label)).child(ui::menu_hint(hint)).on_click(cx.listener(
+            ui::menu_row(id, false).aria_label(label).child(div().flex_1().child(label)).child(ui::menu_hint(hint)).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.add_menu_open = false;
                     window.dispatch_action(action.boxed_clone(), cx);
@@ -1820,10 +1827,12 @@ impl EditorPane {
                 .when(cfg!(target_os = "macos"), |menu| {
                     menu.child(item("editor-add-browser", "New Browser Tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab), cx))
                 });
-            div().absolute().top(px(32.)).left_0().child(deferred(ui::pop_in("editor-add-popup", surface)).with_priority(1))
+            div().absolute().top(px(32.)).left_0().child(deferred(ui::pop_menu("editor-add-popup", surface)).with_priority(1))
         });
         div().relative().flex_none().pl(px(2.)).child(
             ui::tool_button("editor-add", assets::ICON_PLUS)
+                .aria_label("New")
+                .aria_expanded(self.add_menu_open)
                 .when(self.add_menu_open, |b| b.bg(theme::raised()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.add_menu_open = !this.add_menu_open;
@@ -1854,6 +1863,8 @@ impl EditorPane {
         }
         let rows = rows.into_iter().map(|(id, label, keys, action)| {
             ui::clickable(id)
+                .aria_label(label)
+                .aria_keyshortcuts(keys.clone())
                 .flex()
                 .items_center()
                 .gap(px(12.))
@@ -1875,6 +1886,7 @@ impl EditorPane {
         let tab = self.find_tab(id)?;
         let row = |id: &'static str, label: &'static str, hint: Option<SharedString>, enabled: bool| {
             if enabled { ui::menu_row(id, false) } else { ui::menu_row_disabled(id) }
+                .aria_label(label)
                 .child(div().flex_1().child(label))
                 .children(hint.map(ui::menu_hint))
         };
@@ -2060,6 +2072,7 @@ impl EditorPane {
                 }
             };
             ui::menu_row(ui::eid("editor-tab-list-item", pos), self.active == Some(tab))
+                .aria_label(title.clone())
                 .child(icon)
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(ui::menu_hint(detail.to_string()))
@@ -2071,8 +2084,15 @@ impl EditorPane {
                 this.tab_list_open = false;
                 cx.notify();
             }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.tab_list_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(div().id("editor-tab-list-items").flex().flex_col().max_h(px(420.)).overflow_y_scroll().children(rows));
-        div().absolute().top(px(28.)).right(px(6.)).child(deferred(ui::pop_in("editor-tab-list-popup", surface)).with_priority(1))
+        div().absolute().top(px(28.)).right(px(6.)).child(deferred(ui::pop_menu("editor-tab-list-popup", surface)).with_priority(1))
     }
 }
 

@@ -86,6 +86,7 @@ impl GitPanel {
         let tabs = self.logs.iter().enumerate().map(|(ix, tab)| {
             let active = ix == self.active;
             ui::clickable(ui::eid("git-log-tab", ix))
+                .tab(tab.view.read(cx).tab_title(), active)
                 .group("git-log-tab")
                 .relative()
                 .flex()
@@ -100,6 +101,7 @@ impl GitPanel {
                 .child(div().max_w(px(260.)).truncate().child(tab.view.read(cx).tab_title()))
                 .child(
                     ui::clickable(ui::eid("close-git-log-tab", ix))
+                        .aria_label("Close tab")
                         .flex()
                         .flex_none()
                         .items_center()
@@ -150,7 +152,7 @@ impl GitPanel {
             .child(div().flex_1())
             .children(self.logs.get(self.active).map(|tab| tab.view.update(cx, |log, cx| log.render_refresh(cx).into_any_element())))
             .child(
-                ui::tool_button("git-panel-hide", assets::ICON_MINUS)
+                ui::tool_button("git-panel-hide", assets::ICON_MINUS).aria_label("Hide the Git log")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(GitPanelEvent::Hide))),
             )
     }

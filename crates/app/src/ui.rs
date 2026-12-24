@@ -15,18 +15,138 @@ use gpui_kit::component::{Selectable, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::access::Explained as _;
+use crate::access::Control;
 use crate::theme::px;
-use crate::{assets, theme};
+use crate::{access, assets, theme};
 
 /// An element with an id that can be clicked, hovered and styled. With the `driver` feature it
 /// is also visible to the test driver (`click id:<id>`), without changing layout.
 pub trait Clickable: IntoElement + Styled + ParentElement + InteractiveElement + StatefulInteractiveElement {}
 impl<T: IntoElement + Styled + ParentElement + InteractiveElement + StatefulInteractiveElement> Clickable for T {}
 
-/// A `div` with an id, registered with the test driver.
-pub fn clickable(id: impl Into<ElementId>) -> impl Clickable {
-    div().id(id).test_support()
+/// A `div` with an id, registered with the test driver. With an `on_click` it is a control for
+/// the keyboard and screen readers too (`access.rs`); give one without text an `aria_label`.
+pub fn clickable(id: impl Into<ElementId>) -> Press {
+    let id = id.into();
+    Press { base: div().id(id.clone()), id, control: Control::default() }
 }
+
+/// [`clickable`] for a `base` that is laid out already (`h_flex()`).
+pub fn press(id: impl Into<ElementId>, base: Div) -> Press {
+    let id = id.into();
+    Press { base: base.id(id.clone()), id, control: Control::default() }
+}
+
+/// See [`clickable`].
+#[derive(IntoElement)]
+pub struct Press {
+    id: ElementId,
+    base: Stateful<Div>,
+    control: Control,
+}
+
+impl RenderOnce for Press {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.control.dress(self.base, &self.id, window, cx).test_support()
+    }
+}
+
+/// Makes a wrapper around a `Stateful<Div>` (`base`) with a [`Control`] (`control`) build like a
+/// `div`, noting on the way what a screen reader has to know.
+macro_rules! control {
+    ($name:ident) => {
+        impl Styled for $name {
+            fn style(&mut self) -> &mut StyleRefinement {
+                self.base.style()
+            }
+        }
+
+        impl ParentElement for $name {
+            fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+                let control = &mut self.control;
+                self.base.extend(elements.into_iter().map(|mut element| {
+                    control.read(&mut element);
+                    element
+                }));
+            }
+        }
+
+        impl InteractiveElement for $name {
+            fn interactivity(&mut self) -> &mut Interactivity {
+                self.base.interactivity()
+            }
+        }
+
+        impl StatefulInteractiveElement for $name {
+            fn role(mut self, role: Role) -> Self {
+                self.control.role = Some(role);
+                self.base = self.base.role(role);
+                self
+            }
+
+            fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+                let label = label.into();
+                self.control.name = Some(label.clone());
+                self.base = self.base.aria_label(label);
+                self
+            }
+
+            fn aria_description(mut self, about: impl Into<SharedString>) -> Self {
+                self.control.about = Some(about.into()).filter(|about: &SharedString| !about.is_empty());
+                self
+            }
+
+            fn on_click(mut self, listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+                self.control.clicks = true;
+                self.base = self.base.on_click(listener);
+                self
+            }
+        }
+
+        // Not every kind of control needs each of these.
+        #[allow(dead_code)]
+        impl $name {
+            /// Dimmed and without an `on_click`: said by a screen reader, skipped by Tab.
+            pub fn unusable(mut self, unusable: bool) -> Self {
+                self.control.disabled = unusable;
+                self
+            }
+
+            /// What is given to a [`MenuTrigger`].
+            pub fn opens_popover(mut self) -> Self {
+                self.control.opens_popover = true;
+                self
+            }
+
+            /// A control in a list that is walked with the arrow keys: not in the Tab order.
+            pub fn in_list(mut self) -> Self {
+                self.control.in_list = true;
+                self
+            }
+
+            /// A row of such a list. `current` is the one the keyboard is on, in a list that has
+            /// the focus.
+            pub fn list_row(self, role: Role, name: impl Into<SharedString>, selected: bool, current: bool) -> Self {
+                let row = self.in_list().role(role).aria_label(name).aria_selected(selected);
+                if current {
+                    row.aria_active_descendant().child(access::menu_target())
+                } else {
+                    row
+                }
+            }
+
+            /// A tab of a tab strip.
+            pub fn tab(self, name: impl Into<SharedString>, active: bool) -> Self {
+                self.role(Role::Tab).aria_label(name).aria_selected(active)
+            }
+        }
+    };
+}
+
+control!(Press);
+control!(Fade);
+control!(Toggle);
 
 /// How long hover and press colours take to change.
 pub const HOVER_FADE: Duration = Duration::from_millis(120);
@@ -50,6 +170,7 @@ pub struct Fade {
     hover: Hsla,
     pressed: Option<Hsla>,
     on_hover: Option<HoverListener>,
+    control: Control,
 }
 
 /// A [`Fade`] with the given resting and hover background.
@@ -61,7 +182,7 @@ pub fn fade(id: impl Into<ElementId>, rest: Hsla, hover: Hsla) -> Fade {
 /// A [`Fade`] around an element that already has its id; `key` keeps the fade's state and must
 /// be unique in the window (usually the element's id).
 pub fn fade_on(base: Stateful<Div>, key: impl Into<ElementId>, rest: Hsla, hover: Hsla) -> Fade {
-    Fade { base, id: key.into(), rest, hover, pressed: None, on_hover: None }
+    Fade { base, id: key.into(), rest, hover, pressed: None, on_hover: None, control: Control::default() }
 }
 
 /// A [`Fade`] without a resting background (rows of lists and menus).
@@ -83,26 +204,6 @@ impl Fade {
         self
     }
 }
-
-impl Styled for Fade {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.base.style()
-    }
-}
-
-impl ParentElement for Fade {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.base.extend(elements);
-    }
-}
-
-impl InteractiveElement for Fade {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.base.interactivity()
-    }
-}
-
-impl StatefulInteractiveElement for Fade {}
 
 const HOVERED: u8 = 1;
 const PRESSED: u8 = 2;
@@ -136,7 +237,8 @@ impl RenderOnce for Fade {
         };
         let listener = self.on_hover;
         let hover_state = pointer.clone();
-        self.base
+        self.control
+            .dress(self.base, &self.id, window, cx)
             .bg(color)
             .on_hover(move |is_hovered, window, cx| {
                 // Leaving also ends a press that is let go of elsewhere.
@@ -153,6 +255,11 @@ impl RenderOnce for Fade {
             })
             .test_support()
     }
+}
+
+/// A menu that fades and rises in, and that the keyboard can walk through (`access::menu`).
+pub fn pop_menu(id: &'static str, surface: Div) -> impl IntoElement {
+    access::menu(id, pop_in(id, surface))
 }
 
 /// Lets a menu, popover or card fade and rise in over [`POP_IN`]. `id` must stay the same while
@@ -401,12 +508,14 @@ pub fn menu_row(id: impl Into<ElementId>, selected: bool) -> Fade {
         .px(px(10.))
         .rounded(theme::radius())
         .cursor_pointer()
+        .role(Role::MenuItem)
+        .aria_selected(selected)
 }
 
 /// A menu row that can not be used right now: dimmed, no hover, give it no `on_click`.
 pub fn menu_row_disabled(id: impl Into<ElementId>) -> Fade {
     let nothing = gpui_kit::transparent_black();
-    fade(id, nothing, nothing).flex().flex_none().items_center().gap(px(9.)).h(menu_row_height()).px(px(10.)).rounded(theme::radius()).opacity(0.45)
+    fade(id, nothing, nothing).flex().flex_none().items_center().gap(px(9.)).h(menu_row_height()).px(px(10.)).rounded(theme::radius()).opacity(0.45).role(Role::MenuItem).unusable(true)
 }
 
 /// The muted text at the right end of a menu row (a count, a shortcut).
@@ -425,12 +534,15 @@ pub fn colour_dots(id: &'static str, current: &'static str, pick: impl Fn(&'stat
             .flex()
             .items_center()
             .justify_center()
+            .role(Role::RadioButton)
+            .aria_label(name)
+            .aria_toggled((name == current).into())
             .size(px(26.))
             .rounded_full()
             .border_2()
             .border_color(if name == current { theme::text() } else { gpui_kit::transparent_black() })
             .cursor_pointer()
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx))
+            .explain(name)
             .child(div().size(px(18.)).rounded_full().bg(accent.color()))
             .on_click(move |_, window, cx| pick(name, window, cx))
     }))
@@ -453,9 +565,10 @@ pub fn menu_item<V: MenuOwner>(
     cx: &mut Context<V>,
     action: MenuAction<V>,
 ) -> Fade {
-    let hint = hint.into();
+    let (label, hint) = (label.into(), hint.into());
     menu_row(id, false)
-        .child(div().flex_1().child(label.into()))
+        .aria_label(label.clone())
+        .child(div().flex_1().child(label))
         .when(!hint.is_empty(), |row| row.child(menu_hint(hint)))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.close_menu();
@@ -481,22 +594,32 @@ pub fn link_menu_rows<V: MenuOwner>(id: &'static str, url: &str, cx: &mut Contex
 /// A row of a right-click menu that can not be used right now, with why at its right end (none
 /// when empty).
 pub fn menu_item_disabled(id: impl Into<ElementId>, label: impl Into<SharedString>, why: impl Into<SharedString>) -> Fade {
-    let why = why.into();
-    menu_row_disabled(id).child(div().flex_1().child(label.into())).when(!why.is_empty(), |row| row.child(menu_hint(why)))
+    let (label, why) = (label.into(), why.into());
+    menu_row_disabled(id).aria_label(label.clone()).aria_description(why.clone()).child(div().flex_1().child(label)).when(!why.is_empty(), |row| row.child(menu_hint(why)))
 }
 
 /// The surface of a right-click menu, `width` wide; a click outside it closes the menu.
 pub fn menu_popup<V: MenuOwner>(width: Pixels, cx: &mut Context<V>) -> Div {
-    popup().w(width).on_mouse_down_out(cx.listener(|this: &mut V, _, _, cx| {
-        this.close_menu();
-        cx.notify();
-    }))
+    popup()
+        .w(width)
+        .on_mouse_down_out(cx.listener(|this: &mut V, _, _, cx| {
+            this.close_menu();
+            cx.notify();
+        }))
+        // Only comes here when the keyboard opened the menu (`access::menu`).
+        .on_key_down(cx.listener(|this: &mut V, event: &KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" {
+                this.close_menu();
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
 }
 
 /// A right-click menu (`menu`, usually a [`menu_popup`]) at `at`, over everything else and kept
 /// inside the window.
 pub fn context_menu(at: Point<Pixels>, priority: usize, menu: impl IntoElement) -> Deferred {
-    deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(priority)
+    deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(access::menu("context-menu", menu))).with_priority(priority)
 }
 
 /// How a [`button`] looks.
@@ -559,7 +682,7 @@ fn button_frame(id: impl Into<ElementId>, kind: ButtonKind, disabled: bool) -> F
         })
         .map(|b| {
             if disabled {
-                b.opacity(0.45)
+                b.opacity(0.45).unusable(true)
             } else {
                 b.cursor_pointer().active(|s| s.opacity(0.82))
             }
@@ -577,7 +700,7 @@ pub fn cancel_button(id: impl Into<ElementId>, label: impl Into<SharedString>, b
         .rounded(theme::radius_row())
         .text_color(theme::text_soft())
         .child(label.into())
-        .map(|b| if busy { b.opacity(0.45) } else { b.cursor_pointer().on_click(|_, window, cx| window.close_dialog(cx)) })
+        .map(|b| if busy { b.opacity(0.45).unusable(true) } else { b.cursor_pointer().on_click(|_, window, cx| window.close_dialog(cx)) })
 }
 
 /// The row of buttons at the bottom of a dialog, right-aligned, starting with `cancel` (usually
@@ -695,7 +818,7 @@ pub fn field_label(text: impl Into<SharedString>) -> Div {
 
 /// The red line under a form that says what went wrong.
 pub fn error_text(text: impl Into<SharedString>) -> Div {
-    div().text_size(theme::font_small()).text_color(theme::red_text()).child(text.into())
+    div().text_size(theme::font_small()).text_color(theme::red_text()).child(access::prose(text))
 }
 
 /// The sunken, bordered box of a list or a search field inside a dialog or panel.
@@ -713,7 +836,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: &'static str, disabled: bool)
         .justify_center()
         .size(px(28.))
         .rounded(theme::radius())
-        .map(|b| if disabled { b.opacity(0.45) } else { b.cursor_pointer().active(|s| s.opacity(0.82)) })
+        .map(|b| if disabled { b.opacity(0.45).unusable(true) } else { b.cursor_pointer().active(|s| s.opacity(0.82)) })
         .child(glyph(icon, px(14.), theme::text_soft()))
 }
 
@@ -754,39 +877,21 @@ pub struct Toggle {
     id: ElementId,
     base: Stateful<Div>,
     on: bool,
+    control: Control,
 }
 
 pub fn toggle(id: impl Into<ElementId>, on: bool) -> Toggle {
     let id = id.into();
-    Toggle { base: div().id(id.clone()), id, on }
+    Toggle { base: div().id(id.clone()).aria_toggled(on.into()), id, on, control: Control::default() }.role(Role::Switch)
 }
-
-impl Styled for Toggle {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self.base.style()
-    }
-}
-
-impl ParentElement for Toggle {
-    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.base.extend(elements);
-    }
-}
-
-impl InteractiveElement for Toggle {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.base.interactivity()
-    }
-}
-
-impl StatefulInteractiveElement for Toggle {}
 
 impl RenderOnce for Toggle {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let policy = || Transition::new(HOVER_FADE);
         let track = transition(self.id.clone(), if self.on { theme::text() } else { theme::border_popover() }, policy(), window, cx);
         let knob_x = transition(self.id.clone(), if self.on { px(16.) } else { px(2.) }, policy(), window, cx);
-        self.base
+        self.control
+            .dress(self.base, &self.id, window, cx)
             .flex()
             .items_center()
             .gap(px(12.))
@@ -827,8 +932,11 @@ pub fn checkbox_mark(checked: bool) -> Div {
 }
 
 /// A check box with a label to its right. The whole row is the click target.
-pub fn checkbox(id: impl Into<ElementId>, checked: bool, label: impl IntoElement) -> impl Clickable {
+pub fn checkbox(id: impl Into<ElementId>, checked: bool, name: impl Into<SharedString>, label: impl IntoElement) -> Press {
     clickable(id)
+        .role(Role::CheckBox)
+        .aria_label(name)
+        .aria_toggled(checked.into())
         .flex()
         .items_center()
         .gap(px(8.))

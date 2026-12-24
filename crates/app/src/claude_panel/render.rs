@@ -1,6 +1,7 @@
 //! Drawing the panel: the header, session tabs, conversation, input and its pickers and
 //! popovers. The items of a conversation are drawn in `transcript.rs`.
 
+use crate::access::{self, Explained as _};
 use super::*;
 
 /// How wide the conversation and input get in agentic (wide) mode: narrower than the content
@@ -92,11 +93,6 @@ pub(super) fn on_raised(element: Stateful<Div>, key: &str) -> ui::Fade {
     ui::fade_on(element, SharedString::from(key.to_string()), motion::clear(hover), hover).pressed(hex(CONTROL_PRESSED))
 }
 
-pub(super) fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let text: SharedString = text.into();
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
-}
-
 /// The surface of one of the panel's popovers, fading and rising in.
 pub(super) fn popover_surface(name: &'static str, opened: u64, content: impl IntoElement, cx: &App) -> AnyElement {
     let surface = v_flex()
@@ -121,7 +117,8 @@ impl ClaudePanel {
             .px_0()
             .justify_center()
             .child(ui::glyph(assets::ICON_PANEL_RIGHT_CLOSE, theme::tool_icon(), theme::muted()))
-            .tooltip(tip("Hide"))
+            .aria_label("Hide the conversation")
+            .explain("Hide")
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ClaudePanelEvent::Hide)));
         crate::collapse::revealed(hide_button, reveal)
     }
@@ -133,7 +130,7 @@ impl ClaudePanel {
             .px_0()
             .justify_center()
             .child(ui::glyph(assets::ICON_PLUS, theme::tool_icon(), theme::muted()))
-            .tooltip(tip("New session in this tab"))
+            .explain("New session in this tab")
             .on_click(cx.listener(|this, _, window, cx| this.new_session(window, cx)))
     }
 
@@ -145,7 +142,7 @@ impl ClaudePanel {
         let session = self.sessions.get(self.active);
         let key = session.map(|session| session.key);
         let view = cx.entity();
-        let more = ui::MenuTrigger(ui::tool_button("claude-more", assets::ICON_MORE).tooltip(tip("More"))).dropdown_menu_with_anchor(
+        let more = ui::MenuTrigger(ui::tool_button("claude-more", assets::ICON_MORE).opens_popover().explain("More")).dropdown_menu_with_anchor(
             Anchor::TopRight,
             move |menu, window, _| {
                 let menu = menu.min_w(px(200.)).item(
@@ -218,6 +215,7 @@ impl ClaudePanel {
                     close.absolute().right(px(8.)).bg(theme::panel()).invisible().group_hover(group.clone(), |style| style.visible())
                 });
             let close = on_raised(close, &format!("claude-tab-close-{key}"))
+                .aria_label("Close session")
                 .child(ui::glyph(assets::ICON_CLOSE, px(10.), theme::muted()))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -237,9 +235,11 @@ impl ClaudePanel {
                 .id(("claude-tab-mark", key as usize))
                 .flex_none()
                 .child(ui::status(state, px(12.)))
-                .when_some(state_tip, |mark, text| mark.tooltip(tip(text)));
+                .when_some(state_tip.clone(), |mark, text| mark.explain(text));
             tabs.push(
                 ui::fade_on(tab, group.clone(), rest, rest)
+                    .tab(tab_title(&session.info), selected)
+                    .aria_description(state_tip.unwrap_or_default())
                     .child(mark)
                     .when(mixed, |tab| tab.child(provider_mark(session.info.provider, px(11.))))
                     .child(div().min_w_0().truncate().child(tab_title(&session.info)))
@@ -312,8 +312,7 @@ impl ClaudePanel {
             let id = if left { "claude-tabs-left" } else { "claude-tabs-right" };
             let panel = theme::panel();
             let (from, to) = if left { (panel, panel.opacity(0.)) } else { (panel.opacity(0.), panel) };
-            let button = h_flex()
-                .id(id)
+            let button = ui::press(id, h_flex())
                 .flex_none()
                 .h(px(20.))
                 .w(px(18.))
@@ -323,11 +322,10 @@ impl ClaudePanel {
                 .bg(panel)
                 .text_color(theme::text_soft())
                 .child(Icon::new(if left { IconName::ChevronLeft } else { IconName::ChevronRight }).xsmall())
-                .tooltip(tip(if left { "Earlier tabs" } else { "More tabs" }))
+                .explain(if left { "Earlier tabs" } else { "More tabs" })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.scroll_tabs_by(if left { tab_scroll_step() } else { -tab_scroll_step() }, cx)
-                }))
-                .test_support();
+                }));
             h_flex()
                 .absolute()
                 .top_0()
@@ -361,6 +359,8 @@ impl ClaudePanel {
                     .child(
                         h_flex()
                             .id("claude-tabs")
+                            .role(Role::TabList)
+                            .aria_label("Sessions")
                             .size_full()
                             .gap(px(2.))
                             .overflow_x_scroll()
@@ -395,7 +395,7 @@ impl ClaudePanel {
                     .px_0()
                     .justify_center()
                     .child(ui::glyph(assets::ICON_SPLIT, theme::tool_icon(), theme::muted()))
-                    .tooltip(tip("New tab"))
+                    .explain("New tab")
                     .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx))),
             )
             .child(history)
@@ -458,8 +458,8 @@ impl ClaudePanel {
             v_flex()
                 .px(px(10.))
                 .gap(px(2.))
-                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(format!("Ask about {worktree}")))
-                .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!("{name} can read and edit {repos}.")))
+                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(access::text("claude-empty-title", format!("Ask about {worktree}"))))
+                .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(access::text("claude-empty-about", format!("{name} can read and edit {repos}."))))
         };
         let hero = hero.children(warning);
 
@@ -470,8 +470,9 @@ impl ClaudePanel {
         };
         let mut starter_rows: Vec<AnyElement> = Vec::new();
         let row = |id: SharedString, icon: &'static str, label: SharedString, hint: Option<String>| {
-            h_flex()
-                .id(id)
+            ui::press(id, h_flex())
+                .aria_label(label.clone())
+                .aria_description(hint.clone().unwrap_or_default())
                 .map(|row| if wide { row.h(px(40.)).px(px(12.)).gap(px(12.)).rounded(px(8.)) } else { row.h(px(34.)).px(px(10.)).gap(px(11.)).rounded(px(7.)) })
                 .cursor_pointer()
                 .hover(|row| row.bg(theme::hover()))
@@ -494,7 +495,6 @@ impl ClaudePanel {
             starter_rows.push(
                 row(SharedString::from(format!("claude-starter-{ix}")), icon, label.into(), where_)
                     .on_click(cx.listener(move |this, _, window, cx| this.use_starter(key, prompt.clone(), window, cx)))
-                    .test_support()
                     .into_any_element(),
             );
         }
@@ -509,7 +509,6 @@ impl ClaudePanel {
             starter_rows.push(
                 row("claude-starter-resume".into(), assets::ICON_HISTORY, label.into(), Some(hint))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_past(past.clone(), window, cx)))
-                    .test_support()
                     .into_any_element(),
             );
         }
@@ -748,12 +747,11 @@ impl ClaudePanel {
             let (attachment, is_dir) = (pending.attachment.clone(), pending.is_dir);
             let what = if pending.thumbnail.is_some() { "Show" } else { "Open" };
             // a click on the picture or name shows it (or opens the file); the ✕ removes it
-            let open = h_flex()
-                .id(("claude-chip-open", ix))
+            let open = ui::press(("claude-chip-open", ix), h_flex())
                 .min_w_0()
                 .gap(px(6.))
                 .when(!is_dir, |open| open.cursor_pointer())
-                .tooltip(tip(format!("{what} {}", pending.name)))
+                .explain(format!("{what} {}", pending.name))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_attachment(attachment.clone(), is_dir, window, cx)));
             // keyed by name: removing one does not replay the others
             let name = SharedString::from(format!("claude-chip-{key}-{}", pending.name));
@@ -834,13 +832,17 @@ impl ClaudePanel {
             format!("{} session. Choose another provider to switch it", provider.cli_name())
         };
         let provider_button = ghost("claude-provider", control_size(), self.provider_open)
+            .opens_popover()
+            .aria_label(format!("Agent: {}", provider.name()))
+            .aria_expanded(self.provider_open)
             .child(provider_mark(provider, px(13.)))
             .when(roomy, |button| button.child(picker_text(provider.name())))
             .child(ui::glyph(assets::ICON_CHEVRON_DOWN, px(9.), theme::muted()))
-            .when(!self.provider_open, |button| button.tooltip(tip(provider_tip)));
+            .when(!self.provider_open, |button| button.explain(provider_tip));
         let provider_rows = self.provider_open.then(|| {
             let rows = Provider::ALL.into_iter().enumerate().map(|(ix, choice)| {
                 ui::menu_row(("claude-provider-choice", ix), choice == provider)
+                    .aria_label(choice.cli_name())
                     .child(provider_mark(choice, px(14.)))
                     .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(choice.cli_name()))
                     .when(choice == provider, |line| line.child(ui::glyph(assets::ICON_CHECK, px(13.), theme::text())))
@@ -857,13 +859,17 @@ impl ClaudePanel {
         let provider_menu = picker_popover(Picker::Provider, Anchor::BottomLeft, self.provider_open, provider_button.into_any_element(), provider_rows, cx);
 
         // the model of that provider
+        let said = [Some(label.main.to_string()), label.detail.as_ref().map(|detail| detail.to_string())].into_iter().flatten().collect::<Vec<_>>().join(" ");
         let model_button = shrinking(ghost("claude-model", control_size(), self.model_open))
+            .opens_popover()
+            .aria_label(format!("Model: {said}"))
+            .aria_expanded(self.model_open)
             .child(picker_text(label.main).when(too_old.is_some(), |text| text.text_color(theme::amber_text())))
             .when(roomy, |button| {
                 button.children(label.detail.map(|detail| picker_text(detail).text_color(theme::muted())))
             })
             .child(ui::glyph(assets::ICON_CHEVRON_DOWN, px(9.), theme::muted()))
-            .when(!self.model_open, |button| button.tooltip(tip(model_tip)));
+            .when(!self.model_open, |button| button.explain(model_tip));
         let models = self.models(provider);
         // The models of the provider with a line on what each is for, the older versions folded
         // away under them, and the effort as a bar at the bottom.
@@ -874,6 +880,8 @@ impl ClaudePanel {
                 let line = if usable { ui::menu_row(row_id, chosen) } else { ui::menu_row_disabled(row_id) };
                 rows.push(
                     line.h_auto()
+                        .aria_label(label.clone())
+                        .aria_description(hint.clone())
                         .min_h(ui::menu_row_height())
                         .py(px(6.))
                         .child(
@@ -948,12 +956,14 @@ impl ClaudePanel {
             let bar = levels.into_iter().enumerate().map(|(ix, choice)| {
                 let filled = at.is_some_and(|at| ix <= at);
                 let label = choice.label.clone();
-                h_flex()
-                    .id(("claude-effort", ix))
+                ui::press(("claude-effort", ix), h_flex())
+                    .role(Role::RadioButton)
+                    .aria_label(format!("Effort: {label}"))
+                    .aria_toggled((Some(ix) == at).into())
                     .flex_1()
                     .h(px(18.))
                     .cursor_pointer()
-                    .tooltip(tip(label))
+                    .explain(label)
                     .child(div().w_full().h(px(5.)).rounded_full().bg(if filled { theme::text() } else { theme::border_input() }))
                     .on_click(cx.listener(move |this, _, window, cx| this.choose(key, provider, Pick::Effort(choice.id.clone()), window, cx)))
             });
@@ -999,11 +1009,14 @@ impl ClaudePanel {
             format!("Permissions for this session: {}", logic::permission_label(&mode))
         };
         let permission_button = ghost("claude-permissions", control_size(), self.permission_open)
+            .opens_popover()
+            .aria_label(format!("Permissions: {}", logic::permission_label(&mode)))
+            .aria_expanded(self.permission_open)
             .when(full_access, |button| button.text_color(theme::red_text()))
             .child(ui::glyph(assets::ICON_SHIELD, px(12.), if full_access { theme::red_text() } else { theme::muted() }))
             .child(div().flex_none().whitespace_nowrap().child(logic::permission_short(&mode)))
             .when(!narrow, |button| button.child(ui::glyph(assets::ICON_CHEVRON_DOWN, px(9.), theme::muted())))
-            .when(!self.permission_open, |button| button.tooltip(tip(mode_tip)))
+            .when(!self.permission_open, |button| button.explain(mode_tip))
             .into_any_element();
         let permission_menu = self.permission_open.then(|| {
             let default_mode = self.settings.permission_mode_for(provider).to_string();
@@ -1017,6 +1030,8 @@ impl ClaudePanel {
                 };
                 rows.push(
                     ui::menu_row(SharedString::from(format!("claude-permissions-choice-{ix}")), choice.id == mode)
+                        .aria_label(label.clone())
+                        .aria_description(choice.hint)
                         .h_auto()
                         .py(px(6.))
                         .child(
@@ -1059,7 +1074,7 @@ impl ClaudePanel {
         let queue_button = (session.running && has_draft).then(|| {
             ghost("claude-queue", control_size(), false)
                 .child("Queue")
-                .tooltip(tip(format!("Send when {} finishes (Enter)", provider.name())))
+                .explain(format!("Send when {} finishes (Enter)", provider.name()))
                 .on_click(cx.listener(move |this, _, window, cx| this.send(key, window, cx)))
         });
         let action = if session.running {
@@ -1101,6 +1116,8 @@ impl ClaudePanel {
             let lift = motion::ease_length("claude-send", "lift", px(if up { 2. } else { 0. }), window, cx);
             let hover_view = cx.entity().downgrade();
             ui::fade_on(send, "claude-send", rest, hover).pressed(pressed)
+                .aria_label("Send")
+                .unusable(!has_draft)
                 .on_hover_change(move |hovered, _, cx| {
                     let _ = hover_view.update(cx, |this, cx| {
                         this.send_hover = hovered;
@@ -1109,7 +1126,7 @@ impl ClaudePanel {
                 })
                 .text_color(fg)
                 .child(div().relative().top(-lift).child(Icon::new(IconName::ArrowUp).small()))
-                .when(has_draft, |send| send.tooltip(tip("Send (Enter)")))
+                .when(has_draft, |send| send.explain("Send (Enter)"))
                 .on_click(cx.listener(move |this, _, window, cx| this.send(key, window, cx)))
                 .into_any_element()
         };
@@ -1118,7 +1135,7 @@ impl ClaudePanel {
             .px_0()
             .justify_center()
             .child(ui::glyph(assets::ICON_PAPERCLIP, px(14.), theme::muted()))
-            .tooltip(tip("Attach files or images"))
+            .explain("Attach files or images")
             .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)));
         let paste_view = cx.entity().downgrade();
         let (menu_view, menu_input) = (paste_view.clone(), session.input.clone());
@@ -1204,7 +1221,7 @@ impl ClaudePanel {
             })
             .child(
                 // a new session in agentic mode has room for three lines
-                div().pt(px(4.)).px(px(1.)).when(self.wide && blank, |field| field.min_h(px(76.))).child(Textarea::new(&session.input).text_size(theme::font_size())
+                div().pt(px(4.)).px(px(1.)).when(self.wide && blank, |field| field.min_h(px(76.))).child(Textarea::new(&session.input).aria_label("Prompt").text_size(theme::font_size())
                     .appearance(false)
                     .bordered(false)
                     .on_paste(move |item, _, cx| paste_view.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false))
@@ -1374,10 +1391,10 @@ impl ClaudePanel {
             });
             let row = if queued.editing {
                 let save = text_button(format!("claude-queued-save-{id}"), "Save")
-                    .tooltip(tip("Save the edit (Enter)"))
+                    .explain("Save the edit (Enter)")
                     .on_click(cx.listener(move |this, _, window, cx| this.save_queued(key, id, window, cx)));
                 let cancel = text_button(format!("claude-queued-cancel-{id}"), "Cancel")
-                    .tooltip(tip("Drop the edit (Escape)"))
+                    .explain("Drop the edit (Escape)")
                     .on_click(cx.listener(move |this, _, window, cx| this.cancel_queued_edit(key, id, window, cx)));
                 v_flex()
                     .id(SharedString::from(format!("claude-queued-{id}")))
@@ -1392,18 +1409,18 @@ impl ClaudePanel {
                         cx.stop_propagation();
                         this.cancel_queued_edit(key, id, window, cx);
                     }))
-                    .child(Textarea::new(&queued.input).appearance(false).bordered(false))
+                    .child(Textarea::new(&queued.input).aria_label("Prompt in the queue").appearance(false).bordered(false))
                     .children(files)
                     .child(h_flex().justify_end().gap(px(2.)).text_size(theme::font_small()).child(cancel).child(save))
             } else {
-                let text = div()
-                    .id(SharedString::from(format!("claude-queued-text-{id}")))
+                let text = ui::clickable(SharedString::from(format!("claude-queued-text-{id}")))
+                    .aria_label(format!("In the queue: {}", queued.text))
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()
                     .child(div().truncate().child(queued.text.clone()))
                     .children(files)
-                    .tooltip(tip("Click to edit"))
+                    .explain("Click to edit")
                     .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(key, id, window, cx)));
                 // small icon buttons, the colour easing in on hover
                 let icon_button = |name: String| {
@@ -1418,7 +1435,7 @@ impl ClaudePanel {
                 };
                 let edit = icon_button(format!("claude-queued-edit-{id}"))
                     .child(ui::glyph(assets::ICON_PENCIL, px(12.), theme::muted()))
-                    .tooltip(tip("Edit"))
+                    .explain("Edit")
                     .on_click(cx.listener(move |this, _, window, cx| this.edit_queued(key, id, window, cx)));
                 let now_tip = if session.running {
                     format!("Send now (stops {name} first)")
@@ -1428,11 +1445,11 @@ impl ClaudePanel {
                 let now = text_button(format!("claude-queued-now-{id}"), "Send now")
                     .h(px(24.))
                     .px(px(8.))
-                    .tooltip(tip(now_tip))
+                    .explain(now_tip)
                     .on_click(cx.listener(move |this, _, window, cx| this.send_queued_now(key, id, window, cx)));
                 let remove = icon_button(format!("claude-queued-remove-{id}"))
                     .child(ui::glyph(assets::ICON_CLOSE, px(10.), theme::muted()))
-                    .tooltip(tip("Remove from the queue"))
+                    .explain("Remove from the queue")
                     .on_click(cx.listener(move |this, _, window, cx| this.remove_queued(key, id, window, cx)));
                 h_flex()
                     .id(SharedString::from(format!("claude-queued-{id}")))
@@ -1502,7 +1519,7 @@ impl ClaudePanel {
             .gap(px(6.))
             .when(roomy, |button| button.children(fraction.map(|f| meter(f, px(26.)).flex_none())))
             .child(div().flex_none().text_color(level_color(fraction.unwrap_or(0.), theme::muted())).child(text))
-            .when(!self.usage_open, |button| button.tooltip(tip(format!("Context: {line}"))))
+            .when(!self.usage_open, |button| button.explain(format!("Context: {line}")))
             .into_any_element();
         let menu = self.usage_open.then(|| {
             let content = v_flex().w(px(260.)).pb_1().child(popover_title("Context")).child(

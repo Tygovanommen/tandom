@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
+use crate::access::Explained as _;
 use super::rail::small_badge;
 use super::Shell;
 use crate::theme::px;
@@ -224,6 +224,8 @@ impl Shell {
             let tooltip = (card.wrap && card.body.chars().count() > LONG_BODY).then(|| card.body.clone());
             let surface = ui::popup()
                 .id(ui::eid("card", ix))
+            .role(Role::Alert)
+            .aria_label(format!("{}. {}", card.title, card.body))
                 .test_support()
                 .flex_row()
                 .items_start()
@@ -234,7 +236,7 @@ impl Shell {
                 .cursor_pointer()
                 .when(card.tone == Tone::Error, |s| s.border_color(theme::red().opacity(0.7)))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_card(id, window, cx)))
-                .when_some(tooltip, |s, text| s.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx)))
+                .when_some(tooltip, |s, text| s.explain(text.clone()))
                 .when_some(card.badge.clone(), |s, (name, accent)| s.child(small_badge(&name, accent)))
                 .child(
                     div()
@@ -267,7 +269,7 @@ impl Shell {
                         }),
                 )
                 .child(
-                    ui::fade_row(ui::eid("card-close", ix), theme::border_input())
+                    ui::fade_row(ui::eid("card-close", ix), theme::border_input()).aria_label("Dismiss")
                         .flex()
                         .flex_none()
                         .items_center()

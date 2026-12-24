@@ -45,6 +45,10 @@ impl UpdateDialog {
 /// A radio row with a title and a line of detail under it.
 fn radio(id: impl Into<SharedString>, on: bool, title: &'static str, detail: &'static str) -> ui::Fade {
     ui::fade_row(id.into(), theme::hover())
+        .role(Role::RadioButton)
+        .aria_label(title)
+        .aria_description(detail)
+        .aria_toggled(on.into())
         .flex()
         .gap(px(10.))
         .px(px(12.))
@@ -306,6 +310,8 @@ impl Render for CompareDialog {
                     let name = file.path.rsplit('/').next().unwrap_or_default().to_string();
                     let open = file.clone();
                     ui::menu_row(ui::eid("compare-file", ix), false)
+                        .role(Role::Button)
+                        .aria_label(format!("{}, {word}", file.path))
                         .child(ui::file_icon(file_icons::for_file(&name)))
                         .child(div().flex_1().min_w_0().truncate().text_color(colour).child(file.path.clone()))
                         .child(ui::menu_hint(word))

@@ -225,7 +225,7 @@ impl Render for SignInView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(div().flex_1().min_w_0().child(Input::new(input).text_size(theme::font_size()).bg(theme::input_bg()).id("sign-in-token").small()))
+                            .child(div().flex_1().min_w_0().child(Input::new(input).text_size(theme::font_size()).bg(theme::input_bg()).id("sign-in-token").aria_label("API token").small()))
                             .child(
                                 ui::small_button("sign-in-save", if checking { "Checking…" } else { "Sign in" })
                                     .when(checking, |b| b.opacity(0.45))

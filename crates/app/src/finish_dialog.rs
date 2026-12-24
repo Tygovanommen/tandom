@@ -148,7 +148,7 @@ impl Render for FinishDialog {
                     }
                 })
                 .child(
-                    ui::checkbox("finish-delete-merged", self.delete_merged, div().child("Also delete the branch where it is fully merged"))
+                    ui::checkbox("finish-delete-merged", self.delete_merged, "Also delete the branch where it is fully merged", div().child("Also delete the branch where it is fully merged"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.delete_merged = !this.delete_merged;
                             cx.notify();

@@ -19,12 +19,12 @@ use gpui_kit::component::input::{
     Editor, EditorState, InputEvent, LineDecoration, LineDecorationCollection, LineDecorationProvider, Position, RopeExt as _, Spacer,
     SpacerProvider,
 };
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, Merge, MergeChunk, MergeChunkKind, MergeSide, MergeTaken};
 
+use crate::access::{self, Explained as _};
 use crate::file_tree::RepoRoot;
 use crate::theme::px;
 use crate::{assets, theme, ui};
@@ -569,18 +569,18 @@ impl MergeView {
                 tool("merge-next", assets::ICON_ARROW_DOWN, "Next conflict (F7)", !ready)
                     .when(ready, |b| b.on_click(cx.listener(|this, _, window, cx| this.step(true, window, cx)))),
             )
-            .child(div().ml(px(8.)).flex_none().text_color(theme::text_soft()).child(summary))
+            .child(div().ml(px(8.)).flex_none().text_color(theme::text_soft()).child(access::text("merge-summary", summary)))
             .when_some(self.error.clone(), |bar, error| bar.child(div().ml(px(8.)).min_w_0().truncate().text_color(theme::red_text()).child(error)))
             .child(div().flex_1())
             .child(
                 small("merge-accept-ours", "Accept Yours", busy)
-                    .tooltip(|window, cx| Tooltip::new("Resolve the whole file as your version has it").build(window, cx))
+                    .explain("Resolve the whole file as your version has it")
                     .when(!busy, |b| b.on_click(cx.listener(|this, _, _, cx| this.accept(MergeSide::Ours, cx)))),
             )
             .child(
                 small("merge-accept-theirs", "Accept Theirs", busy)
                     .ml(px(6.))
-                    .tooltip(|window, cx| Tooltip::new("Resolve the whole file as the incoming version has it").build(window, cx))
+                    .explain("Resolve the whole file as the incoming version has it")
                     .when(!busy, |b| b.on_click(cx.listener(|this, _, _, cx| this.accept(MergeSide::Theirs, cx)))),
             )
             .when(self.confirm_apply, |bar| {
@@ -603,7 +603,7 @@ impl MergeView {
                     .h(px(26.))
                     .ml(px(8.))
                     .when(ready && !busy, |b| {
-                        b.tooltip(|window, cx| Tooltip::new("Write the result to the file and mark it resolved").build(window, cx))
+                        b.explain("Write the result to the file and mark it resolved")
                             .on_click(cx.listener(|this, _, _, cx| this.apply(cx)))
                     }),
             )
@@ -781,7 +781,7 @@ fn changed_span<'a>(from: &str, to: &'a str) -> (Range<usize>, &'a str) {
     (start..from.len() - tail, &to[start..to.len() - tail])
 }
 
-fn tool(id: &'static str, icon: &'static str, tip: &'static str, disabled: bool) -> impl ui::Clickable {
+fn tool(id: &'static str, icon: &'static str, tip: &'static str, disabled: bool) -> ui::Press {
     ui::clickable(id)
         .flex()
         .flex_none()
@@ -790,13 +790,13 @@ fn tool(id: &'static str, icon: &'static str, tip: &'static str, disabled: bool)
         .size(px(26.))
         .rounded(theme::radius())
         .when(!disabled, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())))
-        .when(disabled, |b| b.opacity(0.4))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .when(disabled, |b| b.opacity(0.4).unusable(true))
+        .explain(tip)
         .child(ui::glyph(icon, px(15.), theme::text_soft()))
 }
 
 fn small(id: &'static str, label: &'static str, disabled: bool) -> ui::Fade {
-    ui::ghost_button(id, label).h(px(26.)).px(px(10.)).when(disabled, |b| b.opacity(0.45))
+    ui::ghost_button(id, label).h(px(26.)).px(px(10.)).when(disabled, |b| b.opacity(0.45).unusable(true))
 }
 
 fn strip_button(id: ElementId, icon: &'static str, tip: &'static str) -> impl ui::Clickable {
@@ -809,7 +809,7 @@ fn strip_button(id: ElementId, icon: &'static str, tip: &'static str) -> impl ui
         .cursor_pointer()
         .hover(|s| s.bg(theme::raised()))
         .child(ui::glyph(icon, px(12.), theme::text()))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .explain(tip)
 }
 
 impl Render for MergeView {

@@ -32,3 +32,12 @@ scripts/symbolicate.py report.txt    # "Copy report", crash.txt or an .ips file 
 
 It downloads the symbols of the version in the report, or takes a file as its second argument, and
 refuses those of another build.
+
+## The pictures in the README
+
+After a visible change, record `docs/demo.gif` and `docs/screenshot.png` again (macOS, needs Pillow).
+It runs the app offscreen on demo projects, with a scripted Claude and a pretend GitHub:
+
+```bash
+cargo build -p tandom --features driver && scripts/readme-shots.py
+```

@@ -47,6 +47,7 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
         "arrow-up-right",
         "git-commit-horizontal",
         "file-diff",
+        "list-checks",
         "columns-2",
         "rows-2",
         "fold-vertical",
@@ -189,6 +190,8 @@ pub const ICON_CHEVRON_UP: &str = "icons/chevron-up.svg";
 pub const ICON_PLUS: &str = "icons/plus.svg";
 pub const ICON_TERMINAL: &str = "icons/square-terminal.svg";
 pub const ICON_PLAY: &str = "icons/play.svg";
+/// Lucide "list-checks", embedded in `GIT_ICONS`: the Checks tab.
+pub const ICON_CHECKS: &str = "icons/list-checks.svg";
 pub const ICON_DIFF: &str = "icons/file-diff.svg";
 /// PhpStorm's "Update project" is a blue arrow pointing down-left; push points up-right.
 pub const ICON_PULL: &str = "icons/arrow-down-left.svg";

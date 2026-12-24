@@ -36,6 +36,9 @@ mod tokens;
 #[path = "claude_panel/transcript.rs"]
 mod transcript;
 
+#[path = "claude_panel/undo.rs"]
+mod undo;
+
 pub use logic::sound_for_turn;
 
 use std::cell::Cell;
@@ -61,6 +64,7 @@ use tandom_core::api::{
     self, AgentOutcome, ClaudeEvent, ClaudeOptions, ClaudeSession, ClaudeSettings, ModelChoice, PastSession, Provider, RateWindow,
     SessionInfo, TranscriptItem,
 };
+use tandom_core::checkpoint::{self, Snapshot};
 use tandom_core::drafts::{DraftAttachment, DraftPrompt, SessionDraft};
 use tandom_core::{dev_server, weblinks};
 
@@ -227,6 +231,8 @@ pub struct ClaudePanel {
     /// The commands and subagents as the CLI describes them, and when it was last asked.
     catalog: api::Catalog,
     catalog_read: Option<Instant>,
+    /// Undo or Redo is putting files back.
+    restoring: bool,
 }
 
 impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
@@ -283,6 +289,7 @@ impl ClaudePanel {
             commands_found: Vec::new(),
             catalog: api::Catalog::default(),
             catalog_read: None,
+            restoring: false,
             ctx,
         };
         for info in panel.ctx.sessions.clone() {
@@ -749,6 +756,11 @@ impl ClaudePanel {
             turn_tokens: (0, 0),
             message_tokens: HashMap::new(),
             turn_first_item: 0,
+            turn_before: None,
+            preparing: false,
+            overlapped: false,
+            settling: None,
+            undo_notes: Vec::new(),
             sent_model: None,
             sent_mode: String::new(),
             unsent: None,
@@ -1293,9 +1305,18 @@ impl ClaudePanel {
         let Some(ix) = self.sessions.iter().position(|session| session.key == key) else {
             return;
         };
-        let options = self.options_for(&self.sessions[ix].info);
         let mode = self.mode_of(&self.sessions[ix].info).to_string();
+        // Two sessions at work in the same files: which one a change is from is only known for the
+        // files their tool calls name.
+        let mut overlapped = false;
+        for other in self.sessions.iter_mut().filter(|other| other.key != key && other.may_change_files()) {
+            other.overlapped = true;
+            overlapped = true;
+        }
         let session = &mut self.sessions[ix];
+        session.overlapped = overlapped;
+        session.turn_before = None;
+        session.preparing = true;
         // a prompt sent by hand (or "Send now") lets a paused queue go on after it
         session.queue_paused = false;
         session.limit = None;
@@ -1332,6 +1353,70 @@ impl ClaudePanel {
         session.list.set_follow_mode(FollowMode::Tail);
         session.needs_transcript = false;
 
+        // The files as they are now, for Undo, before the agent can touch them.
+        let turn = session.turn;
+        let settling = session.settling.take();
+        let dirs = self.ctx.add_dirs.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(settling) = settling {
+                // (an error: it is closed, as it always ends)
+                let _ = settling.recv().await;
+            }
+            let before = cx.background_spawn(async move { checkpoint::snapshot(&dirs) }).await;
+            this.update_in(cx, |this, window, cx| this.send_prepared(key, turn, before, text, attachments, window, cx)).ok();
+        })
+        .detach();
+        if titled {
+            // the tab got wider: keep it in view
+            self.tabs_scrolled_to = None;
+            self.emit_sessions(cx);
+        }
+        cx.notify();
+    }
+
+    /// The files were looked at: now the prompt goes out.
+    #[allow(clippy::too_many_arguments)]
+    fn send_prepared(
+        &mut self,
+        key: u64,
+        turn: u64,
+        before: Snapshot,
+        text: String,
+        attachments: Vec<api::Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.sessions.iter().position(|session| session.key == key && session.turn == turn && session.running) else {
+            return;
+        };
+        let options = self.options_for(&self.sessions[ix].info);
+        let settings = self.settings.clone();
+        let session = &mut self.sessions[ix];
+        session.preparing = false;
+        if session.stop_requested {
+            // nothing was sent yet: the prompt goes back into the input
+            let input_is_empty = session.input.read(cx).value().trim().is_empty() && session.attachments.is_empty();
+            if let Some((text, pending)) = session.unsent.take().filter(|_| input_is_empty) {
+                session.input.update(cx, |input, cx| input.set_value(text, window, cx));
+                session.attachments = pending;
+                if session.items.len() == session.turn_first_item + 1 {
+                    session.items.pop();
+                }
+            }
+            let end = end_turn(session, &settings, false, &[]);
+            self.emit_turn_end(end, cx);
+            self.send_from_queue(key, window, cx);
+            cx.notify();
+            return;
+        }
+        session.turn_before = (!before.is_empty()).then_some(before);
+        // (a command takes all that follows it as its own text)
+        let notes = if text.starts_with('/') { None } else { session.take_undo_notes() };
+        let text = match notes {
+            Some(notes) => format!("{text}\n\n{notes}"),
+            None => text,
+        };
+
         // A live process whose options still hold: send at once.
         let live = session.claude.clone().filter(|claude| !session.stale && !claude.has_exited());
         if let Some(claude) = live {
@@ -1341,11 +1426,6 @@ impl ClaudePanel {
             }
         } else {
             self.start_and_send(key, options, text, attachments, window, cx);
-        }
-        if titled {
-            // the tab got wider: keep it in view
-            self.tabs_scrolled_to = None;
-            self.emit_sessions(cx);
         }
         cx.notify();
     }
@@ -1477,7 +1557,8 @@ impl ClaudePanel {
             return;
         }
         session.stop_requested = true;
-        if let Some(claude) = &session.claude {
+        // (a prompt that is not sent yet is held back by `send_prepared`)
+        if let Some(claude) = session.claude.as_ref().filter(|_| !session.preparing) {
             claude.stop();
         }
         cx.notify();

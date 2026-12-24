@@ -38,7 +38,10 @@ pub type Target = (PathBuf, Option<(usize, usize)>);
 pub struct SearchResults {
     pub files: Vec<FileHit>,
     pub classes: Vec<ClassHit>,
+    /// Lines; of a symbol first its definitions, then its other usages.
     pub text: Vec<TextHit>,
+    /// `text` is about a symbol.
+    pub symbol: bool,
     pub rows: Vec<SearchRow>,
     /// Index into `rows` of the row that Enter opens.
     pub selected: Option<usize>,
@@ -66,18 +69,43 @@ impl SearchResults {
         }
         if !text.is_empty() {
             rows.push(SearchRow::Header("Text".into()));
-            for (ix, hit) in text.iter().enumerate() {
-                if ix == 0 || text[ix - 1].path != hit.path {
-                    rows.push(SearchRow::TextFile(ix));
-                }
-                rows.push(SearchRow::Text(ix));
+            Self::push_lines(&mut rows, &text, 0..text.len());
+        }
+        if rows.is_empty() {
+            rows.push(SearchRow::Info("No results".into()));
+        }
+        let selected = rows.iter().position(Self::selectable);
+        SearchResults { files, classes, text, symbol: false, rows, selected }
+    }
+
+    /// Where a name is defined and used. A line that defines it is not listed again as a usage.
+    pub fn symbol(definitions: Vec<TextHit>, usages: Vec<TextHit>) -> Self {
+        let mut rows = Vec::new();
+        let defined = definitions.len();
+        let mut text = definitions;
+        let more: Vec<TextHit> = usages.into_iter().filter(|hit| !text.iter().any(|d| d.path == hit.path && d.line == hit.line)).collect();
+        text.extend(more);
+        for (label, range) in [("Definitions", 0..defined), ("Usages", defined..text.len())] {
+            if !range.is_empty() {
+                rows.push(SearchRow::Header(label.into()));
+                Self::push_lines(&mut rows, &text, range);
             }
         }
         if rows.is_empty() {
             rows.push(SearchRow::Info("No results".into()));
         }
         let selected = rows.iter().position(Self::selectable);
-        SearchResults { files, classes, text, rows, selected }
+        SearchResults { text, symbol: true, rows, selected, ..Default::default() }
+    }
+
+    /// The lines in `range` of `text`, those of one file under its name.
+    fn push_lines(rows: &mut Vec<SearchRow>, text: &[TextHit], range: std::ops::Range<usize>) {
+        for ix in range.clone() {
+            if ix == range.start || text[ix - 1].path != text[ix].path {
+                rows.push(SearchRow::TextFile(ix));
+            }
+            rows.push(SearchRow::Text(ix));
+        }
     }
 
     fn selectable(row: &SearchRow) -> bool {
@@ -189,9 +217,11 @@ fn class_row(name: &str, rel: &str, repo: &str, matched: &[usize]) -> Div {
 impl SearchResults {
     /// How many hits each kind has, once a search ran: classes, files, text ("300+" when it
     /// stopped looking).
-    pub fn counts(&self) -> [Option<String>; 3] {
+    pub fn counts(&self) -> [Option<String>; 4] {
         let count = |n: usize, limit: usize| (n > 0).then(|| if n >= limit { format!("{n}+") } else { n.to_string() });
-        [count(self.classes.len(), CLASS_LIMIT), count(self.files.len(), FILE_LIMIT), count(self.text.len(), TEXT_LIMIT)]
+        let lines = count(self.text.len(), TEXT_LIMIT);
+        let (text, usages) = if self.symbol { (None, lines) } else { (lines, None) };
+        [count(self.classes.len(), CLASS_LIMIT), count(self.files.len(), FILE_LIMIT), text, usages]
     }
 }
 
@@ -345,6 +375,16 @@ mod tests {
         );
         // The class row opens its file at the definition's line and column.
         assert_eq!(results.target(3), Some((PathBuf::from("/r/app/Models/User.php"), Some((2, 7)))));
+    }
+
+    #[test]
+    fn a_symbol_lists_its_definitions_first_and_once() {
+        let results = SearchResults::symbol(vec![text("b.rs", 4)], vec![text("a.rs", 1), text("b.rs", 4), text("b.rs", 9)]);
+        let lines: Vec<_> = results.text.iter().map(|hit| (hit.rel.as_str(), hit.line)).collect();
+        assert_eq!(lines, [("b.rs", 4), ("a.rs", 1), ("b.rs", 9)]);
+        assert_eq!(results.rows[0], SearchRow::Header("Definitions".into()));
+        assert_eq!(results.rows[3], SearchRow::Header("Usages".into()));
+        assert_eq!(results.counts(), [None, None, None, Some("3".into())]);
     }
 
     #[test]

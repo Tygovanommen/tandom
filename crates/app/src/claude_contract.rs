@@ -137,6 +137,9 @@ pub enum ClaudePanelEvent {
     /// A file in the Changes card under an answer was clicked: show its local changes (the
     /// full path of a file Claude changed in one of the ticket's repos).
     ShowChange(PathBuf),
+    /// Files are about to be put back (Undo in the Changes card): save what is typed in the
+    /// editor tabs first. `FilesTouched` follows when it is done.
+    SaveFiles,
     /// Commit… in the Changes card: show the Commit view.
     ShowCommit,
     /// A file name was clicked (a tool row, or a link to a file in Claude's answer): open the

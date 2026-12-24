@@ -7,6 +7,21 @@
         if (!Symbol[name]) Object.defineProperty(Symbol, name, { value: Symbol('Symbol.' + name) });
     }
 
+    // The last errors, to say why a popup stays empty (`extension_popup.js`).
+    const errors = [];
+    Object.defineProperty(globalThis, 'tandomErrors', { value: errors });
+    const note = (...parts) => {
+        const text = parts.map(part => part?.message ?? (typeof part === 'string' ? part : '')).filter(Boolean).join(' ').slice(0, 300);
+        if (text && !errors.includes(text) && errors.push(text) > 3) errors.shift();
+    };
+    addEventListener('error', event => note(event.message));
+    addEventListener('unhandledrejection', event => note(event.reason));
+    const { error } = console;
+    console.error = (...parts) => {
+        note(...parts);
+        error.apply(console, parts);
+    };
+
     const api = globalThis.browser;
     const id = api?.runtime?.id;
     const event = () => ({ addListener() {}, removeListener() {}, hasListener: () => false });
@@ -18,6 +33,18 @@
     };
     // WebKit drops an object of its API that nothing holds on to, and what was added to it.
     const keep = (...objects) => Object.defineProperty(globalThis, Symbol('kept'), { value: objects });
+
+    // Its popup asks for this permission while starting, and stays empty when that throws: WebKit
+    // does not know the permission. It is never given.
+    if (id === 'bitwarden') {
+        const { permissions } = api;
+        for (const name of ['contains', 'request']) {
+            const own = permissions[name].bind(permissions);
+            const no = answer(false);
+            permissions[name] = (asked, ...rest) => (asked?.permissions?.includes('privacy') ? no(...rest) : own(asked, ...rest));
+        }
+        keep(api, permissions);
+    }
 
     // Both stop while starting when one of these is missing.
     if (id === '1password') {

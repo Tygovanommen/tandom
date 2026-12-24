@@ -12,6 +12,7 @@ use tandom_core::api::{self, FileChange, GitError, GitErrorKind, GitPrefs, Updat
 use super::cards::Tone;
 use super::git_menu::{shortcut, GitOp};
 use super::{ahead_of, Menu, Shell};
+use crate::symbols::Leads;
 use crate::theme::px;
 use crate::branch_dialog::BranchMode;
 use crate::branch_popup::{BranchPopup, BranchPopupEvent, TreeState, VcsAction};
@@ -620,6 +621,13 @@ impl Shell {
                     view.editor.update(cx, |editor, cx| editor.open(path.clone(), at, true, window, cx));
                 }
             }
+            DiffViewEvent::Symbol(symbol, leads) => {
+                let to = match leads {
+                    Leads::To(path, at) => Some((path.clone(), *at)),
+                    Leads::ToList => None,
+                };
+                this.follow_symbol(symbol, to, window, cx);
+            }
             DiffViewEvent::Changed => {
                 this.refresh_git(window, cx);
                 this.refresh_active_files(window, cx);
@@ -734,6 +742,7 @@ impl Shell {
 
     /// Reads the Local History tabs of a ticket again (a save or another program made a version).
     pub(super) fn reload_histories(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        self.recheck(dir, cx);
         let Some(editor) = self.views.get(dir).map(|view| view.editor.clone()) else {
             return;
         };

@@ -56,6 +56,8 @@ use objc2_web_kit::{
     WKWebsiteDataTypeOfflineWebApplicationCache, WKWebExtensionContext, WKWebExtensionTab, WKWebExtensionWindow,
 };
 
+use tandom_core::checks::PageCheck;
+
 use crate::claude_contract::Capture;
 use crate::theme::px;
 use tandom_core::extensions::Extension;
@@ -731,7 +733,7 @@ impl BrowserPanel {
         if extension.fills_logins {
             self.login_page = self.page(cx);
         }
-        extensions::click(extension, &self.webview, f64::from(f32::from(x)));
+        extensions::click(extension, &self.webview, f64::from(f32::from(x)), cx);
     }
 
     /// An agent types into the page.
@@ -1286,6 +1288,25 @@ impl BrowserPanel {
             }
         });
         receiver
+    }
+
+    /// What the page is like for the Checks tab: its address, whether it loaded, its console errors
+    /// and failed requests since then.
+    pub fn page_check(&self, cx: &App) -> impl std::future::Future<Output = PageCheck> + 'static {
+        let state = self.call_js(&format!("return {}", PAGE_STATE_SCRIPT.trim_start()));
+        let (url, load_error) = (self.url(cx).unwrap_or_default(), self.error.clone());
+        async move {
+            let state = state.await.ok().and_then(Result::ok).and_then(|json| PageState::from_json(&json)).unwrap_or_default();
+            let of_kind = |kind: &str| state.entries.iter().filter(|entry| entry.kind == kind).map(|entry| entry.text.clone()).collect();
+            PageCheck {
+                errors: of_kind("error"),
+                failed_requests: of_kind("network"),
+                console: state.console,
+                url: if state.url.is_empty() { url } else { state.url },
+                title: state.title,
+                load_error,
+            }
+        }
     }
 
     /// The webview is loading a page now (not as last polled).

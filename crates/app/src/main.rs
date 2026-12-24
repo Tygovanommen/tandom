@@ -13,6 +13,7 @@ mod extensions_page;
 // Parts of the contract are only used by the real Claude panel.
 #[allow(dead_code)]
 mod claude_contract;
+mod checks_view;
 mod claude_panel;
 mod clone_dialog;
 mod collapse;
@@ -48,6 +49,7 @@ mod shell;
 mod sign_in;
 #[cfg(target_os = "macos")]
 mod stalls;
+mod symbols;
 mod terminal_panel;
 mod terminal_view;
 mod theme;
@@ -74,6 +76,8 @@ actions!(
         ReopenClosedTab,
         NextTab,
         FocusSearch,
+        GoToSymbol,
+        FindUsages,
         Quit,
         GitCommit,
         GitPush,
@@ -233,6 +237,9 @@ fn main() {
             // and Cmd+Shift+F is the editor's Replace.
             KeyBinding::new("shift shift", FocusSearch, None),
             KeyBinding::new(key("shift-o"), FocusSearch, None),
+            // The name at the cursor of an editor, as in PhpStorm.
+            KeyBinding::new(key("b"), GoToSymbol, None),
+            KeyBinding::new("alt-f7", FindUsages, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
             KeyBinding::new(key("q"), Quit, None),
             // Git for the repo of the active file, as in the git menu.
@@ -286,6 +293,8 @@ fn main() {
         cx.on_action(|_: &ReopenClosedTab, cx| with_shell(cx, |shell, window, cx| shell.reopen_closed_tab(window, cx)));
         cx.on_action(|_: &NextTab, cx| with_shell(cx, |shell, window, cx| shell.next_tab(window, cx)));
         cx.on_action(|_: &FocusSearch, cx| with_shell(cx, |shell, window, cx| shell.focus_search(window, cx)));
+        cx.on_action(|_: &GoToSymbol, cx| with_shell(cx, |shell, window, cx| shell.look_up_symbol(false, window, cx)));
+        cx.on_action(|_: &FindUsages, cx| with_shell(cx, |shell, window, cx| shell.look_up_symbol(true, window, cx)));
         cx.on_action(|_: &NewFile, cx| with_shell(cx, |shell, window, cx| shell.new_file(window, cx)));
         cx.on_action(|_: &NewBrowserTab, cx| with_shell(cx, |shell, window, cx| shell.new_browser_tab(window, cx)));
         cx.on_action(|_: &ZoomInterfaceIn, cx| with_shell(cx, |shell, window, cx| shell.zoom_ui(Some(true), window, cx)));
@@ -337,6 +346,8 @@ fn main() {
                     MenuItem::action("Close Tab", CloseTab),
                     MenuItem::separator(),
                     MenuItem::action("Search Files and Text", FocusSearch),
+                    MenuItem::action("Go to Definition", GoToSymbol),
+                    MenuItem::action("Find Usages", FindUsages),
                     MenuItem::action("Next Tab", NextTab),
                     MenuItem::separator(),
                     MenuItem::action("Terminal", ToggleTerminal),

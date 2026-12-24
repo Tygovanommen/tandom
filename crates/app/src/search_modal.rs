@@ -16,6 +16,7 @@ use gpui_kit::*;
 use tandom_core::search;
 
 use crate::search_view::{self, SearchResults, SearchRow, CLASS_LIMIT, FILE_LIMIT, TEXT_LIMIT};
+use crate::symbols::Symbol;
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
@@ -37,10 +38,13 @@ enum SearchFilter {
     Classes,
     Files,
     Text,
+    /// Where exactly this name is defined and used.
+    Usages,
 }
 
 impl SearchFilter {
-    const ALL: [SearchFilter; 4] = [SearchFilter::All, SearchFilter::Classes, SearchFilter::Files, SearchFilter::Text];
+    const ALL: [SearchFilter; 5] =
+        [SearchFilter::All, SearchFilter::Classes, SearchFilter::Files, SearchFilter::Text, SearchFilter::Usages];
 
     fn label(self) -> &'static str {
         match self {
@@ -48,6 +52,7 @@ impl SearchFilter {
             SearchFilter::Classes => "Classes",
             SearchFilter::Files => "Files",
             SearchFilter::Text => "Text",
+            SearchFilter::Usages => "Usages",
         }
     }
 
@@ -65,7 +70,7 @@ impl SearchFilter {
 
     /// Whether this filter only reads file contents (so one letter is not worth a search yet).
     fn reads_files_only(self) -> bool {
-        matches!(self, SearchFilter::Classes | SearchFilter::Text)
+        matches!(self, SearchFilter::Classes | SearchFilter::Text | SearchFilter::Usages)
     }
 }
 
@@ -84,6 +89,9 @@ pub struct SearchModal {
     search_input: Entity<InputState>,
     /// Which results the popup is scoped to.
     filter: SearchFilter,
+    /// The file the name of [`Self::show_usages`] stands in: its language says what a definition
+    /// looks like. Without one only usages are listed.
+    symbol_from: Option<PathBuf>,
     /// `Some` while the field holds a query.
     results: Option<Rc<SearchResults>>,
     results_scroll: UniformListScrollHandle,
@@ -107,6 +115,7 @@ impl SearchModal {
             repo_names: Rc::new(repo_names),
             search_input,
             filter: SearchFilter::All,
+            symbol_from: None,
             results: None,
             results_scroll: UniformListScrollHandle::new(),
             search_generation: 0,
@@ -120,6 +129,15 @@ impl SearchModal {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
+    }
+
+    /// Lists where `symbol` is defined and used.
+    pub fn show_usages(&mut self, symbol: &Symbol, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter = SearchFilter::Usages;
+        self.symbol_from = Some(symbol.path.clone());
+        let name = symbol.name.clone();
+        self.search_input.update(cx, |input, cx| input.set_value(name, window, cx));
+        self.query_changed(cx);
     }
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
@@ -152,18 +170,24 @@ impl SearchModal {
         let generation = self.search_generation;
         let cancel = self.search_cancel.clone();
         let roots = self.roots.clone();
+        let usages = (filter == SearchFilter::Usages).then(|| self.symbol_from.clone());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SEARCH_DEBOUNCE).await;
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             let flag = cancel.clone();
-            let (files, classes, text) = cx
+            let results = cx
                 .background_spawn(async move {
+                    if let Some(from) = usages {
+                        let name = query.trim();
+                        let definitions = from.map(|from| search::find_definitions(&roots, name, &from, &flag)).unwrap_or_default();
+                        return SearchResults::symbol(definitions, search::find_usages(&roots, name, TEXT_LIMIT, &flag));
+                    }
                     let files = if want_files { search::find_files_cancellable(&roots, &query, FILE_LIMIT, &flag) } else { Vec::new() };
                     let classes = if want_classes { search::find_classes_cancellable(&roots, &query, CLASS_LIMIT, &flag) } else { Vec::new() };
                     let text = if want_text { search::find_text_cancellable(&roots, &query, TEXT_LIMIT, &flag) } else { Vec::new() };
-                    (files, classes, text)
+                    SearchResults::new(files, classes, text)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -171,7 +195,7 @@ impl SearchModal {
                 if this.search_generation != generation {
                     return;
                 }
-                this.results = Some(Rc::new(SearchResults::new(files, classes, text)));
+                this.results = Some(Rc::new(results));
                 this.results_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             })
@@ -244,6 +268,7 @@ impl SearchModal {
                 SearchFilter::Classes => counts[0].clone(),
                 SearchFilter::Files => counts[1].clone(),
                 SearchFilter::Text => counts[2].clone(),
+                SearchFilter::Usages => counts[3].clone(),
             };
             row.child(
                 ui::clickable(ui::eid("search-filter", filter as usize))

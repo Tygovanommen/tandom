@@ -618,9 +618,10 @@ impl ClaudePanel {
             };
             let element = this.update(cx, |this, cx| {
                 let wide = this.wide;
+                let blocked = this.undo_blocked();
                 let weak = cx.entity().downgrade();
                 let Session { items, entered, .. } = this.session_mut(key)?;
-                Some(render_item(key, ix, items.get(ix)?, &row_mono, &weak, wide, entered, window, cx))
+                Some(render_item(key, ix, items.get(ix)?, &row_mono, &weak, wide, blocked, entered, window, cx))
             });
             row.children(element).into_any_element()
         });

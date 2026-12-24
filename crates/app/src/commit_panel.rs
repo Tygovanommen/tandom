@@ -53,6 +53,8 @@ pub enum CommitPanelEvent {
     Commit(CommitRequest),
     /// "Rollback…" of these files; the shell asks first.
     Rollback(Vec<(RepoRoot, Vec<FileChange>)>),
+    /// The Checks tab: does it work?
+    OpenChecks,
     /// Read git state again.
     Refresh,
     /// "Open in Editor" of a file's menu.
@@ -915,8 +917,11 @@ impl CommitPanel {
                                     // some of its changes are unticked in its diff
                                     let some = on && repos.get(repo).is_some_and(|r| !hunk_choices::excluded(&r.dir.join(&file.path), cx).is_empty());
                                     let path = file.path.clone();
-                                    // Ticks line up with the repo row's tick, past its chevron.
-                                    line.pl(px(REPO_INSET + CHEVRON + ROW_GAP))
+                                    // Ticks line up with the repo row's tick, past its chevron. The same parts as
+                                    // there, not their sum: GPUI rounds each length to whole pixels, so at 110%
+                                    // zoom a sum lands a pixel off.
+                                    line.pl(px(REPO_INSET))
+                                        .child(div().flex_none().size(px(CHEVRON)))
                                         .child(tick_box(ui::eid("commit-tick", ix), if some { None } else { Some(on) }, busy, move |cx| {
                                             tick_view.update(cx, |this, cx| this.toggle_file(repo, &path, cx));
                                         }))
@@ -1088,6 +1093,9 @@ impl CommitPanel {
                         cx.emit(CommitPanelEvent::Rollback(files));
                     }))
                 })
+                .into_any_element(),
+            tool("commit-checks", assets::ICON_CHECKS, "Checks: run the tests and look at the page", false)
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CommitPanelEvent::OpenChecks)))
                 .into_any_element(),
             tool_with("commit-refresh", self.spin.icon("commit-refresh-spin", ui::glyph(assets::ICON_RELOAD, px(14.), theme::text_soft()), cx), "Refresh", false)
                     .on_click(cx.listener(|this, _, _, cx| {

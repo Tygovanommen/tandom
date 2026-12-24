@@ -527,6 +527,24 @@ pub fn set_setup_commands(ws: &Workspace, commands: &[(String, String)]) -> Resu
     crate::ops::set_setup_commands(&ws.tickets_root, commands)
 }
 
+/// The command that tests repo `repo` of `ws`, checked out at `dir`, and whether it was saved
+/// (`check` in `.workspace.json`) instead of guessed from its files. `None`: nothing to run.
+pub fn check_command(ws: &Workspace, repo: &str, dir: &Path) -> Option<(String, bool)> {
+    match crate::ops::check_command(&ws.tickets_root, repo) {
+        Some(command) => Some((command, true)),
+        None => crate::checks::detect(dir).map(|command| (command, false)),
+    }
+}
+
+/// Saves the command that tests `repo`; empty goes back to the guess. Errors as
+/// [`set_setup_commands`].
+pub fn set_check_command(ws: &Workspace, repo: &str, command: &str) -> Result<(), String> {
+    if ws.folder {
+        crate::ops::prepare_folder_tickets_root(ws)?;
+    }
+    crate::ops::set_check_command(&ws.tickets_root, repo, command)
+}
+
 /// Where each repo of `ws` comes from, as (name, source) in the order of its main folder: the
 /// URL in `.workspace.json`, else its `origin` remote, else its folder. For the Edit workspace
 /// dialog.

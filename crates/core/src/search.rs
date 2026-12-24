@@ -380,6 +380,169 @@ fn language_patterns(ext: &str) -> &'static [ClassPattern] {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Symbols: where a name is defined and used
+// ---------------------------------------------------------------------------------------------
+
+// This reads text, it does not understand the code: a name is found wherever it is written as a
+// definition, also when that is another class's method of the same name. What git ignores (vendor/,
+// node_modules/) is not searched.
+
+/// Languages that call each other's code, by file extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Php,
+    Js,
+    Rust,
+    Python,
+    Go,
+    Jvm,
+    Ruby,
+    C,
+}
+
+fn family(path: &Path) -> Option<Family> {
+    Some(match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "php" => Family::Php,
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" | "astro" => Family::Js,
+        "rs" => Family::Rust,
+        "py" | "pyi" => Family::Python,
+        "go" => Family::Go,
+        "java" | "kt" | "kts" | "scala" | "swift" | "cs" => Family::Jvm,
+        "rb" => Family::Ruby,
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hh" => Family::C,
+        _ => return None,
+    })
+}
+
+/// What a line that defines `NAME` looks like. The name is the group `name`.
+fn definition_patterns(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Php => &[
+            r"\b(?:class|interface|trait|enum)\s+NAME\b",
+            r"\bfunction\s+&?\s*NAME\s*\(",
+            r"\bconst\s+(?:[?\w|\\]+\s+)?NAME\s*=",
+            r"^\s*case\s+NAME\s*[=;]",
+            r"\bdefine\(\s*['\x22]NAME['\x22]",
+            r"\b(?:public|protected|private|readonly|static|var)\b[^=;(]*\$NAME\b",
+        ],
+        Family::Js => &[
+            r"\b(?:class|interface|enum|namespace)\s+NAME\b",
+            r"\btype\s+NAME\s*[=<]",
+            r"\bfunction\s*\*?\s*NAME\s*[(<]",
+            r"\b(?:const|let|var)\s+NAME\b",
+            // a method, and a function in an object
+            r"^\s*(?:(?:public|private|protected|static|async|override|abstract|get|set)\s+)*[*#]?NAME\s*(?:<[^>]*>)?\([^;(]*\)\s*(?::[^={]+)?\{",
+            r"^\s*NAME\s*:\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>)",
+        ],
+        Family::Rust => &[
+            r"\b(?:struct|enum|trait|union|type|mod|fn)\s+NAME\b",
+            r"\b(?:const|static)\s+(?:mut\s+)?NAME\s*:",
+            r"\bmacro_rules!\s+NAME\b",
+        ],
+        Family::Python => &[r"\b(?:class|def)\s+NAME\b", r"^NAME\s*(?::[^=]+)?=[^=]"],
+        Family::Go => &[r"^func\s+(?:\([^)]*\)\s*)?NAME\s*[(\[]", r"\btype\s+NAME\b", r"^\s*(?:const|var)\s+NAME\b"],
+        Family::Jvm => &[
+            r"\b(?:class|interface|enum|record|object|protocol|struct|typealias)\s+NAME\b",
+            r"\b(?:fun|func|def)\s+(?:<[^>]*>\s*)?(?:\w+\.)?NAME\b",
+            r"^\s*(?:(?:public|private|protected|internal|static|final|abstract|override|async|virtual|synchronized)\s+)+[\w<>\[\],.? ]+\s+NAME\s*\(",
+        ],
+        Family::Ruby => &[r"\b(?:class|module)\s+NAME\b", r"\bdef\s+(?:self\.)?NAME"],
+        Family::C => &[
+            r"\b(?:class|struct|enum|union)\s+NAME\b[^;]*$",
+            r"^[A-Za-z_][\w\s*&:<>,]*[\s*&:]NAME\s*\([^;]*$",
+            r"^\s*#\s*define\s+NAME\b",
+        ],
+    }
+}
+
+/// A name that can be looked up: a word of at least two characters that is no number.
+pub fn is_symbol(name: &str) -> bool {
+    name.chars().count() > 1
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether nothing next to `line[at..end]` makes it a part of a longer name.
+fn is_whole_word(line: &str, at: usize, end: usize) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    !line[..at].chars().next_back().is_some_and(word) && !line[end..].chars().next().is_some_and(word)
+}
+
+/// The first place in `line` where `name` stands by itself, as a byte offset.
+fn whole_word(line: &str, name: &str) -> Option<usize> {
+    line.match_indices(name).map(|(at, _)| at).find(|at| is_whole_word(line, *at, at + name.len()))
+}
+
+fn is_comment(line: &str) -> bool {
+    let line = line.trim_start();
+    ["//", "/*", "* ", "<!--"].iter().any(|mark| line.starts_with(mark))
+}
+
+fn symbol_hit(path: &Path, root: usize, rel: &str, line_ix: usize, line: &str, at: usize, name: &str) -> TextHit {
+    let start = line[..at].chars().count();
+    let (preview, preview_match) = preview_of(line, start, name.chars().count());
+    TextHit { path: path.to_path_buf(), root, rel: rel.to_string(), line: line_ix + 1, column: start + 1, preview, preview_match }
+}
+
+/// Where `name`, written in the file `from`, is defined: in `from` itself first, then in its
+/// repo, then in the others. Only files of the same language (or one that shares its code, as
+/// TypeScript and Vue do) are read; nothing for a language we do not know.
+pub fn find_definitions(roots: &[PathBuf], name: &str, from: &Path, cancel: &AtomicBool) -> Vec<TextHit> {
+    let Some(kind) = family(from).filter(|_| is_symbol(name)) else {
+        return Vec::new();
+    };
+    let named = format!("(?P<name>{})", regex::escape(name));
+    let patterns: Vec<Regex> = definition_patterns(kind).iter().filter_map(|p| Regex::new(&p.replace("NAME", &named)).ok()).collect();
+    let mut hits = Vec::new();
+    walk(roots, cancel, |root, path, rel| {
+        if family(path) != Some(kind) {
+            return true;
+        }
+        let Some(text) = read_searchable(path).filter(|text| text.contains(name)) else {
+            return true;
+        };
+        for (ix, line) in text.lines().enumerate().filter(|(_, line)| line.contains(name) && !is_comment(line)) {
+            let found = patterns.iter().find_map(|p| p.captures(line)?.name("name").map(|m| m.start()));
+            if let Some(at) = found.filter(|at| is_whole_word(line, *at, at + name.len())) {
+                hits.push(symbol_hit(path, root, rel, ix, line, at, name));
+            }
+        }
+        true
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    let home = roots.iter().position(|root| from.starts_with(root));
+    // stable: the rest stays in the order of the walk
+    hits.sort_by_key(|hit| (hit.path != from, Some(hit.root) != home));
+    hits
+}
+
+/// The lines under `roots` that hold `name` as a word of its own, upper and lower case as given,
+/// in walk order; at most `limit`.
+pub fn find_usages(roots: &[PathBuf], name: &str, limit: usize, cancel: &AtomicBool) -> Vec<TextHit> {
+    let mut hits = Vec::new();
+    if name.trim().is_empty() || limit == 0 {
+        return hits;
+    }
+    walk(roots, cancel, |root, path, rel| {
+        let Some(text) = read_searchable(path).filter(|text| text.contains(name)) else {
+            return true;
+        };
+        for (ix, line) in text.lines().enumerate() {
+            if let Some(at) = whole_word(line, name) {
+                hits.push(symbol_hit(path, root, rel, ix, line, at, name));
+                if hits.len() >= limit {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    hits
+}
+
+// ---------------------------------------------------------------------------------------------
 // Walking
 // ---------------------------------------------------------------------------------------------
 
@@ -968,5 +1131,58 @@ mod tests {
         let hits = find_files(&roots, "logincontroller", 50);
         assert_eq!(rels(&hits), vec!["app/Http/Controllers/LoginController.php"]);
         assert_eq!(find_text(&roots, "defineNuxtConfig", 50).len(), 1);
+    }
+
+    fn places(hits: &[TextHit]) -> Vec<(&str, usize, usize)> {
+        hits.iter().map(|hit| (hit.rel.as_str(), hit.line, hit.column)).collect()
+    }
+
+    #[test]
+    fn a_name_leads_to_its_definition_in_the_same_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let (back, front) = (dir.path().join("backend"), dir.path().join("frontend"));
+        write(&back, "app/Cart.php", "<?php\nfinal class Cart {\n    // function total() is below\n    private ?int $total = null;\n    public function total(): int { return $this->subtotal(); }\n    const MAX = 3;\n}\n");
+        write(&back, "app/Order.php", "<?php\nclass Order {\n    public function total(): int { return $cart->total(); }\n    public function totals() {}\n}\n");
+        write(&front, "src/cart.ts", "import { total } from './total'\nif (total(1)) {\n}\nexport class Cart {\n  async load(id: number): Promise<void> {\n    load(() => {\n    })\n  }\n}\n");
+        write(&front, "src/total.ts", "export const total = (n: number) => n\n");
+        let roots = [back.clone(), front.clone()];
+        let find = |name: &str, from: PathBuf| find_definitions(&roots, name, &from, &AtomicBool::new(false));
+        assert_eq!(places(&find("Cart", back.join("app/Order.php"))), [("app/Cart.php", 2, 13)]);
+        assert_eq!(places(&find("total", back.join("app/Order.php"))), [("app/Order.php", 3, 21), ("app/Cart.php", 4, 19), ("app/Cart.php", 5, 21)]);
+        assert_eq!(places(&find("MAX", back.join("app/Order.php"))), [("app/Cart.php", 6, 11)]);
+        assert_eq!(places(&find("total", front.join("src/cart.ts"))), [("src/total.ts", 1, 14)]);
+        assert_eq!(places(&find("load", front.join("src/cart.ts"))), [("src/cart.ts", 5, 9)]);
+        assert!(find("total", front.join("README.md")).is_empty());
+        assert!(find("1", front.join("src/cart.ts")).is_empty());
+    }
+
+    #[test]
+    fn every_language_knows_its_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for (file, line) in [
+            ("a.rs", "    pub(crate) async fn run_it<T>(x: T) {"),
+            ("a.py", "    async def run_it(self):"),
+            ("a.go", "func (s *Server) run_it(ctx Context) error {"),
+            ("a.java", "    public static List<String> run_it(int x) {"),
+            ("a.kt", "    fun run_it(x: Int) = x"),
+            ("a.rb", "  def self.run_it"),
+            ("a.c", "static int run_it(int x)"),
+        ] {
+            write(&root, file, &format!("{line}\n  run_it(1);\n"));
+            let hits = find_definitions(std::slice::from_ref(&root), "run_it", &root.join(file), &AtomicBool::new(false));
+            assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [1], "{file}");
+            fs::remove_file(root.join(file)).unwrap();
+        }
+    }
+
+    #[test]
+    fn usages_are_whole_words_in_the_case_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        write(&root, "a.ts", "total\nsubtotal\ntotals\nTotal\n$total + x\nsubtotal(total)\n");
+        write(&root, "b.md", "the total\n");
+        let hits = find_usages(&[root], "total", 10, &AtomicBool::new(false));
+        assert_eq!(places(&hits), [("a.ts", 1, 1), ("a.ts", 5, 2), ("a.ts", 6, 10), ("b.md", 1, 5)]);
     }
 }

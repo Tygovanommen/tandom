@@ -30,6 +30,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ChangeKind, DiffChange, FileDiff, Version};
 
+use crate::symbols::{Leads, Symbol};
 use crate::theme::px;
 use crate::editor_pane::FileStamp;
 use crate::file_tree::RepoRoot;
@@ -146,6 +147,8 @@ pub enum DiffViewEvent {
     Changed,
     /// "Rollback": the shell asks first, then rolls back.
     Rollback(DiffSource),
+    /// A name in the code was followed.
+    Symbol(Symbol, Leads),
 }
 
 pub struct DiffView {
@@ -220,6 +223,11 @@ impl DiffView {
         };
         this.reload(cx);
         this
+    }
+
+    /// The name at the cursor, for Go to Definition; only the side by side editors have one.
+    pub fn symbol_at_cursor(&self, window: &Window, cx: &App) -> Option<Symbol> {
+        self.edit.as_ref()?.symbol_at_cursor(window, cx)
     }
 
     pub fn focus_handle(&self) -> FocusHandle {

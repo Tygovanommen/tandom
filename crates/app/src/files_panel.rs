@@ -39,6 +39,8 @@ pub enum FilesEvent {
     Rollback(Vec<(RepoRoot, Vec<FileChange>)>),
     /// From the Commit view's banner of a merge in progress: Resolve…, Continue, Abort….
     Conflicts(crate::conflicts_dialog::ConflictAction),
+    /// From the Commit view: the Checks tab.
+    OpenChecks,
     /// From the Commit view: read git state again.
     RefreshGit,
     /// From the Commit view: Claude finished writing the commit message (`Err`: why not).
@@ -164,6 +166,7 @@ impl FilesPanel {
                     }
                     CommitPanelEvent::Commit(request) => FilesEvent::Commit(request.clone()),
                     CommitPanelEvent::Rollback(files) => FilesEvent::Rollback(files.clone()),
+                    CommitPanelEvent::OpenChecks => FilesEvent::OpenChecks,
                     CommitPanelEvent::Refresh => FilesEvent::RefreshGit,
                     CommitPanelEvent::Conflicts(action) => FilesEvent::Conflicts(action.clone()),
                     CommitPanelEvent::MessageGenerated(result) => FilesEvent::CommitMessageGenerated(result.clone()),

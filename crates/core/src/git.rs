@@ -178,6 +178,11 @@ pub fn run_with_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str,
 }
 
 fn run_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) -> GitResult {
+    run_input(dir, timeout, args, envs, None)
+}
+
+/// [`run_with_env`] with `input` on git's stdin.
+pub fn run_input(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)], input: Option<Vec<u8>>) -> GitResult {
     let mut cmd = env::command(git_program());
     cmd.current_dir(dir)
         // With `no` in the user's config, new files would not count as work: finishing a ticket
@@ -190,7 +195,7 @@ fn run_env(dir: &Path, timeout: Duration, args: &[&str], envs: &[(&str, &str)]) 
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C");
     let started = Instant::now();
-    match crate::proc::run(cmd, None, timeout) {
+    match crate::proc::run(cmd, input, timeout) {
         Ok(done) => {
             if done.status.is_some() {
                 note_slow(dir, args, started.elapsed());

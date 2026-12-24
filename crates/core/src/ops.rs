@@ -343,6 +343,19 @@ pub fn set_setup_commands(root: &Path, commands: &[(String, String)]) -> Result<
     })
 }
 
+/// The `check` command of repo `repo` of the workspace at `root`; `None` when none is saved.
+pub fn check_command(root: &Path, repo: &str) -> Option<String> {
+    let ctx = load_ctx(root).ok()?;
+    ctx.repo_config(repo)?.check.as_deref().map(str::trim).filter(|command| !command.is_empty()).map(str::to_string)
+}
+
+/// Saves the `check` command of `repo`, as [`set_setup_commands`] does its own; empty removes it.
+pub fn set_check_command(root: &Path, repo: &str, command: &str) -> Result<(), String> {
+    change_repos(root, &[(repo.to_string(), command.trim().to_string())], |rc, command| {
+        rc.check = (!command.is_empty()).then(|| command.to_string());
+    })
+}
+
 /// What a new worktree of each repo in `repos` gets copied from `main` (`copy` in
 /// `.workspace.json`), as (repo, entries); the default list for a repo without an entry.
 pub fn copy_lists(root: &Path, repos: &[String]) -> Vec<(String, Vec<String>)> {

@@ -148,16 +148,16 @@ impl Log for ReportLog<'_> {
 // ---------------------------------------------------------------------------------------------
 
 /// A workspace as it is on disk right now.
-struct Ctx {
+pub(crate) struct Ctx {
     /// Absolute and normalized.
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     /// `main/` is itself the clone.
-    single_repo: bool,
-    cfg: WorkspaceConfig,
+    pub(crate) single_repo: bool,
+    pub(crate) cfg: WorkspaceConfig,
 }
 
 impl Ctx {
-    fn config_file(&self) -> PathBuf {
+    pub(crate) fn config_file(&self) -> PathBuf {
         self.root.join(FILE_NAME)
     }
 
@@ -170,7 +170,7 @@ impl Ctx {
     }
 
     /// Where `repo` is checked out in a ticket (or main): `<ticket>/<repo>`, or the ticket folder itself.
-    fn repo_dir(&self, ticket: &str, repo: &str) -> PathBuf {
+    pub(crate) fn repo_dir(&self, ticket: &str, repo: &str) -> PathBuf {
         if self.single_repo {
             self.ticket_dir(ticket)
         } else {
@@ -179,17 +179,17 @@ impl Ctx {
     }
 
     /// The real clone of `repo`: `main/<repo>`, or `main/` in a single-repo workspace.
-    fn main_repo_dir(&self, repo: &str) -> PathBuf {
+    pub(crate) fn main_repo_dir(&self, repo: &str) -> PathBuf {
         self.repo_dir(MAIN, repo)
     }
 
     /// Name of the repo of a single-repo workspace: its key in the config, else the workspace's name.
-    fn single_repo_name(&self) -> String {
+    pub(crate) fn single_repo_name(&self) -> String {
         self.cfg.repos.keys().next().cloned().unwrap_or_else(|| self.cfg.name.clone())
     }
 
     /// The config of `repo`; in a single-repo workspace the one repo's, whatever it is called.
-    fn repo_config(&self, repo: &str) -> Option<&config::RepoConfig> {
+    pub(crate) fn repo_config(&self, repo: &str) -> Option<&config::RepoConfig> {
         match self.cfg.repos.get(repo) {
             Some(rc) => Some(rc),
             None if self.single_repo => self.cfg.repos.iter().next().map(|(_, rc)| rc),
@@ -199,11 +199,11 @@ impl Ctx {
 
     /// The workspace Tandom keeps for the tickets of a plain folder (its `main` is a link to the
     /// folder): it gets no [links](links) next to it, nothing there looks for them.
-    fn for_folder(&self) -> bool {
+    pub(crate) fn for_folder(&self) -> bool {
         fs::symlink_metadata(self.main_dir()).is_ok_and(|m| m.file_type().is_symlink())
     }
 
-    fn link_scope(&self) -> LinkScope<'_> {
+    pub(crate) fn link_scope(&self) -> LinkScope<'_> {
         LinkScope { root: &self.root, name: &self.cfg.name, single_repo: self.single_repo }
     }
 
@@ -259,13 +259,13 @@ pub fn create_ticket_logged(
 
     fs::create_dir(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
     let mut failures = Vec::new();
-    let mut created = 0;
+    let mut created: Vec<String> = Vec::new();
     // The branch each repo started from, when it was picked: its pull request goes there.
     let mut bases: Vec<(String, String)> = Vec::new();
     for c in chosen {
         match add_worktree_in(&ctx, &folder, &c.repo, branch, c.base_branch.as_deref(), log) {
             Ok(()) => {
-                created += 1;
+                created.push(c.repo.clone());
                 if let Some(base) = c.base_branch.as_deref().and_then(base_name) {
                     bases.push((c.repo.clone(), base));
                 }
@@ -277,18 +277,26 @@ pub fn create_ticket_logged(
             }
         }
     }
-    if created == 0 {
+    if created.is_empty() {
         // only what was made just now: the folder did not exist before
         copy::delete_quietly(&dir);
         return Err(format!("No worktree could be created.\n{}", failures.join("\n")));
     }
-    if let Err(e) = config::update(&ctx.config_file(), |cfg| {
+    let saved = config::update(&ctx.config_file(), |cfg| {
         cfg.set_ticket_branch(&folder, branch);
         cfg.set_ticket_bases(&folder, &bases);
+        // together with the rest, so two worktrees made at once never get the same ports
+        crate::isolate::reserve_ports(cfg, &ctx.root, &folder, &created);
         true
-    }) {
-        log.warn(&format!("Could not save the branch in {FILE_NAME}: {e}"));
-    }
+    });
+    let ctx = match saved {
+        Ok(cfg) => Ctx { cfg, ..ctx },
+        Err(e) => {
+            log.warn(&format!("Could not save the branch in {FILE_NAME}: {e}"));
+            ctx
+        }
+    };
+    crate::isolate::prepare(&ctx, &folder, &created, log);
     Ok(ticket_on_disk(&ctx, &folder))
 }
 
@@ -304,7 +312,8 @@ pub struct SetupRun {
 
 /// What to run in `ticket`'s worktrees now that it was created: each repo with a worktree whose
 /// config has a `setup` command, in the ticket's repo order. Repos shown from `main` get
-/// nothing: their clone is set up already.
+/// nothing: their clone is set up already. Neither does a repo that was to get a database of its own
+/// but still uses main's: its command (`migrate --seed`) would run on that one.
 pub fn setup_runs(tickets_root: &Path, ticket: &Ticket) -> Vec<SetupRun> {
     let Ok(ctx) = load_ctx(tickets_root) else {
         return Vec::new();
@@ -315,7 +324,8 @@ pub fn setup_runs(tickets_root: &Path, ticket: &Ticket) -> Vec<SetupRun> {
         .filter(|repo| repo.kind == RepoKind::Worktree)
         .filter_map(|repo| {
             let command = ctx.repo_config(&repo.name)?.setup.as_deref()?.trim();
-            (!command.is_empty()).then(|| SetupRun { repo: repo.name.clone(), dir: repo.dir.clone(), command: command.to_string() })
+            let safe = !crate::isolate::uses_mains_database_after_all(&ctx, &ticket.name, &repo.name);
+            (safe && !command.is_empty()).then(|| SetupRun { repo: repo.name.clone(), dir: repo.dir.clone(), command: command.to_string() })
         })
         .collect()
 }
@@ -340,6 +350,51 @@ pub fn set_setup_commands(root: &Path, commands: &[(String, String)]) -> Result<
     change_repos(root, commands, |rc, command| {
         let command = command.trim();
         rc.setup = (!command.is_empty()).then(|| command.to_string());
+    })
+}
+
+/// What new worktrees of a repo get for themselves, as saved in `.workspace.json`; see `isolate.rs`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Isolation {
+    /// As (setting, value with places to fill in).
+    pub env: Vec<(String, String)>,
+    pub database: Option<config::DatabaseConfig>,
+    /// Empty: none.
+    pub teardown: String,
+}
+
+/// The [`Isolation`] of each repo in `repos` of the workspace at `root`.
+pub fn isolation(root: &Path, repos: &[String]) -> Vec<(String, Isolation)> {
+    let ctx = load_ctx(root).ok();
+    let of = |repo: &String| {
+        let config = ctx.as_ref()?.repo_config(repo)?;
+        Some(Isolation {
+            env: config.env.iter().map(|(key, value)| (key.clone(), value.clone())).collect(),
+            database: config.database.clone(),
+            teardown: config.teardown.clone().unwrap_or_default(),
+        })
+    };
+    repos.iter().map(|repo| (repo.clone(), of(repo).unwrap_or_default())).collect()
+}
+
+/// Saves the [`Isolation`] of repos. Refuses, and then saves none, when a setting or name can not be.
+pub fn set_isolation(root: &Path, changes: &[(String, Isolation)], repos: &[String]) -> Result<(), String> {
+    for (_, isolation) in changes {
+        for (key, value) in &isolation.env {
+            crate::isolate::check_setting(key, value, repos)?;
+        }
+        if let Some(name) = isolation.database.as_ref().and_then(|database| database.name.as_deref()) {
+            crate::isolate::check_database_name(name)?;
+        }
+    }
+    change_repos(root, changes, |rc, isolation| {
+        rc.env = Default::default();
+        for (key, value) in &isolation.env {
+            rc.env.insert(key.clone(), value.clone());
+        }
+        rc.database = isolation.database.clone();
+        let command = isolation.teardown.trim();
+        rc.teardown = (!command.is_empty()).then(|| command.to_string());
     })
 }
 
@@ -475,7 +530,7 @@ pub(crate) fn prepare_folder_tickets_root(ws: &Workspace) -> Result<(), String> 
 /// Loads the workspace at `root` as it is on disk now. Whether it is a single-repo workspace is
 /// read from disk too (`main/` is a checkout), not taken from a possibly stale [`Workspace`]:
 /// a wrong flag would point at the wrong folders.
-fn load_ctx(root: &Path) -> Result<Ctx, String> {
+pub(crate) fn load_ctx(root: &Path) -> Result<Ctx, String> {
     let root = normalize(root);
     if !root.is_dir() {
         return Err(format!("{} is not a folder", root.display()));
@@ -909,7 +964,12 @@ pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
     if worktrees.is_empty() {
         problems.push(Problem { repo: String::new(), kind: ProblemKind::Error, message: "has no worktrees".into() });
     }
-    for found in crate::parallel::map(&worktrees, |(name, wt)| worktree_problems(name, wt, &ctx.main_repo_dir(name))) {
+    let repos: Vec<String> = worktrees.iter().map(|(name, _)| name.clone()).collect();
+    let read = |(name, wt): &(String, PathBuf)| {
+        let as_made = |file: &str| crate::isolate::is_unchanged(&ctx, &ticket.name, &repos, name, file);
+        worktree_problems(name, wt, &ctx.main_repo_dir(name), &as_made)
+    };
+    for found in crate::parallel::map(&worktrees, read) {
         problems.extend(found);
     }
     // a single-repo ticket folder is the worktree: everything in it is the repo's
@@ -928,8 +988,9 @@ pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
 }
 
 /// What would be lost, or is worth knowing, when worktree `wt` of repo `name` is removed.
-/// `main_repo` is the clone it belongs to.
-pub(crate) fn worktree_problems(name: &str, wt: &Path, main_repo: &Path) -> Vec<Problem> {
+/// `main_repo` is the clone it belongs to; `as_made` tells whether an ignored file that differs from
+/// main's is still as Tandom made it.
+pub(crate) fn worktree_problems(name: &str, wt: &Path, main_repo: &Path, as_made: &dyn Fn(&str) -> bool) -> Vec<Problem> {
     let problem = |kind: ProblemKind, message: String| Problem { repo: name.to_string(), kind, message };
     let st = RepoStatus::read(wt);
     if let Some(e) = &st.error {
@@ -948,7 +1009,7 @@ pub(crate) fn worktree_problems(name: &str, wt: &Path, main_repo: &Path) -> Vec<
     if st.unpushed > 0 {
         problems.push(problem(ProblemKind::Unpushed, format!("{} commit(s) not pushed to any remote", st.unpushed)));
     }
-    match ignored_local_files(wt, main_repo) {
+    match ignored_local_files(wt, main_repo).map(|files| files.into_iter().filter(|file| !as_made(file)).collect::<Vec<_>>()) {
         Ok(ignored) if ignored.is_empty() => {}
         Ok(ignored) => problems.push(problem(ProblemKind::Ignored, format!("ignored by git, will be deleted: {}", name_list(&ignored, 5)))),
         Err(e) => problems.push(problem(ProblemKind::Ignored, format!("could not check for files that git ignores ({e}); they will be deleted"))),
@@ -1072,8 +1133,10 @@ impl FinishReport {
 /// with `force`); in all cases nothing was removed. `Ok` with `removed` false: something
 /// could not be removed or was kept on purpose; `kept` says what. Commits that are not pushed do
 /// not stop a finish: they stay on their branch in the clone in `main`.
-pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool) -> Result<FinishResult, String> {
-    let report = finish_ticket_logged(ticket, force, delete_merged, &mut NoLog)?;
+///
+/// `drop_databases`: also drop the databases that were made for the worktree.
+pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool, drop_databases: bool) -> Result<FinishResult, String> {
+    let report = finish_ticket_logged(ticket, force, delete_merged, drop_databases, &mut NoLog)?;
     if report.refused {
         return Err(format!("Nothing was removed. Commit or discard these changes first:\n{}", report.messages.join("\n")));
     }
@@ -1088,6 +1151,8 @@ pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool) -> Resul
 /// Removes the ticket's worktrees (`git worktree remove`), their links, and then its folder.
 /// With `force`, uncommitted work in the worktrees is discarded. With `delete_merged`,
 /// `git branch -d` is tried on each worktree's branch (it only succeeds for merged branches).
+/// A repo's `teardown` command runs before its worktree goes; when it fails, that is reported and
+/// the rest goes on.
 ///
 /// Without `force`, a worktree with uncommitted changes stops everything before anything is
 /// removed (`refused`). The folder is only deleted when nothing but IDE metadata (`.idea`,
@@ -1096,6 +1161,7 @@ pub fn finish_ticket_logged(
     ticket: &Ticket,
     force: bool,
     delete_merged: bool,
+    drop_databases: bool,
     log: &mut dyn Log,
 ) -> Result<FinishReport, String> {
     let (ctx, dir) = finish_ctx(ticket)?;
@@ -1134,6 +1200,18 @@ pub fn finish_ticket_logged(
     for ((repo, wt), st) in worktrees.iter().zip(&statuses) {
         let main_repo = ctx.main_repo_dir(repo);
         let main_is_git = git::is_git_dir(&main_repo);
+        if crate::isolate::teardown_command(&ctx, repo).is_some() {
+            log.step(&format!("{repo}: running its teardown command"));
+        }
+        match crate::isolate::teardown(&ctx, name, repo) {
+            Some(Ok(())) => report.done(format!("{repo}: teardown command done")),
+            Some(Err(e)) => {
+                let line = format!("{repo}: the teardown command failed ({e})");
+                log.warn(&line);
+                report.keep(line);
+            }
+            None => {}
+        }
         log.step(&format!("{repo}: removing worktree"));
         // untracked IDE metadata isn't work (RepoStatus skips it too), but would make git refuse the removal
         git::run(wt, &["clean", "-f", "-d", "-q", "--", ".idea", ".DS_Store", "*/.DS_Store"]);
@@ -1174,6 +1252,21 @@ pub fn finish_ticket_logged(
     }
     if !all_removed {
         return Ok(report);
+    }
+
+    for made in crate::isolate::made(&ctx.cfg, name).iter().filter(|_| !drop_databases) {
+        report.keep(format!("{}: kept the database {}", made.repo, made.name));
+    }
+    if drop_databases {
+        for done in crate::isolate::drop_databases(&ctx, name) {
+            match done {
+                Ok(line) => report.done(line),
+                Err(line) => {
+                    log.warn(&line);
+                    report.keep(line);
+                }
+            }
+        }
     }
 
     if ctx.single_repo {
@@ -1637,7 +1730,7 @@ mod tests {
         write(&t.dir.join(".idea/workspace.xml"), "<project/>");
         assert!(check_before_finish(&t).is_empty(), "{:?}", check_before_finish(&t));
 
-        let done = finish_ticket(&t, false, true).unwrap();
+        let done = finish_ticket(&t, false, true, true).unwrap();
         assert!(done.removed, "{done:?}");
         assert_eq!(done.deleted_branches, vec!["solo: feature/T-1"]);
         assert!(!exists_no_follow(&t.dir), "ticket folder gone");
@@ -1649,7 +1742,7 @@ mod tests {
         // uncommitted work still blocks Finish
         let t2 = create_ticket(&fx.ws, "T-2", "feature/T-2", &[pick("solo")]).unwrap();
         write(&t2.dir.join("work.php"), "<?php\n");
-        assert!(finish_ticket(&t2, false, true).is_err());
+        assert!(finish_ticket(&t2, false, true, true).is_err());
         assert!(t2.dir.join("work.php").is_file(), "work kept");
         assert!(git::ref_exists(&fx.root.join("main"), "refs/heads/feature/T-2"));
 
@@ -1688,7 +1781,7 @@ mod tests {
         assert_eq!(again.tickets[1].repos, vec![TicketRepo { name: "app".into(), dir: t.dir.clone(), kind: RepoKind::Worktree }]);
         assert_eq!(saved_branch(&again, "APP-1"), "feature/APP-1");
 
-        let done = finish_ticket(&again.tickets[1], false, true).unwrap();
+        let done = finish_ticket(&again.tickets[1], false, true, true).unwrap();
         assert!(done.removed, "{done:?}");
         assert!(dir.join(".git").is_dir() && dir.join(".env").is_file(), "the folder is untouched");
         assert_eq!(crate::model::load_folder_in(&dir, &home).unwrap().tickets.len(), 1);
@@ -1810,7 +1903,7 @@ mod tests {
         git::run(&t.dir.join("backend"), &["config", "status.showUntrackedFiles", "no"]);
         write(&t.dir.join("backend/unsaved.txt"), "x");
         assert!(check_before_finish(&t).iter().any(|p| p.kind == ProblemKind::Uncommitted));
-        assert!(finish_ticket(&t, false, false).is_err());
+        assert!(finish_ticket(&t, false, false, true).is_err());
         assert!(t.dir.join("backend/unsaved.txt").exists());
     }
 
@@ -1821,7 +1914,7 @@ mod tests {
         write(&t.dir.join("backend/database.sqlite"), "db");
         assert!(check_before_finish(&t).iter().any(|p| p.kind == ProblemKind::Ignored));
         // a warning, not a refusal: the finish goes through and the file goes with the worktree
-        let done = finish_ticket(&t, false, false).unwrap();
+        let done = finish_ticket(&t, false, false, true).unwrap();
         assert!(done.removed, "{:?}", done.messages);
         assert!(!t.dir.exists());
         assert!(!fx.root.join("main/backend/database.sqlite").exists(), "main is never touched");
@@ -1874,11 +1967,11 @@ mod tests {
         write(&t.dir.join("frontend/scratch.txt"), "x\n");
         write(&t.dir.join(".idea/misc.xml"), "<project/>");
 
-        let report = finish_ticket_logged(&t, false, true, &mut NoLog).unwrap();
+        let report = finish_ticket_logged(&t, false, true, true, &mut NoLog).unwrap();
         assert!(report.refused && !report.removed, "{report:?}");
         assert_eq!(report.messages, vec!["frontend: 1 file not committed"]);
         assert!(report.deleted_branches.is_empty());
-        let err = finish_ticket(&t, false, true).unwrap_err();
+        let err = finish_ticket(&t, false, true, true).unwrap_err();
         assert!(err.contains("frontend: 1 file not committed"), "{err}");
 
         // all or nothing: the clean backend worktree is kept too
@@ -1903,7 +1996,7 @@ mod tests {
         let work = git(&t.dir.join("backend"), &["rev-parse", "HEAD"]);
 
         let mut log = CollectLog::default();
-        let report = finish_ticket_logged(&t, true, true, &mut log).unwrap();
+        let report = finish_ticket_logged(&t, true, true, true, &mut log).unwrap();
         assert!(report.removed && !report.refused, "{report:?}");
         assert!(log.warnings.is_empty(), "{:?}", log.warnings);
         assert!(!exists_no_follow(&t.dir), "LOGIN-42 folder gone");
@@ -1929,7 +2022,7 @@ mod tests {
     #[test]
     fn unpushed_commits_alone_do_not_stop_a_finish() {
         let (fx, t) = with_ticket();
-        let done = finish_ticket(&t, false, false).unwrap();
+        let done = finish_ticket(&t, false, false, true).unwrap();
         assert!(done.removed && done.kept.is_empty() && done.deleted_branches.is_empty(), "{done:?}");
         assert!(git::ref_exists(&fx.main("backend"), "refs/heads/feature/LOGIN-42"), "the commits stay on the branch");
         assert!(git::ref_exists(&fx.main("frontend"), "refs/heads/feature/LOGIN-42"), "delete_merged was off");
@@ -1942,7 +2035,7 @@ mod tests {
         write(&t.dir.join("scratch/deep/file.txt"), "mine too\n");
         write(&t.dir.join(".idea/misc.xml"), "<project/>");
 
-        let done = finish_ticket(&t, true, false).unwrap();
+        let done = finish_ticket(&t, true, false, true).unwrap();
         assert!(!done.removed, "{done:?}");
         assert_eq!(done.kept, vec!["Kept LOGIN-42/ because it still contains NOTES.txt, scratch"]);
         assert_eq!(fs::read_to_string(t.dir.join("NOTES.txt")).unwrap(), "mine\n");
@@ -1955,7 +2048,7 @@ mod tests {
         write(&fx.root.join("docs/notes.md"), "keep me\n");
         let docs = fx.ticket("docs");
         for force in [false, true] {
-            let done = finish_ticket(&docs, force, true).unwrap();
+            let done = finish_ticket(&docs, force, true, true).unwrap();
             assert!(!done.removed, "{done:?}");
             assert!(fx.root.join("docs/notes.md").is_file());
         }
@@ -1989,7 +2082,7 @@ mod tests {
         refused.push(ticket("ALIAS-1", fx.root.join("ALIAS-1"), false));
         for t in &mut refused {
             for force in [false, true] {
-                assert!(finish_ticket(t, force, true).is_err(), "{} at {} finished", t.name, t.dir.display());
+                assert!(finish_ticket(t, force, true, true).is_err(), "{} at {} finished", t.name, t.dir.display());
             }
             assert!(finish_ctx(t).is_err());
         }
@@ -2036,8 +2129,8 @@ mod tests {
             ticket("x", PathBuf::from("/")),
         ];
         for t in &refused {
-            assert!(finish_ticket(t, true, true).is_err(), "{} at {} finished", t.name, t.dir.display());
-            assert!(finish_ticket(t, false, false).is_err());
+            assert!(finish_ticket(t, true, true, true).is_err(), "{} at {} finished", t.name, t.dir.display());
+            assert!(finish_ticket(t, false, false, true).is_err());
             assert!(finish_ctx(t).is_err());
             assert!(check_before_finish(t).iter().all(|p| p.kind == ProblemKind::Error));
             assert!(!check_before_finish(t).is_empty());
@@ -2081,7 +2174,7 @@ mod tests {
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert_eq!(problems[0].message, "also contains frontend, stray (the folder will be kept)");
 
-        let done = finish_ticket(&t, true, true).unwrap();
+        let done = finish_ticket(&t, true, true, true).unwrap();
         assert!(!done.removed, "{done:?}");
         assert!(!exists_no_follow(&t.dir.join("backend")), "the real worktree is removed");
         assert!(t.dir.join("frontend").is_symlink(), "the link is left alone");
@@ -2109,7 +2202,7 @@ mod tests {
         fs::remove_file(&link).unwrap();
         symlink(&taken, &link).unwrap();
 
-        let done = finish_ticket(&t, true, false).unwrap();
+        let done = finish_ticket(&t, true, false, true).unwrap();
         assert!(done.removed, "{done:?}");
         assert!(link.is_symlink(), "foreign link kept");
         assert!(taken.join("mine.txt").is_file(), "user's folder still untouched");
@@ -2121,7 +2214,7 @@ mod tests {
         // a locked worktree is refused by git, also with one --force
         git(&fx.main("backend"), &["worktree", "lock", &t.dir.join("backend").to_string_lossy()]);
         let mut log = CollectLog::default();
-        let report = finish_ticket_logged(&t, true, true, &mut log).unwrap();
+        let report = finish_ticket_logged(&t, true, true, true, &mut log).unwrap();
         assert!(!report.removed && !report.refused, "{report:?}");
         assert!(report.kept.iter().any(|m| m.starts_with("backend: worktree not removed")), "{report:?}");
         assert!(log.warnings.iter().any(|m| m.starts_with("backend: worktree not removed")));
@@ -2151,7 +2244,7 @@ mod tests {
         );
         // the worktree is clean, but removing it would leave the commit unreachable: refused, forced or not
         for force in [false, true] {
-            let err = finish_ticket(&t, force, true).unwrap_err();
+            let err = finish_ticket(&t, force, true, true).unwrap_err();
             assert!(err.contains("backend: 1 commit(s) are on no branch"), "{err}");
             assert!(wt.join("detached.txt").is_file() && t.dir.join("frontend/.git").is_file(), "nothing removed");
             assert!(git::ref_exists(&fx.main("frontend"), "refs/heads/feature/LOGIN-42"));
@@ -2159,7 +2252,7 @@ mod tests {
 
         // on a branch they are safe, and the finish goes through
         git(&wt, &["switch", "-q", "-c", "feature/rescued"]);
-        let done = finish_ticket(&t, false, true).unwrap();
+        let done = finish_ticket(&t, false, true, true).unwrap();
         assert!(done.removed, "{done:?}");
         assert_eq!(git(&fx.main("backend"), &["rev-parse", "refs/heads/feature/rescued"]), orphan);
 
@@ -2167,7 +2260,7 @@ mod tests {
         let t = create_ticket(&fx.ws, "DET-2", "feature/DET-2", &[pick("frontend")]).unwrap();
         git(&t.dir.join("frontend"), &["checkout", "-q", "--detach"]);
         assert!(check_before_finish(&t).is_empty(), "{:?}", check_before_finish(&t));
-        assert!(finish_ticket(&t, false, false).unwrap().removed);
+        assert!(finish_ticket(&t, false, false, true).unwrap().removed);
     }
 
     #[test]
@@ -2190,12 +2283,12 @@ mod tests {
                 ("", ProblemKind::Leftover, "also contains .idea/shelf (the folder will be kept)"),
             ]
         );
-        let err = finish_ticket(&t, false, false).unwrap_err();
+        let err = finish_ticket(&t, false, false, true).unwrap_err();
         assert!(err.contains("frontend: shelved changes in .idea/shelf"), "{err}");
         assert!(wt.join(".idea/shelf/Fix_login/shelved.patch").is_file() && t.dir.join("backend/.git").is_file());
 
         // forced: the worktree's shelf goes with the worktree (the user confirmed), the ticket folder's is kept
-        let done = finish_ticket(&t, true, false).unwrap();
+        let done = finish_ticket(&t, true, false, true).unwrap();
         assert!(!done.removed, "{done:?}");
         assert_eq!(done.kept, vec!["Kept LOGIN-42/ because it still contains .idea/shelf"]);
         assert!(t.dir.join(".idea/shelf/Whole_ticket/shelved.patch").is_file());
@@ -2220,8 +2313,8 @@ mod tests {
         // discovery lists the clone like a ticket, so it can be offered for finishing
         let ws = crate::model::load_workspace(&fx.root).unwrap();
         let listed = ws.tickets.iter().find(|t| t.name == "tools").expect("listed");
-        assert!(finish_ticket(listed, false, true).is_err(), "uncommitted work in the submodule");
-        let done = finish_ticket(listed, true, true).unwrap();
+        assert!(finish_ticket(listed, false, true, true).is_err(), "uncommitted work in the submodule");
+        let done = finish_ticket(listed, true, true, true).unwrap();
         assert!(!done.removed && done.deleted_branches.is_empty(), "{done:?}");
         assert!(done.kept.iter().any(|k| k.starts_with("lib: worktree not removed")), "{done:?}");
         assert!(tools.join("lib/wip.txt").is_file() && tools.join("lib/README.md").is_file());
@@ -2240,20 +2333,20 @@ mod tests {
 
         // replaced by a link to a folder outside the workspace
         symlink(&outside, &t.dir).unwrap();
-        assert!(finish_ticket(&t, true, true).is_err());
+        assert!(finish_ticket(&t, true, true, true).is_err());
         assert!(outside.join(".idea/misc.xml").is_file());
         fs::remove_file(&t.dir).unwrap();
 
         // replaced by a workspace of its own
         write(&t.dir.join(FILE_NAME), "{}");
         write(&t.dir.join(".idea/misc.xml"), "<project/>");
-        assert!(finish_ticket(&t, true, true).unwrap_err().contains("is a workspace"));
+        assert!(finish_ticket(&t, true, true, true).unwrap_err().contains("is a workspace"));
         assert!(t.dir.join(".idea/misc.xml").is_file());
         fs::remove_dir_all(&t.dir).unwrap();
 
         // replaced by a plain folder with the user's files: kept, and the moved worktrees are not touched
         write(&t.dir.join("notes.md"), "mine\n");
-        let done = finish_ticket(&t, true, true).unwrap();
+        let done = finish_ticket(&t, true, true, true).unwrap();
         assert!(!done.removed && t.dir.join("notes.md").is_file(), "{done:?}");
         assert!(moved.join("backend/new.txt").is_file() && moved.join("frontend/README.md").is_file());
         assert!(git::ref_exists(&fx.main("backend"), "refs/heads/feature/LOGIN-42"));
@@ -2271,7 +2364,7 @@ mod tests {
         git(&fe, &["push", "-q", "-u", "origin", "feature/LOGIN-42"]);
         let pushed = git(&fe, &["rev-parse", "HEAD"]);
 
-        let done = finish_ticket(&t, false, true).unwrap();
+        let done = finish_ticket(&t, false, true, true).unwrap();
         assert!(done.removed, "{done:?}");
         // the branch with commits that exist nowhere else is kept
         assert_eq!(git(&fx.main("backend"), &["rev-parse", "refs/heads/feature/LOGIN-42"]), work);

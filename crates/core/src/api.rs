@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 pub use crate::files::{FileEntry, ImageInfo, HIDDEN_NAMES, IMAGE_EXTENSIONS, MAX_IMAGE_DIFF_BYTES, MAX_TEXT_BYTES};
 pub use crate::git::{FileChange, RepoStatus};
 pub use crate::model::{RepoKind, Ticket, TicketRepo, Workspace};
-pub use crate::ops::{apply_links, check_branch_pattern, check_copy_entry, FinishResult, Problem, ProblemKind, RepoChoice, SetupRun};
+pub use crate::ops::{apply_links, check_branch_pattern, check_copy_entry, FinishResult, Isolation, Problem, ProblemKind, RepoChoice, SetupRun};
 pub use crate::state::{AppState, ClaudeConnection, ClaudeSettings, McpServerConfig, ProviderDefaults, SessionInfo, UiSettings};
 
 // ---------------------------------------------------------------------------------------------
@@ -358,8 +358,8 @@ pub fn check_before_finish(ticket: &Ticket) -> Vec<Problem> {
 ///
 /// Commits that are not pushed do not stop a finish: they stay on their branch in the clone in
 /// `main`. Ask the user first, based on [`check_before_finish`].
-pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool) -> Result<FinishResult, String> {
-    crate::ops::finish_ticket(ticket, force, delete_merged)
+pub fn finish_ticket(ticket: &Ticket, force: bool, delete_merged: bool, drop_databases: bool) -> Result<FinishResult, String> {
+    crate::ops::finish_ticket(ticket, force, delete_merged, drop_databases)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -483,7 +483,7 @@ pub fn setup_commands(ws: &Workspace) -> Vec<(String, String)> {
     crate::ops::setup_commands(&ws.tickets_root, &main_repos(ws))
 }
 
-fn main_repos(ws: &Workspace) -> Vec<String> {
+pub(crate) fn main_repos(ws: &Workspace) -> Vec<String> {
     ws.tickets.iter().find(|t| t.is_main).map(|main| main.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default()
 }
 
@@ -526,6 +526,18 @@ pub fn set_setup_commands(ws: &Workspace, commands: &[(String, String)]) -> Resu
     }
     crate::ops::set_setup_commands(&ws.tickets_root, commands)
 }
+
+/// *blocking*. Saves what new worktrees of repos of `ws` get for themselves; errors as
+/// [`set_setup_commands`], and for a setting or a name that can not be.
+pub fn set_isolation(ws: &Workspace, changes: &[(String, Isolation)]) -> Result<(), String> {
+    if ws.folder {
+        crate::ops::prepare_folder_tickets_root(ws)?;
+    }
+    crate::ops::set_isolation(&ws.tickets_root, changes, &main_repos(ws))
+}
+
+pub use crate::isolate::{check_database_name, check_setting, finish_plan, preview, try_database, FinishPlan};
+pub use crate::isolate_suggest::{plans, DatabasePlan, Plans, RepoPlan, Setting};
 
 /// The command that tests repo `repo` of `ws`, checked out at `dir`, and whether it was saved
 /// (`check` in `.workspace.json`) instead of guessed from its files. `None`: nothing to run.
@@ -923,12 +935,12 @@ mod tests {
         );
 
         // Err = refused, nothing removed
-        let refused = finish_ticket(&ticket, false, true).unwrap_err();
+        let refused = finish_ticket(&ticket, false, true, true).unwrap_err();
         assert!(refused.contains("Nothing was removed") && refused.contains("backend"), "{refused}");
         assert!(wt.join("new.txt").is_file());
         assert!(projects.join("acme-login-9-form-backend").is_symlink());
         let main = load_workspace(&root).unwrap().tickets[0].clone();
-        assert!(finish_ticket(&main, true, true).is_err());
+        assert!(finish_ticket(&main, true, true, true).is_err());
         assert!(check_before_finish(&main).is_empty());
         assert!(root.join("main/backend/README.md").is_file());
 
@@ -938,7 +950,7 @@ mod tests {
         fs::write(ticket.dir.join("NOTES.txt"), "mine\n").unwrap();
         let kinds_now: Vec<_> = check_before_finish(&ticket).iter().map(|p| p.kind).collect();
         assert_eq!(kinds_now, [ProblemKind::Unpushed, ProblemKind::Leftover]);
-        let partly = finish_ticket(&ticket, false, true).unwrap();
+        let partly = finish_ticket(&ticket, false, true, true).unwrap();
         assert!(!partly.removed);
         assert!(partly.deleted_branches.is_empty());
         assert_eq!(partly.kept.len(), 2, "{:?}", partly.kept); // the unmerged branch and the folder
@@ -950,7 +962,7 @@ mod tests {
 
         // Ok with removed = true, once the leftover is gone
         fs::remove_file(ticket.dir.join("NOTES.txt")).unwrap();
-        let done = finish_ticket(&ticket, false, true).unwrap();
+        let done = finish_ticket(&ticket, false, true, true).unwrap();
         assert!(done.removed && done.kept.is_empty(), "{done:?}");
         assert!(!ticket.dir.exists());
         assert_eq!(load_workspace(&root).unwrap().tickets.len(), 1);

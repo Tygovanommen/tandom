@@ -1726,6 +1726,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
     }
     // without it the CLI offers the current models no task list in a `-p` run
     command.env(crate::todos::ENABLE_ENV, "1");
+    command.envs(crate::isolate::variables(&shared.cwd));
     crate::browser_shim::apply(&mut command);
     let mut child = command.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

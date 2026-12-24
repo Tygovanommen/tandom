@@ -361,6 +361,10 @@ const FAVICON_SCRIPT: &str = r#"
     return /^https?:$/.test(location.protocol) ? location.origin + '/favicon.ico' : null;
 })()
 "#;
+/// See the file: gives the element the user clicks, as JSON for [`Picked`].
+const PICK_SCRIPT: &str = include_str!("browser_pick.js");
+/// Takes the outline away, and ends pointing when the user still is.
+const PICK_END: &str = "if (window.__tandomPick) window.__tandomPick.end();";
 /// A favicon larger than this is not one; it is not read further.
 const MAX_FAVICON_BYTES: usize = 1 << 20;
 
@@ -513,6 +517,8 @@ pub struct BrowserPanel {
     menu_open: bool,
     /// "Add to Claude" is reading the page: its report is here until the screenshot is in.
     capturing: Option<PageReport>,
+    /// The user is pointing at an element of the page for Claude ([`Self::pick_element`]).
+    picking: Option<Task<()>>,
     /// The first screenshot of this capture was blank and another one was asked for.
     snapshot_retried: bool,
     find_open: bool,
@@ -688,6 +694,7 @@ impl BrowserPanel {
             clearing_cache: false,
             menu_open: false,
             capturing: None,
+            picking: None,
             snapshot_retried: false,
             find_open: false,
             find_query,
@@ -1032,6 +1039,8 @@ impl BrowserPanel {
                 self.error = None;
                 self.login_page = None;
                 self.agent_typed_page = None;
+                // the page that was pointed at is gone, and its script with it
+                self.picking = None;
             }
             NativeEvent::NavigationFinished => {
                 self.error = None;
@@ -1126,6 +1135,54 @@ impl BrowserPanel {
             this.update(cx, |this, _| this.read_page()).ok();
         })
         .detach();
+    }
+
+    /// "Point at an element": outlines what is under the mouse, and hands the element that is clicked
+    /// to the Claude input, with a screenshot in which it is outlined. Again, or Escape: never mind.
+    fn pick_element(&mut self, cx: &mut Context<Self>) {
+        if self.picking.take().is_some() {
+            drop(self.call_js(PICK_END));
+            cx.notify();
+            return;
+        }
+        if !self.loaded || self.capturing.is_some() {
+            return;
+        }
+        let answer = self.call_js(PICK_SCRIPT);
+        // Escape has to reach the page
+        if let Some(host) = self.webview.window() {
+            host.makeFirstResponder(Some(&self.webview));
+        }
+        self.picking = Some(cx.spawn(async move |this, cx| {
+            let picked = answer.await.ok().and_then(Result::ok).and_then(|json| Picked::from_json(&json));
+            let Some(picked) = picked else {
+                this.update(cx, |this, cx| {
+                    this.picking = None;
+                    cx.notify();
+                })
+                .ok();
+                return;
+            };
+            let Ok(picture) = this.update(cx, |this, _| this.screenshot()) else {
+                return;
+            };
+            let picture = picture.await.ok().flatten();
+            this.update(cx, |this, cx| {
+                drop(this.call_js(PICK_END));
+                this.picking = None;
+                let name = format!("{} {}", page_name(&picked.url), picked.file_name());
+                let mut captures = Vec::new();
+                if let Some((media_type, data)) = picture {
+                    let extension = media_type.rsplit('/').next().unwrap_or("png");
+                    captures.push(Capture::Image { name: format!("{name}.{extension}"), media_type: media_type.to_string(), data });
+                }
+                captures.push(Capture::Text { name: format!("{name}.md"), text: picked.report() });
+                cx.emit(BrowserEvent::AddToClaude(captures));
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     /// Asks the page what it is and what it logged ([`PAGE_STATE_SCRIPT`]).
@@ -1523,6 +1580,81 @@ fn page_report(state: &PageState, load_error: Option<&str>) -> PageReport {
         }
     }
     PageReport { name: page_name(&state.url), text }
+}
+
+/// The element the user pointed at, as `browser_pick.js` describes it.
+#[derive(Debug, Default)]
+struct Picked {
+    url: String,
+    /// `button#save`, `div.card`.
+    name: String,
+    selector: String,
+    /// The web component whose shadow root it is in.
+    inside: String,
+    /// Its source file or component, when a development build tells.
+    component: String,
+    text: String,
+    /// Left, top, width, height, and the size of the view.
+    place: [i64; 6],
+    styles: Vec<(String, String)>,
+    html: String,
+}
+
+impl Picked {
+    /// `None` for the empty answer of a user who thought better of it.
+    fn from_json(json: &str) -> Option<Picked> {
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let number = |key: &str| value.get(key).and_then(|v| v.as_f64()).unwrap_or_default().round() as i64;
+        let styles = value.get("styles").and_then(|v| v.as_object());
+        Some(Picked {
+            url: text("url"),
+            name: text("name"),
+            selector: Some(text("selector")).filter(|selector| !selector.is_empty())?,
+            inside: text("inside"),
+            component: text("component"),
+            text: text("text"),
+            place: ["x", "y", "width", "height", "viewWidth", "viewHeight"].map(number),
+            styles: styles.into_iter().flatten().filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string()))).collect(),
+            html: text("html"),
+        })
+    }
+
+    /// Its name, for a file.
+    fn file_name(&self) -> String {
+        let name: String = self.name.chars().map(|c| if c.is_alphanumeric() || "#.-_".contains(c) { c } else { '-' }).take(40).collect();
+        if name.is_empty() { "element".into() } else { name }
+    }
+
+    fn report(&self) -> String {
+        use std::fmt::Write as _;
+        // from the page: on one line, and never the end of a block
+        let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").replace('`', "'");
+        let mut text = String::from("# Element the user points at in Tandom's browser\n\nThe question is about this element. It is outlined in orange in the screenshot that comes with it; the outline is not part of the page.\n\n");
+        let _ = writeln!(text, "- Element: `{}`", line(&self.name));
+        let _ = writeln!(text, "- Selector: `{}`", line(&self.selector));
+        if !self.inside.is_empty() {
+            let _ = writeln!(text, "- In the shadow root of: `{}`", line(&self.inside));
+        }
+        if !self.component.is_empty() {
+            let _ = writeln!(text, "- Comes from: `{}`", line(&self.component));
+        }
+        let _ = writeln!(text, "- Page: {}", line(&self.url));
+        let [x, y, width, height, view_width, view_height] = self.place;
+        let _ = writeln!(text, "- Place: {width} × {height} px at {x}, {y} in a view of {view_width} × {view_height}");
+        if !self.text.is_empty() {
+            let _ = writeln!(text, "- Text: {}", line(&self.text));
+        }
+        if !self.styles.is_empty() {
+            text.push_str("\n## Computed style\n\n```css\n");
+            for (name, value) in &self.styles {
+                let _ = writeln!(text, "{}: {};", line(name), line(value));
+            }
+            text.push_str("```\n");
+        }
+        let _ = writeln!(text, "\n## HTML\n\n```html\n{}\n```", self.html.replace("```", "'''"));
+        text
+    }
 }
 
 /// What a page's attachments are called: the host with its port ("localhost:5173"), the name
@@ -2158,6 +2290,24 @@ impl Render for BrowserPanel {
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
             .child(div().flex_1().min_w_0().child(Input::new(&self.address).h(px(28.)).text_size(theme::font_size()).bg(theme::input_bg()).id("browser-address").aria_label("Address")))
+            .child({
+                let (can, on) = (can_capture, self.picking.is_some());
+                ui::clickable("browser-pick")
+                    .aria_label("Point at an element for Claude")
+                    .aria_toggled(on.into())
+                    .unusable(!can)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(theme::radius())
+                    .explain(if on { "Click an element, or press Escape to stop" } else { "Point at an element for Claude" })
+                    .when(on, |b| b.bg(theme::raised()))
+                    .child(ui::glyph(assets::ICON_PICK, theme::icon_size(), if on { theme::accent() } else { theme::muted() }))
+                    .when(!can, |b| b.opacity(0.4))
+                    .when(can, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(cx.listener(|this, _, _, cx| this.pick_element(cx))))
+            })
             .children(extensions::running().into_iter().map(|extension| {
                 let badge = self.badges.iter().find(|(id, _)| *id == extension.id).map(|(_, text)| text.clone()).filter(|text| !text.is_empty());
                 ui::clickable(SharedString::from(format!("browser-extension-{}", extension.id)))
@@ -2420,7 +2570,7 @@ impl Render for BrowserPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{download_name, fetch_favicon, is_flat_png, page_name, page_report, PageState};
+    use super::{download_name, fetch_favicon, is_flat_png, page_name, page_report, PageState, Picked};
 
     #[test]
     fn a_download_gets_a_plain_visible_name() {
@@ -2488,6 +2638,21 @@ mod tests {
             12:00:03 error   Uncaught TypeError: x is undefined\n\'\'\'\n```\n\n\
             ## Selected on the page\n\n> Total: 0\n> Checkout\n";
         assert_eq!(report.text, expected);
+    }
+
+    #[test]
+    fn the_report_of_an_element() {
+        assert!(Picked::from_json("").is_none(), "Escape");
+        assert!(Picked::from_json("{}").is_none());
+        let json = r##"{"url":"http://localhost:5173/login","name":"button#save.big","selector":"#save","component":"src/Login.vue","text":"Save\n`now`","x":10,"y":20.4,"width":100,"height":32,"viewWidth":800,"viewHeight":600,"styles":{"color":"red"},"html":"<button>```</button>"}"##;
+        let picked = Picked::from_json(json).unwrap();
+        assert_eq!(picked.file_name(), "button#save.big");
+        let report = picked.report();
+        for part in ["- Selector: `#save`", "- Comes from: `src/Login.vue`", "- Place: 100 × 32 px at 10, 20 in a view of 800 × 600", "- Text: Save 'now'", "color: red;", "<button>'''</button>"] {
+            assert!(report.contains(part), "{part} in {report}");
+        }
+        assert!(!report.contains("shadow root"));
+        assert_eq!(Picked { name: "a/../b c".into(), ..Picked::default() }.file_name(), "a-..-b-c");
     }
 
     #[test]

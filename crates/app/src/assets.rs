@@ -48,6 +48,7 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
         "git-commit-horizontal",
         "file-diff",
         "list-checks",
+        "square-dashed-mouse-pointer",
         "columns-2",
         "rows-2",
         "fold-vertical",
@@ -241,6 +242,9 @@ pub const STATUS_IDLE: &str = "icons/status-idle.svg";
 pub const ICON_SPARKLES: &str = "icons/sparkles.svg";
 /// "Add to Claude": hand what a browser tab or the terminal shows to the Claude input.
 pub const ICON_ADD_TO_CLAUDE: &str = "icons/message-square-plus.svg";
+/// Lucide "square-dashed-mouse-pointer", embedded in `GIT_ICONS`: point at an element of a page.
+#[cfg(target_os = "macos")] // only the browser panel uses it
+pub const ICON_PICK: &str = "icons/square-dashed-mouse-pointer.svg";
 /// Claude's mark, for Claude sessions (the panel draws it in Claude's orange).
 pub const ICON_CLAUDE: &str = "icons/claude.svg";
 /// Tandom's own icon, in colour (for `img`, not `glyph`).

@@ -343,6 +343,14 @@ impl Shell {
                         .child(div().flex_1().child("Edit workspace…"))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_edit_workspace(ws_ix, window, cx))),
                 )
+                .when(ws.has_tickets(), |menu| {
+                    menu.child(
+                        ui::menu_row("rail-isolate", false)
+                            .aria_label("Ports and databases…")
+                            .child(div().flex_1().child("Ports and databases…"))
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_isolate(ws_ix, None, window, cx))),
+                    )
+                })
             })
             .child(
                 ui::menu_row("rail-close", false)

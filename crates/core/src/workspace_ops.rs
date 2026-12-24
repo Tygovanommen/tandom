@@ -662,7 +662,7 @@ pub fn edit_workspace_logged(root: &Path, remove: &[String], add: &[NewRepo], lo
 /// that are not pushed stay in the clone, and what git ignores the user was told about first
 /// ([`removal_losses`]).
 fn blocking_problems(name: &str, wt: &Path, clone: &Path) -> Vec<String> {
-    crate::ops::worktree_problems(name, wt, clone)
+    crate::ops::worktree_problems(name, wt, clone, &|_| false)
         .into_iter()
         .filter(|problem| !matches!(problem.kind, ProblemKind::Unpushed | ProblemKind::Ignored))
         .map(|problem| problem.message)
@@ -674,10 +674,13 @@ fn blocking_problems(name: &str, wt: &Path, clone: &Path) -> Vec<String> {
 /// .env"). To show before the user confirms.
 pub fn removal_losses(ws: &crate::model::Workspace, name: &str) -> Vec<String> {
     let clone = if ws.single_repo { ws.root.join(MAIN) } else { ws.root.join(MAIN).join(name) };
+    let ctx = crate::ops::load_ctx(&ws.tickets_root).ok();
     let mut out = Vec::new();
     for ticket in ws.tickets.iter().filter(|t| !t.is_main) {
+        let repos: Vec<String> = ticket.repos.iter().filter(|r| r.kind == RepoKind::Worktree).map(|r| r.name.clone()).collect();
+        let as_made = |file: &str| ctx.as_ref().is_some_and(|ctx| crate::isolate::is_unchanged(ctx, &ticket.name, &repos, name, file));
         for repo in ticket.repos.iter().filter(|r| r.name == name && r.kind == RepoKind::Worktree) {
-            let problems = crate::ops::worktree_problems(name, &repo.dir, &clone);
+            let problems = crate::ops::worktree_problems(name, &repo.dir, &clone, &as_made);
             out.extend(problems.into_iter().filter(|p| p.kind == ProblemKind::Ignored).map(|p| format!("{}: {}", ticket.name, p.message)));
         }
     }
@@ -744,6 +747,11 @@ fn remove_one(
         *changed = true;
         if let Err(e) = links::remove(&scope, &ticket.name, name) {
             log.warn(&format!("{name}: {e}"));
+        }
+        // nobody was asked about these, and the login for them goes with the clone
+        let made = WorkspaceConfig::load(&config_file).map(|cfg| crate::isolate::made(&cfg, &ticket.name)).unwrap_or_default();
+        for made in made.iter().filter(|made| made.repo == name) {
+            log.warn(&format!("{name}: the database {} of {} is still there; drop it by hand when you do not need it", made.name, ticket.name));
         }
         if single {
             // the ticket folder was the worktree: the ticket is gone with it

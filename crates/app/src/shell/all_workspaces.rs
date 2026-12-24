@@ -190,6 +190,17 @@ impl Shell {
                             }
                         })),
                 )
+                .child(
+                    ui::menu_row("workspace-isolate", false)
+                        .child(ui::glyph(assets::ICON_TERMINAL, px(13.), theme::text_soft()))
+                        .aria_label("Ports and databases…")
+                        .child(div().flex_1().child("Ports and databases…"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some((ws_ix, _)) = this.active_workspace() {
+                                this.open_isolate(ws_ix, None, window, cx);
+                            }
+                        })),
+                )
             })
             .child(
                 ui::menu_row("all-ws-new", false)

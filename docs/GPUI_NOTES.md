@@ -1161,7 +1161,7 @@ marked *instant*. Errors are `String`s written for the user. Nothing panics.
 | `CreateResult { ticket, warnings }` | The ticket exists; show `warnings` (a repo that failed, a failed fetch or copy or link). |
 | `check_before_finish(&Ticket) -> Vec<Problem>` | What a finish would lose. Empty = safe. |
 | `Problem { repo, kind, message }`, `ProblemKind` | `Uncommitted` and `Error` make a finish without `force` refuse; `Unpushed` (commits stay on the branch in main) and `Leftover` (the folder is kept) are warnings. `repo` is empty for folder-level problems. |
-| `finish_ticket(&Ticket, force, delete_merged) -> Result<FinishResult, String>` | `Err` = refused, nothing was removed (main, not a ticket folder, or uncommitted changes without `force`). |
+| `finish_ticket(&Ticket, force, delete_merged, drop_databases) -> Result<FinishResult, String>` | `Err` = refused, nothing was removed (main, not a ticket folder, or uncommitted changes without `force`). |
 | `FinishResult { removed, deleted_branches, kept, messages }` | `removed: true` = the folder is gone. `removed: false` = partly done: show `kept` (what is still there and why) and reload the workspace. `messages` is the full log, one line per step. |
 
 The destructive guards live in `tandom_core::ops` and are not for the UI to second-guess: never pass
@@ -1306,7 +1306,27 @@ GPUI has no window zoom (its scale factor override is test-only), so the app doe
   language family, without a language server. The editor only learns that there is a place (a made-up
   link); `show_document` opens the real one.
 - With the driver the window is not active: the git poll does not run, Cmd+click reads the real
-  keyboard, and a webview gives no picture.
+  keyboard, and a webview gives no picture and has no size. `GPUI_KIT_DRIVER_FOREGROUND=1` opens a
+  real window, in which the webview works.
+
+## Ports and databases, and pointing at an element
+
+- **Format**: the module docs of `core::isolate` explain the keys in `.workspace.json` (`env`,
+  `database`, `teardown`, and `ports` and `databases` per worktree) and the places such as `{port}`.
+- **Proposal** (`core::isolate_suggest`, `isolate_dialog.rs`): reads the files of the repos and never
+  writes. The dialog opens on top of New worktree, which keeps what is typed in it; that is why it
+  has its own `isolate_subscription`.
+- **Databases** (`core::database`) go through the command line programs of the server, or through
+  `docker exec`. Passwords are given in the environment, never as an argument. Only what is recorded
+  in `databases` is ever dropped.
+- **Variables**: terminals, checks and agents get `TANDOM_*`, and `PORT` when it is configured. They do
+  not get the database settings: those would win from a test suite's own, and a test run could then
+  empty the worktree's database.
+- **Live tests** need servers and are ignored by default. `TANDOM_LIVE_DATABASES` holds the addresses
+  of throwaway servers: `cargo test -p tandom_core live_ -- --ignored`.
+- **Pointing at an element** (`browser_pick.js`, `BrowserPanel::pick_element`): the script runs in the
+  page and holds back all mouse and key events until a click or Escape. Styles are set from script,
+  because a page's Content-Security-Policy may forbid a `<style>`.
 
 ## Accessibility
 

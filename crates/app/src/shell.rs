@@ -302,6 +302,8 @@ pub struct Shell {
     state_unsaved: bool,
     ui_save: Option<Task<()>>,
     dialog_subscription: Option<Subscription>,
+    /// Of "Ports and databases", which can be open on top of New worktree.
+    isolate_subscription: Option<Subscription>,
     /// A ticket just created and the setup commands to run in its terminal once the reload that
     /// finds it has opened it.
     pending_setup: Option<(PathBuf, Vec<SetupRun>)>,
@@ -466,6 +468,7 @@ impl Shell {
             state_unsaved: false,
             ui_save: None,
             dialog_subscription: None,
+            isolate_subscription: None,
             pending_setup: None,
             pending_pull: None,
             unread: HashSet::new(),
@@ -1667,6 +1670,34 @@ impl Shell {
         tandom_core::links::set_enabled(self.state.ui.site_links);
     }
 
+    /// Ports and databases (workspace menu, a badge's right-click menu, New worktree): what new
+    /// worktrees get for themselves. `back`: New worktree opens again once it is saved.
+    pub(super) fn open_isolate(&mut self, ws_ix: usize, below: Option<WeakEntity<NewTicketDialog>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.rail_hover = None;
+        let Some(ws) = self.workspaces.get(ws_ix).filter(|ws| ws.has_tickets()).cloned() else {
+            return;
+        };
+        let title = format!("Ports and databases of {}", ws.name);
+        let dialog = cx.new(|cx| crate::isolate_dialog::IsolateDialog::new(ws, window, cx));
+        self.isolate_subscription = Some(cx.subscribe(&dialog, move |_, _, event: &crate::isolate_dialog::IsolateEvent, cx| {
+            let crate::isolate_dialog::IsolateEvent::Saved = event;
+            if let Some(below) = &below {
+                below.update(cx, |dialog, cx| dialog.isolation_changed(cx)).ok();
+            }
+        }));
+        window.open_dialog(cx, move |d, _, _| {
+            crate::ui::dialog(d)
+                .title(SharedString::from(title.clone()))
+                .w(px(720.))
+                .overlay_closable(false)
+                // Enter is handled by the fields; the library would close the dialog on it.
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+        });
+        cx.notify();
+    }
+
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         let (settings, claude) = (self.state.ui.clone(), self.state.claude.clone());
@@ -2430,8 +2461,17 @@ impl Shell {
         let workspace = workspace.clone();
         let title = format!("New worktree in {}", workspace.name);
         let dialog = cx.new(|cx| NewTicketDialog::new(workspace, window, cx));
-        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &NewTicketEvent, window, cx| {
-            let NewTicketEvent::Created(ticket, setup) = event;
+        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, dialog, event: &NewTicketEvent, window, cx| {
+            let (ticket, setup) = match event {
+                NewTicketEvent::Created(ticket, setup) => (ticket, setup),
+                NewTicketEvent::Isolate => {
+                    // on top of this one, which keeps what is typed in it
+                    if let Some((ws_ix, _)) = this.active_workspace() {
+                        this.open_isolate(ws_ix, Some(dialog.downgrade()), window, cx);
+                    }
+                    return;
+                }
+            };
             this.pending_setup = (!setup.is_empty()).then(|| (ticket.dir.clone(), setup.clone()));
             this.reload_workspaces(Some(ticket.dir.clone()), window, cx);
         }));

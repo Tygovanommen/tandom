@@ -18,12 +18,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, FileChange, RepoStatus};
 
+use crate::access::{self, Explained as _};
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::shell::change_word;
@@ -254,6 +254,11 @@ impl CommitPanel {
     /// The number of changed files over all repos (for the "Commit" switch).
     pub fn changed_count(&self) -> usize {
         self.statuses.iter().flatten().map(|s| s.files.len()).sum()
+    }
+
+    /// The keyboard focus of the list of changed files.
+    pub fn list_focus(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     pub fn focus_message(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -832,13 +837,17 @@ impl CommitPanel {
         let wide = self.beside.is_some();
         let lines = self.lines.clone();
         let height = theme::tree_row_height() * rows.len() as f32;
+        let lead = self.lead_ix().filter(|_| focused);
         let disclosure = self.disclosure.frame(window, cx);
         div()
             .id("commit-list-box")
             .relative()
             // in agentic mode the tasks follow right under the files
             .map(|list| if wide { list.h(height).flex_shrink(1.).min_h(px(60.)) } else { list.flex_1().min_h_0() })
-            .track_focus(&self.focus)
+            .track_focus(&crate::access::list_focus(&self.focus, window, cx))
+            .role(Role::Tree)
+            .aria_label("Changed files")
+            .when(focused && lead.is_none() && access::keyboard(window), access::ring)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_key(event, window, cx)))
             .child(
                 uniform_list("commit-list", rows.len(), move |range, _window, cx| {
@@ -878,9 +887,15 @@ impl CommitPanel {
                                     let branch = statuses.get(repo).and_then(|s| s.as_ref()).and_then(|s| s.branch.clone()).unwrap_or_default();
                                     let open = !collapsed.contains(&repo);
                                     let chevron_view = view.clone();
+                                    let name = repos.get(repo).map(|r| r.name.clone()).unwrap_or_default();
                                     line.pl(px(REPO_INSET))
+                                        .list_row(Role::TreeItem, format!("{name}, {on} of {} in the commit", files.len()), is_selected, lead == Some(ix))
+                                        .aria_level(1)
+                                        .aria_expanded(open)
                                         .child(
                                             ui::clickable(ui::eid("commit-repo-fold", repo))
+                                                .in_list()
+                                                .aria_label(if open { "Fold" } else { "Unfold" })
                                                 .flex()
                                                 .flex_none()
                                                 .items_center()
@@ -920,7 +935,10 @@ impl CommitPanel {
                                     // Ticks line up with the repo row's tick, past its chevron. The same parts as
                                     // there, not their sum: GPUI rounds each length to whole pixels, so at 110%
                                     // zoom a sum lands a pixel off.
+                                    let included = if some { "partly in the commit" } else if on { "in the commit" } else { "not in the commit" };
                                     line.pl(px(REPO_INSET))
+                                        .list_row(Role::TreeItem, format!("{name}, {word}, {included}"), is_selected, lead == Some(ix))
+                                        .aria_level(2)
                                         .child(div().flex_none().size(px(CHEVRON)))
                                         .child(tick_box(ui::eid("commit-tick", ix), if some { None } else { Some(on) }, busy, move |cx| {
                                             tick_view.update(cx, |this, cx| this.toggle_file(repo, &path, cx));
@@ -932,7 +950,7 @@ impl CommitPanel {
                                             line.child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child("partly"))
                                         })
                                         .children(lines.get(repo).filter(|_| wide).and_then(|lines| lines.get(&file.path)).map(|(added, removed)| line_counts(*added, *removed, &mono)))
-                                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                        .explain(tip.clone())
                                 }
                             };
                             div().w_full().h(theme::tree_row_height()).px(px(6.)).child(line).into_any_element()
@@ -1036,6 +1054,10 @@ fn files_word(n: usize) -> String {
 fn tick_box(id: ElementId, state: Option<bool>, disabled: bool, on_toggle: impl Fn(&mut App) + 'static) -> impl IntoElement {
     let filled = state != Some(false);
     ui::clickable(id)
+        .in_list()
+        .role(Role::CheckBox)
+        .aria_label("In the commit")
+        .aria_toggled(state.map_or(Toggled::Mixed, Toggled::from))
         .flex()
         .flex_none()
         .items_center()
@@ -1058,11 +1080,11 @@ fn tick_box(id: ElementId, state: Option<bool>, disabled: bool, on_toggle: impl 
 }
 
 /// A square icon button of the panel's toolbar.
-fn tool(id: &'static str, icon: &'static str, tip: &'static str, disabled: bool) -> impl ui::Clickable {
+fn tool(id: &'static str, icon: &'static str, tip: &'static str, disabled: bool) -> ui::Press {
     tool_with(id, ui::glyph(icon, px(14.), theme::text_soft()).into_any_element(), tip, disabled)
 }
 
-fn tool_with(id: &'static str, icon: AnyElement, tip: &'static str, disabled: bool) -> impl ui::Clickable {
+fn tool_with(id: &'static str, icon: AnyElement, tip: &'static str, disabled: bool) -> ui::Press {
     ui::clickable(id)
         .flex()
         .flex_none()
@@ -1071,8 +1093,8 @@ fn tool_with(id: &'static str, icon: AnyElement, tip: &'static str, disabled: bo
         .size(px(24.))
         .rounded(theme::radius())
         .when(!disabled, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())))
-        .when(disabled, |b| b.opacity(0.4))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .when(disabled, |b| b.opacity(0.4).unusable(true))
+        .explain(tip)
         .child(icon)
 }
 
@@ -1176,7 +1198,7 @@ impl Render for CommitPanel {
             .child(
                 ui::clickable("commit-message")
                     .relative()
-                    .child(Textarea::new(&self.message).bg(theme::input_bg()).h(px(if wide { 72. } else { 88. })).text_size(theme::font_size()).disabled(busy || generating))
+                    .child(Textarea::new(&self.message).aria_label("Commit message").bg(theme::input_bg()).h(px(if wide { 72. } else { 88. })).text_size(theme::font_size()).disabled(busy || generating))
                     .child(div().absolute().right(px(4.)).bottom(px(4.)).child(
                         tool("commit-generate-message", assets::ICON_SPARKLES, "Write the message with Claude", !can_generate).when(can_generate, |b| {
                             b.on_click(cx.listener(|this, _, window, cx| {
@@ -1195,7 +1217,7 @@ impl Render for CommitPanel {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        ui::checkbox("commit-amend", self.amend, div().text_color(theme::text_soft()).child("Amend the last commit"))
+                        ui::checkbox("commit-amend", self.amend, "Amend the last commit", div().text_color(theme::text_soft()).child("Amend the last commit"))
                             .when(!busy, |c| c.on_click(cx.listener(|this, _, window, cx| this.toggle_amend(window, cx)))),
                     )
                     .child(div().flex_1())

@@ -138,6 +138,8 @@ pub fn toolbar(
     let segment = |mode: MdMode| {
         let active = doc.mode == mode;
         ui::clickable(mode.id())
+            .role(Role::RadioButton)
+            .aria_toggled(active.into())
             .flex()
             .items_center()
             .h(px(24.))
@@ -265,7 +267,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                     };
                     let feedback = window.use_keyed_state(SharedString::from(key), cx, |_, _| CopyFeedback::default());
                     let (copied, clicks) = (feedback.read(cx).shown, feedback.read(cx).click);
-                    let button = action_button(ui::eid("md-copy", ix)).on_click(move |_, _, cx| {
+                    let button = action_button(ui::eid("md-copy", ix)).aria_label("Copy this block").on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
                         feedback.update(cx, |state, cx| {
                             state.shown = true;

@@ -1,11 +1,11 @@
 //! The title bar: workspace switcher, ticket switcher and VCS widget, plus the menus that hang
 //! under the switchers.
 
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::access::Explained as _;
 use super::{Menu, Shell};
 use crate::theme::px;
 use crate::theme::{self, WorkspaceAccent};
@@ -83,6 +83,11 @@ impl Shell {
                                     .flex_none()
                                     .child(
                                         switcher("workspace-switcher", theme::switcher_bg().opacity(0.), theme::switcher_bg())
+                                            .aria_label(match &workspace {
+                                                Some((name, _)) => format!("Workspace: {name}"),
+                                                None => "Open workspace".to_string(),
+                                            })
+                                            .aria_expanded(self.menu == Some(Menu::AllWorkspaces))
                                             .gap(px(7.))
                                             .pl(px(4.))
                                             .pr(px(8.))
@@ -107,6 +112,8 @@ impl Shell {
                                             if self.menu == Some(Menu::Tickets) { theme::switcher_bg() } else { theme::switcher_bg().opacity(0.) },
                                             theme::switcher_bg(),
                                         )
+                                        .aria_label(format!("Worktree: {name}"))
+                                        .aria_expanded(self.menu == Some(Menu::Tickets))
                                         .gap(px(7.))
                                         .px(px(8.))
                                         .child(ui::glyph(assets::ICON_BRANCH, px(13.), theme::muted()))
@@ -143,10 +150,7 @@ impl Shell {
                         let right = right.when(self.active_view().is_some(), |right| {
                             right.child(
                                 toggle("toggle-agentic-mode", if agentic { assets::ICON_CODE } else { assets::ICON_CHAT })
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(if agentic { "Back to the editor" } else { "Agentic mode: sessions, conversation and changes" })
-                                            .build(window, cx)
-                                    })
+                                    .explain(if agentic { "Back to the editor" } else { "Agentic mode: sessions, conversation and changes" })
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_agentic_mode(window, cx))),
                             )
                         });
@@ -155,7 +159,7 @@ impl Shell {
                         right.when(self.claude_hidden() && self.active_view().is_some(), |right| {
                             right.child(
                                 toggle("toggle-claude-panel", assets::ICON_PANEL_RIGHT_OPEN)
-                                    .tooltip(|window, cx| Tooltip::new("Show Claude").build(window, cx))
+                                    .explain("Show Claude")
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_claude_panel(window, cx))),
                             )
                         })
@@ -189,6 +193,8 @@ impl Shell {
                     .flex_none()
                     .child(
                         ui::fade("vcs-branch", if open { theme::switcher_bg() } else { theme::switcher_bg().opacity(0.) }, theme::switcher_bg())
+                            .aria_label(format!("Branch: {label}"))
+                            .aria_expanded(open)
                             .flex()
                             .flex_none()
                             .items_center()
@@ -197,7 +203,7 @@ impl Shell {
                             .px(px(8.))
                             .rounded(theme::radius())
                             .cursor_pointer()
-                            .when_some(branch_tip, |b, tip| b.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+                            .when_some(branch_tip, |b, tip| b.explain(tip.clone()))
                             .child(ui::glyph(assets::ICON_GIT_BRANCH, px(12.), theme::muted()))
                             .child(
                                 div()
@@ -249,7 +255,9 @@ impl Shell {
     /// drags or zooms.
     fn title_region(&self, id: &'static str, cx: &mut Context<Self>) -> impl ui::Clickable {
         let mac = cfg!(target_os = "macos");
-        ui::clickable(id)
+        // Not a control for the keyboard: a plain `div`.
+        div()
+            .id(id)
             .on_click(cx.listener(move |_, event: &ClickEvent, window, _| {
                 if event.click_count() == 2 {
                     if mac {
@@ -296,6 +304,11 @@ impl Shell {
             // A ticket whose Claude is in the middle of a turn says so.
             let running = self.views.get(&ticket.dir).is_some_and(|view| view.claude.read(cx).is_running());
             ui::menu_row(ui::eid("ticket-item", ix), selected)
+                .aria_label(match (running, self.unread.contains(&ticket.dir)) {
+                    (true, _) => format!("{}, Claude is working", ticket.name),
+                    (false, true) => format!("{}, Claude finished", ticket.name),
+                    (false, false) => ticket.name.clone(),
+                })
                 .h_auto()
                 .py(px(5.))
                 .child(ui::status(
@@ -371,7 +384,7 @@ impl Shell {
                 })
         });
         anchor.child(
-            deferred(ui::pop_in(
+            deferred(ui::pop_menu(
                 "ticket-menu",
                 surface
                     .child(ui::menu_title(format!("Worktrees in {}", ws.name)))

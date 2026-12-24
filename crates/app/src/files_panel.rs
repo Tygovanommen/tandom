@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::notification::Notification;
+use crate::access::{self, Explained as _};
 use crate::toast::{Countdown as _, LONG};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -475,6 +475,14 @@ impl FilesPanel {
         }
     }
 
+    /// Puts the keyboard in what the panel shows: the tree, or the list of changes.
+    pub fn focus_active(&self, window: &mut Window, cx: &mut App) {
+        match self.view {
+            LeftView::Commit => self.commit.read(cx).list_focus().focus(window, cx),
+            _ => self.tree_focus.focus(window, cx),
+        }
+    }
+
     /// Whether the speed search text is in no row's name (it is then drawn in red).
     fn speed_search_fails(&self) -> bool {
         self.speed_search.as_deref().is_some_and(|query| {
@@ -787,6 +795,7 @@ impl FilesPanel {
                 .px(px(10.))
                 .rounded(theme::radius())
                 .cursor_pointer()
+                .tab(label, active)
                 .text_color(if active { theme::text() } else { theme::muted() })
                 .when(active, |t| t.bg(theme::raised()).font_weight(FontWeight::SEMIBOLD))
                 .when(!active, |t| t.hover(|s| s.bg(theme::hover())))
@@ -812,7 +821,8 @@ impl FilesPanel {
             .child(div().flex_1())
             .child(
                 ui::tool_button("files-hide", assets::ICON_PANEL_LEFT)
-                    .tooltip(|window, cx| Tooltip::new("Hide").build(window, cx))
+                    .aria_label("Hide the files panel")
+                    .explain("Hide")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(FilesEvent::Hide))),
             )
     }
@@ -824,6 +834,8 @@ impl FilesPanel {
         let changes = self.changes.clone();
         let selection = self.selection.clone();
         let focused = self.tree_focus.contains_focused(window, cx);
+        // The row the keyboard is on.
+        let lead = self.selection.lead().filter(|_| focused).map(|path| path.to_path_buf());
         let branches: Vec<SharedString> = self
             .statuses
             .iter()
@@ -842,7 +854,10 @@ impl FilesPanel {
             .relative()
             .flex_1()
             .min_h_0()
-            .track_focus(&self.tree_focus)
+            .track_focus(&crate::access::list_focus(&self.tree_focus, window, cx))
+            .role(Role::Tree)
+            .aria_label("Files")
+            .when(focused && lead.is_none() && access::keyboard(window), access::ring)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_tree_key(event, window, cx)))
             .child(
                 uniform_list("file-tree", rows.len(), move |range, _window, _cx| {
@@ -895,7 +910,18 @@ impl FilesPanel {
                         .pl(px(6.) + theme::tree_indent() * row.depth as f32)
                         .pr(px(10.))
                         .rounded(theme::radius())
-                        .whitespace_nowrap();
+                        .whitespace_nowrap()
+                        .list_row(Role::TreeItem, row.label.clone(), is_selected, lead.as_ref() == Some(&row.path))
+                        .aria_level(row.depth + 1)
+                        .when(row.kind != RowKind::File, |line| line.aria_expanded(row.expanded))
+                        .aria_description(match row.kind {
+                            RowKind::File => match changes.of(&row.path) {
+                                Some(Change::Modified) => "modified",
+                                Some(Change::Added) => "added",
+                                None => "",
+                            },
+                            _ => "",
+                        });
                         let line = line
                             .child(chevron)
                             .children(icon)
@@ -968,6 +994,8 @@ impl FilesPanel {
                                     // Over the end of the row, so that it takes no room from the
                                     // branch while it is hidden.
                                     ui::clickable(ui::eid("repo-menu", repo))
+                                        .in_list()
+                                        .aria_label("More")
                                         .absolute()
                                         .right(px(4.))
                                         .top(px(3.))

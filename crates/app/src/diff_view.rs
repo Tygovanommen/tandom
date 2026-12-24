@@ -25,11 +25,11 @@ use gpui_kit::component::diff::{
     DiffState,
 };
 use gpui_kit::component::scroll::ScrollbarMode;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ChangeKind, DiffChange, FileDiff, Version};
 
+use crate::access::{self, Explained as _};
 use crate::symbols::{Leads, Symbol};
 use crate::theme::px;
 use crate::editor_pane::FileStamp;
@@ -611,14 +611,14 @@ impl DiffView {
                 tool_with("diff-reload", self.spin.icon("diff-reload-spin", tool_glyph(assets::ICON_RELOAD, false), cx), "Refresh", false, false)
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
-            .child(div().ml(px(8.)).flex_none().text_color(theme::muted()).child(summary))
+            .child(div().ml(px(8.)).flex_none().text_color(theme::muted()).child(access::text("diff-summary", summary)))
             .when((local || editable) && exists_on_disk && self.current.is_some(), |bar| {
                 bar.child(
                     div().ml(px(8.)).child(
                         ui::button("diff-revert-change", "Revert change", ui::ButtonKind::Secondary, false)
                             .h(px(22.))
                             .px(px(8.))
-                            .tooltip(|window, cx| Tooltip::new("Put the selected change back as on the left").build(window, cx))
+                            .explain("Put the selected change back as on the left")
                             .on_click(cx.listener(|this, _, window, cx| this.revert_current(window, cx))),
                     ),
                 )
@@ -694,8 +694,10 @@ fn new_line_of(changes: &[DiffChange], old_line: usize) -> usize {
 }
 
 /// The check box of a change in the gutter, a little smaller than the line.
-fn hunk_box(id: ElementId, ticked: bool) -> impl ui::Clickable {
+fn hunk_box(id: ElementId, ticked: bool) -> ui::Press {
     ui::clickable(id)
+        .role(Role::CheckBox)
+        .aria_toggled(ticked.into())
         .flex()
         .size_full()
         .items_center()
@@ -720,7 +722,7 @@ fn hunk_box(id: ElementId, ticked: bool) -> impl ui::Clickable {
 }
 
 /// A square toolbar button with a tooltip; `on` draws it pressed.
-fn tool(id: &'static str, icon: &'static str, tip: &'static str, on: bool, disabled: bool) -> impl ui::Clickable {
+fn tool(id: &'static str, icon: &'static str, tip: &'static str, on: bool, disabled: bool) -> ui::Press {
     tool_with(id, tool_glyph(icon, on).into_any_element(), tip, on, disabled)
 }
 
@@ -728,7 +730,7 @@ fn tool_glyph(icon: &'static str, on: bool) -> Svg {
     ui::glyph(icon, px(15.), if on { theme::text() } else { theme::text_soft() })
 }
 
-fn tool_with(id: &'static str, icon: AnyElement, tip: &'static str, on: bool, disabled: bool) -> impl ui::Clickable {
+fn tool_with(id: &'static str, icon: AnyElement, tip: &'static str, on: bool, disabled: bool) -> ui::Press {
     ui::clickable(id)
         .flex()
         .flex_none()
@@ -738,8 +740,8 @@ fn tool_with(id: &'static str, icon: AnyElement, tip: &'static str, on: bool, di
         .rounded(theme::radius())
         .when(on, |b| b.bg(theme::raised()))
         .when(!disabled, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())))
-        .when(disabled, |b| b.opacity(0.4))
-        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .when(disabled, |b| b.opacity(0.4).unusable(true))
+        .explain(tip)
         .child(icon)
 }
 
@@ -785,7 +787,7 @@ impl Render for DiffView {
                         let ticked = change.is_some_and(|change| !hunk_choices::is_excluded(&file, &change, cx));
                         let (file, all) = (file.clone(), changes.clone());
                         hunk_box(marker.id().clone(), ticked)
-                            .tooltip(|window, cx| Tooltip::new("Include this change in the commit").build(window, cx))
+                            .explain("Include this change in the commit")
                             .on_click(move |_, _, cx| {
                                 if let Some(change) = change {
                                     hunk_choices::toggle(&file, change, &all, cx);

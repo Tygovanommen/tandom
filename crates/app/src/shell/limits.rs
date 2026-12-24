@@ -43,6 +43,8 @@ impl Shell {
         let rest = if open { theme::switcher_bg() } else { theme::switcher_bg().opacity(0.) };
         let view = cx.entity();
         let button = ui::fade("usage-limits", rest, theme::switcher_bg())
+            .aria_label("Usage limits")
+            .aria_expanded(open)
             .flex()
             .flex_none()
             .items_center()

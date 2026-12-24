@@ -3,6 +3,7 @@
 
 use gpui_kit::component::input::{Input, InputState};
 
+use crate::access::Explained as _;
 use super::*;
 
 /// What the popover keeps. The conversations are [`ClaudePanel::history`], which the starters of
@@ -113,11 +114,14 @@ impl ClaudePanel {
     /// The clock right of "+" in the tab strip, and its popover.
     pub(crate) fn render_history_button(&mut self, anchor: Anchor, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let button = ghost("claude-history", theme::tab_height(), self.history_open)
+            .opens_popover()
+            .aria_label("Earlier sessions")
+            .aria_expanded(self.history_open)
             .w(theme::tab_height())
             .px_0()
             .justify_center()
             .child(ui::glyph(assets::ICON_HISTORY, theme::tool_icon(), theme::muted()))
-            .when(!self.history_open, |button| button.tooltip(tip("Earlier sessions")))
+            .when(!self.history_open, |button| button.explain("Earlier sessions"))
             .into_any_element();
         let history = self.history_open.then(|| {
             let content = self.render_history(window, cx);
@@ -187,7 +191,7 @@ impl ClaudePanel {
                     .mb(px(4.))
                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                     .child(div().flex_1().min_w_0().child(
-                        Input::new(&self.history_list.search).text_size(theme::font_size()).id("claude-history-search").appearance(false).bordered(false).focus_bordered(false),
+                        Input::new(&self.history_list.search).text_size(theme::font_size()).id("claude-history-search").aria_label("Search earlier sessions").appearance(false).bordered(false).focus_bordered(false),
                     )),
             )
             .children(empty.map(|text| div().px_2().py(px(8.)).text_color(theme::muted()).child(text)))
@@ -226,6 +230,11 @@ impl ClaudePanel {
             .rounded(theme::radius_row())
             .cursor_pointer();
         ui::fade_on(row, key, rest, hover)
+            .in_list()
+            .role(Role::ListBoxOption)
+            .aria_selected(selected)
+            .aria_label(past.title.clone())
+            .aria_description(logic::history_when(now, past.modified_unix))
             .when(mixed, |row| row.child(provider_mark(past.provider, px(12.))))
             .child(
                 v_flex()

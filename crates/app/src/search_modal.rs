@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::search;
 
+use crate::access;
 use crate::search_view::{self, SearchResults, SearchRow, CLASS_LIMIT, FILE_LIMIT, TEXT_LIMIT};
 use crate::symbols::Symbol;
 use crate::theme::px;
@@ -272,6 +273,7 @@ impl SearchModal {
             };
             row.child(
                 ui::clickable(ui::eid("search-filter", filter as usize))
+                    .tab(filter.label(), active)
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -314,6 +316,7 @@ impl SearchModal {
                             let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_));
                             let view = view.clone();
                             let line = ui::clickable(ui::eid("result", ix))
+                                .list_row(Role::ListBoxOption, search_view::said(row, &results, &repo_names), selected, false)
                                 .h(row_height())
                                 .w_full()
                                 .rounded(px(7.))
@@ -397,11 +400,15 @@ impl Render for SearchModal {
                     .border_color(theme::border())
                     .child(ui::glyph(assets::ICON_SEARCH, px(16.), theme::muted()))
                     .child(div().flex_1().min_w_0().child(
-                        Input::new(&self.search_input).px_0().text_size(px(16.)).id("search").appearance(false).bordered(false).focus_bordered(false),
+                        Input::new(&self.search_input).px_0().text_size(px(16.)).id("search").aria_label("Search").appearance(false).bordered(false).focus_bordered(false),
                     ))
                     .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child("esc")),
             )
             .child(self.render_tabs(cx))
+            .children(self.results.as_ref().map(|results| {
+                let row = results.selected.or((!results.rows.is_empty()).then_some(0)).and_then(|ix| results.rows.get(ix));
+                access::announce("search-said", row.map(|row| search_view::said(row, results, &self.repo_names)).unwrap_or_default())
+            }))
             .when_some(self.results.clone(), |panel, results| panel.child(self.render_results(&results, cx)))
             .child(
                 div()

@@ -22,6 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::gitlog::{self, CommitDetails, CommitFile, GraphRow, LogCommit, LogQuery, RefKind};
 
+use crate::access::{self, Explained as _};
 use crate::theme::px;
 use crate::diff_view::DiffSource;
 use crate::file_tree::RepoRoot;
@@ -419,6 +420,8 @@ impl GitLogView {
         };
         let segment = |id: &'static str, label: &'static str, on: bool| {
             ui::clickable(id)
+                .role(Role::RadioButton)
+                .aria_toggled(on.into())
                 .flex()
                 .items_center()
                 .h(px(24.))
@@ -449,7 +452,7 @@ impl GitLogView {
                     .h(px(28.))
                     .pl(px(10.))
                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).px_0().text_size(theme::font_size()).id("git-log-filter").appearance(false).bordered(false).focus_bordered(false))),
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.filter_input).px_0().text_size(theme::font_size()).id("git-log-filter").aria_label("Filter commits").appearance(false).bordered(false).focus_bordered(false))),
             )
             .child(
                 div()
@@ -477,12 +480,12 @@ impl GitLogView {
             .size(theme::tool_size())
             .rounded(theme::radius())
             .cursor_pointer()
-            .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
+            .explain("Refresh")
             .child(self.spin.icon("git-log-refresh-spin", ui::glyph(assets::ICON_RELOAD, theme::tool_icon(), theme::muted()), cx))
             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(error) = &self.error {
             return div().flex_1().flex().flex_col().child(message(error.clone())).into_any_element();
         }
@@ -501,7 +504,7 @@ impl GitLogView {
         let count = visible.len() + usize::from(more_row);
         div()
             .id("git-log-list")
-            .track_focus(&self.focus)
+            .track_focus(&crate::access::list_focus(&self.focus, window, cx))
             .key_context("GitLog")
             .relative()
             .flex_1()
@@ -597,7 +600,8 @@ impl GitLogView {
             let (click_view, menu_view, click_file, menu_file) = (view.clone(), view.clone(), file.clone(), file.clone());
             let id = ui::eid("git-log-file", ix);
             let row = if selected { ui::fade(id, theme::selected(), theme::selected()) } else { ui::fade_row(id, theme::hover()) };
-            row.flex()
+            row.list_row(Role::ListBoxOption, format!("{name}, {}", crate::shell::change_word(&file.kind).0), selected, false)
+                .flex()
                 .flex_none()
                 .w_full()
                 .items_center()
@@ -721,8 +725,8 @@ impl GitLogView {
                     .flex_col()
                     .gap(px(8.))
                     .whitespace_normal()
-                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(subject))
-                    .when(!body.is_empty(), |d| d.child(div().text_color(theme::text_soft()).child(body))),
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(access::text("git-log-subject", subject)))
+                    .when(!body.is_empty(), |d| d.child(div().text_color(theme::text_soft()).child(access::text("git-log-body", body)))),
             )
             .child(
                 div()
@@ -740,7 +744,7 @@ impl GitLogView {
                             .cursor_pointer()
                             .text_color(theme::text_soft())
                             .hover(|s| s.text_color(theme::text()))
-                            .tooltip(|window, cx| Tooltip::new("Copy revision number").build(window, cx))
+                            .explain("Copy revision number")
                             .font_family(mono)
                             .child(gitlog::short(&hash).to_string())
                             .child(ui::glyph(assets::ICON_COPY, px(12.), theme::muted()))
@@ -946,7 +950,7 @@ fn ref_labels(refs: &[gitlog::RefLabel]) -> Vec<(String, RefKind)> {
 
 /// A grey line in the middle of an empty area.
 fn message(text: SharedString) -> Div {
-    div().flex_1().flex().items_center().justify_center().p(px(24.)).text_color(theme::muted()).text_size(theme::font_small()).child(text)
+    div().flex_1().flex().items_center().justify_center().p(px(24.)).text_color(theme::muted()).text_size(theme::font_small()).child(access::prose(text))
 }
 
 fn short_text(text: &str, max: usize) -> String {
@@ -1035,7 +1039,8 @@ fn commit_row(
             .child(div().min_w_0().truncate().child(name))
     });
     let (click_view, menu_view, hash, menu_hash) = (view.clone(), view.clone(), commit.hash.clone(), commit.hash.clone());
-    if selected { ui::fade(ui::eid("git-log-row", row), theme::selected(), theme::selected()) } else { ui::fade_row(ui::eid("git-log-row", row), theme::hover()) }
+    let line = if selected { ui::fade(ui::eid("git-log-row", row), theme::selected(), theme::selected()) } else { ui::fade_row(ui::eid("git-log-row", row), theme::hover()) };
+    line.list_row(Role::ListBoxOption, format!("{}, {}, {}", commit.subject, commit.author, pretty_date(&commit.date, days)), selected, false)
         .flex()
         .items_center()
         .h(row_height())
@@ -1125,7 +1130,7 @@ fn paint_graph(graph: &GraphRow, is_head: bool, bounds: Bounds<Pixels>, window: 
 }
 
 impl Render for GitLogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("git-log")
             .size_full()
@@ -1139,7 +1144,7 @@ impl Render for GitLogView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(self.render_toolbar(cx)).child(self.render_list(cx)))
+                    .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(self.render_toolbar(cx)).child(self.render_list(window, cx)))
                     .child(self.render_side(cx)),
             )
             .when_some(self.menu.as_ref(), |d, menu| d.child(self.render_menu(menu, cx)))

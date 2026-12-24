@@ -8,11 +8,11 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::access::Explained as _;
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::terminal_view::{CloseTerminalTab, NewTerminalTab, TerminalView, TerminalViewEvent};
@@ -299,6 +299,7 @@ impl TerminalPanel {
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let active = ix == self.active;
             ui::clickable(ui::eid("terminal-tab", ix))
+                .tab(tab.label.clone(), active)
                 .group("terminal-tab")
                 .relative()
                 .flex()
@@ -313,6 +314,7 @@ impl TerminalPanel {
                 .child(div().max_w(px(220.)).truncate().child(tab.label.clone()))
                 .child(
                     ui::clickable(ui::eid("close-terminal-tab", ix))
+                        .aria_label("Close tab")
                         .flex()
                         .flex_none()
                         .items_center()
@@ -358,6 +360,8 @@ impl TerminalPanel {
             .child(
                 div()
                     .id("terminal-tabs")
+                    .role(Role::TabList)
+                    .aria_label("Terminals")
                     .h_full()
                     .flex()
                     .items_center()
@@ -385,13 +389,14 @@ impl TerminalPanel {
             )
             .child(
                 ui::tool_button("terminal-new-tab", assets::ICON_PLUS)
+                    .aria_label("New terminal")
                     .on_click(cx.listener(|this, _, window, cx| this.new_tab_action(&NewTerminalTab, window, cx))),
             )
             .child(div().flex_1())
             .when(!self.tabs.is_empty(), |header| {
                 let view = cx.entity();
                 header.child(
-                    ui::MenuTrigger(ui::tool_button("terminal-more", assets::ICON_MORE).tooltip(|window, cx| Tooltip::new("More").build(window, cx)))
+                    ui::MenuTrigger(ui::tool_button("terminal-more", assets::ICON_MORE).opens_popover().explain("More"))
                         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
                             menu.item(
                                 PopupMenuItem::new("Add the selection or latest output to Claude")
@@ -401,7 +406,7 @@ impl TerminalPanel {
                         }),
                 )
             })
-            .child(ui::tool_button("terminal-hide", assets::ICON_MINUS).on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Hide))))
+            .child(ui::tool_button("terminal-hide", assets::ICON_MINUS).aria_label("Hide the terminal").on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Hide))))
     }
 }
 

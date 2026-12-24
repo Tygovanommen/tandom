@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::extensions::{Extension, Installed, CATALOG};
 
+use crate::access;
 use crate::theme::px;
 use crate::{assets, extensions, theme, ui};
 
@@ -20,7 +21,7 @@ pub struct ExtensionsPage {
 }
 
 fn small(text: impl Into<SharedString>) -> Div {
-    div().text_size(theme::font_small()).text_color(theme::muted()).child(text.into())
+    div().text_size(theme::font_small()).text_color(theme::muted()).child(access::prose(text))
 }
 
 fn id(what: &str, extension: &Extension) -> SharedString {
@@ -71,7 +72,7 @@ impl ExtensionsPage {
                     extensions::update(extension, cx);
                 }))
             })
-            .child(ui::toggle(id("on", extension), on).on_click(move |_, _, cx| {
+            .child(ui::toggle(id("on", extension), on).aria_label(format!("Use {}", extension.name)).on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 extensions::set_enabled(extension, !on, cx);
             }))
@@ -85,7 +86,7 @@ impl ExtensionsPage {
         let search = (CATALOG.len() > 6).then(|| {
             Input::new(&self.search)
                 .bg(theme::input_bg())
-                .id("extensions-search")
+                .id("extensions-search").aria_label("Search extensions")
                 .text_size(theme::font_size())
                 .focus_ring(false)
                 .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted()))
@@ -119,6 +120,8 @@ impl ExtensionsPage {
     fn render_row(&self, extension: &'static Extension, installed: Option<&Installed>, cx: &mut Context<Self>) -> AnyElement {
         let off = installed.is_some_and(|installed| !installed.enabled);
         ui::fade_row(id("row", extension), theme::hover())
+            .aria_label(extension.name)
+            .aria_description(extension.vendor)
             .flex()
             .items_center()
             .gap(px(12.))
@@ -163,7 +166,7 @@ impl ExtensionsPage {
             None => format!("{} · {version} · {} MB", extension.vendor, extension.megabytes),
         };
         let link = |name: &str, label: &'static str, url: &'static str| ui::button(id(name, extension), label, ui::ButtonKind::Secondary, false).on_click(move |_, _, cx| cx.open_url(url));
-        let paragraphs = |texts: &'static [&'static str]| texts.iter().map(|text| div().child(*text));
+        let paragraphs = |texts: &'static [&'static str]| texts.iter().map(|text| div().child(access::prose(*text)));
         let removable = installed.is_some() && !extensions::busy(extension, cx);
         div()
             .flex()

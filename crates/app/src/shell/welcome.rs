@@ -7,6 +7,7 @@ use gpui_kit::*;
 use tandom_core::setup::{SetupCheck, ToolCheck};
 
 use super::{Menu, Shell};
+use crate::access;
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
@@ -124,8 +125,8 @@ impl Shell {
                             .flex_col()
                             .gap(px(10.))
                             .child(img(assets::ICON_TANDOM).size(px(44.)).mb(px(8.)))
-                            .child(div().text_size(px(26.)).line_height(px(34.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to Tandom"))
-                            .child(div().text_size(px(14.)).text_color(theme::text_soft()).line_height(px(22.)).child(lead)),
+                            .child(div().text_size(px(26.)).line_height(px(34.)).font_weight(FontWeight::SEMIBOLD).child(access::prose("Welcome to Tandom")))
+                            .child(div().text_size(px(14.)).text_color(theme::text_soft()).line_height(px(22.)).child(access::text("welcome-lead", lead))),
                     )
                     .child(div().flex().flex_col().gap(px(8.)).children(actions))
                     .child(
@@ -153,6 +154,8 @@ fn action(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     ui::fade(id, theme::panel(), theme::hover())
+        .aria_label(title)
+        .aria_description(about.clone())
         .flex()
         .items_center()
         .gap(px(14.))
@@ -195,6 +198,7 @@ fn render_setup(setup: &SetupCheck, cx: &mut Context<Shell>) -> AnyElement {
                 .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_color(theme::text_soft()).child("Before you start"))
                 .child(
                     ui::ghost_button("welcome-setup-recheck", "")
+                        .aria_label("Check again")
                         .gap(px(6.))
                         .child(ui::glyph(assets::ICON_REFRESH, px(12.), theme::muted()))
                         .child("Check again")

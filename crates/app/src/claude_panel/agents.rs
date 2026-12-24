@@ -318,8 +318,9 @@ impl ClaudePanel {
         } else {
             ui::status(ui::Status::Done, px(12.)).into_any_element()
         };
-        let header = h_flex()
-            .id(SharedString::from(format!("claude-agents-header-{key}")))
+        let header = ui::press(SharedString::from(format!("claude-agents-header-{key}")), h_flex())
+            .aria_label(card_title(&rows))
+            .aria_expanded(!folded)
             .flex_none()
             .gap_2()
             .h(px(30.))

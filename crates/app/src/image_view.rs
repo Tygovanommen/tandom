@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ImageInfo};
 
+use crate::access;
 use crate::theme::{px, raw_px};
 use crate::{assets, theme, ui};
 
@@ -237,6 +238,8 @@ impl ImageView {
         let zoom = self.shown_zoom();
         let icon_button = |id: &'static str, icon: &'static str, enabled: bool| {
             ui::clickable(id)
+                .aria_label(if icon == assets::ICON_ZOOM_IN { "Zoom in" } else { "Zoom out" })
+                .unusable(!enabled)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -248,6 +251,9 @@ impl ImageView {
         };
         let segment = |id: &'static str, label: &'static str, active: bool, enabled: bool| {
             ui::clickable(id)
+                .role(Role::RadioButton)
+                .aria_toggled(active.into())
+                .unusable(!enabled)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -298,7 +304,7 @@ impl ImageView {
                 b.on_click(cx.listener(|this, _, _, cx| this.set_zoom(Some(1.0), cx)))
             }))
             .child(div().flex_1())
-            .child(div().min_w_0().text_size(theme::font_small()).text_color(theme::muted()).truncate().child(self.summary()))
+            .child(div().min_w_0().text_size(theme::font_small()).text_color(theme::muted()).truncate().child(access::text("image-summary", self.summary())))
             .child(
                 ui::clickable("image-open-external")
                     .flex()

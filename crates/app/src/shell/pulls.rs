@@ -10,12 +10,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, OpenPull, PrState, PullAction, PullChecks, PullRequest, PullReview, RepoKind, SetupRun, Ticket, UpdateMethod};
 
+use crate::access::Explained as _;
 use super::cards::{CardAction, Tone};
 use super::{Menu, Shell};
 use crate::file_tree::RepoRoot;
@@ -296,7 +296,9 @@ impl Shell {
                         .rounded(theme::radius())
                         .cursor_pointer()
                         // Not over its own menu.
-                        .when(!open, |chip| chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+                        .aria_label("Pull requests")
+                    .aria_expanded(open)
+                    .when(!open, |chip| chip.explain(tip.clone()))
                         .gap(px(8.))
                         .text_size(theme::font_small())
                         .text_color(theme::text_soft())
@@ -323,6 +325,8 @@ impl Shell {
             let number = pr.number;
             let root = self.own_repos().into_iter().find(|root| root.name == repo);
             ui::menu_row(ui::eid("pull-item", ix), false)
+                .aria_label(format!("{} {}", pr.reference(), pr.title))
+                .aria_description(format!("{repo}, {}", pr.status_line()))
                 .h_auto()
                 .py(px(8.))
                 .items_start()
@@ -352,7 +356,7 @@ impl Shell {
                 }))
         });
         anchor.child(
-            deferred(ui::pop_in(
+            deferred(ui::pop_menu(
                 "pulls-menu",
                 surface
                     .child(ui::menu_title(match self.active_ticket() {

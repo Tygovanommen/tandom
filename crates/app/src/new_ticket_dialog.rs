@@ -311,7 +311,7 @@ impl Render for NewTicketDialog {
         let repo_rows = self.repos.iter().enumerate().map(|(ix, row)| {
             ui::box_row()
                 .child(
-                    ui::checkbox(ui::eid("new-ticket-repo", ix), row.worktree, div().font_weight(FontWeight::MEDIUM).truncate().child(row.name.clone()))
+                    ui::checkbox(ui::eid("new-ticket-repo", ix), row.worktree, row.name.clone(), div().font_weight(FontWeight::MEDIUM).truncate().child(row.name.clone()))
                         .flex_1()
                         .min_w_0()
                         .when(!busy && !single, |check| {
@@ -324,7 +324,7 @@ impl Render for NewTicketDialog {
                         }),
                 )
                 .child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child("from"))
-                .child(div().w(px(150.)).flex_none().child(Input::new(&row.base).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ticket-base", ix)).disabled(!row.worktree || busy)))
+                .child(div().w(px(150.)).flex_none().child(Input::new(&row.base).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ticket-base", ix)).aria_label("Branch to start from").disabled(!row.worktree || busy)))
                 .into_any_element()
         });
 
@@ -335,7 +335,7 @@ impl Render for NewTicketDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(ui::field_label("Name"))
-                    .child(Input::new(&self.key).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ticket-key").disabled(busy))
+                    .child(Input::new(&self.key).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ticket-key").aria_label("Name").disabled(busy))
                     .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!("Creates the branch {}", branch.replace("{ticket}", "…")))),
             )
             .child(

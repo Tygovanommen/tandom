@@ -18,6 +18,7 @@ use gpui_kit::*;
 use tandom_core::api::{self, NewRepo, RepoKind, RepoSource, Workspace};
 use tandom_core::config::DEFAULT_BRANCH_PATTERN;
 
+use crate::access;
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
@@ -686,7 +687,7 @@ impl NewWorkspaceDialog {
 
     /// The note under a repo row, indented to start under the source field.
     fn note(text: String, colour: Hsla) -> Div {
-        div().pl(px(24.)).text_size(theme::font_small()).text_color(colour).truncate().child(text)
+        div().pl(px(24.)).text_size(theme::font_small()).text_color(colour).truncate().child(access::prose(text))
     }
 
     /// The rows of the repos the edited workspace already has.
@@ -750,7 +751,7 @@ impl NewWorkspaceDialog {
                                     ),
                             )
                             .when(!ws.folder, |line| {
-                                line.child(quiet(ui::eid(tooltip_id, ix), icon, busy).when(!busy, |b| {
+                                line.child(quiet(ui::eid(tooltip_id, ix), icon, busy).aria_label(format!("{} {}", if row.removing { "Keep" } else { "Remove" }, row.name)).when(!busy, |b| {
                                     b.on_click(cx.listener(move |this, _, _, cx| this.toggle_removing(ix, cx)))
                                 }))
                             }),
@@ -767,6 +768,7 @@ impl NewWorkspaceDialog {
                                 .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(label))
                                 .child(
                                     Input::new(input)
+                                        .aria_label(label)
                                         .text_size(theme::font_size())
                                         .bg(theme::input_bg())
                                         .font_family(cx.theme().mono_font_family.clone())
@@ -813,7 +815,7 @@ fn quiet(id: ElementId, icon: &'static str, busy: bool) -> ui::Fade {
         .justify_center()
         .size(px(28.))
         .rounded(theme::radius())
-        .map(|b| if busy { b.opacity(0.45) } else { b.cursor_pointer() })
+        .map(|b| if busy { b.opacity(0.45).unusable(true) } else { b.cursor_pointer() })
         .child(ui::glyph(icon, px(12.), theme::muted()))
 }
 
@@ -926,16 +928,17 @@ impl Render for NewWorkspaceDialog {
                             div()
                                 .w(px(150.))
                                 .flex_none()
-                                .child(Input::new(&row.name).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ws-repo-name", ix)).disabled(busy)),
+                                .child(Input::new(&row.name).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ws-repo-name", ix)).aria_label("Name of the repo").disabled(busy)),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&row.source).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ws-source", ix)).disabled(busy)),
+                                .child(Input::new(&row.source).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ws-source", ix)).aria_label("Folder or git URL").disabled(busy)),
                         )
                         .child(
                             quiet(ui::eid("new-ws-browse", ix), assets::ICON_FOLDER, busy)
+                                .aria_label("Choose a folder")
                                 .when(!busy, |b| {
                                     b.on_click(cx.listener(move |this, _, window, cx| this.browse(id, window, cx)))
                                 }),
@@ -943,6 +946,7 @@ impl Render for NewWorkspaceDialog {
                         .when(removable, |line| {
                             line.child(
                                 quiet(ui::eid("new-ws-remove", ix), assets::ICON_CLOSE, busy)
+                                    .aria_label("Remove this repo")
                                     .when(!busy, |b| {
                                         b.on_click(cx.listener(move |this, _, _, cx| this.remove_row(id, cx)))
                                     }),
@@ -961,7 +965,7 @@ impl Render for NewWorkspaceDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(ui::field_label("Name"))
-                    .child(Input::new(&self.name).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ws-name").disabled(busy || editing))
+                    .child(Input::new(&self.name).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ws-name").aria_label("Name").disabled(busy || editing))
                     .child(div().id("new-ws-where").truncate().text_size(theme::font_small()).text_color(theme::muted()).child(where_to)),
             )
             .child(
@@ -988,7 +992,7 @@ impl Render for NewWorkspaceDialog {
                         .flex_col()
                         .gap(px(6.))
                         .child(ui::field_label("Branch of new worktrees"))
-                        .child(Input::new(&branch).bg(theme::input_bg()).id("edit-ws-branch").disabled(busy))
+                        .child(Input::new(&branch).bg(theme::input_bg()).id("edit-ws-branch").aria_label("Branch").disabled(busy))
                         .child(
                             div()
                                 .text_size(theme::font_small())
@@ -1004,7 +1008,7 @@ impl Render for NewWorkspaceDialog {
                         .flex_col()
                         .gap(px(6.))
                         .child(ui::field_label("Issue tracker"))
-                        .child(Input::new(&issue).bg(theme::input_bg()).id("edit-ws-issue").disabled(busy))
+                        .child(Input::new(&issue).bg(theme::input_bg()).id("edit-ws-issue").aria_label("Issue").disabled(busy))
                         .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(
                             "Optional. {ticket} becomes the key a worktree's name starts with (LOGIN-42); its menu and its pull requests then link to the ticket.",
                         )),

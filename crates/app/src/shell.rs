@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
+use crate::access;
 use crate::symbols::Symbol;
 use crate::toast::{Countdown as _, LONG, SHORT};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizablePanel, ResizablePanelEvent, ResizableState};
@@ -219,7 +220,42 @@ pub fn stops_text(doing: &str, running: &[String]) -> String {
 /// The size a zoom asked for a panel, and the size it got once that was laid out.
 type ZoomSize = (Pixels, Option<Pixels>);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Area {
+    Files,
+    Editor,
+    Claude,
+    Bottom,
+}
+
+/// The focus of each [`Area`]'s surface, which holds that of what is in it.
+struct Areas {
+    files: FocusHandle,
+    editor: FocusHandle,
+    claude: FocusHandle,
+    bottom: FocusHandle,
+}
+
+impl Areas {
+    fn new(cx: &mut App) -> Areas {
+        Areas { files: cx.focus_handle(), editor: cx.focus_handle(), claude: cx.focus_handle(), bottom: cx.focus_handle() }
+    }
+
+    fn handle(&self, area: Area) -> &FocusHandle {
+        match area {
+            Area::Files => &self.files,
+            Area::Editor => &self.editor,
+            Area::Claude => &self.claude,
+            Area::Bottom => &self.bottom,
+        }
+    }
+}
+
 pub struct Shell {
+    /// The areas F6 walks through; see [`Shell::next_area`].
+    areas: Areas,
+    /// The last thing told to screen readers (`access::announce`).
+    said: SharedString,
     state: AppState,
     ui_state: UiState,
     /// Unsent prompts of the last run, of the worktrees not opened yet in this one.
@@ -339,6 +375,8 @@ impl Shell {
                 }
                 if window.is_window_active() {
                     this.claude_session_seen(window, cx);
+                    // The system's own switch may have changed meanwhile.
+                    cx.set_reduce_motion(this.state.ui.reduce_motion || crate::access::less_motion());
                     // Back in Tandom: the desktop notification has done its job.
                     crate::notifications::close(cx);
                 }
@@ -397,6 +435,8 @@ impl Shell {
         })
         .detach();
         let this = Shell {
+            areas: Areas::new(cx),
+            said: SharedString::default(),
             state: AppState::default(),
             ui_state: UiState::new(),
             drafts: Drafts::new(),
@@ -1314,6 +1354,14 @@ impl Shell {
                     watched,
                 };
                 let name = provider.name();
+                self.said = match (attention, ok, stopped) {
+                    (Some(reason), _, _) => format!("{name} needs you in {session_title}. {reason}"),
+                    (None, _, true) => format!("{name} stopped in {session_title}"),
+                    (None, true, _) => format!("{name} finished {session_title}"),
+                    (None, false, _) => format!("{name} stopped with an error in {session_title}"),
+                }
+                .into();
+                cx.notify();
                 if let Some(reason) = attention {
                     self.claude_attention(
                         turn,
@@ -1335,6 +1383,8 @@ impl Shell {
             }
             ClaudePanelEvent::NeedsPermission { session, session_title, provider, summary: reason }
             | ClaudePanelEvent::AsksQuestion { session, session_title, provider, question: reason } => {
+                self.said = format!("{} asks in {session_title}: {reason}", provider.name()).into();
+                cx.notify();
                 let watched = self.session_watched(dir, *session, window, cx);
                 // The prompt is in front of a user looking at the session: no sound, card or
                 // notification. Otherwise the attention sound, as a turn that needs the user.
@@ -1555,6 +1605,22 @@ impl Shell {
             this.update_in(cx, |this, window, cx| {
                 for line in text.lines() {
                     let fields: Vec<&str> = line.split('\t').collect();
+                    // `a11y<TAB>file`: writes what a screen reader finds in the window to that file.
+                    #[cfg(all(target_os = "macos", debug_assertions))]
+                    if let ["a11y", file] = fields.as_slice() {
+                        let (top, file) = (crate::web_access::wake(window), PathBuf::from(file));
+                        window.refresh();
+                        cx.spawn_in(window, async move |_, cx| {
+                            cx.background_executor().timer(Duration::from_millis(700)).await;
+                            cx.update(|window, _| {
+                                let tree = window.debug_a11y_tree_json().unwrap_or_default();
+                                std::fs::write(&file, format!("{top}\n{tree}")).ok();
+                            })
+                            .ok();
+                        })
+                        .detach();
+                        continue;
+                    }
                     // The session shown in that ticket's panel, if it is open (else 0).
                     let dir = Path::new(fields.get(1).copied().unwrap_or_default());
                     let session = this.views.get(dir).and_then(|view| view.claude.read(cx).active_session_key()).unwrap_or(0);
@@ -1595,7 +1661,7 @@ impl Shell {
     /// where links open.
     fn apply_ui_settings(&mut self, cx: &mut Context<Self>) {
         theme::set_ui_zoom(self.state.ui.zoom(), self.state.ui.font_size(), cx);
-        cx.set_reduce_motion(self.state.ui.reduce_motion);
+        cx.set_reduce_motion(self.state.ui.reduce_motion || crate::access::less_motion());
         crate::ui::set_links_in_app_browser(self.state.ui.links_in_app_browser, cx);
         crate::updater::set_enabled(self.state.ui.check_updates, cx);
         tandom_core::links::set_enabled(self.state.ui.site_links);
@@ -2035,6 +2101,43 @@ impl Shell {
     pub fn next_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.active_view() {
             view.editor.update(cx, |editor, cx| editor.next_tab(window, cx));
+        }
+    }
+
+    /// F6 and Shift+F6: the keyboard goes to the next or the previous area that shows.
+    pub fn next_area(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.active_view().filter(|_| !window.has_active_dialog(cx)) else {
+            return;
+        };
+        let (files, editor, claude) = (view.files.clone(), view.editor.clone(), view.claude.clone());
+        let (terminal, git) = (view.terminal.clone(), view.git.clone());
+        let agentic = self.state.agentic_mode;
+        // In the order Tab goes through them. In agentic mode only the conversation is always there.
+        let areas = [
+            (Area::Files, !agentic && !self.state.files_collapsed),
+            (Area::Editor, !agentic),
+            (Area::Claude, agentic || !self.state.claude_collapsed),
+            (Area::Bottom, !agentic && self.state.terminal_open),
+        ];
+        let shown: Vec<Area> = areas.into_iter().filter_map(|(area, shows)| shows.then_some(area)).collect();
+        let now = shown.iter().position(|area| self.areas.handle(*area).contains_focused(window, cx));
+        let next = match (now, back) {
+            (None, false) => 0,
+            (None, true) => shown.len() - 1,
+            (Some(ix), false) => (ix + 1) % shown.len(),
+            (Some(ix), true) => (ix + shown.len() - 1) % shown.len(),
+        };
+        let area = shown[next];
+        // For an area without anything of its own to focus: Tab goes on from there.
+        self.areas.handle(area).focus(window, cx);
+        match area {
+            Area::Files => files.update(cx, |files, cx| files.focus_active(window, cx)),
+            Area::Editor => editor.update(cx, |editor, cx| editor.focus_active(window, cx)),
+            Area::Claude => claude.update(cx, |claude, cx| claude.focus_input(window, cx)),
+            Area::Bottom => match self.bottom {
+                BottomTool::Terminal => terminal.update(cx, |terminal, cx| terminal.focus_active(window, cx)),
+                BottomTool::Git => git.update(cx, |git, cx| git.focus_active(window, cx)),
+            },
         }
     }
 
@@ -2630,8 +2733,14 @@ fn slid(panel: ResizablePanel, slide: &PanelSlide, min: Pixels, max: Pixels) -> 
 /// Without this every notify anywhere in the window (a toast's countdown, a terminal's output)
 /// rebuilds every panel, the whole Claude conversation included. A panel whose look depends on
 /// something the shell sets must notify itself when that changes (`ClaudePanel::set_layout` does).
-fn cached<V: Render>(view: &Entity<V>) -> impl IntoElement {
-    view.clone().cached(StyleRefinement::default().size_full())
+///
+/// Not while assistive technology reads the window: GPUI leaves the elements of a panel it did not
+/// draw again out of the accessibility tree, so the panel would be gone for a screen reader.
+fn cached<V: Render>(view: &Entity<V>, window: &Window) -> AnyElement {
+    if window.is_a11y_active() {
+        return div().size_full().child(view.clone()).into_any_element();
+    }
+    view.clone().cached(StyleRefinement::default().size_full()).into_any_element()
 }
 
 /// What the minimum sizes of panels that need `needed` together are multiplied with to fit in
@@ -2803,16 +2912,16 @@ impl Render for Shell {
                         .child(
                             resizable_panel()
                                 .size_range(px(360.) * across..Pixels::MAX)
-                                .child(div().size_full().pr(half).child(island.child(cached(&view.editor)))),
+                                .child(div().size_full().pr(half).child(island.child(cached(&view.editor, window)))),
                         )
                         .child(
                             resizable_panel()
                                 .size_range(px(320.) * across + half..Pixels::MAX)
-                                .child(div().size_full().pl(half).child(cached(&view.claude))),
+                                .child(div().size_full().pl(half).child(cached(&view.claude, window))),
                         );
                     div().flex_1().min_w_0().h_full().overflow_hidden().child(columns)
                 } else {
-                    div().flex_1().min_w_0().h_full().child(cached(&view.claude))
+                    div().flex_1().min_w_0().h_full().child(cached(&view.claude, window))
                 };
                 div()
                     .flex_1()
@@ -2841,12 +2950,12 @@ impl Render for Shell {
                     .child(
                         slid(resizable_panel().size(px(270.) + half).fixed(), &files, files_min, files_max)
                             .ml(files.margin())
-                            .child(div().relative().size_full().pr(half).child(island().child(cached(&view.files))).child(files.measure(false))),
+                            .child(div().relative().size_full().pr(half).child(access::area("area-files", "Files and changes", &self.areas.files, island().child(cached(&view.files, window)), window)).child(files.measure(false))),
                     )
                     .child(
                         resizable_panel()
                             .size_range(editor_min..Pixels::MAX)
-                            .child(div().size_full().pl(half).child(island().child(cached(&view.editor)))),
+                            .child(div().size_full().pl(half).child(access::area("area-editor", "Editor", &self.areas.editor, island().child(cached(&view.editor, window)), window))),
                     );
                 // The containers of the splits clip: a sliding panel moves out over their edge.
                 let columns = h_resizable("columns")
@@ -2856,7 +2965,7 @@ impl Render for Shell {
                     .child(
                         slid(resizable_panel().size(px(380.) + half), &claude, claude_min, Pixels::MAX)
                             .mr(claude.margin())
-                            .child(div().relative().size_full().pl(half).child(island().child(cached(&view.claude))).child(claude.measure(false))),
+                            .child(div().relative().size_full().pl(half).child(access::area("area-claude", "Conversation", &self.areas.claude, island().child(cached(&view.claude, window)), window)).child(claude.measure(false))),
                     );
                 let rows = v_resizable("rows")
                     .with_state(&self.rows)
@@ -2874,10 +2983,10 @@ impl Render for Shell {
                                     .relative()
                                     .size_full()
                                     .pt(half)
-                                    .child(island().map(|island| match self.bottom {
-                                        BottomTool::Terminal => island.child(cached(&view.terminal)),
-                                        BottomTool::Git => island.child(cached(&view.git)),
-                                    }))
+                                    .child(match self.bottom {
+                                        BottomTool::Terminal => access::area("area-bottom", "Terminal", &self.areas.bottom, island().child(cached(&view.terminal, window)), window),
+                                        BottomTool::Git => access::area("area-bottom", "Git log", &self.areas.bottom, island().child(cached(&view.git, window)), window),
+                                    })
                                     .child(terminal.measure(true)),
                             ),
                     );
@@ -2914,6 +3023,12 @@ impl Render for Shell {
                     cx.stop_propagation();
                 }
             }))
+            .on_key_down(|event: &KeyDownEvent, window, cx| {
+                let keys = &event.keystroke;
+                if keys.key == "f10" && keys.modifiers == Modifiers::shift() && access::open_menu(window, cx) {
+                    cx.stop_propagation();
+                }
+            })
             .child(self.render_title_bar(window, cx))
             .child(
                 div()
@@ -2933,5 +3048,6 @@ impl Render for Shell {
                 _ => shell,
             })
             .children(self.render_cards(cx))
+            .when(access::screen_reader(window), |shell| shell.child(access::announce("shell-said", self.said.clone())))
     }
 }

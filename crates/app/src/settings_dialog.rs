@@ -24,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, Account, Forge, ModelChoice, Provider, UiSettings};
 
+use crate::access::{self, Explained as _};
 use crate::theme::px;
 use crate::claude_panel::{logic, provider_mark};
 use crate::sign_in::{SignInEvent, SignInView};
@@ -584,7 +585,7 @@ impl SettingsDialog {
                 div()
                     .id(SharedString::from(format!("settings-{}-version-unknown", provider.name().to_ascii_lowercase())))
                     .flex_none()
-                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx))
+                    .explain(why.clone())
                     .child(hint("Could not check for a newer one", theme::muted()))
                     .into_any_element()
             }
@@ -598,7 +599,7 @@ impl SettingsDialog {
                     ui::ButtonKind::Secondary,
                     false,
                 )
-                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                .explain(tip.clone())
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(SettingsEvent::UpdateCli { provider, command: command.clone(), version: version.clone() })
                 }))
@@ -893,13 +894,14 @@ fn forge_icon(forge: Forge) -> &'static str {
 
 /// Small text under a setting.
 fn hint(text: impl Into<SharedString>, colour: Hsla) -> Div {
-    div().text_size(theme::font_small()).text_color(colour).child(text.into())
+    div().text_size(theme::font_small()).text_color(colour).child(access::prose(text))
 }
 
 /// The button of a choice on a page: the current value and a caret. As high and with the same
 /// text as [`ui::button`]; the library's own label is a size bigger.
-fn picker(id: impl Into<ElementId>, label: String) -> Button {
+fn picker(id: impl Into<ElementId>, name: &str, label: String) -> Button {
     Button::new(id)
+        .accessibility_label(format!("{name}: {label}"))
         .small()
         .h(px(30.))
         .w(px(180.))
@@ -1025,7 +1027,8 @@ impl SettingsDialog {
                     // a subpage lines its icon up with its parent's title, while the parent is listed
                     let nested = page.parent().is_some_and(|parent| pages.contains(&parent));
                     let row = if selected { ui::fade(page.id(), theme::selected(), theme::selected()) } else { ui::fade_row(page.id(), theme::hover()) };
-                    row.flex()
+                    row.tab(page.title(), selected)
+                        .flex()
                         .flex_none()
                         .items_center()
                         .gap(px(10.))
@@ -1059,14 +1062,14 @@ impl SettingsDialog {
             .child(div().px(px(8.)).pt(px(8.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
             .child(
                 Input::new(&self.search).bg(theme::input_bg())
-                    .id("settings-search")
+                    .id("settings-search").aria_label("Search the settings")
                     .h(px(32.))
                     .px(px(10.))
                     .text_size(theme::font_size())
                     .focus_ring(false)
                     .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted())),
             )
-            .child(div().id("settings-pages").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
+            .child(div().id("settings-pages").role(Role::TabList).aria_label("Settings pages").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows))
             .child(div().px(px(10.)).text_size(theme::font_small()).text_color(theme::muted()).child(format!("Tandom {}", tandom_core::update::CURRENT)))
     }
 
@@ -1091,7 +1094,7 @@ impl SettingsDialog {
                     .children(Some(self.page.intro()).filter(|text| !text.is_empty()).map(|text| div().pt(px(4.)).text_color(theme::muted()).child(text))),
             )
             .child(
-                ui::fade_row("settings-close", theme::border_input())
+                ui::fade_row("settings-close", theme::border_input()).aria_label("Close settings")
                     .flex()
                     .flex_none()
                     .items_center()
@@ -1154,6 +1157,8 @@ impl SettingsDialog {
     /// A row with a switch on the right; a click anywhere on it flips the setting.
     fn switch(&self, id: &'static str, on: bool, title: &'static str, text: &'static str, flip: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
         ui::toggle(id, on)
+            .aria_label(title)
+            .aria_description(text)
             .gap(px(16.))
             .min_h(px(56.))
             .px(px(14.))
@@ -1177,6 +1182,7 @@ impl SettingsDialog {
         let size = self.settings.font_size();
         let step = |id: &'static str, label: &'static str, delta: f32, enabled: bool, cx: &mut Context<Self>| {
             ui::fade_row(id, theme::raised())
+                .aria_label(if label == "+" { "Bigger" } else { "Smaller" })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1185,7 +1191,7 @@ impl SettingsDialog {
                 .cursor_pointer()
                 .text_color(theme::text_soft())
                 .child(ui::glyph(if label == "+" { assets::ICON_PLUS } else { assets::ICON_MINUS }, px(12.), theme::text_soft()))
-                .when(!enabled, |b| b.opacity(0.4))
+                .when(!enabled, |b| b.opacity(0.4).unusable(true))
                 .when(enabled, |b| {
                     b.on_click(cx.listener(move |this, _, _, cx| {
                         let next = (this.settings.font_size() + delta).clamp(UiSettings::MIN_FONT_SIZE, UiSettings::MAX_FONT_SIZE);
@@ -1206,6 +1212,7 @@ impl SettingsDialog {
         let zoom = self.settings.zoom();
         let zoom_step = |id: &'static str, label: &'static str, up: bool, enabled: bool, cx: &mut Context<Self>| {
             ui::fade_row(id, theme::raised())
+                .aria_label(if label == "+" { "Bigger" } else { "Smaller" })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1214,7 +1221,7 @@ impl SettingsDialog {
                 .cursor_pointer()
                 .text_color(theme::text_soft())
                 .child(ui::glyph(if label == "+" { assets::ICON_PLUS } else { assets::ICON_MINUS }, px(12.), theme::text_soft()))
-                .when(!enabled, |b| b.opacity(0.4))
+                .when(!enabled, |b| b.opacity(0.4).unusable(true))
                 .when(enabled, |b| b.on_click(cx.listener(move |this, _, _, cx| this.change(|s| s.ui_zoom = s.zoom_step(up), cx))))
         };
         let zoom_stepper = div()
@@ -1321,7 +1328,7 @@ impl SettingsDialog {
                         .gap(px(8.))
                         .px(px(14.))
                         .pb(px(12.))
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.dir_input).bg(theme::input_bg()).id("settings-dir").text_size(theme::font_size())))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.dir_input).bg(theme::input_bg()).id("settings-dir").aria_label("Projects folder").text_size(theme::font_size())))
                         .child(
                             ui::button("settings-apply-dir", "Switch", ui::ButtonKind::Primary(accent), !dir_changed)
                                 .when(dir_changed, |b| b.on_click(cx.listener(|this, _, window, cx| this.apply_dir(window, cx)))),
@@ -1657,7 +1664,7 @@ impl SettingsDialog {
             let named = logic::picker_label(provider, &models, current.as_deref(), None).main;
             let recommended = format!("Default ({})", logic::picker_label(provider, &models, None, None).main);
             let label = if current.is_none() && provider == Provider::Claude { recommended.clone() } else { named };
-            picker(id("model"), label).dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+            picker(id("model"), "Model", label).dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 // the on-click that stores `chosen` as this provider's default model
                 macro_rules! store {
                     ($chosen:expr) => {{
@@ -1726,7 +1733,7 @@ impl SettingsDialog {
             {
                 let view = view.clone();
                 let current = defaults.default_effort.clone();
-                picker(id("effort"), logic::effort_label(current.as_deref()))
+                picker(id("effort"), "Effort", logic::effort_label(current.as_deref()))
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
                         api::efforts_for(provider)
                             .into_iter()
@@ -1753,7 +1760,7 @@ impl SettingsDialog {
         let permissions = {
             let view = view.clone();
             let current = mode.clone();
-            picker(id("permissions"), logic::permission_label(&current)).dropdown_menu_with_anchor(
+            picker(id("permissions"), "Permissions", logic::permission_label(&current)).dropdown_menu_with_anchor(
                 Anchor::TopRight,
                 move |menu, window, _| {
                     api::permission_modes_for(provider)
@@ -1814,7 +1821,7 @@ impl SettingsDialog {
             ClaudeConnection::Login => "Claude Code login",
             ClaudeConnection::ApiKeyEnv => "API key from environment",
         };
-        let connection = picker("settings-claude-connection", label.to_string())
+        let connection = picker("settings-claude-connection", "Connection", label.to_string())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
                 let choices = [
                     (ClaudeConnection::Login, "Claude Code login"),
@@ -1907,18 +1914,18 @@ impl SettingsDialog {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                ui::toggle(ui::eid("settings-mcp-on", ix), row.enabled)
+                                ui::toggle(ui::eid("settings-mcp-on", ix), row.enabled).aria_label("Use this server")
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_mcp_row(id, cx))),
                             )
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.name).bg(theme::input_bg()).id(ui::eid("settings-mcp-name", ix)).small().text_size(theme::font_size())))
-                            .child(div().flex_1().min_w_0().child(Input::new(&row.command).bg(theme::input_bg()).id(ui::eid("settings-mcp-command", ix)).small().text_size(theme::font_size())))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.name).bg(theme::input_bg()).id(ui::eid("settings-mcp-name", ix)).aria_label("Name").small().text_size(theme::font_size())))
+                            .child(div().flex_1().min_w_0().child(Input::new(&row.command).bg(theme::input_bg()).id(ui::eid("settings-mcp-command", ix)).aria_label("Command").small().text_size(theme::font_size())))
                             .child(
-                                ui::icon_button(ui::eid("settings-mcp-remove", ix), assets::ICON_TRASH, false)
+                                ui::icon_button(ui::eid("settings-mcp-remove", ix), assets::ICON_TRASH, false).aria_label("Remove this server")
                                     .on_click(cx.listener(move |this, _, _, cx| this.remove_mcp_row(id, cx))),
                             ),
                     )
-                    .child(Input::new(&row.args).bg(theme::input_bg()).id(ui::eid("settings-mcp-args", ix)).small().text_size(theme::font_size()))
-                    .child(Textarea::new(&row.env).bg(theme::input_bg()).text_size(theme::font_size()))
+                    .child(Input::new(&row.args).bg(theme::input_bg()).id(ui::eid("settings-mcp-args", ix)).aria_label("Arguments").small().text_size(theme::font_size()))
+                    .child(Textarea::new(&row.env).aria_label("Environment variables").bg(theme::input_bg()).text_size(theme::font_size()))
                     .into_any_element()
             })
             .collect();
@@ -1953,7 +1960,7 @@ impl SettingsDialog {
                             .on_click(move |_, _, cx| cx.reveal_path(&open_dir)),
                     )
                     .child(
-                        ui::icon_button(ui::eid("settings-skill-delete", ix), assets::ICON_TRASH, false)
+                        ui::icon_button(ui::eid("settings-skill-delete", ix), assets::ICON_TRASH, false).aria_label(format!("Delete {}", skill.name))
                             .on_click(cx.listener(move |this, _, window, cx| this.delete_skill(remove_dir.clone(), window, cx))),
                     )
                     .into_any_element()
@@ -1966,7 +1973,7 @@ impl SettingsDialog {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().w(px(240.)).child(Input::new(&self.new_skill_name).bg(theme::input_bg()).id("settings-skill-name").h(px(30.)).text_size(theme::font_size())))
+            .child(div().w(px(240.)).child(Input::new(&self.new_skill_name).bg(theme::input_bg()).id("settings-skill-name").aria_label("Name of the skill").h(px(30.)).text_size(theme::font_size())))
             .child(
                 ui::button("settings-skill-create", "Create skill", ui::ButtonKind::Secondary, false)
                     .on_click(cx.listener(|this, _, window, cx| this.create_skill(window, cx))),

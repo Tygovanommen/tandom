@@ -3,12 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::agent::Provider;
 
+use crate::access::Explained as _;
 use super::Shell;
 use crate::claude_panel::{self, logic, SessionRow};
 use crate::theme::px;
@@ -78,6 +78,8 @@ impl Shell {
             let (fold_dir, show_dir) = (ticket.dir.clone(), ticket.dir.clone());
             rows.push(
                 ui::fade_row(ui::eid("sessions-worktree", ix), theme::hover())
+                    .aria_label(ticket.name.clone())
+                    .aria_expanded(!folded)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -89,8 +91,8 @@ impl Shell {
                     .rounded(theme::radius())
                     .cursor_pointer()
                     .child(
-                        div()
-                            .id(ui::eid("sessions-fold", ix))
+                        ui::clickable(ui::eid("sessions-fold", ix))
+                            .aria_label(if folded { "Show its sessions" } else { "Hide its sessions" })
                             .flex_none()
                             .p(px(2.))
                             .child(ui::glyph(if folded { assets::ICON_CHEVRON_RIGHT } else { assets::ICON_CHEVRON_DOWN }, px(10.), theme::muted()))
@@ -129,6 +131,7 @@ impl Shell {
                         let dir = ticket.dir.clone();
                         rows.push(
                             session_row(ui::eid(&format!("sessions-saved-{ix}"), at), false)
+                                .aria_label(title.clone())
                                 .child(div().pt(px(2.)).child(ui::status(ui::Status::Idle, px(13.))))
                                 .child(div().flex_1().min_w_0().truncate().child(title))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -149,6 +152,8 @@ impl Shell {
             let title = past.title.clone();
             let when = logic::ago(now, past.modified_unix);
             ui::fade_row(ui::eid("sessions-earlier", ix), theme::hover())
+                .aria_label(title.clone())
+                .aria_description(when.clone())
                 .flex()
                 .items_center()
                 .gap(px(9.))
@@ -184,7 +189,7 @@ impl Shell {
                             .rounded(theme::radius())
                             .cursor_pointer()
                             .child(ui::glyph(assets::ICON_PLUS, theme::tool_icon(), theme::text()))
-                            .tooltip(|window, cx| Tooltip::new("New session in this worktree").build(window, cx))
+                            .explain("New session in this worktree")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(view) = this.active_view() {
                                     view.claude.update(cx, |panel, cx| panel.new_tab(window, cx));
@@ -225,7 +230,7 @@ impl Shell {
             .group_hover("session", |s| s.visible())
             .hover(|s| s.bg(theme::border_popover()))
             .child(ui::glyph(assets::ICON_CLOSE, px(12.), theme::text_soft()))
-            .tooltip(|window, cx| Tooltip::new("Close session").build(window, cx))
+            .explain("Close session")
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 if let Some(view) = this.views.get(&close_dir) {
@@ -233,6 +238,9 @@ impl Shell {
                 }
             }));
         session_row(id("sessions-row"), selected)
+            .aria_label(session.title.clone())
+            .aria_description(session.line.clone())
+            .aria_selected(selected)
             .group("session")
             .relative()
             .child(div().pt(px(2.)).child(ui::status(session.status, px(13.))))
@@ -312,7 +320,7 @@ impl Shell {
                         .child(div().flex_1().text_color(theme::text_soft()).child("Context"))
                         .child(claude_panel::meter(fraction, px(56.)))
                         .child(logic::percent(fraction))
-                        .tooltip(move |window, cx| Tooltip::new(words.clone()).build(window, cx))
+                        .explain(words.clone())
                 })),
         )
     }

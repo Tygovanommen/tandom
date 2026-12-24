@@ -19,7 +19,6 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::input::{Enter, Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -27,6 +26,7 @@ use tandom_core::api::{
     self, Forge, LineSide, NewLineComment, PickKind, PrState, PullAction, PullChanges, PullCheck, PullChecks, PullDetails, PullThread, ReviewerState,
 };
 
+use crate::access::Explained as _;
 use crate::claude_contract::Capture;
 use crate::file_tree::RepoRoot;
 use crate::theme::px;
@@ -585,7 +585,7 @@ impl PullView {
                 .flex_col()
                 .gap(px(6.))
                 .w_full()
-                .child(ui::clickable(SharedString::from(format!("pull-text-{name}"))).child(Textarea::new(&composer.input).text_size(theme::font_size()).bg(theme::input_bg()).disabled(self.busy.is_some())))
+                .child(ui::clickable(SharedString::from(format!("pull-text-{name}"))).child(Textarea::new(&composer.input).aria_label("Comment").text_size(theme::font_size()).bg(theme::input_bg()).disabled(self.busy.is_some())))
                 .child(
                     div()
                         .flex()
@@ -652,7 +652,7 @@ impl PullView {
                 row.child(div().flex_none().text_color(theme::muted()).child("Resolved")).child(
                     quiet_icon(id("fold"), if folded { assets::ICON_CHEVRON_RIGHT } else { assets::ICON_CHEVRON_DOWN })
                         .mr(px(-6.))
-                        .tooltip(move |window, cx| Tooltip::new(if folded { "Show" } else { "Hide" }).build(window, cx))
+                        .explain(if folded { "Show" } else { "Hide" })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.unfolded.remove(&toggled) {
                                 this.unfolded.insert(toggled.clone());
@@ -796,7 +796,7 @@ impl PullView {
         let (labels, split) = (of.supports(PickKind::Labels), self.mode == DiffMode::Split);
         let close = if of.pull.forge == Forge::Bitbucket { "Decline…" } else { "Close…" };
         let link = of.pull.url.clone();
-        let more = ui::MenuTrigger(quiet_icon("pull-more", assets::ICON_MORE).tooltip(|window, cx| Tooltip::new("More").build(window, cx))).dropdown_menu_with_anchor(
+        let more = ui::MenuTrigger(quiet_icon("pull-more", assets::ICON_MORE).opens_popover().explain("More")).dropdown_menu_with_anchor(
             Anchor::TopRight,
             move |menu, window, _| {
                 let item = |label: &str, run: MenuAction| {
@@ -846,7 +846,7 @@ impl PullView {
             .child({
                 let (url, host) = (of.pull.url.clone(), of.pull.forge.label());
                 quiet_icon("pull-web", assets::ICON_EXTERNAL)
-                    .tooltip(move |window, cx| Tooltip::new(format!("Open on {host}")).build(window, cx))
+                    .explain(format!("Open on {host}"))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(PullViewEvent::OpenUrl(url.clone()))))
             })
             .child(more)
@@ -934,6 +934,7 @@ impl PullView {
         let tab = |id: &'static str, page: Page, label: &'static str, count: Option<(String, Hsla)>, cx: &mut Context<Self>| {
             let on = self.page == page;
             ui::clickable(id)
+                .tab(label, on)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -978,7 +979,7 @@ impl PullView {
                     .size(px(26.))
                     .rounded(theme::radius())
                     .cursor_pointer()
-                    .tooltip(|window, cx| Tooltip::new("Refresh").build(window, cx))
+                    .explain("Refresh")
                     .child(self.spin.icon("pull-reload-spin", ui::glyph(assets::ICON_RELOAD, px(14.), theme::muted()), cx))
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             )
@@ -995,8 +996,8 @@ impl PullView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(Input::new(title).text_size(theme::font_size()).bg(theme::input_bg()).id("pull-edit-title").disabled(busy))
-                    .child(ui::clickable("pull-edit-body").child(Textarea::new(body).text_size(theme::font_size()).bg(theme::input_bg()).disabled(busy)))
+                    .child(Input::new(title).text_size(theme::font_size()).bg(theme::input_bg()).id("pull-edit-title").aria_label("Title").disabled(busy))
+                    .child(ui::clickable("pull-edit-body").child(Textarea::new(body).aria_label("Description").text_size(theme::font_size()).bg(theme::input_bg()).disabled(busy)))
                     .child(
                         div()
                             .flex()
@@ -1037,7 +1038,7 @@ impl PullView {
                     .child(div().flex().items_center().h(px(24.)).child(heading("Description")).child(div().flex_1()).when(!editing, |row| {
                         row.child(
                             quiet_icon("pull-edit", assets::ICON_PENCIL)
-                                .tooltip(|window, cx| Tooltip::new("Edit the title and description").build(window, cx))
+                                .explain("Edit the title and description")
                                 .on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx))),
                         )
                     }))
@@ -1190,6 +1191,7 @@ impl PullView {
             let counts = files.iter().find(|f| f.path().as_ref() == file.path).map(|f| (f.additions(), f.deletions()));
             let path = file.path.clone();
             ui::clickable(ui::eid("pull-file", ix))
+                .aria_label(file.path.clone())
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -1335,7 +1337,7 @@ impl PullView {
                 .when(!url.is_empty(), |row| {
                     row.child(
                         quiet_icon(ui::eid("pull-check-web", ix), assets::ICON_EXTERNAL)
-                            .tooltip(|window, cx| Tooltip::new("Open its web page").build(window, cx))
+                            .explain("Open its web page")
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(PullViewEvent::OpenUrl(url.clone())))),
                     )
                 })

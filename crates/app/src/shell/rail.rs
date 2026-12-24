@@ -11,9 +11,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::Workspace;
 
+use crate::access::Explained as _;
 use super::title_bar::badge;
 use super::{BottomTool, Menu, Shell};
-use gpui_kit::component::tooltip::Tooltip;
 use crate::theme::px;
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
@@ -85,6 +85,8 @@ impl Shell {
                 .text_size(px(10.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .active(|s| s.opacity(0.85))
+                .aria_label(if self.workspace_unread(ws) { format!("Workspace {}, Claude finished", ws.name) } else { format!("Workspace {}", ws.name) })
+                .aria_selected(is_active)
                 .child(ui::initials(&ws.name))
                 // The ring of the active workspace: a 2 px gap in the ground colour, then the accent.
                 .when(is_active, |b| {
@@ -225,7 +227,7 @@ impl Shell {
                             // and Clone repository.
                             .child(
                                 tool("rail-add", assets::ICON_PLUS)
-                                    .tooltip(|window, cx| Tooltip::new("Open a workspace").build(window, cx))
+                                    .explain("Open a workspace")
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Menu::AllWorkspaces, window, cx))),
                             ),
                     )
@@ -239,7 +241,7 @@ impl Shell {
                 tool("toggle-terminal-panel", assets::ICON_TERMINAL)
                     .mt(px(4.))
                     .when(!self.state.agentic_mode && self.state.terminal_open && self.bottom == BottomTool::Terminal, |b| b.bg(theme::raised()))
-                    .tooltip(|window, cx| Tooltip::new("Terminal").build(window, cx))
+                    .explain("Terminal")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_terminal_panel(window, cx))),
             ))
             // PhpStorm's Git tool window, in the same place at the bottom: one of the two shows.
@@ -247,11 +249,12 @@ impl Shell {
                 tool("toggle-git-panel", assets::ICON_GIT_BRANCH)
                     .mt(px(10.))
                     .when(!self.state.agentic_mode && self.state.terminal_open && self.bottom == BottomTool::Git, |b| b.bg(theme::raised()))
-                    .tooltip(|window, cx| Tooltip::new("Git").build(window, cx))
+                    .explain("Git")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_git_panel(window, cx))),
             ))
             .child(
                 tool("settings", assets::ICON_GEAR)
+                    .aria_label("Settings")
                     .mt(px(if has_ticket { 10. } else { 4. })).mb(px(6.))
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
@@ -336,17 +339,19 @@ impl Shell {
             .when(Self::can_edit_workspace(ws), |menu| {
                 menu.child(
                     ui::menu_row("rail-edit", false)
+                        .aria_label("Edit workspace…")
                         .child(div().flex_1().child("Edit workspace…"))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_edit_workspace(ws_ix, window, cx))),
                 )
             })
             .child(
                 ui::menu_row("rail-close", false)
+                    .aria_label("Close workspace")
                     .child(div().flex_1().child("Close"))
                     .child(ui::menu_hint(if self.state.folders.contains(&ws.root) { "forgets the folder" } else { "removes it from the rail" }))
                     .on_click(cx.listener(move |this, _, window, cx| this.request_close_workspace(ws_ix, window, cx))),
             );
-        Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(ui::pop_in("rail-menu", menu))).with_priority(1))
+        Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(ui::pop_menu("rail-menu", menu))).with_priority(1))
     }
 }
 

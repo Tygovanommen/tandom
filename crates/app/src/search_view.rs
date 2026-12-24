@@ -291,9 +291,25 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
     }
 }
 
+/// A result in words, for a screen reader.
+pub fn said(row: &SearchRow, results: &SearchResults, repo_names: &[String]) -> String {
+    let place = |rel: &str, root: usize| match repo_names.get(root).filter(|_| repo_names.len() > 1) {
+        Some(repo) => format!("{rel}, {repo}"),
+        None => rel.to_string(),
+    };
+    let said = match row {
+        SearchRow::Header(label) | SearchRow::Info(label) => Some(label.to_string()),
+        SearchRow::File(ix) => results.files.get(*ix).map(|hit| place(&hit.rel, hit.root)),
+        SearchRow::Class(ix) => results.classes.get(*ix).map(|hit| format!("{}, {}", hit.name, place(&hit.rel, hit.root))),
+        SearchRow::TextFile(ix) => results.text.get(*ix).map(|hit| place(&hit.rel, hit.root)),
+        SearchRow::Text(ix) => results.text.get(*ix).map(|hit| format!("{}, line {}, {}", hit.preview, hit.line, place(&hit.rel, hit.root))),
+    };
+    said.unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SearchResults, SearchRow};
+    use super::{said, SearchResults, SearchRow};
     use std::path::PathBuf;
     use tandom_core::search::{ClassHit, ClassKind, FileHit, TextHit};
 
@@ -325,6 +341,16 @@ mod tests {
             preview: "x".into(),
             preview_match: 0..1,
         }
+    }
+
+    #[test]
+    fn results_in_words() {
+        let results = SearchResults { files: vec![file("src/a.rs")], text: vec![text("src/b.rs", 7)], ..Default::default() };
+        let repos = ["api".to_string(), "web".to_string()];
+        assert_eq!(said(&SearchRow::File(0), &results, &repos[..1]), "src/a.rs");
+        assert_eq!(said(&SearchRow::File(0), &results, &repos), "src/a.rs, api");
+        assert_eq!(said(&SearchRow::Text(0), &results, &repos), "x, line 7, src/b.rs, api");
+        assert_eq!(said(&SearchRow::File(9), &results, &repos), "");
     }
 
     #[test]

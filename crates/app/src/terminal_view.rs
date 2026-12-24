@@ -16,6 +16,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use tandom_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, ScreenLink, SelectionKind, Terminal, TerminalEvent, TerminalOptions};
 
+use gpui_kit::prelude::FluentBuilder as _;
 use crate::theme::px;
 use crate::{theme, ui};
 
@@ -597,8 +598,13 @@ fn paint_screen(
     }
 }
 
+/// How many lines of output a screen reader gets.
+const SAID_LINES: usize = 60;
+
 impl Render for TerminalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The screen is painted, not made of elements: a screen reader gets the last lines as text.
+        let said = window.is_a11y_active().then(|| self.recent_text(SAID_LINES).unwrap_or_default());
         let body = match &self.error {
             Some(error) => div()
                 .size_full()
@@ -613,6 +619,9 @@ impl Render for TerminalView {
         };
         div()
             .id("terminal")
+            .role(Role::MultilineTextInput)
+            .aria_label("Terminal")
+            .when_some(said, |terminal, said| terminal.aria_value(said))
             .key_context("Terminal")
             .track_focus(&self.focus)
             .size_full()

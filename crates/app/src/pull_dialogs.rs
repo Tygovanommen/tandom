@@ -5,19 +5,19 @@
 use std::path::PathBuf;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, MergeMethod, OpenPull, Person, PickKind, PrState, PullAction, PullChecks, PullDetails, PullRequest, RepoChoice, RepoKind, ReviewerState, SetupRun, Workspace};
 
+use crate::access::{self, Explained as _};
 use crate::file_tree::RepoRoot;
 use crate::pull_view::{check_status, state_pill};
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
 fn note(text: impl Into<SharedString>, color: Hsla) -> Div {
-    div().text_size(theme::font_small()).text_color(color).child(text.into())
+    div().text_size(theme::font_small()).text_color(color).child(access::prose(text))
 }
 
 // ----- reviewers, assignees, labels ------------------------------------------------------------------
@@ -96,7 +96,7 @@ impl Render for PickDialog {
             .collect();
         let none = shown.is_empty() && self.all.is_some();
         let rows = shown.into_iter().enumerate().map(|(ix, (person, on))| {
-            ui::checkbox(ui::eid("pick", ix), on, div().child(person.name.clone())).px(px(8.)).py(px(4.)).on_click(cx.listener(move |this, _, _, cx| {
+            ui::checkbox(ui::eid("pick", ix), on, person.name.clone(), div().child(person.name.clone())).px(px(8.)).py(px(4.)).on_click(cx.listener(move |this, _, _, cx| {
                 if on {
                     this.chosen.retain(|p| p.id != person.id);
                 } else {
@@ -109,7 +109,7 @@ impl Render for PickDialog {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(Input::new(&self.search).text_size(theme::font_size()).bg(theme::input_bg()).id("pick-search"))
+            .child(Input::new(&self.search).text_size(theme::font_size()).bg(theme::input_bg()).id("pick-search").aria_label("Search"))
             .child(
                 ui::well()
                     .id("pick-list")
@@ -321,7 +321,7 @@ impl Render for MergeDialog {
                     .justify_center()
                     .size(px(20.))
                     .rounded(px(5.))
-                    .map(|b| if off { b.opacity(0.4) } else { b.cursor_pointer() })
+                    .map(|b| if off { b.opacity(0.4).unusable(true) } else { b.cursor_pointer() })
                     .child(ui::glyph(icon, px(12.), theme::text_soft()))
             };
             ui::box_row()
@@ -335,12 +335,12 @@ impl Render for MergeDialog {
                             .gap(px(2.))
                             .child(
                                 arrow("merge-up", assets::ICON_ARROW_UP, running || ix == 0)
-                                    .tooltip(|window, cx| Tooltip::new("Merge earlier").build(window, cx))
+                                    .explain("Merge earlier")
                                     .when(!running && ix > 0, |b| b.on_click(cx.listener(move |this, _, _, cx| this.move_row(ix, true, cx)))),
                             )
                             .child(
                                 arrow("merge-down", assets::ICON_ARROW_DOWN, running || ix + 1 == count)
-                                    .tooltip(|window, cx| Tooltip::new("Merge later").build(window, cx))
+                                    .explain("Merge later")
                                     .when(!running && ix + 1 < count, |b| b.on_click(cx.listener(move |this, _, _, cx| this.move_row(ix, false, cx)))),
                             ),
                     )
@@ -349,6 +349,7 @@ impl Render for MergeDialog {
                     ui::checkbox(
                         ui::eid("merge-row", ix),
                         row.picked,
+                        format!("{} {}, {}. {line}", row.pull.reference(), row.pull.title, row.repo.name),
                         div()
                             .flex()
                             .flex_col()
@@ -382,6 +383,9 @@ impl Render for MergeDialog {
                     line.child(div().flex().flex_none().gap(px(2.)).p(px(2.)).rounded(theme::radius()).bg(theme::input_bg()).children(methods.into_iter().map(|one| {
                         let on = one == method;
                         ui::clickable(SharedString::from(format!("merge-method-{ix}-{}", one.label())))
+                        .role(Role::RadioButton)
+                        .aria_toggled(on.into())
+                        .unusable(running)
                             .flex()
                             .items_center()
                             .h(px(24.))
@@ -418,14 +422,14 @@ impl Render for MergeDialog {
         ui::dialog_body()
             .when(several, |col| col.child(div().text_color(theme::text_soft()).child("Merged from top to bottom. It stops at the first one that fails.")))
             .child(ui::rows_box(rows))
-            .child(ui::checkbox("merge-delete-branch", self.delete_branch, div().child("Delete the branch on the host")).when(!running, |check| {
+            .child(ui::checkbox("merge-delete-branch", self.delete_branch, "Delete the branch on the host", div().child("Delete the branch on the host")).when(!running, |check| {
                 check.on_click(cx.listener(|this, _, _, cx| {
                     this.delete_branch = !this.delete_branch;
                     cx.notify();
                 }))
             }))
             .when(may_wait, |col| {
-                col.child(ui::checkbox("merge-auto", waits, div().child("Let the host merge it once its requirements are met")).when(!running && !forced, |check| {
+                col.child(ui::checkbox("merge-auto", waits, "Let the host merge it once its requirements are met", div().child("Let the host merge it once its requirements are met")).when(!running && !forced, |check| {
                     check.on_click(cx.listener(|this, _, _, cx| {
                         this.auto = !this.auto;
                         cx.notify();
@@ -603,6 +607,9 @@ impl Render for OpenPullsDialog {
             let place = if several { format!("{} · ", repo.name) } else { String::new() };
             let who = if pull.mine { "you".to_string() } else { pull.author.clone() };
             ui::menu_row(ui::eid("open-pull", ix), false)
+                .role(Role::Button)
+                .aria_label(format!("{} {}", pull.pull.reference(), pull.pull.title))
+                .aria_description(format!("{place}{who}, {}", pull.pull.status_line()))
                 .h_auto()
                 .py(px(6.))
                 .child(ui::glyph(assets::ICON_PULL_REQUEST, px(14.), color))
@@ -618,7 +625,7 @@ impl Render for OpenPullsDialog {
                 .when(pull.pull.checks != PullChecks::None, |row| row.child(ui::status(check_status(pull.pull.checks), px(12.))))
                 .child(
                     ui::small_button(ui::eid("open-pull-worktree", ix), "Worktree")
-                        .tooltip(|window, cx| Tooltip::new("Check its branch out in a worktree of its own").build(window, cx))
+                        .explain("Check its branch out in a worktree of its own")
                         .when(busy, |b| b.opacity(0.5))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -646,7 +653,7 @@ impl Render for OpenPullsDialog {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(Input::new(&self.search).text_size(theme::font_size()).bg(theme::input_bg()).id("open-pulls-search"))
+            .child(Input::new(&self.search).text_size(theme::font_size()).bg(theme::input_bg()).id("open-pulls-search").aria_label("Search"))
             .child(
                 div()
                     .flex()

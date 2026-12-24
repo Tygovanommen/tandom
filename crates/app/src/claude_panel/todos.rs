@@ -13,8 +13,9 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use tandom_core::api::{Todo, TodoList, TodoStatus};
 
+use crate::access::Explained as _;
 use super::session::Session;
-use super::{on_raised, tip, ClaudePanel};
+use super::{on_raised, ClaudePanel};
 use crate::theme::{self, px};
 use crate::ui;
 
@@ -51,6 +52,8 @@ impl ClaudePanel {
         let fold_id = format!("claude-todos-header-{key}");
         let fold = h_flex().id(SharedString::from(fold_id.clone())).flex_1().min_w_0().gap_2().h(px(24.)).px(px(6.)).rounded(px(4.)).cursor_pointer();
         let fold = on_raised(fold, &fold_id)
+            .aria_label(title(todos, folded))
+            .aria_expanded(!folded)
             .child(div().w(px(12.)).flex_none().flex().justify_center().child(marker))
             .child(div().flex_1().min_w_0().truncate().text_size(theme::font_small()).text_color(theme::text_soft()).child(title(todos, folded)))
             .child(Icon::new(if folded { IconName::ChevronUp } else { IconName::ChevronDown }).xsmall().flex_none().text_color(theme::muted()))
@@ -64,7 +67,7 @@ impl ClaudePanel {
         let hide = h_flex().id(SharedString::from(hide_id.clone())).flex_none().size(px(24.)).justify_center().rounded(px(4.)).cursor_pointer().text_color(theme::muted());
         let hide = on_raised(hide, &hide_id)
             .child(Icon::new(IconName::Close).xsmall())
-            .tooltip(tip("Hide the task list"))
+            .explain("Hide the task list")
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(session) = this.session_mut(key) {
                     session.todos.clear();
@@ -156,7 +159,7 @@ fn render_row(key: u64, ix: usize, todo: &Todo, running: bool) -> AnyElement {
         .when(running && todo.status == TodoStatus::InProgress, |row| row.font_weight(FontWeight::MEDIUM))
         .child(div().w(px(12.)).flex_none().flex().justify_center().child(mark))
         .child(div().flex_1().min_w_0().truncate().text_color(colour).child(todo.label().to_string()))
-        .tooltip(tip(todo.text.clone()))
+        .explain(todo.text.clone())
         .into_any_element()
 }
 

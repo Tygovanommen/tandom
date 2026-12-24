@@ -86,10 +86,7 @@ pub fn generate(
     provider: Provider,
     system_prompt: &str,
 ) -> Result<String, String> {
-    let program = match provider {
-        Provider::Claude => env::find("claude").ok_or_else(|| claude::NOT_FOUND.to_string())?,
-        Provider::Codex => crate::codex::find_program().ok_or_else(|| crate::codex::NOT_FOUND.to_string())?,
-    };
+    let program = provider.find_program().ok_or_else(|| provider.not_found())?;
     generate_with(&program, &[], repos, amend, connection, provider, system_prompt)
 }
 
@@ -111,11 +108,15 @@ pub fn generate_with(
     let prompt = build_prompt(&repos, amend);
     let system_prompt = if system_prompt.trim().is_empty() { SYSTEM_PROMPT } else { system_prompt };
     match provider {
-        Provider::Claude => {
-            let out = run_cli(program, pre_args, &first.dir, &prompt, connection, system_prompt)?;
+        Provider::Claude | Provider::DeepSeek => {
+            let out = run_cli(program, pre_args, &first.dir, &prompt, provider, connection, system_prompt)?;
             parse_output(&out)
         }
         Provider::Codex => run_codex_cli(program, pre_args, &first.dir, &prompt, system_prompt),
+        Provider::Copilot | Provider::Kimi | Provider::Antigravity => {
+            let answer = crate::acp::ask_once(provider, Some(program), &format!("{system_prompt}\n\n{prompt}"), TIMEOUT)?;
+            Some(clean_message(&answer)).filter(|message| !message.is_empty()).ok_or_else(|| format!("{} returned an empty message.", provider.name()))
+        }
     }
 }
 
@@ -246,6 +247,7 @@ fn run_cli(
     pre_args: &[OsString],
     cwd: &Path,
     prompt: &str,
+    provider: Provider,
     connection: ClaudeConnection,
     system_prompt: &str,
 ) -> Result<String, String> {
@@ -253,9 +255,7 @@ fn run_cli(
     cmd.args(pre_args)
         .args(cli_args(system_prompt))
         .current_dir(cwd);
-    for name in claude::env_to_remove(connection) {
-        cmd.env_remove(name);
-    }
+    claude::apply_account(&mut cmd, provider, connection)?;
     let done = proc::run(cmd, Some(prompt.as_bytes().to_vec()), TIMEOUT).map_err(|e| format!("Could not start Claude: {e}"))?;
     let Some(status) = done.status else {
         return Err(format!("Claude took longer than {} seconds; try again.", TIMEOUT.as_secs()));

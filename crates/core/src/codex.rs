@@ -768,7 +768,7 @@ impl Session {
 
     /// A no-op: Codex always runs with `approval_policy="never"` (see the module docs), so it
     /// never sends a `PermissionRequest` for this to answer. Exists only so
-    /// [`crate::api::ClaudeSession`]'s `both!` macro has a matching method on both variants.
+    /// [`crate::api::ClaudeSession`]'s `each!` macro has a matching method on every variant.
     pub fn respond_permission(&self, _request_id: &str, _allow: bool, _input: &Value) {}
 
     /// A no-op, like [`Self::respond_permission`]: Codex never asks questions.

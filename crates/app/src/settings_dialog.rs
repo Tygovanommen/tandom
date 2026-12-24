@@ -512,7 +512,7 @@ impl SettingsDialog {
         cx.spawn(async move |this, cx| {
             let models = cx
                 .background_spawn(async move {
-                    api::refresh_claude_models(&options, false);
+                    api::refresh_models(&options, false);
                     Provider::ALL.into_iter().map(|p| (p, api::models_for(p))).collect()
                 })
                 .await;
@@ -554,7 +554,6 @@ impl SettingsDialog {
     /// on the right whether it is the latest, with an Update button when the way to update this
     /// copy is known.
     fn agent_row(&self, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
-        let name = provider.cli_name();
         let quiet = |text: SharedString| hint(text, theme::muted()).flex_none().into_any_element();
         let Some(cli) = self.clis.iter().find(|cli| cli.provider == provider).and_then(|cli| cli.installed.as_ref().map(|found| (found, &cli.latest)))
         else {
@@ -562,8 +561,13 @@ impl SettingsDialog {
         };
         let (found, latest) = cli;
         let Some(program) = &found.program else {
-            return self.cli_row_with(provider, format!("{name} is not installed.").into(), quiet("".into()), cx);
+            return self.cli_row_with(provider, provider.not_found().into(), quiet("".into()), cx);
         };
+        // it runs in Claude Code, whose own row has the version and the update
+        if provider == Provider::DeepSeek {
+            let about = if api::deepseek_ready() { "Runs in Claude Code, with your DeepSeek API key" } else { provider.sign_in_hint() };
+            return self.cli_row_with(provider, about.into(), quiet("".into()), cx);
+        }
         // the home folder as `~`: shorter, and the path is only there to tell two copies apart
         let place = dirs::home_dir()
             .and_then(|home| program.strip_prefix(home).ok().map(|rest| format!("~/{}", rest.display())))
@@ -1618,7 +1622,11 @@ impl SettingsDialog {
 
         let agents = Provider::ALL.into_iter().map(|provider| self.agent_row(provider, cx)).collect();
         let mut cards = vec![card("Agents", &self.query, accent, agents)];
-        for provider in Provider::ALL {
+        // an agent that is not installed has only its row above
+        let missing = |provider: Provider| {
+            self.clis.iter().any(|cli| cli.provider == provider && cli.installed.as_ref().is_some_and(|found| found.program.is_none()))
+        };
+        for provider in Provider::ALL.into_iter().filter(|p| *p == claude.provider || !missing(*p)) {
             cards.push(self.agent_card(provider, cx));
         }
         cards.push(card(
@@ -1719,8 +1727,8 @@ impl SettingsDialog {
                             })
                         })
                     }
-                    // Codex: its own flat list, Default included
-                    Provider::Codex => models.iter().cloned().fold(menu, |menu, choice| {
+                    // the others: a flat list, Default included
+                    _ => models.iter().cloned().fold(menu, |menu, choice| {
                         let chosen = choice.id.clone();
                         menu.item(
                             PopupMenuItem::new(choice.label).checked(current == choice.id).on_click(store!(chosen)),

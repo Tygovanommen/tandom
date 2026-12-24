@@ -518,7 +518,8 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(CLI_CHECK_AFTER).await;
             loop {
-                for provider in api::Provider::ALL {
+                // DeepSeek runs in Claude Code, which is in the list itself
+                for provider in api::Provider::ALL.into_iter().filter(|p| *p != api::Provider::DeepSeek) {
                     let Ok(enabled) = this.read_with(cx, |this, _| this.state.ui.check_updates) else {
                         return; // the window is gone
                     };

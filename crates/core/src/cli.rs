@@ -59,17 +59,18 @@ pub enum UpdateWay {
 /// The npm package a CLI is published as; its `latest` tag is the newest release.
 fn package(provider: Provider) -> &'static str {
     match provider {
-        Provider::Claude => "@anthropic-ai/claude-code",
+        Provider::Claude | Provider::DeepSeek => "@anthropic-ai/claude-code",
         Provider::Codex => "@openai/codex",
+        Provider::Copilot => "@github/copilot",
+        Provider::Kimi => "@moonshot-ai/kimi-code",
+        // not on npm: see `latest`
+        Provider::Antigravity => "",
     }
 }
 
 /// *blocking* (runs the CLI's `--version`). The CLI of `provider` as found on this computer.
 pub fn installed(provider: Provider) -> InstalledCli {
-    let program = match provider {
-        Provider::Claude => env::find("claude"),
-        Provider::Codex => crate::codex::find_program(),
-    };
+    let program = provider.find_program();
     let version = program.as_deref().and_then(|program| {
         let (ok, out, _) = run(program, ["--version"], VERSION_TIMEOUT);
         ok.then(|| version_in(&out)).flatten()
@@ -111,12 +112,26 @@ pub fn latest(provider: Provider) -> Result<String, String> {
     let Some(curl) = env::find("curl") else {
         return Err("curl is not installed".to_string());
     };
-    let url = format!("https://registry.npmjs.org/{}/latest", package(provider));
+    let url = match provider {
+        Provider::Antigravity => ACP_REGISTRY.to_string(),
+        _ => format!("https://registry.npmjs.org/{}/latest", package(provider)),
+    };
     let (ok, out, err) = run(&curl, ["-fsSL", "-H", "Accept: application/json", "-H", "User-Agent: Tandom", &url], LATEST_TIMEOUT);
     if !ok {
         return Err(format!("Could not look up the latest {name}: {}", first_line(&err)));
     }
-    latest_in(&out).ok_or_else(|| format!("Could not look up the latest {name}: the answer names no version"))
+    let found = if provider == Provider::Antigravity { listed_in(&out, "antigravity-acp") } else { latest_in(&out) };
+    found.ok_or_else(|| format!("Could not look up the latest {name}: the answer names no version"))
+}
+
+/// The list of agents that speak the Agent Client Protocol, with the latest version of each.
+const ACP_REGISTRY: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+
+/// The version of agent `id` in [`ACP_REGISTRY`]'s answer.
+fn listed_in(json: &str, id: &str) -> Option<String> {
+    let registry: Value = serde_json::from_str(json).ok()?;
+    let agent = registry.get("agents")?.as_array()?.iter().find(|agent| agent.get("id").and_then(Value::as_str) == Some(id))?;
+    latest_in(&agent.to_string())
 }
 
 /// The `version` of a package manifest as the npm registry gives it.
@@ -131,7 +146,7 @@ fn latest_in(json: &str) -> Option<String> {
 pub fn version_in(output: &str) -> Option<String> {
     output
         .split_whitespace()
-        .map(|word| word.trim_start_matches(['v', 'V']))
+        .map(|word| word.trim_start_matches(['v', 'V']).trim_end_matches(['.', ',']))
         .find(|word| word.starts_with(|c: char| c.is_ascii_digit()) && word.contains('.') && parse_version(word).is_some())
         .map(String::from)
 }
@@ -141,11 +156,18 @@ pub fn update_available(installed: &str, latest: &str) -> bool {
     is_newer(latest, installed)
 }
 
-/// How the copy at `program` (links followed) is updated. Claude Code updates itself however it
-/// was installed. Codex has no such command: the folder it is in tells who installed it.
+/// How the copy at `program` (links followed) is updated. Most CLIs update themselves however
+/// they were installed (their `--help`, 2026-12-24). Codex has no such command: the folder it is in tells who installed it.
 pub fn update_way(provider: Provider, program: &Path) -> UpdateWay {
-    if provider == Provider::Claude {
-        return UpdateWay::Command("claude update".to_string());
+    let own = match provider {
+        Provider::Claude | Provider::DeepSeek => Some("claude update"),
+        Provider::Copilot => Some("copilot update"),
+        Provider::Kimi => Some("kimi upgrade"),
+        Provider::Antigravity => Some("agy update"),
+        Provider::Codex => None,
+    };
+    if let Some(command) = own {
+        return UpdateWay::Command(command.to_string());
     }
     let parts: Vec<String> = program.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
     let has = |name: &str| parts.iter().any(|part| part == name);
@@ -179,6 +201,7 @@ mod tests {
         assert_eq!(version_in("2.1.332 (Claude Code)\n").as_deref(), Some("2.1.332"));
         assert_eq!(version_in("codex-cli 0.177.4").as_deref(), Some("0.177.4"));
         assert_eq!(version_in("codex v1.2.0-beta.3").as_deref(), Some("1.2.0-beta.3"));
+        assert_eq!(version_in("GitHub Copilot CLI 1.0.129.\nRun 'copilot update'").as_deref(), Some("1.0.129"));
         assert_eq!(version_in("command not found"), None);
         assert_eq!(version_in("build 42"), None);
         assert_eq!(version_in(""), None);
@@ -190,6 +213,13 @@ mod tests {
         assert_eq!(latest_in(r#"{"name":"x","version":"latest"}"#), None);
         assert_eq!(latest_in(r#"{"name":"x"}"#), None);
         assert_eq!(latest_in("Not found"), None);
+    }
+
+    #[test]
+    fn the_latest_version_is_read_from_the_agent_registry() {
+        let registry = r#"{"agents":[{"id":"gemini","version":"0.74.1"},{"id":"antigravity-acp","version":"1.6.2"}]}"#;
+        assert_eq!(listed_in(registry, "antigravity-acp").as_deref(), Some("1.6.2"));
+        assert_eq!(listed_in(registry, "other"), None);
     }
 
     #[test]

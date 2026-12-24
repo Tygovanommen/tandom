@@ -43,18 +43,34 @@ fn extra_dirs() -> Vec<PathBuf> {
     out
 }
 
+/// The user's DeepSeek key ([`crate::deepseek`]): the app's own environment, else the login shell's.
+pub fn deepseek_key() -> Option<OsString> {
+    let own = std::env::var_os("DEEPSEEK_API_KEY").or_else(|| {
+        path();
+        SHELL_KEY.get().cloned()
+    });
+    own.filter(|key| !key.is_empty())
+}
+
+/// `DEEPSEEK_API_KEY` as the login shell has it, asked along with the PATH.
+static SHELL_KEY: OnceLock<OsString> = OnceLock::new();
+
 /// PATH as an interactive login shell sees it (so .zshrc additions like Herd's are included).
 fn shell_path() -> Option<OsString> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     // not `command`: that one asks for the PATH this is working out
     let mut cmd = Command::new(shell);
     unblock_signals(&mut cmd);
-    cmd.args(["-ilc", "printf '__WS_PATH__%s__WS_PATH__' \"$PATH\""]);
+    cmd.args(["-ilc", "printf '__WS_PATH__%s__WS_PATH__%s__WS_KEY__' \"$PATH\" \"$DEEPSEEK_API_KEY\""]);
     let done = crate::proc::run(cmd, None, Duration::from_secs(5)).ok()?;
     done.status?;
     let out = done.out();
     let start = out.find("__WS_PATH__")? + "__WS_PATH__".len();
     let end = out[start..].find("__WS_PATH__")? + start;
+    let rest = &out[end + "__WS_PATH__".len()..];
+    if let Some(end) = rest.find("__WS_KEY__") {
+        let _ = SHELL_KEY.set(OsString::from(rest[..end].trim()));
+    }
     Some(OsString::from(&out[start..end]))
 }
 

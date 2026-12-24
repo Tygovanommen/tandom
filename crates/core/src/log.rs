@@ -201,12 +201,11 @@ pub fn diagnostics() -> String {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "not found".into());
     let last_crash = fs::read_to_string(dir().join(LAST_CRASH_FILE)).ok();
+    let agents: String = crate::agent::Provider::ALL.into_iter().filter(|p| *p != crate::agent::Provider::DeepSeek).map(|p| format!("{} CLI: {}\n", p.name(), cli(p))).collect();
     let mut out = format!(
-        "(Check this for project or client names you do not want public before you post it.)\n\nTandom {}\nSystem: {}\nGit: {git_version}\nClaude CLI: {}\nCodex CLI: {}\nLog: {}\n",
+        "(Check this for project or client names you do not want public before you post it.)\n\nTandom {}\nSystem: {}\nGit: {git_version}\n{agents}Log: {}\n",
         crate::update::CURRENT,
         platform(),
-        cli(crate::agent::Provider::Claude),
-        cli(crate::agent::Provider::Codex),
         file().display(),
     );
     if let Some(crash) = last_crash {

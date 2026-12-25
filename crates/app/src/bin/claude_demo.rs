@@ -109,6 +109,7 @@ impl Demo {
                 ClaudePanelEvent::ShowChange(path) => format!("ShowChange {}", path.display()),
                 ClaudePanelEvent::ShowCommit => "ShowCommit".to_string(),
                 ClaudePanelEvent::SaveFiles => "SaveFiles".to_string(),
+                ClaudePanelEvent::RunInTerminal { title, command } => format!("RunInTerminal title={title:?} {command}"),
                 ClaudePanelEvent::OpenFile { path, line } => format!("OpenFile {} line={line:?}", path.display()),
             };
             eprintln!("EVENT {line}");

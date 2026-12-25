@@ -28,6 +28,7 @@ A release has no function names in it, so a crash report only shows addresses. T
 
 ```bash
 scripts/symbolicate.py report.txt    # "Copy report", crash.txt or an .ips file of macOS
+scripts/symbolicate.py --slow tandom.log    # what the interface was doing when it "stood still"
 ```
 
 It downloads the symbols of the version in the report, or takes a file as its second argument, and

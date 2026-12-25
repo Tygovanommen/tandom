@@ -1432,6 +1432,10 @@ impl Shell {
                 self.show_commit_view(window, cx);
             }
             ClaudePanelEvent::OpenFile { path, line } => self.open_claude_file(dir, path, *line, window, cx),
+            ClaudePanelEvent::RunInTerminal { title, command } => {
+                self.run_in_terminal(dir, dir, title.clone(), command.clone(), window, cx);
+                self.check_agents_after_setup(dir, cx);
+            }
         }
     }
 
@@ -2383,6 +2387,29 @@ impl Shell {
         }
         terminal.update(cx, |terminal, cx| terminal.run(cwd, title, commands, window, cx));
         cx.notify();
+    }
+
+    /// The command of the terminal tab of `dir` that was just opened installs an agent or signs in to
+    /// one: when it is done, or its tab is closed, the agent picker looks again.
+    fn check_agents_after_setup(&self, dir: &Path, cx: &mut Context<Self>) {
+        const LOOK_EVERY: Duration = Duration::from_secs(1);
+        let Some((claude, tab)) = self.views.get(dir).and_then(|view| Some((view.claude.downgrade(), view.terminal.read(cx).shown()?.downgrade()))) else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            // twice in a row: between the commands of one line the shell is in front for a moment
+            let mut idle = 0;
+            while idle < 2 {
+                cx.background_executor().timer(LOOK_EVERY).await;
+                match tab.read_with(cx, |tab, _| tab.busy()) {
+                    Ok(true) => idle = 0,
+                    Ok(false) => idle += 1,
+                    Err(_) => break,
+                }
+            }
+            claude.update(cx, |claude, cx| claude.check_agents_again(cx)).ok();
+        })
+        .detach();
     }
 
     /// An agent started a command in a terminal tab of `dir`: the panel opens when that worktree

@@ -91,7 +91,7 @@ impl Provider {
                 cli_name: "DeepSeek",
                 vendor: "DeepSeek",
                 about: "DeepSeek's models in the Claude Code CLI, with a DeepSeek API key.",
-                sign_in: "Add export DEEPSEEK_API_KEY=... to your shell profile (~/.zshrc) and restart Tandom.",
+                sign_in: "Add export DEEPSEEK_API_KEY=... to your shell profile (~/.zshrc), then choose Check again in the agent menu.",
                 not_found: "DeepSeek runs in the Claude Code CLI, which was not found; install Claude Code",
             },
             Provider::Kimi => Texts {

@@ -1,32 +1,57 @@
 //! Finding programs (git, claude, zed) the way a terminal would.
 //!
 //! An app started from the Dock or Start menu gets a minimal PATH, without Homebrew, Herd, nvm or
-//! ~/.local/bin. On macOS and Linux we ask the user's login shell for its PATH once and use that for
-//! every child process.
+//! ~/.local/bin. On macOS and Linux we ask the user's login shell for its PATH and use that for
+//! every child process. It is asked once, and again when something was installed ([`read_again`]).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
-static PATH: OnceLock<OsString> = OnceLock::new();
+/// What the login shell said; `None` until it was asked.
+static SHELL: Mutex<Option<ShellEnv>> = Mutex::new(None);
+
+#[derive(Clone, Default)]
+struct ShellEnv {
+    /// The login shell's PATH plus the usual install folders.
+    path: OsString,
+    /// `DEEPSEEK_API_KEY` as the login shell has it.
+    deepseek_key: Option<OsString>,
+}
+
+/// *blocking* the first time (starts a login shell); others wait for that one.
+fn shell_env() -> ShellEnv {
+    let mut known = SHELL.lock().unwrap_or_else(|e| e.into_inner());
+    known.get_or_insert_with(|| from_shell(ask_shell())).clone()
+}
+
+/// *blocking* (starts a login shell). Asks for the PATH and the key again: a program was
+/// installed, or the shell profile changed. When the shell does not answer, all stays as it was.
+pub fn read_again() {
+    // not under the lock: the interface may want the PATH meanwhile
+    if let Some(answer) = ask_shell() {
+        let new = from_shell(Some(answer));
+        *SHELL.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
+    }
+}
 
 /// The PATH child processes get: the login shell's PATH plus the usual install folders.
-pub fn path() -> &'static OsString {
-    PATH.get_or_init(|| {
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(shell_path) = shell_path() {
-            dirs.extend(std::env::split_paths(&shell_path));
-        }
-        if let Some(current) = std::env::var_os("PATH") {
-            dirs.extend(std::env::split_paths(&current));
-        }
-        dirs.extend(extra_dirs());
-        let mut seen = std::collections::HashSet::new();
-        dirs.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.clone()));
-        std::env::join_paths(dirs).unwrap_or_default()
-    })
+pub fn path() -> OsString {
+    shell_env().path
+}
+
+fn from_shell(answer: Option<(OsString, OsString)>) -> ShellEnv {
+    let (shell_path, key) = answer.unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&shell_path).collect();
+    if let Some(current) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&current));
+    }
+    dirs.extend(extra_dirs());
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.clone()));
+    ShellEnv { path: std::env::join_paths(dirs).unwrap_or_default(), deepseek_key: Some(key).filter(|key| !key.is_empty()) }
 }
 
 fn extra_dirs() -> Vec<PathBuf> {
@@ -45,18 +70,12 @@ fn extra_dirs() -> Vec<PathBuf> {
 
 /// The user's DeepSeek key ([`crate::deepseek`]): the app's own environment, else the login shell's.
 pub fn deepseek_key() -> Option<OsString> {
-    let own = std::env::var_os("DEEPSEEK_API_KEY").or_else(|| {
-        path();
-        SHELL_KEY.get().cloned()
-    });
-    own.filter(|key| !key.is_empty())
+    std::env::var_os("DEEPSEEK_API_KEY").filter(|key| !key.is_empty()).or_else(|| shell_env().deepseek_key)
 }
 
-/// `DEEPSEEK_API_KEY` as the login shell has it, asked along with the PATH.
-static SHELL_KEY: OnceLock<OsString> = OnceLock::new();
-
-/// PATH as an interactive login shell sees it (so .zshrc additions like Herd's are included).
-fn shell_path() -> Option<OsString> {
+/// PATH and `DEEPSEEK_API_KEY` as an interactive login shell sees them (so .zshrc additions like
+/// Herd's are included).
+fn ask_shell() -> Option<(OsString, OsString)> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     // not `command`: that one asks for the PATH this is working out
     let mut cmd = Command::new(shell);
@@ -64,19 +83,20 @@ fn shell_path() -> Option<OsString> {
     cmd.args(["-ilc", "printf '__WS_PATH__%s__WS_PATH__%s__WS_KEY__' \"$PATH\" \"$DEEPSEEK_API_KEY\""]);
     let done = crate::proc::run(cmd, None, Duration::from_secs(5)).ok()?;
     done.status?;
-    let out = done.out();
-    let start = out.find("__WS_PATH__")? + "__WS_PATH__".len();
-    let end = out[start..].find("__WS_PATH__")? + start;
-    let rest = &out[end + "__WS_PATH__".len()..];
-    if let Some(end) = rest.find("__WS_KEY__") {
-        let _ = SHELL_KEY.set(OsString::from(rest[..end].trim()));
-    }
-    Some(OsString::from(&out[start..end]))
+    parse_answer(&done.out())
+}
+
+/// The profile may print something of its own before the answer.
+fn parse_answer(out: &str) -> Option<(OsString, OsString)> {
+    let (_, rest) = out.split_once("__WS_PATH__")?;
+    let (path, rest) = rest.split_once("__WS_PATH__")?;
+    let key = rest.split_once("__WS_KEY__").map_or("", |(key, _)| key.trim());
+    Some((path.into(), key.into()))
 }
 
 /// Full path of a program on the PATH above, e.g. `find("claude")`.
 pub fn find(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(path()).map(|dir| dir.join(name)).find(|candidate| is_executable(candidate))
+    std::env::split_paths(&path()).map(|dir| dir.join(name)).find(|candidate| is_executable(candidate))
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -123,6 +143,19 @@ fn unblock_signals(_cmd: &mut Command) {}
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_answer_of_the_shell_is_found_between_what_the_profile_prints() {
+        let answer = |out| parse_answer(out).map(|(path, key)| (path.into_string().unwrap(), key.into_string().unwrap()));
+        let of = |path: &str, key: &str| Some((path.to_string(), key.to_string()));
+        assert_eq!(answer("Welcome!\n__WS_PATH__/a:/b__WS_PATH__sk-1__WS_KEY__bye"), of("/a:/b", "sk-1"));
+        assert_eq!(answer("__WS_PATH__/a__WS_PATH____WS_KEY__"), of("/a", ""));
+        assert_eq!(answer("command not found"), None);
+
+        let env = from_shell(Some(("/only/here".into(), "".into())));
+        assert_eq!(std::env::split_paths(&env.path).next(), Some(PathBuf::from("/only/here")), "the shell's folders go first");
+        assert_eq!(env.deepseek_key, None);
+    }
 
     #[test]
     fn a_child_inherits_no_blocked_signal() {

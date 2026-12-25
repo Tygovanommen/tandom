@@ -588,7 +588,7 @@ fn reachable(host: &str, port: u16) -> bool {
 /// put them without adding them to it.
 fn places(engine: Engine) -> Vec<(Place, &'static str, &'static str)> {
     let home = dirs::home_dir().unwrap_or_default();
-    let mut folders: Vec<PathBuf> = std::env::split_paths(crate::env::path()).collect();
+    let mut folders: Vec<PathBuf> = std::env::split_paths(&crate::env::path()).collect();
     let mut inside = |parent: &str, starts: &[&str], then: &str| {
         let parent = parent.strip_prefix("~/").map_or_else(|| PathBuf::from(parent), |rest| home.join(rest));
         let mut found: Vec<PathBuf> = std::fs::read_dir(parent)

@@ -65,6 +65,7 @@ use tandom_core::api::{
 };
 use tandom_core::checkpoint::{self, Snapshot};
 use tandom_core::drafts::{DraftAttachment, DraftPrompt, SessionDraft};
+use tandom_core::setup::{npm, readiness, setup_step, Npm, Readiness, SetupStep};
 use tandom_core::{dev_server, weblinks};
 
 use crate::theme::px;
@@ -171,6 +172,11 @@ pub struct ClaudePanel {
     /// answered, or when it is not installed. A model the picker knows this version can not run
     /// is greyed out, instead of failing the turn with an API error.
     claude_cli_version: Option<String>,
+    /// Which agents can be used here, and what gets the others going; looked up when the panel opens and each time the agent
+    /// picker opens (one may have been installed since). Empty until the first answer.
+    agents_ready: Vec<(Provider, Readiness, Option<SetupStep>)>,
+    /// The login shell is asked again, for what was installed or set since (Check again).
+    agents_checking: bool,
     history: Vec<PastSession>,
     history_loaded: bool,
     /// The history is being read.
@@ -260,6 +266,8 @@ impl ClaudePanel {
             program: std::env::var_os("WS_CLAUDE_CLI").filter(|path| !path.is_empty()).map(PathBuf::from),
             agent_models: Vec::new(),
             claude_cli_version: None,
+            agents_ready: Vec::new(),
+            agents_checking: false,
             history: Vec::new(),
             history_loaded: false,
             history_loading: false,
@@ -305,6 +313,7 @@ impl ClaudePanel {
         panel.active = panel.ctx.active_session.filter(|ix| *ix < panel.sessions.len()).unwrap_or(0);
         panel.load_transcript_of_active(cx);
         panel.refresh_models(false, cx);
+        panel.refresh_agents(false, cx);
         panel.read_commands(cx);
         panel
     }
@@ -338,6 +347,81 @@ impl ClaudePanel {
             }
         })
         .ok();
+    }
+
+    /// Something may have been installed, or the shell profile changed: asks the login shell again
+    /// and looks which agents can be used now.
+    pub fn check_agents_again(&mut self, cx: &mut Context<Self>) {
+        if self.agents_checking {
+            return;
+        }
+        self.agents_checking = true;
+        self.notice = None;
+        self.refresh_agents(true, cx);
+        cx.notify();
+    }
+
+    /// Looks up which agents can be used here, off the UI thread. `ask_shell`: with the PATH and
+    /// the key the login shell has now.
+    fn refresh_agents(&mut self, ask_shell: bool, cx: &mut Context<Self>) {
+        let connection = self.settings.connection;
+        cx.spawn(async move |this, cx| {
+            let ready = cx
+                .background_spawn(async move {
+                    let look = |p| if stand_in(p).is_some() { Readiness::Ready } else { readiness(p, connection) };
+                    if ask_shell {
+                        tandom_core::env::read_again();
+                    }
+                    let found: Vec<_> = Provider::ALL.into_iter().map(|p| (p, look(p))).collect();
+                    // only asked when there is something to install
+                    let npm = if found.iter().any(|(_, ready)| *ready == Readiness::NotInstalled) { npm() } else { Npm::Global };
+                    found.into_iter().map(|(p, ready)| (p, ready, setup_step(p, ready, npm))).collect::<Vec<_>>()
+                })
+                .await;
+            let new = this
+                .update(cx, |this, cx| {
+                    if ask_shell {
+                        this.agents_checking = false;
+                        cx.notify();
+                    }
+                    let before = std::mem::replace(&mut this.agents_ready, ready);
+                    if this.agents_ready != before {
+                        cx.notify();
+                    }
+                    let could = |p: Provider| before.iter().any(|(other, ready, _)| *other == p && !ready.usable());
+                    this.agents_ready.iter().filter(|(p, ready, _)| ready.usable() && could(*p)).map(|(p, ..)| *p).collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if new.is_empty() {
+                return;
+            }
+            // one that was not there before: its version and its models are not known yet
+            cx.background_spawn(async move { new.into_iter().for_each(|p| drop(api::installed_cli(p))) }).await;
+            this.update(cx, |this, cx| this.refresh_models(true, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Whether `provider` can be used here; taken to be so until it was looked up.
+    fn agent_ready(&self, provider: Provider) -> (Readiness, Option<SetupStep>) {
+        self.agents_ready.iter().find(|(p, ..)| *p == provider).map_or((Readiness::Ready, None), |(_, ready, step)| (*ready, step.clone()))
+    }
+
+    /// The button beside an agent that is not ready: its command runs in a terminal tab, or its
+    /// page opens and the line above the input says what to do with it.
+    fn set_up_agent(&mut self, provider: Provider, step: &SetupStep, cx: &mut Context<Self>) {
+        self.provider_open = false;
+        match step {
+            SetupStep::Run(command) => {
+                let title = format!("Set up {}", provider.cli_name());
+                cx.emit(ClaudePanelEvent::RunInTerminal { title, command: command.clone() });
+            }
+            SetupStep::Open { url, then, .. } => {
+                self.notice = Some((*then).into());
+                cx.emit(ClaudePanelEvent::OpenLink(url.to_string()));
+            }
+        }
+        cx.notify();
     }
 
     /// The models offered for `provider`; only "Default" until they were read.
@@ -1969,7 +2053,12 @@ impl ClaudePanel {
             self.older_models = false;
         }
         match picker {
-            Picker::Provider => self.provider_open = open,
+            Picker::Provider => {
+                self.provider_open = open;
+                if open {
+                    self.refresh_agents(false, cx);
+                }
+            }
             Picker::Model => {
                 self.model_open = open;
                 if open {

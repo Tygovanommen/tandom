@@ -92,6 +92,11 @@ pub fn init(dir: &Path) {
     }));
 }
 
+/// The UUID the linker gave the running program; the symbols of a release carry the same one.
+pub fn build_id() -> Option<String> {
+    crate::crash::process_lines().lines().find_map(|line| line.strip_prefix("Build: ").map(String::from))
+}
+
 /// The text of `crash.txt`.
 fn crash_report(message: &str, place: &str, thread: &str, backtrace: &str) -> String {
     format!(

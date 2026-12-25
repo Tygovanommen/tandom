@@ -8,6 +8,10 @@ the report are downloaded from GitHub (with gh).
 Usage: scripts/symbolicate.py <report> [<Tandom-macos-arm64.dSYM.zip or .dSYM>]
 <report>: the text of "Copy report"/"Copy diagnostics", crash.txt, or an .ips file of macOS
 ("-" reads it from stdin). Needs Xcode's command line tools.
+
+       scripts/symbolicate.py --slow <tandom.log> [<symbols>]
+The same for the "slow: the interface stood still" lines of the log: the last one of each release
+in it, or with <symbols> all those of that build.
 """
 import json
 import pathlib
@@ -72,7 +76,33 @@ def symbols_file(given, version, folder):
     return found[0]
 
 
+def slow(log, given):
+    """The entries in the log on a stall, which have their addresses as `tandom+0x…`."""
+    entries = re.split(r"(?m)^(?=\d{4}-\d\d-\d\d )", pathlib.Path(log).read_text())
+    version, found = None, {}
+    for entry in entries:
+        started = re.search(r"INFO  Tandom (\S+) started", entry)
+        version = started[1] if started else version
+        build = re.search(r"slow: .*\(build (\S+)\)", entry)
+        if build:
+            found.setdefault((version, build[1]), []).append(entry)
+    for (version, build), entries in found.items():
+        with tempfile.TemporaryDirectory() as folder:
+            symbols = symbols_file(given, version, folder)
+            if build not in run("dwarfdump", "--uuid", symbols):
+                print(f"Skipped {len(entries)} of build {build} ({version}): these symbols are of another build.")
+                continue
+            text = "".join(entries if given else entries[-1:])
+            offsets = re.findall(r"tandom\+(0x[0-9a-f]+)", text)
+            if offsets:
+                names = iter(run("atos", "-arch", "arm64", "-o", symbols, "-offset", *offsets).splitlines())
+                text = re.sub(r"tandom\+0x[0-9a-f]+", lambda _: next(names), text)
+            print(subprocess.run(["c++filt"], input=text, capture_output=True, text=True).stdout or text)
+
+
 def main():
+    if sys.argv[1:2] == ["--slow"] and len(sys.argv) in (3, 4):
+        return slow(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None)
     if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
     text = sys.stdin.read() if sys.argv[1] == "-" else pathlib.Path(sys.argv[1]).read_text()

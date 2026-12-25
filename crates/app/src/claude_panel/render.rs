@@ -841,19 +841,63 @@ impl ClaudePanel {
             .when(!self.provider_open, |button| button.explain(provider_tip));
         let provider_rows = self.provider_open.then(|| {
             let rows = Provider::ALL.into_iter().enumerate().map(|(ix, choice)| {
-                ui::menu_row(("claude-provider-choice", ix), choice == provider)
-                    .aria_label(choice.cli_name())
-                    .child(provider_mark(choice, px(14.)))
-                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(choice.cli_name()))
+                // one that can not start is dimmed and says why; the button beside it sets it up
+                let (ready, step) = self.agent_ready(choice);
+                let why = match ready {
+                    Readiness::Ready => None,
+                    Readiness::NotSignedIn => Some("Not signed in"),
+                    Readiness::NoKey => Some("No API key"),
+                    Readiness::NotInstalled => Some("Not installed"),
+                };
+                let set_up = step.map(|step| {
+                    let (button, tip) = match &step {
+                        SetupStep::Run(command) => (if ready == Readiness::NotSignedIn { "Sign in" } else { "Install" }, format!("Runs in a terminal tab: {command}")),
+                        SetupStep::Open { button, url, .. } => (*button, format!("Opens {url}")),
+                    };
+                    ui::small_button(("claude-provider-setup", ix), button)
+                        .aria_label(format!("{button}: {}", choice.cli_name()))
+                        .explain(tip)
+                        .text_size(theme::font_small())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // not also a click on the row, which picks the agent
+                            cx.stop_propagation();
+                            this.set_up_agent(choice, &step, cx);
+                        }))
+                });
+                let id = ("claude-provider-choice", ix);
+                let usable = ready.usable();
+                // dimmed per part: the button in the row is not
+                let line = if usable { ui::menu_row(id, choice == provider) } else { ui::menu_row_disabled(id).opacity(1.) };
+                let dim = if usable { 1. } else { 0.45 };
+                line.aria_label(why.map_or(choice.cli_name().to_string(), |why| format!("{}, {why}", choice.cli_name())))
+                    .child(div().flex_none().opacity(dim).child(provider_mark(choice, px(14.))))
+                    .child(div().flex_1().opacity(dim).font_weight(FontWeight::MEDIUM).child(choice.cli_name()))
+                    .children(why.map(ui::menu_hint))
+                    .children(set_up)
                     .when(choice == provider, |line| line.child(ui::glyph(assets::ICON_CHECK, px(13.), theme::text())))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.provider_open = false;
-                        this.choose(key, choice, Pick::Defaults, window, cx);
-                        cx.notify();
-                    }))
+                    .when(usable, |line| {
+                        line.on_click(cx.listener(move |this, _, window, cx| {
+                            this.provider_open = false;
+                            this.choose(key, choice, Pick::Defaults, window, cx);
+                            cx.notify();
+                        }))
+                    })
             });
             let title = if begun { "Another one opens a new session" } else { "Agent" };
-            let content = v_flex().w(px(210.)).child(ui::menu_title(title)).children(rows);
+            let about = "Each agent is a program of its own on this computer, with its own account.";
+            let missing = self.agents_ready.iter().any(|(_, ready, _)| *ready != Readiness::Ready);
+            let checking = self.agents_checking;
+            let content = v_flex().w(px(310.)).child(ui::menu_title(title)).children(rows).when(missing, |menu| {
+                menu.child(ui::menu_separator()).child(div().px(px(10.)).pb(px(4.)).text_size(theme::font_small()).text_color(theme::muted()).child(about)).child(
+                    h_flex().px(px(10.)).pt(px(2.)).pb(px(6.)).child(
+                        ui::small_button("claude-provider-check", if checking { "Checking…" } else { "Check again" })
+                            .explain("Looks for agents and keys added since")
+                            .text_size(theme::font_small())
+                            .when(checking, |button| button.opacity(0.6))
+                            .on_click(cx.listener(|this, _, _, cx| this.check_agents_again(cx))),
+                    ),
+                )
+            });
             popover_surface("claude-provider-surface", self.opened, content, cx)
         });
         let provider_menu = picker_popover(Picker::Provider, Anchor::BottomLeft, self.provider_open, provider_button.into_any_element(), provider_rows, cx);

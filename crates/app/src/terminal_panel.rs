@@ -142,6 +142,11 @@ impl TerminalPanel {
         });
     }
 
+    /// The terminal of the tab shown.
+    pub fn shown(&self) -> Option<Entity<TerminalView>> {
+        self.tabs.get(self.active).map(|tab| tab.view.clone())
+    }
+
     pub fn focus_active(&self, window: &mut Window, cx: &mut App) {
         if let Some(tab) = self.tabs.get(self.active) {
             let handle = tab.view.read(cx).focus_handle(cx);

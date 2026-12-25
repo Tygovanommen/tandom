@@ -24,7 +24,7 @@ const PRO: &str = "deepseek-v4-pro";
 /// What of the user's own Claude Code folder also goes for DeepSeek.
 const SHARED: [&str; 4] = ["skills", "commands", "agents", "CLAUDE.md"];
 
-pub const NO_KEY: &str = "DeepSeek needs an API key: add export DEEPSEEK_API_KEY=... to your shell profile (~/.zshrc) and restart Tandom";
+pub const NO_KEY: &str = "DeepSeek needs an API key: add export DEEPSEEK_API_KEY=... to your shell profile (~/.zshrc), then choose Check again in the agent menu";
 
 pub fn models() -> Vec<ModelChoice> {
     let model = |id: Option<&str>, label: &str| ModelChoice { id: id.map(String::from), label: label.to_string() };

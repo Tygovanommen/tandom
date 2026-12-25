@@ -145,4 +145,7 @@ pub enum ClaudePanelEvent {
     /// A file name was clicked (a tool row, or a link to a file in Claude's answer): open the
     /// file (full path) in an editor tab, with the cursor on `line` (1-based) when given.
     OpenFile { path: PathBuf, line: Option<usize> },
+    /// Install or Sign in was clicked beside an agent in the agent picker: run `command` in a
+    /// terminal tab called `title`.
+    RunInTerminal { title: String, command: String },
 }

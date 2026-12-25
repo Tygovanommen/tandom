@@ -91,7 +91,7 @@ pub fn apply(command: &mut Command) {
         return;
     };
     let mut dirs = vec![dir.clone()];
-    dirs.extend(std::env::split_paths(crate::env::path()));
+    dirs.extend(std::env::split_paths(&crate::env::path()));
     if let Ok(path) = std::env::join_paths(dirs) {
         command.env("PATH", path);
     }

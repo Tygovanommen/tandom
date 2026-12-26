@@ -12,7 +12,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::*;
 use tandom_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, ScreenLink, SelectionKind, Terminal, TerminalEvent, TerminalOptions};
 
@@ -33,6 +34,8 @@ const LINE_HEIGHT: f32 = 1.3;
 /// bracketed paste), or once its output went quiet for this long, or after `RUN_MAX_WAIT`.
 const RUN_QUIET: Duration = Duration::from_millis(400);
 const RUN_MAX_WAIT: Duration = Duration::from_secs(5);
+/// A shell that is there sooner than this shows no "Starting": it would only flash.
+const LOADER_AFTER: Duration = Duration::from_millis(150);
 
 pub enum TerminalViewEvent {
     /// The shell exited. `quick_failure`: it failed right after starting, so the tab should
@@ -68,7 +71,10 @@ impl Layout {
 }
 
 pub struct TerminalView {
+    /// `None` while it starts, and when it could not ([`Self::error`]).
     terminal: Option<Arc<Terminal>>,
+    /// It takes long enough to start to say so.
+    show_loader: bool,
     /// Why the shell could not be started.
     error: Option<SharedString>,
     focus: FocusHandle,
@@ -90,7 +96,7 @@ pub struct TerminalView {
     link_modifier: bool,
     /// The right-click menu of a web address: the address, and where it opened.
     link_menu: Option<(String, Point<Pixels>)>,
-    _events: Option<Task<()>>,
+    _events: Task<()>,
     _run: Option<Task<()>>,
 }
 
@@ -118,31 +124,37 @@ fn color(rgb: Rgb) -> Hsla {
 }
 
 impl TerminalView {
-    /// Starts the user's shell in `cwd`.
+    /// Starts the user's shell in `cwd`, as soon as the PATH for it is known: the first time that
+    /// takes as long as the user's shell profile, seconds for some.
     pub fn new(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
-        let (tx, rx) = async_channel::unbounded::<TerminalEvent>();
-        let started = Terminal::start(
-            TerminalOptions { cwd, program: None, columns: 100, lines: 24, palette: palette() },
-            move |event| {
-                let _ = tx.send_blocking(event);
-            },
-        );
-        let (terminal, error) = match started {
-            Ok(terminal) => (Some(Arc::new(terminal)), None),
-            Err(message) => (None, Some(message.into())),
-        };
-        let events = terminal.is_some().then(|| {
-            cx.spawn(async move |this, cx| {
-                while let Ok(event) = rx.recv().await {
-                    if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
-                        break;
-                    }
+        let events = cx.spawn(async move |this, cx| {
+            let known = cx.background_spawn(async { tandom_core::env::path() });
+            let loader = cx.spawn({
+                let this = this.clone();
+                async move |cx| {
+                    cx.background_executor().timer(LOADER_AFTER).await;
+                    this.update(cx, |this, cx| {
+                        this.show_loader = true;
+                        cx.notify();
+                    })
+                    .ok();
                 }
-            })
+            });
+            known.await;
+            drop(loader);
+            let Ok(events) = this.update(cx, |this, cx| this.start(cwd, cx)) else {
+                return;
+            };
+            while let Ok(event) = events.recv().await {
+                if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
+                    break;
+                }
+            }
         });
         TerminalView {
-            terminal,
-            error,
+            terminal: None,
+            show_loader: false,
+            error: None,
             focus: cx.focus_handle(),
             layout: Rc::default(),
             started: Instant::now(),
@@ -159,6 +171,33 @@ impl TerminalView {
             _events: events,
             _run: None,
         }
+    }
+
+    /// Starts the shell. Here and not in the background: a thread there has signals blocked, and
+    /// the shell and all it runs would inherit that.
+    fn start(&mut self, cwd: PathBuf, cx: &mut Context<Self>) -> async_channel::Receiver<TerminalEvent> {
+        let (tx, rx) = async_channel::unbounded::<TerminalEvent>();
+        let started = Terminal::start(
+            TerminalOptions { cwd, program: None, columns: 100, lines: 24, palette: palette() },
+            move |event| {
+                let _ = tx.send_blocking(event);
+            },
+        );
+        match started {
+            Ok(terminal) => self.terminal = Some(Arc::new(terminal)),
+            Err(message) => {
+                self.error = Some(message.into());
+                self.pending_run = None;
+            }
+        }
+        self.started = Instant::now();
+        cx.notify();
+        rx
+    }
+
+    /// The shell is not there yet.
+    fn starting(&self) -> bool {
+        self.terminal.is_none() && self.error.is_none()
     }
 
     fn on_event(&mut self, event: TerminalEvent, cx: &mut Context<Self>) {
@@ -198,7 +237,7 @@ impl TerminalView {
     /// starting up and [`Self::run_when_ready`] will wait for that prompt.
     pub fn takes_commands(&self) -> bool {
         let Some(terminal) = &self.terminal else {
-            return false;
+            return self.starting() && self.pending_run.is_none();
         };
         if self.exited || self.pending_run.is_some() || terminal.alt_screen() {
             return false;
@@ -261,7 +300,7 @@ impl TerminalView {
     /// Types the queued commands when the shell looks ready; true when nothing is left to do.
     fn flush_run(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(terminal) = self.terminal.clone() else {
-            return true;
+            return !self.starting();
         };
         if self.pending_run.is_none() || self.exited {
             return true;
@@ -326,6 +365,9 @@ impl TerminalView {
 
     /// The last `lines` lines of output, for the agent's `terminal_read`; `None` without a shell.
     pub fn recent_text(&self, lines: usize) -> Option<String> {
+        if self.starting() {
+            return Some(String::new());
+        }
         Some(self.terminal.as_ref()?.recent_text(lines))
     }
 
@@ -614,6 +656,17 @@ impl Render for TerminalView {
                 .px(px(24.))
                 .text_color(theme::red_text())
                 .child(error.clone())
+                .into_any_element(),
+            None if self.starting() => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .text_color(theme::muted())
+                .when(self.show_loader, |body| {
+                    body.child(Spinner::new().with_size(px(14.)).color(theme::muted())).child("Starting the terminal…")
+                })
                 .into_any_element(),
             None => self.render_screen(cx).into_any_element(),
         };

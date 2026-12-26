@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use alacritty_terminal::event::{Event as AlacEvent, EventListener, WindowSize};
+use alacritty_terminal::event::{Event as AlacEvent, EventListener, OnResize, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -311,6 +311,64 @@ impl EventListener for Listener {
     }
 }
 
+/// The PTY as the event loop reads it, see [`PtyReader`]; all else is alacritty's.
+struct Pty {
+    pty: tty::Pty,
+    reader: PtyReader,
+}
+
+/// Linux says `EIO` once the program has exited and everything is read, where macOS says end of file. On
+/// an error the event loop drops what it had read but not yet shown (the screen was being drawn),
+/// so the last lines of a program could get lost. As end of file they are shown.
+struct PtyReader(std::fs::File);
+
+impl std::io::Read for PtyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(buf) {
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(0),
+            result => result,
+        }
+    }
+}
+
+impl tty::EventedReadWrite for Pty {
+    type Reader = PtyReader;
+    type Writer = std::fs::File;
+
+    unsafe fn register(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> std::io::Result<()> {
+        // SAFETY: the caller's promise (it deregisters before the PTY is dropped) is passed on
+        unsafe { self.pty.register(poll, interest, mode) }
+    }
+
+    fn reregister(&mut self, poll: &Arc<polling::Poller>, interest: polling::Event, mode: polling::PollMode) -> std::io::Result<()> {
+        self.pty.reregister(poll, interest, mode)
+    }
+
+    fn deregister(&mut self, poll: &Arc<polling::Poller>) -> std::io::Result<()> {
+        self.pty.deregister(poll)
+    }
+
+    fn reader(&mut self) -> &mut PtyReader {
+        &mut self.reader
+    }
+
+    fn writer(&mut self) -> &mut std::fs::File {
+        self.pty.writer()
+    }
+}
+
+impl tty::EventedPty for Pty {
+    fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
+        self.pty.next_child_event()
+    }
+}
+
+impl OnResize for Pty {
+    fn on_resize(&mut self, size: WindowSize) {
+        self.pty.on_resize(size);
+    }
+}
+
 /// One running shell with its screen.
 pub struct Terminal {
     term: Arc<FairMutex<Term<Listener>>>,
@@ -369,6 +427,7 @@ impl Terminal {
         let pty = tty::new(&pty_options, size.window_size(), 0).map_err(|e| format!("Could not start the terminal: {e}"))?;
         let shell_pid = pty.child().id() as libc::pid_t;
         let master = pty.file().try_clone().map_err(|e| format!("Could not start the terminal: {e}"))?;
+        let pty = Pty { reader: PtyReader(pty.file().try_clone().map_err(|e| format!("Could not start the terminal: {e}"))?), pty };
         let event_loop = EventLoop::new(term.clone(), listener.clone(), pty, true, false)
             .map_err(|e| format!("Could not start the terminal: {e}"))?;
         let sender = event_loop.channel();

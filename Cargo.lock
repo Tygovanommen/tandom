@@ -7133,6 +7133,7 @@ dependencies = [
  "ignore",
  "imagesize",
  "libc",
+ "polling",
  "regex",
  "ring",
  "serde",

@@ -63,6 +63,11 @@ if command -v codesign >/dev/null; then
     security unlock-keychain -p "$keychain_password" "$keychain"
     security import "$p12" -k "$keychain" -P "$p12_password" -T /usr/bin/codesign >/dev/null
     security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+    # codesign of macOS 15 (GitHub's runner) finds the key only in a keychain that is searched. Not
+    # on a Mac of someone's own: this changes the user's list.
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+      security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+    fi
     codesign --force --sign "Tandom Code Signing" --keychain "$keychain" "$app"
     if ! codesign -dr - "$app" 2>&1 | grep -q 'certificate leaf'; then
       echo "Signing with the Tandom certificate failed." >&2

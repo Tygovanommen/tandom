@@ -1,7 +1,8 @@
 name: Build
 
-# Pushes and PRs only run the core tests on Linux (cheapest runner). The macOS build, which bills
-# at 10x, only runs for a v* tag (scripts/release.sh) or a manual run.
+# Pushes and PRs run the core tests on Linux (cheapest runner). The macOS build only runs for a v*
+# tag (scripts/release.sh) or a manual run. A push to main also checks the cache the release build
+# starts from (job warm-cache).
 on:
   push:
     branches: [main, master]
@@ -28,6 +29,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tag matches the version in Cargo.toml
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -49,6 +52,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release
+          # A tag can only read its own caches and those of main, so one saved here helps no other release.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The file name is what the app's updater looks for (crates/core/src/update.rs).
       # The secret is the release key in base64: base64 < ~/.config/tandom/release-signing.pk8
       - name: Build, disk image and signature
@@ -66,6 +73,25 @@ jobs:
             dist/*.dmg
             dist/*.dmg.sig
             dist/*.dSYM.zip
+
+  # Compiles the libraries for the release build, on main because every tag can read its caches. The
+  # key changes with the libraries and the Rust version, not with Tandom's own version, so most
+  # pushes find the cache there and stop after the lookup. Not in a private repo, where macOS bills
+  # at 10x.
+  warm-cache:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.repository.private
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: cache
+        with:
+          shared-key: release
+          lookup-only: true
+      - name: Build the libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/build-dmg.sh --build-only
 
   # A v* tag (scripts/release.sh) publishes the builds as a GitHub release, which is where the
   # app's "Check for updates" looks.

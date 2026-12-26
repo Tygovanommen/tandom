@@ -6,12 +6,13 @@
 # And dist/Tandom-macos-arm64.dSYM.zip: the function names of this build, which are not in the app
 # itself. scripts/symbolicate.py needs them to read a crash report, and another build of the same
 # source does not do: publish them with the release.
-# Usage: scripts/build-dmg.sh
+# Usage: scripts/build-dmg.sh [--build-only]
+# --build-only stops after the compiler and needs no key: CI fills its cache with it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 key_file="$HOME/.config/tandom/release-signing.pk8"
-if [ -z "${TANDOM_SIGNING_KEY:-}" ] && [ ! -f "$key_file" ]; then
+if [ "${1:-}" != --build-only ] && [ -z "${TANDOM_SIGNING_KEY:-}" ] && [ ! -f "$key_file" ]; then
   echo "No release key: set TANDOM_SIGNING_KEY or put the key at $key_file." >&2
   exit 1
 fi
@@ -24,7 +25,10 @@ export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~ --remap-path-prefix
 export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
 # The home folder also ends up in the symbols of the libraries in C, and those are published.
 export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$HOME=~" CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=$HOME=~"
-cargo build --release -p tandom --bin tandom
+# release_key signs the dmg below. In one build with the app it shares the app's libraries; on its own
+# it needs other features of them, and compiles them all again.
+cargo build --release -p tandom -p tandom_core --bin tandom --bin release_key
+if [ "${1:-}" = --build-only ]; then exit 0; fi
 
 rm -rf build-app dmg dist/Tandom-macos-arm64.dmg
 scripts/bundle-macos.sh target/release/tandom build-app
@@ -53,7 +57,7 @@ ditto -c -k --keepParent "$symbols" dist/Tandom-macos-arm64.dSYM.zip
 
 rm -f dist/Tandom-macos-arm64.dmg.sig
 if [ -n "${TANDOM_SIGNING_KEY:-}" ]; then
-  cargo run -q --release -p tandom_core --bin release_key -- sign dist/Tandom-macos-arm64.dmg
+  target/release/release_key sign dist/Tandom-macos-arm64.dmg
 else
-  cargo run -q --release -p tandom_core --bin release_key -- sign "$key_file" dist/Tandom-macos-arm64.dmg
+  target/release/release_key sign "$key_file" dist/Tandom-macos-arm64.dmg
 fi

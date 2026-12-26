@@ -163,6 +163,17 @@ impl WorkspaceConfig {
         entry.insert("branch".into(), Value::String(branch.to_string()));
     }
 
+    /// Remembers the title of the issue ticket folder `ticket` was made for, for its pull requests.
+    pub fn set_ticket_title(&mut self, ticket: &str, title: &str) {
+        self.tickets.entry(ticket.to_string()).insert("title".into(), Value::String(title.to_string()));
+    }
+
+    /// The issue's title saved with [`Self::set_ticket_title`].
+    pub fn ticket_title(&self, ticket: &str) -> Option<String> {
+        let title = self.tickets.get(ticket)?.get("title")?.as_str()?.trim();
+        (!title.is_empty()).then(|| title.to_string())
+    }
+
     /// Remembers the branch each repo of ticket folder `ticket` started from, for its pull
     /// requests and "Update from base branch". `bases` is (repo, branch name).
     pub fn set_ticket_bases(&mut self, ticket: &str, bases: &[(String, String)]) {

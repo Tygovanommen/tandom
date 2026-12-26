@@ -6,7 +6,7 @@
 //!   `svg().path(assets::ICON_SEARCH).size(px(13.)).text_color(theme::muted())`.
 //! - `assets/file-icons/`: file-type icons from the Symbols set (MIT, see the LICENSE and NOTICE
 //!   files there), drawn in their own colours with `img(path)`. Mapped in `file_icons.rs`.
-//! - `assets/extensions/`: the browser extensions' own icons (from their releases; the marks belong
+//! - `assets/extensions/`: the extensions' own icons (from their releases; the marks belong
 //!   to their makers), drawn with `img(extension.icon)`.
 //! - Folders, the settings gear and a few more glyphs are Lucide icons that gpui-kit bundles
 //!   (`icons/folder.svg`, ...); they are served by the fallback to the library's assets.
@@ -78,11 +78,12 @@ const BROWSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["zoom-in", "zoom-out", 
 /// "Add to Claude" in a browser tab and the terminal (Lucide, as above).
 const CLAUDE_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square-plus"]);
 
-/// The icons of `tandom_core::extensions::CATALOG`.
+/// The icons of `tandom_core::extensions::CATALOG`, and of Jira.
 const EXTENSION_ICONS: &[(&str, &[u8])] = &[
     ("extensions/bitwarden.png", include_bytes!("../assets/extensions/bitwarden.png")),
     ("extensions/1password.png", include_bytes!("../assets/extensions/1password.png")),
     ("extensions/proton-pass.png", include_bytes!("../assets/extensions/proton-pass.png")),
+    ("extensions/jira.svg", include_bytes!("../assets/extensions/jira.svg")),
 ];
 
 /// The Symbols files that `file_icons.rs` maps to.
@@ -216,6 +217,8 @@ pub const ICON_PENCIL: &str = "icons/pencil.svg";
 pub const ICON_GITHUB: &str = "icons/github.svg";
 pub const ICON_GITLAB: &str = "icons/gitlab.svg";
 pub const ICON_BITBUCKET: &str = "icons/bitbucket.svg";
+/// Jira's mark, from `@atlaskit/logo` 23.4.1 (Apache 2.0); draw it with `img`.
+pub const LOGO_JIRA: &str = "extensions/jira.svg";
 pub const ICON_PULL_REQUEST: &str = "icons/git-pull-request.svg";
 pub const ICON_LINK: &str = "icons/link.svg";
 pub const ICON_LOCK: &str = "icons/lock.svg";

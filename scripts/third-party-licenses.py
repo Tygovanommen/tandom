@@ -23,6 +23,7 @@ BUNDLED = [
     ("Symbols (file icons)", "https://github.com/miguelsolorio/vscode-symbols", ["file-icons/LICENSE"]),
     ("Lucide (interface icons)", "https://lucide.dev", ["icons/LICENSE-LUCIDE.txt"]),
     ("Lobe Icons (icons of the coding agents)", "https://github.com/lobehub/lobe-icons", ["icons/LICENSE-LOBE-ICONS.txt"]),
+    ("Atlaskit (Jira logo)", "https://www.npmjs.com/package/@atlaskit/logo", ["extensions/LICENSE-ATLASKIT.txt"]),
 ]
 
 MIT = """MIT License

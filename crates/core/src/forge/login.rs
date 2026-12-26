@@ -183,14 +183,14 @@ pub fn sign_out(forge: Forge, host: &str, user: &str) -> Result<(), String> {
 // ----- git's own logins ------------------------------------------------------------------------------
 
 /// A login git's credential helper keeps.
-pub(super) struct Credential {
+pub(crate) struct Credential {
     pub user: String,
     pub secret: String,
 }
 
 /// *blocking*. Runs `git credential <action>` for `https://host`; what it says when it worked.
 /// Never prompts: no terminal, no askpass program, no Git Credential Manager window.
-pub(super) fn git_credential(action: &str, host: &str, login: Option<&Credential>) -> Option<String> {
+pub(crate) fn git_credential(action: &str, host: &str, login: Option<&Credential>) -> Option<String> {
     let mut cmd = env::command(git::git_program());
     cmd.args(["-c", "core.askPass=", "credential", action])
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -206,7 +206,7 @@ pub(super) fn git_credential(action: &str, host: &str, login: Option<&Credential
 }
 
 /// *blocking*. The login git has for `host`.
-pub(super) fn credential(host: &str) -> Option<Credential> {
+pub(crate) fn credential(host: &str) -> Option<Credential> {
     parse_credential(&git_credential("fill", host, None)?)
 }
 

@@ -1,4 +1,5 @@
-//! Settings → Extensions: the catalog of add-ons for the browser tabs (`tandom_core::extensions`),
+//! Settings → Extensions on macOS: the catalog of add-ons for the browser tabs (`tandom_core::extensions`)
+//! with Jira, whose row and page are in `jira_page.rs`,
 //! the installed ones above the ones to add, with an Install button per row, and a page per extension with what it does and how to turn it off or remove it.
 
 #![cfg(target_os = "macos")]
@@ -79,7 +80,15 @@ impl ExtensionsPage {
             .into_any_element()
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> Div {
+    /// The page. Settings draws it, as Jira's row is among the others: `jira` is that row.
+    pub fn view(&mut self, jira: AnyElement, jira_installed: bool, cx: &mut Context<Self>) -> Div {
+        match self.open {
+            Some(extension) => self.render_extension(extension, cx),
+            None => self.render_list(jira, jira_installed, cx),
+        }
+    }
+
+    fn render_list(&self, jira: AnyElement, jira_installed: bool, cx: &mut Context<Self>) -> Div {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let all: Vec<(&'static Extension, Option<Installed>)> = CATALOG.iter().map(|extension| (extension, extension.installed())).collect();
         // a handful needs no search
@@ -91,12 +100,14 @@ impl ExtensionsPage {
                 .focus_ring(false)
                 .prefix(ui::glyph(assets::ICON_SEARCH, px(12.), theme::muted()))
         });
-        let part = |title: &'static str, wanted: bool, cx: &mut Context<Self>| {
-            let rows: Vec<AnyElement> = all
+        let mut jira = "jira atlassian issues".contains(&query).then_some(jira);
+        let mut part = |title: &'static str, wanted: bool, cx: &mut Context<Self>| {
+            let first = if wanted == jira_installed { jira.take() } else { None };
+            let others = all
                 .iter()
                 .filter(|(extension, installed)| installed.is_some() == wanted && extension.matches(&query))
-                .map(|(extension, installed)| self.render_row(extension, installed.as_ref(), cx))
-                .collect();
+                .map(|(extension, installed)| self.render_row(extension, installed.as_ref(), cx));
+            let rows: Vec<AnyElement> = first.into_iter().chain(others).collect();
             (!rows.is_empty()).then(|| {
                 div()
                     .flex()
@@ -235,15 +246,6 @@ impl ExtensionsPage {
                         row.child(ui::button(id("remove", extension), "Remove", ui::ButtonKind::Danger, false).on_click(move |_, _, cx| extensions::remove(extension, cx)))
                     }),
             )
-    }
-}
-
-impl Render for ExtensionsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.open {
-            Some(extension) => self.render_extension(extension, cx),
-            None => self.render_list(cx),
-        }
     }
 }
 

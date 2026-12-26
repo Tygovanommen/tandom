@@ -7,7 +7,8 @@
 //! The pages: Appearance (font size, reduced motion, where links open), Workspaces (the projects folder, and the
 //! open workspace's repos with a button to the Edit workspace dialog), Git accounts (signing in to
 //! GitHub, GitLab and Bitbucket),
-//! Notifications (cards, system notifications, sounds), Extensions (`extensions_page.rs`: a catalog of add-ons for the browser tabs), AI agents (which agent new sessions
+//! Notifications (cards, system notifications, sounds), Extensions (`extensions_page.rs`: a catalog of add-ons for the browser tabs, and Jira, which has a subpage
+//! once it is installed: `jira_page.rs`), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: its CLI's version with an Update
 //! button, sign-in and what a new session starts with; dev servers) with its subpages indented below it: Instructions (sent along with
 //! every session's prompt, and the commit-message prompt) and Integrations (MCP servers,
@@ -27,6 +28,7 @@ use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, 
 use crate::access::{self, Explained as _};
 use crate::theme::px;
 use crate::claude_panel::{logic, provider_mark};
+use crate::jira_page::{JiraPage, JiraPageEvent};
 use crate::sign_in::{SignInEvent, SignInView};
 use crate::{assets, theme, ui};
 
@@ -50,6 +52,8 @@ pub enum SettingsEvent {
     WorkspaceColour(&'static str),
     /// Signed in, out or to another git account: ask about pull requests again.
     GitAccounts,
+    /// The issues of the open workspace are on this Jira site.
+    WorkspaceJira(String),
 }
 
 /// The open workspace as the Workspaces page shows it, with the Edit workspace button.
@@ -76,8 +80,10 @@ enum Page {
     Workspaces,
     GitAccounts,
     Notifications,
-    /// Add-ons for the in-app browser.
+    /// Add-ons for the in-app browser, and Jira.
     Extensions,
+    /// The Jira extension's own page (`jira_page.rs`), in the sidebar once it is installed.
+    Jira,
     /// AI agents: which agent new sessions use, a card per agent, and dev servers. Its
     /// subpages follow it.
     Agents,
@@ -87,12 +93,13 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 10] = [
         Page::Appearance,
         Page::Workspaces,
         Page::GitAccounts,
         Page::Notifications,
         Page::Extensions,
+        Page::Jira,
         Page::Agents,
         Page::Instructions,
         Page::Integrations,
@@ -103,8 +110,21 @@ impl Page {
     fn parent(self) -> Option<Page> {
         match self {
             Page::Instructions | Page::Integrations => Some(Page::Agents),
+            Page::Jira => Some(Page::Extensions),
             _ => None,
         }
+    }
+
+    /// The pages in the sidebar: all, or those that match the (lower-case) search text. Jira is
+    /// one of them once it is installed; before that its words find Extensions.
+    fn listed(query: &str, jira: bool) -> Vec<Page> {
+        let found = |page: Page| query.is_empty() || page.matches(query) || (page == Page::Extensions && !jira && Page::Jira.matches(query));
+        Page::ALL.into_iter().filter(|&page| (page != Page::Jira || jira) && found(page)).collect()
+    }
+
+    /// An extension's page has its own logo instead of an icon.
+    fn logo(self) -> Option<&'static str> {
+        (self == Page::Jira).then_some(assets::LOGO_JIRA)
     }
 
     fn title(self) -> &'static str {
@@ -112,6 +132,7 @@ impl Page {
             Page::Appearance => "Appearance",
             Page::Workspaces => "Workspaces",
             Page::GitAccounts => "Git accounts",
+            Page::Jira => "Jira",
             Page::Notifications => "Notifications",
             Page::Extensions => "Extensions",
             Page::Agents => "AI agents",
@@ -127,8 +148,9 @@ impl Page {
             Page::Appearance => "".into(),
             Page::Workspaces => "".into(),
             Page::GitAccounts => "Used to clone, push and show pull requests.".into(),
+            Page::Jira => "Pick your issues when you make a worktree.".into(),
             Page::Notifications => "When an agent needs you or finishes while you look at something else.".into(),
-            Page::Extensions => "For the built-in browser, so you can sign in to the site you are building.".into(),
+            Page::Extensions => "Your issue tracker, and password managers for the built-in browser.".into(),
             Page::Agents => "".into(),
             Page::Instructions => "Sent along with what you type.".into(),
             Page::Integrations => "Tools every session can use.".into(),
@@ -142,7 +164,7 @@ impl Page {
             Page::Workspaces => assets::ICON_FOLDER,
             Page::GitAccounts => assets::ICON_GIT,
             Page::Notifications => "icons/bell.svg",
-            Page::Extensions => assets::ICON_PUZZLE,
+            Page::Extensions | Page::Jira => assets::ICON_PUZZLE,
             Page::Agents => assets::ICON_SPARKLES,
             Page::Instructions => "icons/pencil.svg",
             Page::Integrations => assets::ICON_LINK,
@@ -156,6 +178,7 @@ impl Page {
             Page::Appearance => "settings-page-appearance",
             Page::Workspaces => "settings-page-workspaces",
             Page::GitAccounts => "settings-page-git-accounts",
+            Page::Jira => "settings-page-jira",
             Page::Notifications => "settings-page-notifications",
             Page::Extensions => "settings-page-extensions",
             Page::Agents => "settings-page-agents",
@@ -200,6 +223,7 @@ impl Page {
                 "API token",
                 "Pull requests",
             ],
+            Page::Jira => &["Atlassian", "Issues", "Tickets", "JQL", "Sprint", "In progress", "Sign in", "API token"],
             Page::Extensions => &["Browser", "Marketplace", "Add-ons", "plugins"],
             Page::Notifications => &[
                 "Cards in the window",
@@ -317,6 +341,7 @@ pub struct SettingsDialog {
     git_error: Option<SharedString>,
     #[cfg(target_os = "macos")]
     extensions: Entity<crate::extensions_page::ExtensionsPage>,
+    jira: Entity<JiraPage>,
     /// The sign-in to each of [`FORGES`].
     sign_ins: Vec<Entity<SignInView>>,
     _subscriptions: Vec<Subscription>,
@@ -417,8 +442,9 @@ impl SettingsDialog {
                 if let InputEvent::Change = event {
                     this.query = search.read(cx).value().trim().to_ascii_lowercase();
                     // The open page stays if it matches; otherwise the first page that does.
-                    if !this.query.is_empty() && !this.page.matches(&this.query) {
-                        if let Some(page) = Page::ALL.into_iter().find(|page| page.matches(&this.query)) {
+                    let pages = Page::listed(&this.query, this.settings.jira.installed);
+                    if !this.query.is_empty() && !pages.contains(&this.page) {
+                        if let Some(&page) = pages.first() {
                             this.select(page, cx);
                         }
                     }
@@ -456,6 +482,23 @@ impl SettingsDialog {
                 cx.notify();
             }));
         }
+        let jira = cx.new(|cx| JiraPage::new(settings.jira.clone(), window, cx));
+        subscriptions.push(cx.subscribe(&jira, |this: &mut Self, _, event: &JiraPageEvent, cx| match event {
+            JiraPageEvent::Open => this.select(Page::Jira, cx),
+            JiraPageEvent::Changed(jira) => this.change(|s| s.jira = jira.clone(), cx),
+            JiraPageEvent::WorkspaceSite(site) => {
+                if let Some(open) = &mut this.open_workspace {
+                    open.issue_url = Some(tandom_core::jira::issue_url(site));
+                }
+                cx.emit(SettingsEvent::WorkspaceJira(site.clone()));
+            }
+        }));
+        #[cfg(target_os = "macos")]
+        let extensions = cx.new(|cx| crate::extensions_page::ExtensionsPage::new(window, cx));
+        // both are drawn (partly) by this view
+        #[cfg(target_os = "macos")]
+        subscriptions.push(cx.observe(&extensions, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(&jira, |_, _, cx| cx.notify()));
         let page = cx.try_global::<LastPage>().map_or(Page::Appearance, |last| last.0);
         let mut this = SettingsDialog {
             settings,
@@ -488,7 +531,8 @@ impl SettingsDialog {
             git_asked: false,
             git_error: None,
             #[cfg(target_os = "macos")]
-            extensions: cx.new(|cx| crate::extensions_page::ExtensionsPage::new(window, cx)),
+            extensions,
+            jira,
             sign_ins,
             _subscriptions: subscriptions,
         };
@@ -499,6 +543,9 @@ impl SettingsDialog {
         this.check_clis(cx);
         if this.page == Page::GitAccounts {
             this.load_git_accounts(cx);
+        }
+        if this.page == Page::Jira {
+            this.jira.update(cx, |jira, cx| jira.shown(cx));
         }
         this
     }
@@ -650,6 +697,9 @@ impl SettingsDialog {
 
     /// The open workspace, for the "This workspace" card of the Workspaces page.
     pub fn set_open_workspace(&mut self, open: Option<OpenWorkspace>, cx: &mut Context<Self>) {
+        if let Some(open) = &open {
+            self.jira.update(cx, |jira, cx| jira.set_workspace(open.name.clone(), open.issue_url.clone(), open.folder, cx));
+        }
         self.open_workspace = open;
         cx.notify();
     }
@@ -661,6 +711,10 @@ impl SettingsDialog {
         cx.notify();
     }
 
+    pub fn show_jira(&mut self, cx: &mut Context<Self>) {
+        self.select(Page::Jira, cx);
+    }
+
     fn select(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
             self.scroll = ScrollHandle::new();
@@ -668,6 +722,9 @@ impl SettingsDialog {
         self.page = page;
         if page == Page::GitAccounts && !self.git_asked {
             self.load_git_accounts(cx);
+        }
+        if page == Page::Jira {
+            self.jira.update(cx, |jira, cx| jira.shown(cx));
         }
         cx.set_global(LastPage(page));
         cx.notify();
@@ -897,13 +954,13 @@ fn forge_icon(forge: Forge) -> &'static str {
 }
 
 /// Small text under a setting.
-fn hint(text: impl Into<SharedString>, colour: Hsla) -> Div {
+pub(crate) fn hint(text: impl Into<SharedString>, colour: Hsla) -> Div {
     div().text_size(theme::font_small()).text_color(colour).child(access::prose(text))
 }
 
 /// The button of a choice on a page: the current value and a caret. As high and with the same
 /// text as [`ui::button`]; the library's own label is a size bigger.
-fn picker(id: impl Into<ElementId>, name: &str, label: String) -> Button {
+pub(crate) fn picker(id: impl Into<ElementId>, name: &str, label: String) -> Button {
     Button::new(id)
         .accessibility_label(format!("{name}: {label}"))
         .small()
@@ -918,12 +975,12 @@ fn picker(id: impl Into<ElementId>, name: &str, label: String) -> Button {
 }
 
 /// A row of a card: a title with a line under it on the left, `control` on the right.
-fn setting_row(title: &'static str, about: impl Into<SharedString>, control: impl IntoElement) -> AnyElement {
+pub(crate) fn setting_row(title: &'static str, about: impl Into<SharedString>, control: impl IntoElement) -> AnyElement {
     line(title, hint(about, theme::muted()), control)
 }
 
 /// [`setting_row`] with any title and line.
-fn line(title: impl Into<SharedString>, about: impl IntoElement, control: impl IntoElement) -> AnyElement {
+pub(crate) fn line(title: impl Into<SharedString>, about: impl IntoElement, control: impl IntoElement) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -937,7 +994,7 @@ fn line(title: impl Into<SharedString>, about: impl IntoElement, control: impl I
 }
 
 /// A [`card`] whose title is made at run time.
-fn titled(title: impl Into<SharedString>, rows: Vec<AnyElement>) -> Div {
+pub(crate) fn titled(title: impl Into<SharedString>, rows: Vec<AnyElement>) -> Div {
     div()
         .flex()
         .flex_col()
@@ -1020,14 +1077,16 @@ impl SettingsDialog {
     /// version at the bottom.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::active_accent(cx).color();
-        let pages: Vec<Page> = Page::ALL.into_iter().filter(|page| self.query.is_empty() || page.matches(&self.query)).collect();
+        let pages: Vec<Page> = Page::listed(&self.query, self.settings.jira.installed);
         let rows: Vec<AnyElement> = if pages.is_empty() {
             vec![div().px(px(8.)).py(px(6.)).text_size(theme::font_small()).text_color(theme::muted()).child("No setting matches that.").into_any_element()]
         } else {
             pages
                 .iter()
                 .map(|&page| {
-                    let selected = page == self.page;
+                    // a page that is not listed (Jira before it is installed) shows as its parent
+                    let selected = page == self.page || (!pages.contains(&self.page) && self.page.parent() == Some(page));
+                    let off = page == Page::Jira && !self.settings.jira.enabled;
                     // a subpage lines its icon up with its parent's title, while the parent is listed
                     let nested = page.parent().is_some_and(|parent| pages.contains(&parent));
                     let row = if selected { ui::fade(page.id(), theme::selected(), theme::selected()) } else { ui::fade_row(page.id(), theme::hover()) };
@@ -1043,7 +1102,10 @@ impl SettingsDialog {
                         .text_color(if selected { theme::text() } else { theme::text_soft() })
                         .when(selected, |row| row.font_weight(FontWeight::SEMIBOLD))
                         .when(nested, |row| row.pl(px(34.)))
-                        .child(ui::glyph(page.icon(), px(14.), if selected { theme::text() } else { theme::muted() }))
+                        .child(match page.logo() {
+                            Some(logo) => img(logo).size(px(14.)).flex_none().when(off, |logo| logo.opacity(0.4)).into_any_element(),
+                            None => ui::glyph(page.icon(), px(14.), if selected { theme::text() } else { theme::muted() }).into_any_element(),
+                        })
                         .child(div().truncate().child(marked(page.title(), &self.query, accent)))
                         .on_click(cx.listener(move |this, _, _, cx| this.select(page, cx)))
                         .into_any_element()
@@ -1087,6 +1149,7 @@ impl SettingsDialog {
             .px(px(28.))
             .pt(px(20.))
             .pb(px(20.))
+            .children(self.page.logo().map(|logo| img(logo).size(px(44.)).flex_none()))
             .child(
                 div()
                     .flex_1()
@@ -1117,7 +1180,8 @@ impl SettingsDialog {
             Page::Workspaces => self.render_workspaces(cx),
             Page::GitAccounts => self.render_git_accounts(cx),
             Page::Notifications => self.render_notifications(cx),
-            Page::Extensions => self.render_extensions(),
+            Page::Jira => vec![div().child(self.jira.clone())],
+            Page::Extensions => self.render_extensions(cx),
             Page::Agents => self.render_agents(cx),
             Page::Instructions => self.render_instructions(cx),
             Page::Integrations => self.render_integrations(cx),
@@ -1991,13 +2055,17 @@ impl SettingsDialog {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn render_extensions(&self) -> Vec<Div> {
-        vec![hint("The browser in Tandom is only there on macOS.", theme::muted())]
+    fn render_extensions(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let row = self.jira.update(cx, |jira, cx| jira.extension_row(cx));
+        let title = if self.settings.jira.installed { "Installed" } else { "Available" };
+        vec![titled(title, vec![row]), hint("The extensions for the browser are only there on macOS.", theme::muted())]
     }
 
     #[cfg(target_os = "macos")]
-    fn render_extensions(&self) -> Vec<Div> {
-        vec![div().child(self.extensions.clone())]
+    fn render_extensions(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let row = self.jira.update(cx, |jira, cx| jira.extension_row(cx));
+        let installed = self.settings.jira.installed;
+        vec![self.extensions.update(cx, |page, cx| page.view(row, installed, cx))]
     }
 
     fn render_updates(&self, cx: &mut Context<Self>) -> Vec<Div> {
@@ -2088,11 +2156,14 @@ mod tests {
 
     #[test]
     fn search_finds_pages_by_title_and_words() {
-        let found = |query: &str| Page::ALL.into_iter().filter(|page| page.matches(query)).collect::<Vec<_>>();
+        let found = |query: &str| Page::listed(query, false);
         assert_eq!(found("font"), vec![Page::Appearance]);
         assert_eq!(found("bitwarden"), vec![Page::Extensions]);
         assert_eq!(found("sound"), vec![Page::Notifications]);
         assert_eq!(found("bitbucket"), vec![Page::GitAccounts]);
+        assert_eq!(found("jira"), vec![Page::Extensions]);
+        assert_eq!(Page::listed("jira", true), vec![Page::Jira]);
+        assert!(!found("").contains(&Page::Jira) && Page::listed("", true).contains(&Page::Jira));
         assert_eq!(found("projects"), vec![Page::Workspaces]);
         assert_eq!(found("setup command"), vec![Page::Workspaces]);
         assert_eq!(found("repos"), vec![Page::Workspaces]);

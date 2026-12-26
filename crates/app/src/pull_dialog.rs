@@ -45,6 +45,8 @@ enum Phase {
 pub struct PullDialog {
     ticket: String,
     issue_link: Option<String>,
+    /// The issue's title, when the worktree was made from one.
+    issue_title: Option<String>,
     rows: Vec<Row>,
     title: Entity<InputState>,
     body: Entity<TextareaState>,
@@ -59,7 +61,7 @@ impl EventEmitter<PullEvent> for PullDialog {}
 
 impl PullDialog {
     /// `repos`: each repo with the branch its pull request goes into.
-    pub fn new(ticket: String, issue_link: Option<String>, repos: Vec<(RepoRoot, String)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(ticket: String, issue_link: Option<String>, issue_title: Option<String>, repos: Vec<(RepoRoot, String)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("Description").auto_grow(4, 12));
         let subscriptions = vec![
@@ -82,6 +84,7 @@ impl PullDialog {
         let this = PullDialog {
             ticket,
             issue_link,
+            issue_title,
             rows,
             title,
             body,
@@ -126,7 +129,7 @@ impl PullDialog {
                 }
             }
         }
-        let (title, body) = api::default_pull_text(&self.ticket, self.issue_link.as_deref(), &commits);
+        let (title, body) = api::default_pull_text(&self.ticket, self.issue_title.as_deref(), self.issue_link.as_deref(), &commits);
         self.title.update(cx, |input, cx| input.set_value(title, window, cx));
         self.body.update(cx, |input, cx| input.set_value(body, window, cx));
         // Setting the text sends Change events of its own.

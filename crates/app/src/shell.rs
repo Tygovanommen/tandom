@@ -1733,6 +1733,17 @@ impl Shell {
                 }
             }
             SettingsEvent::GitAccounts => this.git_account_changed(cx),
+            SettingsEvent::WorkspaceJira(site) => {
+                let url = tandom_core::jira::issue_url(site);
+                let Some(ws_ix) = this.active_workspace().map(|(ix, _)| ix) else {
+                    return;
+                };
+                match api::set_issue_url(&this.workspaces[ws_ix].root, &url) {
+                    Ok(()) => this.workspaces[ws_ix].issue_url = Some(url),
+                    Err(error) => window.push_notification(Notification::error(error).closes_after(LONG), cx),
+                }
+                cx.notify();
+            }
             SettingsEvent::EditWorkspace => {
                 window.close_dialog(cx);
                 // after this event: opening it replaces the subscription that delivers it
@@ -2488,7 +2499,7 @@ impl Shell {
         };
         let workspace = workspace.clone();
         let title = format!("New worktree in {}", workspace.name);
-        let dialog = cx.new(|cx| NewTicketDialog::new(workspace, window, cx));
+        let dialog = cx.new(|cx| NewTicketDialog::new(workspace, self.state.ui.jira.clone(), window, cx));
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, dialog, event: &NewTicketEvent, window, cx| {
             let (ticket, setup) = match event {
                 NewTicketEvent::Created(ticket, setup) => (ticket, setup),
@@ -2499,13 +2510,38 @@ impl Shell {
                     }
                     return;
                 }
+                NewTicketEvent::JiraView(view) => {
+                    if let Some((_, workspace)) = this.active_workspace() {
+                        let root = workspace.root.clone();
+                        this.state.ui.jira.set_view(&root, view.clone());
+                        this.save_state(cx);
+                    }
+                    return;
+                }
+                NewTicketEvent::JiraSettings => {
+                    window.close_dialog(cx);
+                    // after this event: opening it replaces the subscription that delivers it
+                    cx.defer_in(window, |this, window, cx| {
+                        this.open_settings(window, cx);
+                        if let Some(dialog) = this.settings_dialog.as_ref().and_then(WeakEntity::upgrade) {
+                            dialog.update(cx, |dialog, cx| dialog.show_jira(cx));
+                        }
+                    });
+                    return;
+                }
             };
             this.pending_setup = (!setup.is_empty()).then(|| (ticket.dir.clone(), setup.clone()));
             this.reload_workspaces(Some(ticket.dir.clone()), window, cx);
         }));
         let content = dialog.clone();
         window.open_dialog(cx, move |dialog, _, _| {
-            crate::ui::dialog(dialog).title(SharedString::from(title.clone())).w(px(440.)).overlay_closable(false).child(content.clone())
+            crate::ui::dialog(dialog)
+                .title(SharedString::from(title.clone()))
+                .w(px(500.))
+                .overlay_closable(false)
+                // Enter is handled by the fields; the library would close the dialog on it.
+                .on_ok(|_, _, _| false)
+                .child(content.clone())
         });
         dialog.update(cx, |dialog, cx| dialog.focus_key(window, cx));
         cx.notify();

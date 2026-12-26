@@ -477,6 +477,21 @@ pub fn set_issue_url(root: &Path, url: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// Remembers the title of the issue that ticket folder `ticket` of `ws` was made for: its pull
+/// requests start with it.
+pub fn save_issue_title(ws: &Workspace, ticket: &str, title: &str) -> Result<(), String> {
+    crate::config::update(&ws.tickets_root.join(crate::config::FILE_NAME), |cfg| {
+        cfg.set_ticket_title(ticket, title);
+        true
+    })
+    .map(|_| ())
+}
+
+/// The title [`save_issue_title`] saved. `root`: the workspace's `tickets_root`. Reads the file.
+pub fn saved_issue_title(root: &Path, ticket: &str) -> Option<String> {
+    crate::config::WorkspaceConfig::load(&root.join(crate::config::FILE_NAME)).ok()?.ticket_title(ticket)
+}
+
 /// The setup command of each repo of `ws` (`setup` in `.workspace.json`), as (repo, command) in
 /// the order of its main folder; an empty string when a repo has none. Reads the file.
 pub fn setup_commands(ws: &Workspace) -> Vec<(String, String)> {

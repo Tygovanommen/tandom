@@ -30,7 +30,7 @@ quick changes, but it is not a full IDE; heavy work stays in the one you have.
 
 **Start.** Create a worktree named `LOGIN-42` and Tandom checks out `feature/LOGIN-42` in every repo
 you pick. It copies your `.env`, `vendor/` and `node_modules/`, and can run a setup command per repo,
-so the project is ready to run. Give worktrees their own ports and database, and you can run several
+so the project is ready to run. Type any name, or pick one of your open Jira issues. Give worktrees their own ports and database, and you can run several
 of them at the same time.
 
 **Build.** Ask Claude for a change and it works in backend and frontend in the same conversation. It
@@ -105,6 +105,11 @@ MariaDB, PostgreSQL and SQLite on your own computer, also when they run in Docke
   tab, Claude works in your real clones.
 - **Undo covers files, not everything.** Commits, a database and files that git ignores stay as they
   are, and turns from before a restart of Tandom cannot be undone.
+- **Jira is optional.** Install it in *Settings → Extensions*. It then has its own page there, where
+  you sign in to Jira Cloud with your email address and an API token; *New worktree* then has *Pick
+  from Jira…*. That list starts with your open issues. Filter it by person, project, sprint or your
+  own JQL, or type to search all of Jira. The Jira page sets how the worktree is named and whether the
+  issue moves to in progress. Git's credential helper keeps the token (the Keychain on a Mac).
 - **Checks never start by themselves**, because a test suite can empty a database. The command is
   guessed; change it in the Checks tab, or as `check` per repo in `.workspace.json`.
 - **Finish deletes the worktree's folder.** It refuses while there is uncommitted work, and your
@@ -162,7 +167,8 @@ is described in [docs/RELEASING.md](docs/RELEASING.md).
 File icons from [Symbols](https://github.com/miguelsolorio/vscode-symbols) by Miguel Solorio (MIT).
 Folder and interface icons from [Lucide](https://lucide.dev) (ISC, bundled with gpui-kit). Fonts:
 [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) (OFL).
-Icons of the coding agents from [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT). Their
+Icons of the coding agents from [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT). Jira's logo from
+[Atlaskit](https://www.npmjs.com/package/@atlaskit/logo) (Apache 2.0). Their
 licences are next to the files in `crates/app/assets/`. The packaged app holds these and the licences of
 all libraries: *Settings → About → Third-party licences*.
 

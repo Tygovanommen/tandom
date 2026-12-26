@@ -8,6 +8,7 @@ pub mod env;
 pub mod dotenv;
 pub mod database;
 pub mod isolate;
+pub mod jira;
 pub mod isolate_suggest;
 pub mod forge;
 pub mod git;

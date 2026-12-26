@@ -550,13 +550,13 @@ pub fn create(repo: &Path, new: &NewPull) -> Result<PullRequest, String> {
 }
 
 /// The title and description a new pull request starts with: the one commit's subject, else the
-/// ticket's name, with the issue key in front when it is not in there yet; the description lists
-/// the commits and links the issue.
-pub fn default_text(ticket: &str, issue_link: Option<&str>, commits: &[String]) -> (String, String) {
+/// issue's title when it is known, else the ticket's name. The issue key goes in front when it is not
+/// in there yet; the description lists the commits and links the issue.
+pub fn default_text(ticket: &str, issue_title: Option<&str>, issue_link: Option<&str>, commits: &[String]) -> (String, String) {
     let key = crate::model::issue_key(ticket);
     let mut title = match commits {
         [one] => one.clone(),
-        _ => ticket.to_string(),
+        _ => issue_title.unwrap_or(ticket).to_string(),
     };
     if let Some(key) = &key {
         if !title.contains(key.as_str()) {
@@ -686,15 +686,16 @@ mod tests {
     #[test]
     fn the_default_text_names_the_issue() {
         let link = Some("https://acme.atlassian.net/browse/LOGIN-42");
-        let (title, body) = default_text("LOGIN-42-form", link, &["Add the login form".into()]);
+        let (title, body) = default_text("LOGIN-42-form", Some("Login form"), link, &["Add the login form".into()]);
         assert_eq!(title, "LOGIN-42 Add the login form");
         assert_eq!(body, "https://acme.atlassian.net/browse/LOGIN-42");
-        let (title, body) = default_text("LOGIN-42", None, &["LOGIN-42: a".into(), "b".into()]);
+        let (title, body) = default_text("LOGIN-42", None, None, &["LOGIN-42: a".into(), "b".into()]);
         assert_eq!(title, "LOGIN-42");
         assert_eq!(body, "- LOGIN-42: a\n- b");
-        let (title, _) = default_text("LOGIN-42", None, &["LOGIN-42: one".into()]);
+        let (title, _) = default_text("LOGIN-42", None, None, &["LOGIN-42: one".into()]);
         assert_eq!(title, "LOGIN-42: one");
-        assert_eq!(default_text("cleanup", None, &[]).0, "cleanup");
+        assert_eq!(default_text("LOGIN-42", Some("Login form"), None, &["a".into(), "b".into()]).0, "LOGIN-42 Login form");
+        assert_eq!(default_text("cleanup", None, None, &[]).0, "cleanup");
     }
 
     #[test]

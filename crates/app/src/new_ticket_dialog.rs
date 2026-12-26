@@ -1,5 +1,6 @@
 //! The New ticket dialog: a key, the branch it gets, and per repo whether it gets a worktree
-//! and from which branch.
+//! and from which branch. The key can be typed, or picked from Jira's issues
+//! (`jira_picker.rs`); a typed key is looked up there too, for the issue's title.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
@@ -7,8 +8,9 @@ use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, RepoChoice, SetupRun, Ticket, Workspace};
-use tandom_core::{config, git, model};
+use tandom_core::{config, git, jira, model};
 
+use crate::jira_picker::{JiraPicker, JiraPickerEvent, PAUSE};
 use crate::theme::px;
 use crate::{theme, ui};
 
@@ -18,6 +20,10 @@ pub enum NewTicketEvent {
     Created(Ticket, Vec<SetupRun>),
     /// "Ports and databases…" was clicked: open that dialog on top of this one.
     Isolate,
+    /// The login for Jira does not work any more: open its settings instead of this dialog.
+    JiraSettings,
+    /// The issues to list for this workspace from now on.
+    JiraView(jira::View),
 }
 
 struct RepoRow {
@@ -49,6 +55,15 @@ pub struct NewTicketDialog {
     /// What the worktree gets for itself, a line per repo, for the name and repos it was read for.
     own: Vec<SharedString>,
     own_for: (String, Vec<String>),
+    jira: jira::Settings,
+    /// The list of Jira issues, while it is open.
+    picker: Option<(Entity<JiraPicker>, Subscription)>,
+    /// The issue picked last, or found for a typed key; it counts while the name still has its key
+    /// ([`Self::issue`]).
+    picked: Option<jira::Issue>,
+    _lookup: Task<()>,
+    /// Move the issue to "in progress" once the worktree is there.
+    start_work: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,7 +77,7 @@ const STEPS_SHOWN: usize = 4;
 impl EventEmitter<NewTicketEvent> for NewTicketDialog {}
 
 impl NewTicketDialog {
-    pub fn new(workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(workspace: Workspace, jira: jira::Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let key = cx.new(|cx| InputState::new(window, cx).placeholder(EXAMPLE));
         let repo_names: Vec<String> =
             workspace.tickets.first().map(|main| main.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
@@ -80,6 +95,7 @@ impl NewTicketDialog {
                 if matches!(this.phase, Phase::Failed(_)) {
                     this.phase = Phase::Editing;
                 }
+                this.look_up(cx);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => this.create(window, cx),
@@ -94,6 +110,11 @@ impl NewTicketDialog {
             steps: Vec::new(),
             own: Vec::new(),
             own_for: Default::default(),
+            picker: None,
+            picked: None,
+            _lookup: Task::ready(()),
+            start_work: jira.start_work == jira::StartWork::Always,
+            jira,
             _subscriptions: subscriptions,
         };
         this.load_defaults(window, cx);
@@ -154,6 +175,75 @@ impl NewTicketDialog {
         self.key.read(cx).value().trim().to_string()
     }
 
+    /// The Jira site to pick issues from, when the user is signed in to the workspace's.
+    fn jira(&self) -> Option<String> {
+        self.jira.site_for(self.workspace.issue_url.as_deref())
+    }
+
+    /// The issue the worktree is for: its key is the name, or the start of it.
+    fn issue(&self, cx: &App) -> Option<&jira::Issue> {
+        let key = model::issue_key(&self.key_text(cx))?;
+        self.picked.as_ref().filter(|issue| issue.key.eq_ignore_ascii_case(&key))
+    }
+
+    /// Asks Jira for the issue whose key was typed, once typing pauses. Without an answer (many names
+    /// only look like they have a key) the name is just a name.
+    fn look_up(&mut self, cx: &mut Context<Self>) {
+        self._lookup = Task::ready(());
+        let key = model::issue_key(&self.key_text(cx)).filter(|key| key.contains('-'));
+        let (Some(key), Some(site)) = (key, self.jira()) else {
+            return;
+        };
+        self._lookup = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            // picking an issue changes the name too
+            if this.read_with(cx, |this, cx| this.issue(cx).is_some()).unwrap_or(true) {
+                return;
+            }
+            if let Ok(Some(issue)) = cx.background_spawn(async move { jira::issue(&site, &key) }).await {
+                this.update(cx, |this, cx| {
+                    this.picked = Some(issue);
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
+    }
+
+    /// The issue can move to "in progress", and the user wants to be able to.
+    fn moves_issue(&self, cx: &App) -> bool {
+        self.jira.start_work != jira::StartWork::Never && self.issue(cx).is_some_and(|issue| issue.to_do)
+    }
+
+    /// Opens the list of Jira issues, or closes it.
+    fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.picker.take().is_some() {
+            self.focus_key(window, cx);
+            return;
+        }
+        let Some(site) = self.jira() else {
+            return;
+        };
+        let picker = cx.new(|cx| JiraPicker::new(site, self.jira.clone(), self.jira.view(&self.workspace.root), window, cx));
+        let subscription = cx.subscribe_in(&picker, window, |this, _, event: &JiraPickerEvent, window, cx| match event {
+            JiraPickerEvent::Picked(issue) => {
+                let name = this.jira.name_for(issue);
+                this.key.update(cx, |key, cx| key.set_value(name, window, cx));
+                this.picked = Some(issue.clone());
+                this.picker = None;
+                this.focus_key(window, cx);
+                cx.notify();
+            }
+            JiraPickerEvent::View(view) => {
+                this.jira.set_view(&this.workspace.root, view.clone());
+                cx.emit(NewTicketEvent::JiraView(view.clone()));
+            }
+            JiraPickerEvent::OpenSettings => cx.emit(NewTicketEvent::JiraSettings),
+        });
+        self.picker = Some((picker, subscription));
+    }
+
     /// Why the form can not be sent as it is; `None` when it can.
     fn problem(&self, cx: &App) -> Option<SharedString> {
         let key = self.key_text(cx);
@@ -187,6 +277,10 @@ impl NewTicketDialog {
                 RepoChoice { repo: row.name.clone(), worktree: row.worktree, base_branch: (!base.is_empty()).then_some(base) }
             })
             .collect();
+        let issue = self.issue(cx).cloned();
+        let site = self.jira();
+        let start_work = self.start_work && self.moves_issue(cx);
+        self.picker = None;
         let workspace = self.workspace.clone();
         self.phase = Phase::Creating;
         self.steps.clear();
@@ -212,7 +306,21 @@ impl NewTicketDialog {
                     let mut report = |step: &str| {
                         send_step.send_blocking(step.to_string()).ok();
                     };
-                    api::create_ticket_reporting(&workspace, &key, &branch, &choices, &mut report)
+                    let mut created = api::create_ticket_reporting(&workspace, &key, &branch, &choices, &mut report)?;
+                    if let Some(issue) = issue {
+                        if let Err(error) = api::save_issue_title(&workspace, &created.ticket.name, &issue.title) {
+                            created.warnings.push(error);
+                        }
+                        // its menu and pull requests link to the issue from now on
+                        if let Some(site) = site.as_ref().filter(|_| workspace.issue_url.is_none() && !workspace.folder) {
+                            created.warnings.extend(api::set_issue_url(&workspace.root, &jira::issue_url(site)).err());
+                        }
+                        if let Some(site) = site.filter(|_| start_work) {
+                            report(&format!("Jira: moving {} to in progress", issue.key));
+                            created.warnings.extend(jira::start_work(&site, &issue.key).err());
+                        }
+                    }
+                    Ok::<_, String>(created)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -376,8 +484,24 @@ impl Render for NewTicketDialog {
                     .flex_col()
                     .gap(px(6.))
                     .child(ui::field_label("Name"))
-                    .child(Input::new(&self.key).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ticket-key").aria_label("Name").disabled(busy))
-                    .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!("Creates the branch {}", branch.replace("{ticket}", "…")))),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.key).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ticket-key").aria_label("Name").disabled(busy)))
+                            .when(self.jira().is_some(), |row| {
+                                row.child(
+                                    ui::small_button("new-ticket-jira", if self.picker.is_some() { "Hide issues" } else { "Pick from Jira…" })
+                                        .unusable(busy)
+                                        .when(busy, |b| b.opacity(0.45))
+                                        .when(!busy, |b| b.on_click(cx.listener(|this, _, window, cx| this.toggle_picker(window, cx)))),
+                                )
+                            }),
+                    )
+                    .children(self.issue(cx).map(|issue| div().id("new-ticket-issue").truncate().child(issue.title.clone())))
+                    .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!("Creates the branch {}", branch.replace("{ticket}", "…"))))
+                    .children(self.picker.as_ref().map(|(picker, _)| picker.clone())),
             )
             .child(
                 div()
@@ -395,6 +519,15 @@ impl Render for NewTicketDialog {
                         )
                     }),
             )
+            .children(self.issue(cx).filter(|_| self.moves_issue(cx)).map(|issue| {
+                let label = format!("Move {} to in progress in Jira", issue.key);
+                ui::checkbox("new-ticket-start-work", self.start_work, label.clone(), div().child(label)).when(!busy, |check| {
+                    check.on_click(cx.listener(|this, _, _, cx| {
+                        this.start_work = !this.start_work;
+                        cx.notify();
+                    }))
+                })
+            }))
             .child({
                 let none = self.own.is_empty();
                 div()

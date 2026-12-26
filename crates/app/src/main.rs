@@ -34,6 +34,8 @@ mod history_view;
 mod hunk_choices;
 mod image_view;
 mod isolate_dialog;
+mod jira_page;
+mod jira_picker;
 mod languages;
 mod markdown_preview;
 mod merge_view;

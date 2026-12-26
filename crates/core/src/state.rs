@@ -124,6 +124,8 @@ pub struct UiSettings {
     /// On when the file does not say: they were always made before. A first start decides by
     /// whether one of the two is there ([`AppState::load`]).
     pub site_links: bool,
+    /// Settings → Extensions → Jira.
+    pub jira: crate::jira::Settings,
 }
 
 impl UiSettings {
@@ -178,6 +180,7 @@ impl Default for UiSettings {
             default_agentic_mode: false,
             links_in_app_browser: true,
             site_links: true,
+            jira: Default::default(),
         }
     }
 }
@@ -760,6 +763,7 @@ mod tests {
             default_agentic_mode: false,
             links_in_app_browser: false,
             site_links: false,
+            jira: crate::jira::Settings { sites: vec!["acme.atlassian.net".into()], views: [("/p/acme".into(), crate::jira::View { sprint: true, ..Default::default() })].into(), ..Default::default() },
         };
         state.rail = vec!["/p/chat".into(), "/p/acme".into()];
         state.folders = vec!["/elsewhere/notes".into()];

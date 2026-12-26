@@ -605,22 +605,24 @@ impl Shell {
         let root = ws.tickets_root.clone();
         let ticket_name = ticket.name.clone();
         let issue = self.active_issue().map(|(_, link)| link);
+        let issue_title_wanted = self.state.ui.jira.active() && self.state.ui.jira.title_in_pulls;
         let repos = self.own_repos();
         if repos.is_empty() {
             return;
         }
         cx.spawn_in(window, async move |this, cx| {
             let name = ticket_name.clone();
-            let with_bases: Vec<(RepoRoot, String)> = cx
+            let (with_bases, issue_title): (Vec<(RepoRoot, String)>, Option<String>) = cx
                 .background_spawn(async move {
-                    repos.into_iter().map(|repo| {
+                    let with_bases = repos.into_iter().map(|repo| {
                         let base = api::ticket_base_branch(&root, &name, &repo.name, &repo.dir);
                         (repo, base)
-                    }).collect()
+                    }).collect();
+                    (with_bases, api::saved_issue_title(&root, &name).filter(|_| issue_title_wanted))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                let dialog = cx.new(|cx| PullDialog::new(ticket_name.clone(), issue, with_bases, window, cx));
+                let dialog = cx.new(|cx| PullDialog::new(ticket_name.clone(), issue, issue_title, with_bases, window, cx));
                 this.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &PullEvent, window, cx| {
                     let PullEvent::Created(created) = event;
                     this.pulls_created(created, window, cx);

@@ -29,6 +29,8 @@ pub(super) enum Item {
         open: bool,
         /// What git saw of it, once read; without it there is nothing to undo.
         undo: Option<undo::TurnChanges>,
+        /// What Undo does not cover, a line each.
+        notes: Vec<SharedString>,
     },
 }
 
@@ -238,8 +240,12 @@ pub(super) struct Session {
     pub(super) turn_before: Option<Snapshot>,
     /// They are being read, and the prompt waits for that.
     pub(super) preparing: bool,
-    /// Another session of the ticket was at work during the turn.
-    pub(super) overlapped: bool,
+    /// When that turn was sent.
+    pub(super) turn_began: Instant,
+    /// Something ran in it that can change files without naming them (a command).
+    pub(super) ran_commands: bool,
+    /// What other sessions of the ticket did meanwhile.
+    pub(super) others: undo::Others,
     /// What the last turn changed is being read.
     pub(super) settling: Option<undo::Settling>,
     /// What the user undid since the agent last got a prompt, by turn.
@@ -448,6 +454,8 @@ impl ClaudePanel {
         let mut server: Option<String> = None;
         // Web pages a command opened through Tandom's `open`, for browser tabs.
         let mut opened: Vec<String> = Vec::new();
+        // What a tool call can do to the files, for the turns of the other sessions.
+        let mut touches: Option<undo::Touches> = None;
         match event {
             ClaudeEvent::SessionStarted { session_id, model } => {
                 if session.info.id.as_deref() != Some(session_id.as_str()) {
@@ -502,6 +510,8 @@ impl ClaudePanel {
                 }
                 let shows_output = dev_server::shows_command_output(&name, &summary);
                 let line = logic::ToolLine { lines, ..logic::tool_line(&name, &summary, &roots) };
+                touches = undo::Touches::of(&name, &line);
+                session.ran_commands |= touches == Some(undo::Touches::Anything);
                 let row = ToolRow {
                     name,
                     line,
@@ -752,6 +762,9 @@ impl ClaudePanel {
         if let Some(url) = server {
             self.open_server(key, url, cx);
         }
+        if let Some(touches) = touches {
+            self.tell_others(key, &touches);
+        }
         for url in opened {
             cx.emit(ClaudePanelEvent::OpenLink(url));
         }
@@ -939,7 +952,7 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
             .flatten(),
     );
     if !changed.is_empty() {
-        session.items.push(Item::Changes { files: changed, open: false, undo: None });
+        session.items.push(Item::Changes { files: changed, open: false, undo: None, notes: Vec::new() });
     }
     session.items.push(Item::Summary { took, input, output });
     session.mark = match () {

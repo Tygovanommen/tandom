@@ -64,6 +64,7 @@ use tandom_core::api::{
     SessionInfo, TranscriptItem,
 };
 use tandom_core::checkpoint::{self, Snapshot};
+use tandom_core::turns;
 use tandom_core::claude::task_output;
 use tandom_core::drafts::{DraftAttachment, DraftPrompt, SessionDraft};
 use tandom_core::setup::{npm, readiness, setup_step, Npm, Readiness, SetupStep};
@@ -914,7 +915,9 @@ impl ClaudePanel {
             turn_first_item: 0,
             turn_before: None,
             preparing: false,
-            overlapped: false,
+            turn_began: Instant::now(),
+            ran_commands: false,
+            others: undo::Others::default(),
             settling: None,
             undo_notes: Vec::new(),
             sent_model: None,
@@ -1185,7 +1188,8 @@ impl ClaudePanel {
         let provider = session.info.provider;
         let cwd = self.ctx.ticket_dir.clone();
         cx.spawn(async move |this, cx| {
-            let transcript = cx.background_spawn(async move { api::load_past_transcript(provider, &cwd, &id) }).await;
+            let (transcript, turns) =
+                cx.background_spawn(async move { (api::load_past_transcript(provider, &cwd, &id), turns::load(&id, now_unix())) }).await;
             this.update(cx, |this, cx| {
                 let roots = this.roots();
                 let Some(session) = this.session_mut(key) else {
@@ -1243,7 +1247,10 @@ impl ClaudePanel {
                         group.took = Some(Duration::ZERO);
                     }
                 }
+                undo::put_back(&mut earlier, &mut session.undo_notes, turns, &roots);
                 earlier.push(Item::Note(note.into()));
+                // (a prompt can have been sent meanwhile)
+                session.turn_first_item += earlier.len();
                 // anything said since the session was opened stays after the earlier messages
                 earlier.append(&mut session.items);
                 session.items = earlier;
@@ -1470,15 +1477,13 @@ impl ClaudePanel {
             return;
         };
         let mode = self.mode_of(&self.sessions[ix].info).to_string();
-        // Two sessions at work in the same files: which one a change is from is only known for the
-        // files their tool calls name.
-        let mut overlapped = false;
-        for other in self.sessions.iter_mut().filter(|other| other.key != key && other.may_change_files()) {
-            other.overlapped = true;
-            overlapped = true;
-        }
+        // Two sessions at work in the same files: a command of the other one can still run.
+        let commands_run = self.sessions.iter().any(|other| other.key != key && other.may_change_files() && other.ran_commands);
         let session = &mut self.sessions[ix];
-        session.overlapped = overlapped;
+        session.others = undo::Others { files: Default::default(), ran_commands: commands_run };
+        // (one it left in the background)
+        session.ran_commands = session.agents.busy();
+        session.turn_began = Instant::now();
         session.turn_before = None;
         session.preparing = true;
         // a prompt sent by hand (or "Send now") lets a paused queue go on after it
@@ -1503,7 +1508,8 @@ impl ClaudePanel {
         session.turn_first_item = session.items.len();
         session.items.push(Item::User { text: text.clone().into(), attachments: pending.clone(), expanded: false });
         session.running = true;
-        session.turn += 1;
+        // the time, so that it is also later than the turns kept from before a restart
+        session.turn = now_unix().max(session.turn + 1);
         session.turn_started = Some(Instant::now());
         session.quiet_since = None;
         session.turn_tokens = (0, 0);
@@ -1576,9 +1582,10 @@ impl ClaudePanel {
             cx.notify();
             return;
         }
-        session.turn_before = (!before.is_empty()).then_some(before);
+        session.turn_before = (!before.is_empty() || !before.failed().is_empty()).then_some(before);
         // (a command takes all that follows it as its own text)
         let notes = if text.starts_with('/') { None } else { session.take_undo_notes() };
+        let told = notes.is_some();
         let text = match notes {
             Some(notes) => format!("{text}\n\n{notes}"),
             None => text,
@@ -1593,6 +1600,9 @@ impl ClaudePanel {
             }
         } else {
             self.start_and_send(key, options, text, attachments, window, cx);
+        }
+        if told {
+            self.keep_turns(key, None, cx);
         }
         cx.notify();
     }

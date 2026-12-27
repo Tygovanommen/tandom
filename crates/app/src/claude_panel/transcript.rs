@@ -366,7 +366,7 @@ pub(super) fn render_item(
                 })
                 .into_any_element();
         }
-        Item::Changes { files, open, undo } => {
+        Item::Changes { files, open, undo, notes } => {
             // The Commit view's rows: the name coloured by how it changed, its folder small and
             // muted, the repo and the change on the right. A click shows the file's diff.
             let rows = files.iter().enumerate().map(|(row_ix, file)| {
@@ -455,6 +455,14 @@ pub(super) fn render_item(
                             toggle.update(cx, |this, cx| this.toggle_changes(key, ix, cx)).ok();
                         }),
                 )
+                .children(notes.iter().enumerate().map(|(row, note)| {
+                    div()
+                        .px(px(if wide { 14. } else { 12. }))
+                        .py(px(5.))
+                        .text_size(theme::font_small())
+                        .text_color(theme::muted())
+                        .child(access::text(item_id(&format!("-note-{row}")), note.clone()))
+                }))
                 .when(open || height > px(0.5), |card| {
                     card.child(
                         div()

@@ -170,7 +170,7 @@ pub fn paths_text(paths: &[PathBuf]) -> String {
 /// Moves a file or folder to the Trash (macOS); elsewhere it is deleted for good.
 pub fn move_to_trash(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    return mac::trash(path);
+    return mac::trash(path).inspect(|_| tandom_core::own_writes::deleted(path));
     #[cfg(not(target_os = "macos"))]
     api::delete_path(path)
 }

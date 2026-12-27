@@ -1,10 +1,13 @@
 //! Undoing a turn: the files as they were before each prompt ([`TurnChanges`], from
-//! `tandom_core::checkpoint`), the Undo and Redo buttons of the Changes card, and telling the
-//! agent about it with the next prompt.
+//! `tandom_core::checkpoint`), whose change each of them is, the Undo and Redo buttons of the
+//! Changes card, and telling the agent about it with the next prompt. The turns are kept on disk
+//! (`tandom_core::turns`), so they can be undone after a restart too.
 
 use std::collections::HashSet;
 
 use tandom_core::checkpoint::{self, FileStep};
+use tandom_core::own_writes::{self, Mine};
+use tandom_core::turns::{SavedTurn, TurnState};
 
 use super::*;
 
@@ -14,6 +17,65 @@ pub(super) struct TurnChanges {
     pub(super) turn: u64,
     pub(super) steps: Vec<FileStep>,
     pub(super) state: UndoState,
+    /// Of these files, the ones the user worked in during the turn, and another session.
+    pub(super) yours: HashSet<PathBuf>,
+    pub(super) others: HashSet<PathBuf>,
+}
+
+/// What the other sessions of the ticket did during a turn.
+#[derive(Default)]
+pub(super) struct Others {
+    /// The files their tool calls named.
+    pub(super) files: HashSet<PathBuf>,
+    /// They ran something that can change any file.
+    pub(super) ran_commands: bool,
+}
+
+/// What a tool call can do to the files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Touches {
+    File(PathBuf),
+    /// Files it does not name.
+    Anything,
+}
+
+impl Touches {
+    /// `None` for a call that changes nothing.
+    pub(super) fn of(name: &str, line: &ToolLine) -> Option<Touches> {
+        const READS: [&str; 20] = [
+            "Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "ToolSearch", "TodoWrite", "AskUserQuestion", "EnterPlanMode",
+            "ExitPlanMode", "BashOutput", "KillShell", "TaskOutput", "TaskStop",
+            // what a subagent does comes as calls of its own
+            "Task", "Agent", "Skill", "mcp__tandom__editor_open", "mcp__tandom__diff_open",
+        ];
+        match line.kind {
+            logic::ToolKind::Edit | logic::ToolKind::Create => Some(line.path.clone().map_or(Touches::Anything, Touches::File)),
+            _ if READS.contains(&name) || name.starts_with("mcp__tandom__browser_") => None,
+            _ if matches!(name, "mcp__tandom__terminal_read" | "mcp__tandom__terminal_tabs") => None,
+            _ => Some(Touches::Anything),
+        }
+    }
+}
+
+/// Whose a change is that git saw between the start and the end of a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    TheTurns,
+    /// The user's, another session's, or another program's.
+    SomeoneElses,
+    /// This turn's or another session's: both ran commands.
+    Unclear,
+}
+
+/// `named`: a tool call of the turn named the file; `ran`: the turn ran commands; `by_other`:
+/// another session named it; `other_ran`: another session ran commands.
+fn whose(named: bool, ran: bool, user: Mine, by_other: bool, other_ran: bool) -> Whose {
+    match () {
+        _ if named => Whose::TheTurns,
+        _ if !ran || user == Mine::Last || by_other => Whose::SomeoneElses,
+        _ if other_ran => Whose::Unclear,
+        _ => Whose::TheTurns,
+    }
 }
 
 pub(super) enum UndoState {
@@ -93,7 +155,8 @@ impl ClaudePanel {
         let Some(before) = session.turn_before.clone() else {
             return;
         };
-        let (turn, overlapped) = (session.turn, session.overlapped);
+        let (turn, began, ran) = (session.turn, session.turn_began, session.ran_commands);
+        let (by_others, others_ran) = (session.others.files.clone(), session.others.ran_commands);
         let known: Vec<logic::ChangedFile> = session
             .items
             .iter()
@@ -107,14 +170,30 @@ impl ClaudePanel {
         session.settling = Some(settling);
         cx.spawn(async move |this, cx| {
             let named = known.clone();
-            let (steps, unseen) = cx
+            let names = roots.clone();
+            let (seen, unseen) = cx
                 .background_spawn(async move {
-                    let mut steps = checkpoint::changes(&before, &checkpoint::snapshot(&dirs));
-                    if overlapped {
-                        // another session worked here too: only what this one named is its own
-                        steps.retain(|step| named.iter().any(|file| file.path == step.full_path()));
-                    }
-                    let mut unseen = HashSet::new();
+                    let after = checkpoint::snapshot(&dirs);
+                    let mut steps = checkpoint::changes(&before, &after);
+                    let (mut yours, mut unclear) = (HashSet::new(), Vec::new());
+                    steps.retain(|step| {
+                        let path = step.full_path();
+                        let user = own_writes::of(&path, began);
+                        let whose = whose(named.iter().any(|file| file.path == path), ran, user, by_others.contains(&path), others_ran);
+                        match whose {
+                            Whose::TheTurns if user != Mine::No => _ = yours.insert(path),
+                            Whose::Unclear => unclear.push(step.path.clone()),
+                            _ => {}
+                        }
+                        whose == Whose::TheTurns
+                    });
+                    let mut failed: Vec<(PathBuf, bool)> = before.failed().to_vec();
+                    failed.extend(after.failed().iter().filter(|(dir, _)| !before.failed().iter().any(|(known, _)| known == dir)).cloned());
+                    // a repo in which this turn did nothing needs no word
+                    failed.retain(|(dir, _)| ran || named.iter().any(|file| file.path.starts_with(dir)));
+                    let others = steps.iter().map(FileStep::full_path).filter(|path| by_others.contains(path)).collect();
+                    let mut unseen: HashSet<PathBuf> =
+                        named.iter().filter(|file| failed.iter().any(|(dir, _)| file.path.starts_with(dir))).map(|file| file.path.clone()).collect();
                     for file in named.iter().filter(|file| !steps.iter().any(|step| step.full_path() == file.path)) {
                         let in_repo = dirs.iter().find_map(|dir| Some((dir, file.path.strip_prefix(dir).ok()?.to_string_lossy().into_owned())));
                         let hidden = in_repo.is_none_or(|(dir, rel)| !tandom_core::git::is_git_dir(dir) || !tandom_core::git::ignored(dir, &[rel]).is_empty());
@@ -122,18 +201,45 @@ impl ClaudePanel {
                             unseen.insert(file.path.clone());
                         }
                     }
-                    (steps, unseen)
+                    let notes = notes(&failed, &unclear, &names);
+                    (Seen { steps, yours, others, notes }, unseen)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 if let Some(session) = this.session_mut(key).filter(|session| session.turn == turn) {
-                    let files = card_files(&steps, known, &roots, &unseen);
-                    show_changes(session, turn, steps, files);
+                    let files = card_files(&seen.steps, known, &roots, &unseen);
+                    let gone = seen.steps.is_empty().then_some(turn);
+                    show_changes(session, turn, seen, files);
+                    this.keep_turns(key, gone, cx);
                     cx.notify();
                 }
             })
             .ok();
             drop(done);
+        })
+        .detach();
+    }
+
+    /// Session `key` made a tool call: what it does to the files is not done by the turns that run
+    /// in the other sessions.
+    pub(super) fn tell_others(&mut self, key: u64, touches: &Touches) {
+        for other in self.sessions.iter_mut().filter(|other| other.key != key && other.may_change_files()) {
+            match touches {
+                Touches::File(path) => _ = other.others.files.insert(path.clone()),
+                Touches::Anything => other.others.ran_commands = true,
+            }
+        }
+    }
+
+    /// Writes what can be undone in session `key` to disk; nothing is left of turn `gone`.
+    pub(super) fn keep_turns(&mut self, key: u64, gone: Option<u64>, cx: &mut Context<Self>) {
+        let Some((id, turns)) = self.session_mut(key).and_then(|session| Some((session.info.id.clone()?, saved_turns(session)))) else {
+            return;
+        };
+        cx.background_spawn(async move {
+            if let Err(e) = turns::keep(&id, turns, gone, now_unix()) {
+                tandom_core::log::warn(&format!("keeping the changes of a turn: {e}"));
+            }
         })
         .detach();
     }
@@ -161,6 +267,7 @@ impl ClaudePanel {
         let Some((_, steps)) = turns.first().filter(|(first, _)| *first == turn).cloned() else {
             return;
         };
+        let (yours, others) = card_of(&mut session.items, turn).map(|(_, card)| (card.yours.clone(), card.others.clone())).unwrap_or_default();
         let files = Rc::new(card_files(&steps, Vec::new(), &roots, &HashSet::new()));
         let later = turns.len() - 1;
         // these only go back together with the later turns
@@ -172,6 +279,8 @@ impl ClaudePanel {
                 let (dir, name) = file.detail.rsplit_once('/').unwrap_or(("", &file.detail));
                 let (word, colour) = match file.change {
                     _ if changed_later.contains(&file.path) => ("Changed again in a later turn", theme::muted()),
+                    _ if yours.contains(&file.path) => ("You edited it too: your edits go as well", theme::amber_text()),
+                    _ if others.contains(&file.path) => ("Another session changed it too", theme::amber_text()),
                     logic::Change::New => ("Will be deleted", theme::red_text()),
                     logic::Change::Deleted => ("Comes back", theme::green_text()),
                     logic::Change::Modified => ("Goes back", theme::muted()),
@@ -200,7 +309,7 @@ impl ClaudePanel {
             ui::dialog(dialog).title("Undo this turn?").w(px(620.)).overlay_closable(false).child(
                 ui::dialog_body()
                     .child(div().text_color(theme::text_soft()).child(format!(
-                        "These files go back to how they were before the prompt. Edits you made to them while {name} worked go too. \
+                        "These files go back to how they were before the prompt. Edits made to them in another program while {name} worked go too. \
                          A file that was changed after the turn is left alone. Commits, a database and files git ignores, \
                          such as .env, are not undone. You can redo it."
                     )))
@@ -314,6 +423,7 @@ impl ClaudePanel {
                     Some(message) => Item::Error(format!("Nothing was changed. {message}").into()),
                     None => Item::Note(outcome(undoing, done.len(), &left).into()),
                 });
+                this.keep_turns(key, None, cx);
             })
             .ok();
         })
@@ -340,30 +450,132 @@ fn outcome(undoing: bool, done: usize, left: &[String]) -> String {
     text
 }
 
+/// What there is to undo of a turn.
+struct Seen {
+    steps: Vec<FileStep>,
+    yours: HashSet<PathBuf>,
+    others: HashSet<PathBuf>,
+    notes: Vec<SharedString>,
+}
+
+/// What Undo does not cover: the repos git could not read (and whether it was too slow there),
+/// and the files that can be another session's.
+fn notes(failed: &[(PathBuf, bool)], unclear: &[String], roots: &[(PathBuf, String)]) -> Vec<SharedString> {
+    let name = |dir: &PathBuf| match roots.iter().find(|(root, _)| root == dir) {
+        Some((_, name)) if !name.is_empty() => name.clone(),
+        _ => dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+    };
+    let mut notes: Vec<SharedString> = failed
+        .iter()
+        .map(|(dir, slow)| {
+            let why = if *slow { "git took too long to read its files" } else { "git could not read its files" };
+            format!("No undo for {}: {why}.", name(dir)).into()
+        })
+        .collect();
+    if !unclear.is_empty() {
+        const NAMED: usize = 5;
+        let mut files = unclear.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ");
+        if unclear.len() > NAMED {
+            files.push_str(&format!(" and {} more", unclear.len() - NAMED));
+        }
+        notes.push(format!("Not covered by Undo, as another session may have made these changes: {files}.").into());
+    }
+    notes
+}
+
+/// The turns of `session` that can be undone or done again, for the disk.
+fn saved_turns(session: &Session) -> Vec<SavedTurn> {
+    let mut prompt = String::new();
+    let mut saved = Vec::new();
+    for item in &session.items {
+        match item {
+            Item::User { text, .. } => prompt = turns::prompt_start(text),
+            Item::Changes { undo: Some(undo), notes, .. } => {
+                let state = match &undo.state {
+                    UndoState::Done => TurnState::Done,
+                    // kept once git is done with it
+                    UndoState::Busy => continue,
+                    UndoState::Undone { redo } => TurnState::Undone { redo: redo.clone() },
+                    UndoState::UndoneWith(turn) => TurnState::UndoneWith { turn: *turn },
+                };
+                saved.push(SavedTurn {
+                    turn: undo.turn,
+                    prompt: prompt.clone(),
+                    steps: undo.steps.clone(),
+                    state,
+                    yours: undo.yours.iter().cloned().collect(),
+                    others: undo.others.iter().cloned().collect(),
+                    notes: notes.iter().map(|note| note.to_string()).collect(),
+                    untold: session.undo_notes.iter().find(|(turn, _)| *turn == undo.turn).map(|(_, note)| note.clone()),
+                });
+            }
+            _ => {}
+        }
+    }
+    saved
+}
+
+/// Puts the cards of `turns` (kept on disk) in the conversation `items` that was read from the
+/// agent's history, and in `untold` what the agent does not know yet.
+pub(super) fn put_back(items: &mut Vec<Item>, untold: &mut Vec<(u64, String)>, turns: Vec<SavedTurn>, roots: &[(PathBuf, String)]) {
+    let places = {
+        let prompts: Vec<(usize, &str)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, item)| match item {
+                Item::User { text, .. } => Some((ix, text.as_ref())),
+                _ => None,
+            })
+            .collect();
+        turns::places(&prompts, items.len(), &turns)
+    };
+    // the last one first, so the other places stay right
+    for (at, turn) in places.into_iter().zip(turns).rev() {
+        untold.splice(0..0, turn.untold.map(|note| (turn.turn, note)));
+        let files = card_files(&turn.steps, Vec::new(), roots, &HashSet::new());
+        let state = match turn.state {
+            TurnState::Done => UndoState::Done,
+            TurnState::Undone { redo } => UndoState::Undone { redo },
+            TurnState::UndoneWith { turn } => UndoState::UndoneWith(turn),
+        };
+        let undo = TurnChanges { turn: turn.turn, steps: turn.steps, state, yours: turn.yours.into_iter().collect(), others: turn.others.into_iter().collect() };
+        items.insert(at, Item::Changes { files, open: false, undo: Some(undo), notes: turn.notes.into_iter().map(Into::into).collect() });
+    }
+}
+
 /// Puts what git saw of turn `turn` in its Changes card; makes one when the tool calls named no
 /// file (a command did the work), and takes it away when nothing is left of it.
-fn show_changes(session: &mut Session, turn: u64, steps: Vec<FileStep>, files: Vec<logic::ChangedFile>) {
+fn show_changes(session: &mut Session, turn: u64, seen: Seen, files: Vec<logic::ChangedFile>) {
+    let Seen { steps, yours, others, notes } = seen;
     // the turn's own items: a later prompt waits for this, so they are the last ones
     let first = session.turn_first_item;
     let card = session.items.iter().skip(first).position(|item| matches!(item, Item::Changes { .. })).map(|ix| first + ix);
-    let undo = (!steps.is_empty()).then_some(TurnChanges { turn, steps, state: UndoState::Done });
+    let undo = (!steps.is_empty()).then_some(TurnChanges { turn, steps, state: UndoState::Done, yours, others });
     match card {
         Some(ix) if files.is_empty() => {
             session.items.remove(ix);
             session.list_changed(ix..ix + 1, 0);
         }
         Some(ix) => {
-            if let Item::Changes { files: shown, undo: known, .. } = &mut session.items[ix] {
+            if let Item::Changes { files: shown, undo: known, notes: said, .. } = &mut session.items[ix] {
                 *shown = files;
                 *known = undo;
+                *said = notes;
             }
             session.list_changed(ix..ix + 1, 1);
         }
-        None if files.is_empty() => {}
+        // no card to say it on; in a repo git can not read that is every turn, so only once
+        None if files.is_empty() => {
+            for note in notes {
+                if !session.items.iter().any(|item| matches!(item, Item::Note(said) if *said == note)) {
+                    session.items.push(Item::Note(note));
+                }
+            }
+        }
         None => {
             // above the line with the time and the tokens
             let ix = session.items.iter().rposition(|item| matches!(item, Item::Summary { .. })).filter(|ix| *ix >= first).unwrap_or(session.items.len());
-            session.items.insert(ix, Item::Changes { files, open: false, undo });
+            session.items.insert(ix, Item::Changes { files, open: false, undo, notes });
             session.list_changed(ix..ix, 1);
         }
     }
@@ -371,7 +583,48 @@ fn show_changes(session: &mut Session, turn: u64, steps: Vec<FileStep>, files: V
 
 #[cfg(test)]
 mod tests {
-    use super::outcome;
+    use std::path::PathBuf;
+
+    // (not all of it: gpui has a `test` of its own)
+    use super::{logic, notes, outcome, whose, Mine, Touches, Whose};
+
+    #[test]
+    fn a_change_belongs_to_who_made_it() {
+        use Whose::*;
+        // (named, ran commands, the user, another session named it, another ran commands)
+        assert_eq!(whose(true, false, Mine::Partly, true, true), TheTurns, "a call of the turn named it");
+        assert_eq!(whose(false, true, Mine::No, false, false), TheTurns, "a command changed it");
+        assert_eq!(whose(false, true, Mine::Last, false, false), SomeoneElses, "as the user saved it");
+        assert_eq!(whose(false, true, Mine::Partly, false, false), TheTurns, "a formatter came after the user");
+        assert_eq!(whose(false, false, Mine::No, false, false), SomeoneElses, "another program: the turn ran nothing");
+        assert_eq!(whose(false, true, Mine::No, true, true), SomeoneElses);
+        assert_eq!(whose(false, true, Mine::No, false, true), Unclear);
+    }
+
+    #[test]
+    fn a_call_says_what_it_can_change() {
+        let of = |name: &str, summary: &str| Touches::of(name, &logic::tool_line(name, summary, &[]));
+        assert_eq!(of("Edit", "/p/a.txt"), Some(Touches::File("/p/a.txt".into())));
+        assert_eq!(of("Bash", "npm run format"), Some(Touches::Anything));
+        assert_eq!(of("mcp__db__migrate", ""), Some(Touches::Anything));
+        assert_eq!(of("Read", "/p/a.txt"), None);
+        assert_eq!(of("mcp__tandom__browser_click", "e1"), None);
+    }
+
+    #[test]
+    fn what_undo_does_not_cover_is_said() {
+        let roots = [(PathBuf::from("/p/backend"), "backend".to_string())];
+        assert!(notes(&[], &[], &roots).is_empty());
+        let said = notes(&[("/p/backend".into(), true), ("/p/x".into(), false)], &["a.txt".into(), "b.txt".into()], &roots);
+        assert_eq!(
+            said,
+            [
+                "No undo for backend: git took too long to read its files.",
+                "No undo for x: git could not read its files.",
+                "Not covered by Undo, as another session may have made these changes: a.txt, b.txt.",
+            ]
+        );
+    }
 
     #[test]
     fn the_note_names_what_was_left_alone() {

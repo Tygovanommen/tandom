@@ -407,7 +407,11 @@ impl Shell {
             }),
         ];
         // Local history older than a week goes.
-        cx.background_spawn(async { api::history_prune() }).detach();
+        cx.background_spawn(async {
+            api::history_prune();
+            tandom_core::turns::prune(crate::claude_panel::now_unix());
+        })
+        .detach();
         let poll = cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(GIT_POLL).await;
             let alive = this.update_in(cx, |this, window, cx| {

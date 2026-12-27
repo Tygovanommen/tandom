@@ -148,6 +148,13 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
     crate::files::write_text(path, text)
 }
 
+/// [`write_text`] for an edit the user made, so it is not taken for an agent's ([`crate::own_writes`]).
+pub fn save_edit(path: &Path, text: &str) -> Result<(), String> {
+    write_text(path, text)?;
+    crate::own_writes::saved(path, text);
+    Ok(())
+}
+
 /// True when the file no longer holds `expected` (the text last read from or written to it):
 /// another program changed it meanwhile. False when it is unchanged or gone. Check this before
 /// [`write_text`] replaces a file with an editor's text.
@@ -186,7 +193,7 @@ pub fn history_revisions(path: &Path) -> Vec<HistoryRevision> {
 pub fn history_revert(path: &Path, revision: &HistoryRevision) -> Result<(), String> {
     let text = revision.text()?;
     let before = read_text(path).ok();
-    write_text(path, &text)?;
+    save_edit(path, &text)?;
     history_record(path, before.as_deref(), &text, HistoryOrigin::Reverted);
     Ok(())
 }
@@ -235,7 +242,7 @@ pub fn save_text(path: &Path, expected: &str, text: &str, overwrite: bool) -> Re
     }
     // What an overwrite replaces is not `expected`: keep what is really there.
     let before = if changed { read_text(path).ok() } else { Some(expected.to_string()) };
-    write_text(path, text)?;
+    save_edit(path, text)?;
     history_record(path, before.as_deref(), text, HistoryOrigin::Saved);
     Ok(true)
 }
@@ -243,7 +250,7 @@ pub fn save_text(path: &Path, expected: &str, text: &str, overwrite: bool) -> Re
 /// Makes an empty file `name` in `dir` and returns its path. `name` may hold folders
 /// ("Http/Kernel.php"), which are made too; it can not leave `dir`. Errors when it exists.
 pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    crate::files::create_file(dir, name)
+    crate::files::create_file(dir, name).inspect(|path| crate::own_writes::saved(path, ""))
 }
 
 /// Makes the folder `name` (and the folders above it) in `dir`. Errors when it exists.
@@ -254,12 +261,12 @@ pub fn create_dir(dir: &Path, name: &str) -> Result<PathBuf, String> {
 /// Copies files and folders into `dir` (APFS clones on macOS); a taken name gets a Finder-style
 /// "name copy.ext". Returns the new paths.
 pub fn paste_into(dir: &Path, sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    crate::files::paste_into(dir, sources)
+    crate::files::paste_into(dir, sources).inspect(|made| made.iter().for_each(|path| crate::own_writes::pasted(path)))
 }
 
 /// Deletes a file or folder for good. A link is removed, never what it points to.
 pub fn delete_path(path: &Path) -> Result<(), String> {
-    crate::copy::delete_recursively(path)
+    crate::copy::delete_recursively(path).inspect(|_| crate::own_writes::deleted(path))
 }
 
 /// The language id for syntax highlighting, by file name: "php", "javascript", "typescript",

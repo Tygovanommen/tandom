@@ -101,7 +101,7 @@ impl Drop for EditPair {
         // the tab closed before the save timer ran
         if let Some(text) = self.unsaved.take().filter(|_| !self.conflict) {
             if !api::changed_on_disk(&self.path, &self.on_disk) {
-                let _ = api::write_text(&self.path, &text);
+                let _ = api::save_edit(&self.path, &text);
             }
         }
     }
@@ -519,7 +519,7 @@ impl DiffView {
                     if !overwrite && api::changed_on_disk(&path, &expected) {
                         return None;
                     }
-                    Some(api::write_text(&path, &written))
+                    Some(api::save_edit(&path, &written))
                 })
                 .await;
             this.update(cx, |this, cx| {

@@ -104,7 +104,8 @@ MariaDB, PostgreSQL and SQLite on your own computer, also when they run in Docke
   shield button under the input. *Full access* also runs every command without asking. In the `main`
   tab, Claude works in your real clones.
 - **Undo covers files, not everything.** Commits, a database and files that git ignores stay as they
-  are, and turns from before a restart of Tandom cannot be undone.
+  are. A turn can be undone for a week, also after a restart of Tandom. Files you edited in Tandom
+  yourself while the agent worked are left out, unless the agent changed them too.
 - **Jira is optional.** Install it in *Settings → Extensions*. It then has its own page there, where
   you sign in to Jira Cloud with your email address and an API token; *New worktree* then has *Pick
   from Jira…*. That list starts with your open issues. Filter it by person, project, sprint or your

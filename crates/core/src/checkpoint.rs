@@ -6,26 +6,32 @@
 //!
 //! A snapshot is a git tree, written through a copy of the index: the user's own index, branch
 //! and stash are not touched, and no ref or commit is made. Git drops such loose objects by itself
-//! after some weeks, so a snapshot is for the running app and is not saved. What git ignores
+//! after some weeks; until then [`crate::turns`] can keep what a turn changed. What git ignores
 //! (`.env`, `vendor/`) is not in it, and so is not put back; neither is what happened outside the
 //! files, such as commits or a database.
 //!
 //! [`restore`] only touches a file that still is as the turn left it. One that was changed since,
 //! by the user or a later turn, is left alone and reported.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::git::{self, GitResult};
 
 /// A repo that needs longer than this gets no snapshots: the prompt waits for them.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A repo that needed longer is tried again after this: it may have been the first look at it, or
+/// a computer that was busy.
+const TRY_SLOW_AGAIN: Duration = Duration::from_secs(10 * 60);
+
 /// What a path holds: git's mode (a file, an executable, a link) and the id of its content.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     mode: String,
     oid: String,
@@ -36,16 +42,24 @@ pub struct Entry {
 pub struct Snapshot {
     /// The root of each checkout and its tree. A repo that could not be read is left out.
     trees: Vec<(PathBuf, String)>,
+    /// Those that were left out, and whether that is because git was too slow there.
+    failed: Vec<(PathBuf, bool)>,
 }
 
 impl Snapshot {
     pub fn is_empty(&self) -> bool {
         self.trees.is_empty()
     }
+
+    /// The checkouts that could not be read, and whether git was too slow there: a change in them
+    /// is not seen and can not be undone.
+    pub fn failed(&self) -> &[(PathBuf, bool)] {
+        &self.failed
+    }
 }
 
 /// One file that differs between two snapshots; `None` is a file that is not there.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStep {
     /// The root of its checkout.
     pub repo: PathBuf,
@@ -61,6 +75,11 @@ pub struct FileStep {
 impl FileStep {
     pub fn full_path(&self) -> PathBuf {
         self.repo.join(&self.path)
+    }
+
+    /// The ids of the contents it needs, to be undone and done again.
+    pub(crate) fn contents(&self) -> impl Iterator<Item = &str> {
+        [&self.before, &self.after].into_iter().flatten().map(|entry| entry.oid.as_str())
     }
 
     /// The same change the other way round: restoring that does it again.
@@ -104,30 +123,42 @@ impl Drop for TempIndex {
 }
 
 /// *blocking*. The files of the checkouts in `dirs` as they are now. A folder that is no git
-/// checkout is left out, and so is a repo that failed or was too slow before.
+/// checkout is left out. A repo that failed, or was too slow shortly before, is in [`Snapshot::failed`].
 pub fn snapshot(dirs: &[PathBuf]) -> Snapshot {
-    static SLOW: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
-    let slow = |dir: &PathBuf| SLOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(dir));
-    let one = |dir: &PathBuf| {
-        if !git::is_git_dir(dir) || slow(dir) {
+    static SLOW: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
+    let was_slow = |dir: &PathBuf| {
+        SLOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|slow| slow.get(dir)).is_some_and(|at| at.elapsed() < TRY_SLOW_AGAIN)
+    };
+    // the tree, or whether git was too slow
+    let one = |dir: &PathBuf| -> Option<Result<String, bool>> {
+        if !git::is_git_dir(dir) {
             return None;
         }
-        match tree_of(dir) {
-            Ok(tree) => Some((dir.clone(), tree)),
-            Err(failed) => {
-                crate::log::warn(&format!("no snapshot of {}: {}", dir.display(), failed.message()));
-                if failed.code.is_none() {
-                    SLOW.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(dir.clone());
-                }
-                None
-            }
+        if was_slow(dir) {
+            return Some(Err(true));
         }
+        Some(tree_of(dir).map_err(|failed| {
+            crate::log::warn(&format!("no snapshot of {}: {}", dir.display(), failed.message()));
+            let slow = failed.code.is_none();
+            if slow {
+                SLOW.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(dir.clone(), Instant::now());
+            }
+            slow
+        }))
     };
-    let trees = std::thread::scope(|scope| {
-        let running: Vec<_> = dirs.iter().map(|dir| scope.spawn(move || one(dir))).collect();
-        running.into_iter().filter_map(|thread| thread.join().ok().flatten()).collect()
+    let read: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = dirs.iter().map(|dir| (dir, scope.spawn(move || one(dir)))).collect();
+        running.into_iter().map(|(dir, thread)| (dir, thread.join().unwrap_or(Some(Err(false))))).collect()
     });
-    Snapshot { trees }
+    let mut taken = Snapshot::default();
+    for (dir, result) in read {
+        match result {
+            Some(Ok(tree)) => taken.trees.push((dir.clone(), tree)),
+            Some(Err(slow)) => taken.failed.push((dir.clone(), slow)),
+            None => {}
+        }
+    }
+    taken
 }
 
 /// Writes the files of the checkout at `root` as a tree. Any failure is an error: a tree without
@@ -435,6 +466,17 @@ mod tests {
             fs::write(root.join("a.txt"), format!("{round}bb\n")).unwrap();
             assert_eq!(changes(&before, &snap(&root)).len(), 1);
         }
+    }
+
+    #[test]
+    fn a_repo_that_can_not_be_read_is_named() {
+        let (dir, root) = repo();
+        fs::write(root.join(".git/index"), "broken").unwrap();
+        let plain = dir.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+        let taken = snapshot(&[root.clone(), plain]);
+        assert!(taken.is_empty());
+        assert_eq!(taken.failed(), [(root, false)]);
     }
 
     #[test]

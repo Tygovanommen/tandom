@@ -10,7 +10,7 @@
 //! Notifications (cards, system notifications, sounds), Extensions (`extensions_page.rs`: a catalog of add-ons for the browser tabs, and Jira, which has a subpage
 //! once it is installed: `jira_page.rs`), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: its CLI's version with an Update
-//! button, sign-in and what a new session starts with; dev servers) with its subpages indented below it: Instructions (sent along with
+//! button, sign-in and what a new session starts with; dev servers) with its subpages below it, shown and hidden with the chevron in its row: Instructions (sent along with
 //! every session's prompt, and the commit-message prompt) and Integrations (MCP servers,
 //! skills); and About. Every change is applied and saved at once by the shell
 //! (`SettingsEvent`), so there is nothing to confirm: Escape or the cross closes the dialog.
@@ -30,7 +30,7 @@ use crate::theme::px;
 use crate::claude_panel::{logic, provider_mark};
 use crate::jira_page::{JiraPage, JiraPageEvent};
 use crate::sign_in::{SignInEvent, SignInView};
-use crate::{assets, theme, ui};
+use crate::{assets, collapse, theme, ui};
 
 pub enum SettingsEvent {
     /// A setting changed: apply and save it.
@@ -106,7 +106,7 @@ impl Page {
         Page::Updates,
     ];
 
-    /// The page it sits under in the sidebar, indented below it.
+    /// The page it sits under in the sidebar: listed below it while that one is unfolded.
     fn parent(self) -> Option<Page> {
         match self {
             Page::Instructions | Page::Integrations => Some(Page::Agents),
@@ -122,7 +122,22 @@ impl Page {
         Page::ALL.into_iter().filter(|&page| (page != Page::Jira || jira) && found(page)).collect()
     }
 
-    /// An extension's page has its own logo instead of an icon.
+    /// The rows of the sidebar: every page, with subpages only under an unfolded one. A search
+    /// shows what it finds, folded or not, and a found subpage with the page it is under.
+    fn rows(query: &str, jira: bool, unfolded: &[Page]) -> Vec<Page> {
+        let listed = Page::listed(query, jira);
+        if query.is_empty() {
+            return listed.into_iter().filter(|page| page.parent().is_none_or(|parent| unfolded.contains(&parent))).collect();
+        }
+        Page::ALL.into_iter().filter(|page| listed.contains(page) || listed.iter().any(|found| found.parent() == Some(*page))).collect()
+    }
+
+    /// Whether it has subpages to fold.
+    fn folds(self, jira: bool) -> bool {
+        Page::listed("", jira).iter().any(|page| page.parent() == Some(self))
+    }
+
+    /// An extension's page has its logo beside its title.
     fn logo(self) -> Option<&'static str> {
         (self == Page::Jira).then_some(assets::LOGO_JIRA)
     }
@@ -158,17 +173,17 @@ impl Page {
         }
     }
 
-    fn icon(self) -> &'static str {
+    /// Its icon in the sidebar; a subpage has none.
+    fn icon(self) -> Option<&'static str> {
         match self {
-            Page::Appearance => "icons/palette.svg",
-            Page::Workspaces => assets::ICON_FOLDER,
-            Page::GitAccounts => assets::ICON_GIT,
-            Page::Notifications => "icons/bell.svg",
-            Page::Extensions | Page::Jira => assets::ICON_PUZZLE,
-            Page::Agents => assets::ICON_SPARKLES,
-            Page::Instructions => "icons/pencil.svg",
-            Page::Integrations => assets::ICON_LINK,
-            Page::Updates => "icons/info.svg",
+            Page::Appearance => Some("icons/palette.svg"),
+            Page::Workspaces => Some(assets::ICON_FOLDER),
+            Page::GitAccounts => Some(assets::ICON_GIT),
+            Page::Notifications => Some("icons/bell.svg"),
+            Page::Extensions => Some(assets::ICON_PUZZLE),
+            Page::Agents => Some(assets::ICON_SPARKLES),
+            Page::Updates => Some("icons/info.svg"),
+            Page::Jira | Page::Instructions | Page::Integrations => None,
         }
     }
 
@@ -287,6 +302,12 @@ const FORGES: [Forge; 3] = [Forge::GitHub, Forge::GitLab, Forge::Bitbucket];
 
 /// The page that was open last, so the dialog opens there again.
 struct LastPage(Page);
+
+/// The pages whose subpages are shown in the sidebar, kept for the next time the dialog opens.
+#[derive(Default)]
+struct Unfolded(Vec<Page>);
+
+impl Global for Unfolded {}
 
 /// What is known about an agent's CLI, for its "Version" row.
 struct CliStatus {
@@ -726,7 +747,28 @@ impl SettingsDialog {
         if page == Page::Jira {
             self.jira.update(cx, |jira, cx| jira.shown(cx));
         }
+        // the open page is always in sight
+        if let Some(parent) = page.parent() {
+            let unfolded = &mut cx.default_global::<Unfolded>().0;
+            if !unfolded.contains(&parent) {
+                unfolded.push(parent);
+            }
+        }
         cx.set_global(LastPage(page));
+        cx.notify();
+    }
+
+    /// Shows or hides the subpages of `page`. When the open page is one of them, `page` opens.
+    fn toggle_fold(&mut self, page: Page, cx: &mut Context<Self>) {
+        let unfolded = &mut cx.default_global::<Unfolded>().0;
+        if unfolded.contains(&page) {
+            unfolded.retain(|open| *open != page);
+            if self.page.parent() == Some(page) {
+                self.select(page, cx);
+            }
+        } else {
+            unfolded.push(page);
+        }
         cx.notify();
     }
 
@@ -1077,18 +1119,22 @@ impl SettingsDialog {
     /// version at the bottom.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::active_accent(cx).color();
-        let pages: Vec<Page> = Page::listed(&self.query, self.settings.jira.installed);
+        let jira = self.settings.jira.installed;
+        let unfolded = cx.try_global::<Unfolded>().map_or(&[][..], |unfolded| &unfolded.0);
+        let pages: Vec<Page> = Page::rows(&self.query, jira, unfolded);
+        let open: Vec<bool> = pages.iter().map(|page| unfolded.contains(page)).collect();
         let rows: Vec<AnyElement> = if pages.is_empty() {
             vec![div().px(px(8.)).py(px(6.)).text_size(theme::font_small()).text_color(theme::muted()).child("No setting matches that.").into_any_element()]
         } else {
             pages
                 .iter()
-                .map(|&page| {
+                .zip(open)
+                .map(|(&page, open)| {
                     // a page that is not listed (Jira before it is installed) shows as its parent
                     let selected = page == self.page || (!pages.contains(&self.page) && self.page.parent() == Some(page));
                     let off = page == Page::Jira && !self.settings.jira.enabled;
-                    // a subpage lines its icon up with its parent's title, while the parent is listed
-                    let nested = page.parent().is_some_and(|parent| pages.contains(&parent));
+                    // a search shows all it finds, so there is nothing to fold then
+                    let folds = self.query.is_empty() && page.folds(jira);
                     let row = if selected { ui::fade(page.id(), theme::selected(), theme::selected()) } else { ui::fade_row(page.id(), theme::hover()) };
                     row.tab(page.title(), selected)
                         .flex()
@@ -1101,12 +1147,28 @@ impl SettingsDialog {
                         .cursor_pointer()
                         .text_color(if selected { theme::text() } else { theme::text_soft() })
                         .when(selected, |row| row.font_weight(FontWeight::SEMIBOLD))
-                        .when(nested, |row| row.pl(px(34.)))
-                        .child(match page.logo() {
-                            Some(logo) => img(logo).size(px(14.)).flex_none().when(off, |logo| logo.opacity(0.4)).into_any_element(),
-                            None => ui::glyph(page.icon(), px(14.), if selected { theme::text() } else { theme::muted() }).into_any_element(),
+                        // a subpage lines up with its parent's title
+                        .when(page.parent().is_some(), |row| row.pl(px(34.)))
+                        .when(off, |row| row.text_color(theme::muted()))
+                        .children(page.icon().map(|icon| ui::glyph(icon, px(14.), if selected { theme::text() } else { theme::muted() })))
+                        .child(div().flex_1().min_w_0().truncate().child(marked(page.title(), &self.query, accent)))
+                        .when(folds, |row| {
+                            row.aria_expanded(open).pr(px(5.)).child(
+                                ui::fade_row(SharedString::from(format!("{}-fold", page.id())), theme::border_input())
+                                    .aria_label(format!("{} {}", if open { "Fold" } else { "Unfold" }, page.title()))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(20.))
+                                    .rounded(theme::radius_row())
+                                    .child(collapse::chevron(SharedString::from(format!("{}-chevron", page.id())), open, theme::muted()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_fold(page, cx);
+                                    })),
+                            )
                         })
-                        .child(div().truncate().child(marked(page.title(), &self.query, accent)))
                         .on_click(cx.listener(move |this, _, _, cx| this.select(page, cx)))
                         .into_any_element()
                 })
@@ -2175,5 +2237,18 @@ mod tests {
         assert_eq!(found("skill"), vec![Page::Integrations]);
         assert_eq!(found("version"), vec![Page::Agents, Page::Updates]);
         assert!(found("nothing like this").is_empty());
+    }
+
+    #[test]
+    fn subpages_show_when_unfolded_or_found() {
+        let rows = Page::rows("", true, &[]);
+        assert!(rows.iter().all(|page| page.parent().is_none()) && rows.contains(&Page::Agents));
+        let rows = Page::rows("", true, &[Page::Agents]);
+        assert!(rows.contains(&Page::Instructions) && rows.contains(&Page::Integrations) && !rows.contains(&Page::Jira));
+        // folded, but found, with the page it is under
+        assert_eq!(Page::rows("commit message", true, &[]), vec![Page::Agents, Page::Instructions]);
+        assert!(Page::Extensions.folds(true) && !Page::Extensions.folds(false));
+        // a page without an icon is a subpage
+        assert!(Page::ALL.into_iter().all(|page| page.icon().is_none() == page.parent().is_some()));
     }
 }

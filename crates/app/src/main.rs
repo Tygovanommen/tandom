@@ -14,6 +14,7 @@ mod extensions_page;
 // Parts of the contract are only used by the real Claude panel.
 #[allow(dead_code)]
 mod claude_contract;
+mod change_marks;
 mod checks_view;
 mod claude_panel;
 mod clone_dialog;

@@ -31,7 +31,7 @@ use crate::access::Explained as _;
 use super::{hunk_box, DiffView, DiffViewEvent, ADDED, DELETED, FILL, MODIFIED};
 use crate::symbols::{self, Symbol};
 use crate::theme::px;
-use crate::{assets, hunk_choices, theme, ui};
+use crate::{assets, change_marks, hunk_choices, theme, ui};
 
 /// How long after the last keystroke the file is written.
 const SAVE_DELAY: Duration = Duration::from_millis(800);
@@ -114,6 +114,8 @@ impl EditPair {
             let editor = cx.new(|cx| EditorState::new(window, cx).language(language).line_number(true).soft_wrap(false).indent_guides(true));
             editor.update(cx, |editor, cx| {
                 editor.set_scrollbar_renderer(Some(ui::editor_scrollbars()));
+                // one side would stretch past its end without the other and the strip
+                editor.set_scroll_bounce(false, cx);
                 editor.set_readonly(readonly, cx);
             });
             editor
@@ -595,6 +597,10 @@ impl DiffView {
 
     /// The two editors with the strip between them.
     pub(super) fn render_editable(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Dragging a scroll bar only redraws this view, the editor tells nobody: pass the scroll
+        // on now, or the other side follows a frame later.
+        self.editor_moved(true, cx);
+        self.editor_moved(false, cx);
         let Some(pair) = self.edit.as_ref() else {
             return div().flex_1().into_any_element();
         };
@@ -616,7 +622,25 @@ impl DiffView {
         let left = editor(&pair.left);
         let right = editor(&pair.right);
         let strip = self.render_strip(window, cx);
-        div().flex_1().min_h_0().flex().pt(px(6.)).child(left).child(strip).child(right).into_any_element()
+        let lane = self.render_editable_lane(cx);
+        div().flex_1().min_h_0().flex().pt(px(6.)).child(left).child(strip).child(right).child(lane).into_any_element()
+    }
+
+    /// Where the changes are in the whole file, next to the right side's scroll bar.
+    fn render_editable_lane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pair = self.edit.as_ref().expect("render_lane without editors");
+        let right = pair.right.read(cx);
+        let line_height = right.line_height().unwrap_or(px(18.));
+        let rows = change_marks::change_rows(&self.changes, 0, false, None).0;
+        let right = pair.right.clone();
+        let view = cx.weak_entity();
+        change_marks::lane("diff-marks", self.marks(rows), change_marks::editor_rows(&right), move |ix, window, cx| {
+            view.update(cx, |this, cx| this.reveal_change(ix, window, cx)).ok();
+        })
+        .on_scroll(move |event: &ScrollEvent, _, cx| {
+            let delta = event.delta.pixel_delta(line_height);
+            right.update(cx, |editor, cx| editor.scroll_by_y_f64(f64::from(f32::from(delta.y)), cx));
+        })
     }
 
     /// The strip between the editors: a band per change, with » and the commit check box.
@@ -633,10 +657,12 @@ impl DiffView {
             .zip(aligned_rows(&self.changes))
             .enumerate()
             .filter_map(|(ix, (change, row))| {
-                let top = scroll_y + line_height * row as f32;
+                let top = line_height * row as f32;
                 let rows = change.old_len.max(change.new_len).max(1);
-                // out of view: the strip is never higher than the window
-                if top > window.viewport_size().height || top + line_height * rows as f32 <= px(0.) {
+                // Far out of view: the strip is never higher than the window. A window more on
+                // both ends, as the editors may still scroll in this frame.
+                let (shown, room) = (scroll_y + top, window.viewport_size().height);
+                if shown > room * 2. || shown + line_height * rows as f32 <= -room {
                     return None;
                 }
                 let colour = if change.kind == ChangeKind::Modified { MODIFIED } else if change.new_len == 0 { DELETED } else { ADDED };
@@ -712,7 +738,7 @@ impl DiffView {
                 let delta = event.delta.pixel_delta(line_height);
                 right.update(cx, |editor, cx| editor.scroll_by_y_f64(f64::from(f32::from(delta.y)), cx));
             })
-            .children(bands)
+            .child(change_marks::follow(&pair.left, line_height, div().absolute().top_0().left_0().size_full().children(bands)))
     }
 }
 

@@ -27,7 +27,7 @@ use tandom_core::api::{self, Merge, MergeChunk, MergeChunkKind, MergeSide, Merge
 use crate::access::{self, Explained as _};
 use crate::file_tree::RepoRoot;
 use crate::theme::px;
-use crate::{assets, theme, ui};
+use crate::{assets, change_marks, theme, ui};
 
 /// PhpStorm's dark merge colours.
 const ADDED: u32 = 0x3f8a4f;
@@ -41,8 +41,6 @@ const SELECTED_FILL: f32 = 0.55;
 const SPACER_FILL: f32 = 0.10;
 /// The strips between the editors.
 const STRIP: f32 = 40.;
-/// Where the editors' first line starts below their top (gpui-kit's medium input padding).
-const TEXT_INSET: f32 = 8.;
 
 pub enum MergeViewEvent {
     /// The file was resolved (Apply, or Accept Yours / Theirs).
@@ -307,6 +305,8 @@ impl MergeView {
             let editor = cx.new(|cx| EditorState::new(window, cx).language(language).line_number(true).soft_wrap(false).indent_guides(true));
             editor.update(cx, |editor, cx| {
                 editor.set_scrollbar_renderer(Some(ui::editor_scrollbars()));
+                // one pane would stretch past its end without the others and the strips
+                editor.set_scroll_bounce(false, cx);
                 editor.set_readonly(readonly, cx);
             });
             editor
@@ -634,19 +634,12 @@ impl MergeView {
 
     /// A strip between two editors: per chunk a band, with the buttons for `side` (», ✕ left of
     /// the result; «, ✕ right of it).
-    fn render_strip(&self, side: MergeSide, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_strip(&self, side: MergeSide, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (Some(editors), Some(merge)) = (self.editors.as_ref(), self.merge.as_ref()) else {
             return div().flex_none().w(px(STRIP)).into_any_element();
         };
-        let line_height = match editors.result.read(cx).line_height() {
-            Some(height) => height,
-            None => {
-                // not laid out yet: draw again once it is
-                cx.on_next_frame(window, |_, _, cx| cx.notify());
-                px(18.)
-            }
-        };
-        let scroll_y = editors.result.read(cx).scroll_offset().y + px(TEXT_INSET);
+        let line_height = editors.result.read(cx).line_height().unwrap_or(px(18.));
+        let scroll_y = editors.result.read(cx).scroll_offset().y;
         let left = side == MergeSide::Ours;
         let bands: Vec<AnyElement> = merge
             .chunks
@@ -654,10 +647,12 @@ impl MergeView {
             .zip(merge.aligned_rows())
             .enumerate()
             .filter_map(|(ix, (chunk, row))| {
-                let top = scroll_y + line_height * row as f32;
+                let top = line_height * row as f32;
                 let rows = chunk.rows().max(1);
-                // out of view: the strip is never higher than the window
-                if top > window.viewport_size().height || top + line_height * rows as f32 <= px(0.) {
+                // Far out of view: the strip is never higher than the window. A window more on
+                // both ends, as the editors may still scroll in this frame.
+                let (shown, room) = (scroll_y + top, window.viewport_size().height);
+                if shown > room * 2. || shown + line_height * rows as f32 <= -room {
                     return None;
                 }
                 let hex = colour(chunk, Pane::Result).unwrap_or(MODIFIED);
@@ -715,13 +710,19 @@ impl MergeView {
                 let delta = event.delta.pixel_delta(line_height);
                 result.update(cx, |editor, cx| editor.scroll_by_y_f64(f64::from(f32::from(delta.y)), cx));
             })
-            .children(bands)
+            // the pane left of the strip: it has its scroll of this frame already
+            .child(change_marks::follow(if left { &editors.ours } else { &editors.result }, line_height, div().absolute().top_0().left_0().size_full().children(bands)))
             .into_any_element()
     }
 
     fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(message) = self.message.clone() {
             return div().flex_1().flex().items_center().justify_center().px(px(24.)).text_color(theme::muted()).child(message).into_any_element();
+        }
+        // Dragging a scroll bar only redraws this view, the editor tells nobody: pass the scroll
+        // on now, or the other panes follow a frame later.
+        for pane in [Pane::Ours, Pane::Result, Pane::Theirs] {
+            self.editor_moved(pane, cx);
         }
         let Some(editors) = self.editors.as_ref() else {
             return div().flex_1().flex().items_center().justify_center().text_color(theme::muted()).child("Reading…").into_any_element();
@@ -744,7 +745,35 @@ impl MergeView {
         let (ours, result, theirs) = (editor(&editors.ours), editor(&editors.result), editor(&editors.theirs));
         let left = self.render_strip(MergeSide::Ours, window, cx);
         let right = self.render_strip(MergeSide::Theirs, window, cx);
-        div().flex_1().min_h_0().flex().pt(px(6.)).child(ours).child(left).child(result).child(right).child(theirs).into_any_element()
+        let lane = self.render_lane(cx);
+        div().flex_1().min_h_0().flex().pt(px(6.)).child(ours).child(left).child(result).child(right).child(theirs).children(lane).into_any_element()
+    }
+
+    /// Where the changes and conflicts are in the whole file, next to the last scroll bar.
+    fn render_lane(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (editors, merge) = (self.editors.as_ref()?, self.merge.as_ref()?);
+        let line_height = editors.result.read(cx).line_height().unwrap_or(px(18.));
+        let marks = merge
+            .chunks
+            .iter()
+            .zip(merge.aligned_rows())
+            .enumerate()
+            .map(|(ix, (chunk, row))| {
+                let strength = if Some(ix) == self.current { 1. } else if chunk.is_resolved() { 0.35 } else { 0.8 };
+                change_marks::Mark { rows: row..row + chunk.rows(), color: theme::hsla(colour(chunk, Pane::Result).unwrap_or(MODIFIED)).opacity(strength) }
+            })
+            .collect();
+        let result = editors.result.clone();
+        let view = cx.weak_entity();
+        Some(
+            change_marks::lane("merge-marks", marks, change_marks::editor_rows(&result), move |ix, window, cx| {
+                view.update(cx, |this, cx| this.reveal(ix, window, cx)).ok();
+            })
+            .on_scroll(move |event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(line_height);
+                result.update(cx, |editor, cx| editor.scroll_by_y_f64(f64::from(f32::from(delta.y)), cx));
+            }),
+        )
     }
 }
 

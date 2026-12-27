@@ -25,6 +25,7 @@ use gpui_kit::component::diff::{
     DiffState,
 };
 use gpui_kit::component::scroll::ScrollbarMode;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ChangeKind, DiffChange, FileDiff, Version};
@@ -34,7 +35,7 @@ use crate::symbols::{Leads, Symbol};
 use crate::theme::px;
 use crate::editor_pane::FileStamp;
 use crate::file_tree::RepoRoot;
-use crate::{assets, hunk_choices, theme, ui};
+use crate::{assets, change_marks, hunk_choices, theme, ui};
 
 /// PhpStorm's dark diff colours, laid over the code as translucent fills.
 const ADDED: u32 = 0x3f8a4f;
@@ -158,6 +159,8 @@ pub struct DiffView {
     patch: String,
     /// The patch the diff component has, to skip parsing one that did not change.
     parsed: String,
+    /// The lines of the old version in `parsed`.
+    old_lines: usize,
     changes: Vec<DiffChange>,
     added: usize,
     deleted: usize,
@@ -202,6 +205,7 @@ impl DiffView {
             state,
             patch: String::new(),
             parsed: String::new(),
+            old_lines: 0,
             changes: Vec::new(),
             added: 0,
             deleted: 0,
@@ -345,6 +349,8 @@ impl DiffView {
             return;
         }
         self.parsed = self.patch.clone();
+        // one hunk with every line of the file
+        self.old_lines = self.patch.lines().skip_while(|l| !l.starts_with("@@")).filter(|l| l.starts_with([' ', '-'])).count();
         if self.patch.is_empty() {
             self.state.update(cx, |state, cx| state.set_files(Vec::<DiffFile>::new(), cx));
             return;
@@ -514,6 +520,35 @@ impl DiffView {
             }
         }
         out
+    }
+
+    /// The changes for the lane next to the scroll bar, at `rows` of the view.
+    fn marks(&self, rows: Vec<std::ops::Range<usize>>) -> Vec<change_marks::Mark> {
+        let mark = |(ix, (change, rows)): (usize, (&DiffChange, _))| {
+            let hex = match change.kind {
+                ChangeKind::Added => ADDED,
+                ChangeKind::Deleted => DELETED,
+                ChangeKind::Modified => MODIFIED,
+            };
+            change_marks::Mark { rows, color: theme::hsla(hex).opacity(if Some(ix) == self.current { 1. } else { 0.8 }) }
+        };
+        self.changes.iter().zip(rows).enumerate().map(mark).collect()
+    }
+
+    /// The lane of the read-only layouts. Fragments unfolded by hand are not known here, the
+    /// marks are a little off then; a click still goes to the right change.
+    fn render_lane(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (rows, total) = change_marks::change_rows(&self.changes, self.old_lines, self.mode == DiffMode::Unified, self.folded.then_some(FOLD_CONTEXT));
+        // the row height of gpui-kit's diff
+        let line_height = cx.theme().mono_font_size * (window.rem_size() / theme::raw_px(16.)) * 1.6;
+        let view = cx.weak_entity();
+        change_marks::lane("diff-marks", self.marks(rows), move |_| (total as f32, line_height), move |ix, window, cx| {
+            view.update(cx, |this, cx| {
+                this.select_change(ix, true, cx);
+                this.focus.focus(window, cx);
+            })
+            .ok();
+        })
     }
 
     /// Whether the changes get check boxes: local changes of a file that is still there.
@@ -795,7 +830,8 @@ impl Render for DiffView {
                             })
                     });
                 }
-                div().flex_1().min_h_0().child(diff.size_full()).into_any_element()
+                let lane = self.render_lane(window, cx);
+                div().flex_1().min_h_0().flex().child(div().flex_1().min_w_0().h_full().child(diff.size_full())).child(lane).into_any_element()
             }
         };
         div()

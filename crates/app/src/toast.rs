@@ -12,13 +12,17 @@
 //! measures where it is drawn (the bottom of the card's text) and takes the card's column from the
 //! notification settings: the mouse is over it when it is in that column, above the card's bottom.
 //! Cards above it in the stack count too; they would pause it anyway when the stack opens.
+//!
+//! A job that is still going has no countdown: [`working`] shows a spinner and stays until the
+//! notification with the result takes its place.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::*;
 
 use crate::theme;
@@ -77,6 +81,24 @@ impl Countdown for Notification {
                 .into_any_element()
         })
     }
+}
+
+/// A notification for a job that is going on: a spinner where the icon is otherwise, no countdown.
+/// It does not close by itself, so give it an [`Notification::id`] and always follow it with a
+/// notification with the same id that tells how the job ended.
+pub(crate) fn working(text: impl Into<SharedString>) -> Notification {
+    let text = text.into();
+    // The spinner is in the content: the library's own icon can not turn.
+    Notification::new().autohide(false).content(move |_, _, _| {
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_sm()
+            .child(div().flex_none().child(Spinner::new().with_size(theme::px(16.)).color(theme::accent())))
+            .child(div().flex_1().min_w_0().child(text.clone()))
+            .into_any_element()
+    })
 }
 
 /// Counts `clock` down until it runs out, then dismisses the notification. Ends by itself when

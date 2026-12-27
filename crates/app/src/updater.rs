@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
-use crate::toast::{Countdown as _, LONG, SHORT};
+use crate::toast::{working, Countdown as _, LONG, SHORT};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use tandom_core::update::{self, Release};
@@ -37,6 +37,8 @@ struct Updater {
     enabled: bool,
     /// Checking or downloading.
     busy: bool,
+    /// The version being downloaded.
+    downloading: Option<String>,
     /// The version the user was told about, so the automatic check does not repeat it.
     offered: Option<String>,
     /// Downloaded and unpacked: what to install.
@@ -50,7 +52,7 @@ impl Global for Updater {}
 /// Sets up the updater: removes what an earlier update left and starts the automatic checks
 /// (off until [`set_enabled`]). Call once at start.
 pub fn init(cx: &mut App) {
-    cx.set_global(Updater { enabled: false, busy: false, offered: None, ready: None, relaunch: None });
+    cx.set_global(Updater { enabled: false, busy: false, downloading: None, offered: None, ready: None, relaunch: None });
     cx.background_spawn(async { update::cleanup() }).detach();
     cx.on_app_quit(|cx| {
         if let Some(app) = cx.try_global::<Updater>().and_then(|u| u.relaunch.clone()) {
@@ -104,13 +106,16 @@ fn check(manual: bool, cx: &mut App) {
     }
     if updater.busy {
         if manual {
-            notify(Notification::info("Tandom is already checking for or downloading an update.").id::<UpdateNote>().closes_after(SHORT), cx);
+            match updater.downloading.clone() {
+                Some(version) => notify_downloading(&version, cx),
+                None => notify(Notification::info("Tandom is already checking for an update.").id::<UpdateNote>().closes_after(SHORT), cx),
+            }
         }
         return;
     }
     cx.global_mut::<Updater>().busy = true;
     if manual {
-        notify(Notification::info("Checking for updates…").id::<UpdateNote>().closes_after(SHORT), cx);
+        notify(working("Checking for updates…").id::<UpdateNote>(), cx);
     }
     let checked = cx.background_spawn(async { update::check() });
     cx.spawn(async move |cx| {
@@ -161,7 +166,8 @@ fn download(release: Release, cx: &mut App) {
         return;
     }
     updater.busy = true;
-    notify(Notification::info(format!("Downloading Tandom {}…", release.version)).id::<UpdateNote>().closes_after(LONG), cx);
+    updater.downloading = Some(release.version.clone());
+    notify_downloading(&release.version, cx);
     let downloaded = cx.background_spawn({
         let release = release.clone();
         async move { update::download(&release) }
@@ -169,10 +175,12 @@ fn download(release: Release, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = downloaded.await;
         cx.update(|cx| {
-            cx.global_mut::<Updater>().busy = false;
+            let updater = cx.global_mut::<Updater>();
+            updater.busy = false;
+            updater.downloading = None;
             match result {
                 Ok(prepared) => {
-                    cx.global_mut::<Updater>().ready = Some((release.clone(), prepared));
+                    updater.ready = Some((release.clone(), prepared));
                     notify_ready(&release, None, cx);
                 }
                 Err(error) => failed("The update could not be downloaded", error, release.page, cx),
@@ -180,6 +188,11 @@ fn download(release: Release, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// "Downloading Tandom x…", until the download is ready or failed.
+fn notify_downloading(version: &str, cx: &mut App) {
+    notify(working(format!("Downloading Tandom {version}…")).id::<UpdateNote>(), cx);
 }
 
 /// "Tandom x is ready", with Restart. `warning` replaces the usual text.

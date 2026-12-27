@@ -59,8 +59,8 @@ use crate::ui_state::{self, TicketUi, UiState};
 
 /// How often git state is read again while the window has focus.
 const GIT_POLL: Duration = Duration::from_secs(5);
-/// After Update was clicked for an agent's CLI: how often it is asked its version, and how many
-/// times (ten minutes; an update that takes longer, or was cancelled, is not waited for).
+/// After Update or Uninstall was clicked for an agent's CLI: how often it is looked at, and how many
+/// times (ten minutes; one that takes longer, or was cancelled, is not waited for).
 const CLI_UPDATE_CHECK_EVERY: Duration = Duration::from_secs(5);
 const CLI_UPDATE_CHECKS: u32 = 120;
 /// The first look for a newer agent CLI. A little after [`crate::updater`]'s own first check,
@@ -1731,6 +1731,7 @@ impl Shell {
             SettingsEvent::Claude(settings) => this.set_claude_settings(settings.clone(), cx),
             SettingsEvent::ProjectInstructions { root, text } => this.set_project_instructions(root.clone(), text.clone(), cx),
             SettingsEvent::UpdateCli { provider, command, version } => this.update_cli(*provider, command.clone(), version.clone(), window, cx),
+            SettingsEvent::UninstallCli { provider, command, program } => this.confirm_uninstall_cli(*provider, command.clone(), program.clone(), window, cx),
             SettingsEvent::WorkspaceColour(name) => {
                 if let Some((ws_ix, _)) = this.active_workspace() {
                     this.set_workspace_colour(ws_ix, name, cx);
@@ -1821,15 +1822,7 @@ impl Shell {
     /// sessions that still run the old program start the new one with their next prompt.
     fn update_cli(&mut self, provider: api::Provider, command: String, version: String, window: &mut Window, cx: &mut Context<Self>) {
         let name = provider.cli_name();
-        window.close_dialog(cx);
-        match self.active.clone().filter(|dir| self.views.contains_key(dir)) {
-            Some(dir) => self.run_in_terminal(&dir, &dir.clone(), format!("Update {name}"), command, window, cx),
-            None => {
-                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
-                let note = format!("No worktree is open to run it in. \"{command}\" is on the clipboard: paste it into a terminal.");
-                window.push_notification(Notification::info(note).closes_after(LONG), cx);
-            }
-        }
+        self.run_cli_command(format!("Update {name}"), command, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             for _ in 0..CLI_UPDATE_CHECKS {
                 cx.background_executor().timer(CLI_UPDATE_CHECK_EVERY).await;
@@ -1850,6 +1843,68 @@ impl Shell {
                     window.push_notification(Notification::success(note).closes_after(SHORT), cx);
                 })
                 .ok();
+                return;
+            }
+        })
+        .detach();
+    }
+
+    /// Closes the Settings dialog and runs `command` in a terminal tab of the open ticket, which it
+    /// returns; with no ticket open the command goes to the clipboard.
+    fn run_cli_command(&mut self, title: String, command: String, window: &mut Window, cx: &mut Context<Self>) -> Option<PathBuf> {
+        window.close_dialog(cx);
+        let dir = self.active.clone().filter(|dir| self.views.contains_key(dir));
+        match &dir {
+            Some(dir) => self.run_in_terminal(dir, dir, title, command, window, cx),
+            None => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                let note = format!("No worktree is open to run it in. \"{command}\" is on the clipboard: paste it into a terminal.");
+                window.push_notification(Notification::info(note).closes_after(LONG), cx);
+            }
+        }
+        dir
+    }
+
+    /// Uninstall was clicked for an agent's CLI in the Settings dialog: asks first, over it.
+    fn confirm_uninstall_cli(&mut self, provider: api::Provider, command: String, program: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = provider.cli_name();
+        let mut text = format!("Open sessions with {name} can not go on without it. Its settings, sign-in and past sessions stay on this computer.");
+        if provider == api::Provider::Claude {
+            text.push_str(" DeepSeek runs in Claude Code, so it stops working too.");
+        }
+        let starts = self.state.claude.provider;
+        if starts == provider || (provider == api::Provider::Claude && starts.runs_claude_code()) {
+            text.push_str(&format!(" New sessions start with {}: choose another agent for them in Settings.", starts.cli_name()));
+        }
+        text.push_str(&format!("\n\nRuns in a terminal tab: {command}"));
+        let view = cx.entity();
+        crate::ui::confirm(format!("Uninstall {name}?"), text, "uninstall-cli-cancel")
+            .action("uninstall-cli-confirm", "Uninstall", crate::ui::ButtonKind::Danger, move |window, cx| {
+                view.update(cx, |this, cx| this.uninstall_cli(provider, command.clone(), program.clone(), window, cx));
+            })
+            .open(window, cx);
+    }
+
+    /// Removes an agent's CLI like [`Self::update_cli`] updates it: in a terminal tab. Says so once
+    /// `program` is gone; when that fails, the terminal shows why.
+    fn uninstall_cli(&mut self, provider: api::Provider, command: String, program: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = provider.cli_name();
+        if let Some(dir) = self.run_cli_command(format!("Uninstall {name}"), command, window, cx) {
+            self.check_agents_after_setup(&dir, cx);
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..CLI_UPDATE_CHECKS {
+                cx.background_executor().timer(CLI_UPDATE_CHECK_EVERY).await;
+                let program = program.clone();
+                // looked up again when it is gone: that is also what the model picker goes by
+                let Some(left) = cx.background_spawn(async move { (!program.exists()).then(|| api::installed_cli(provider).program) }).await else {
+                    continue;
+                };
+                let note = match left {
+                    Some(other) => format!("That copy of {name} is uninstalled. There is another one, which is used now: {}", other.display()),
+                    None => format!("{name} is uninstalled."),
+                };
+                this.update_in(cx, |_, window, cx| window.push_notification(Notification::success(note).closes_after(LONG), cx)).ok();
                 return;
             }
         })

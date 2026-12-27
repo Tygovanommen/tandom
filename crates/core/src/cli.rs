@@ -1,8 +1,8 @@
 //! The agents' CLIs as installed programs: which version is here, which is the latest, and how
-//! this copy is updated. For the "Version" row of an agent in the settings and for the
+//! this copy is updated and removed. For the "Version" row of an agent in the settings and for the
 //! diagnostics.
 //!
-//! Tandom does not update a CLI itself: how that goes depends on how it was installed, and the
+//! Tandom does not update or remove a CLI itself: how that goes depends on how it was installed, and the
 //! installer knows best. It only says what to type ([`UpdateWay::Command`]), and the app types
 //! that into a terminal tab where the user sees what happens.
 //!
@@ -18,6 +18,8 @@
 //!   0.179.0 on that day). Claude Code's own installer and Homebrew may be a little behind npm.
 //! - NOT run: the npm and Homebrew commands for Codex (it was installed neither way where this
 //!   was written). They are the ones Codex's README gives for installing it.
+//! - Removing (2026-12-27): only Claude Code documents it (code.claude.com/docs/en/setup). For the
+//!   others [`uninstall_command`] takes away what their install scripts put there, read that day.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -27,6 +29,7 @@ use serde_json::Value;
 
 use crate::agent::Provider;
 use crate::env;
+use crate::setup::quoted;
 use crate::update::{first_line, is_newer, parse_version, run};
 
 /// `--version` answers at once; a CLI that hangs is not waited for.
@@ -43,6 +46,9 @@ pub struct InstalledCli {
     pub version: Option<String>,
     /// How this copy is updated; [`UpdateWay::Unknown`] when it is not installed.
     pub update: UpdateWay,
+    /// What removes this copy, to type into a terminal; `None` when that is not known (or it is
+    /// part of another app).
+    pub uninstall: Option<String>,
 }
 
 /// How a copy of a CLI gets a newer version.
@@ -76,10 +82,10 @@ pub fn installed(provider: Provider) -> InstalledCli {
         ok.then(|| version_in(&out)).flatten()
     });
     // what the name on the PATH points at tells how it was installed
-    let update = program.as_deref().map_or(UpdateWay::Unknown, |program| {
-        update_way(provider, &std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf()))
-    });
-    let found = InstalledCli { provider, program, version, update };
+    let real = program.as_deref().map(|program| std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf()));
+    let update = real.as_deref().map_or(UpdateWay::Unknown, |real| update_way(provider, real));
+    let uninstall = program.as_deref().zip(real.as_deref()).and_then(|(program, real)| uninstall_command(provider, program, real));
+    let found = InstalledCli { provider, program, version, update, uninstall };
     remember(&found);
     found
 }
@@ -183,6 +189,48 @@ pub fn update_way(provider: Provider, program: &Path) -> UpdateWay {
     UpdateWay::Unknown
 }
 
+/// What removes the copy found at `program`, which is `real` with links followed. Only the program:
+/// the agent's settings, sign-in and sessions stay. `None` for a place no installer we know uses,
+/// as a guess here would delete the wrong thing.
+pub fn uninstall_command(provider: Provider, program: &Path, real: &Path) -> Option<String> {
+    let parts: Vec<&str> = real.iter().filter_map(|part| part.to_str()).collect();
+    if parts.iter().any(|part| part.ends_with(".app")) {
+        return None;
+    }
+    let up_to = |count: usize| parts[..count].iter().collect::<PathBuf>();
+    if let Some(at) = parts.iter().position(|part| *part == "node_modules") {
+        // pnpm and bun have a node_modules of their own, not in a `lib`
+        let package = package(provider);
+        let npms = at > 0 && parts[at - 1] == "lib" && !package.is_empty() && parts[at + 1..].join("/").starts_with(&format!("{package}/"));
+        // the npm in the terminal may be that of another Node.js, so it is told where
+        return npms.then(|| format!("npm uninstall -g --prefix {} {package}", quoted(&up_to(at - 1))));
+    }
+    for (folder, command) in [("Caskroom", "brew uninstall --cask"), ("Cellar", "brew uninstall")] {
+        if let Some(at) = parts.iter().position(|part| *part == folder) {
+            return parts.get(at + 1).map(|name| format!("{command} {name}"));
+        }
+    }
+    // the agents' own install scripts
+    let within = |folders: [&str; 2]| parts.windows(2).position(|pair| pair == folders).map(|at| up_to(at + 2));
+    match provider {
+        Provider::Claude | Provider::DeepSeek => {
+            let versions = within(["claude", "versions"])?;
+            Some(format!("rm -f {} && rm -rf {}", quoted(program), quoted(versions.parent()?)))
+        }
+        Provider::Codex => {
+            let releases = within(["packages", "standalone"])?;
+            let helper = program.with_file_name("codex-code-mode-host");
+            Some(format!("rm -f {} {} && rm -rf {}", quoted(program), quoted(&helper), quoted(&releases)))
+        }
+        // next to its settings and sessions, in ~/.kimi-code; the .bak is the version before
+        Provider::Kimi if real.ends_with(".kimi-code/bin/kimi") => Some(format!("rm -f {} {}", quoted(program), quoted(&real.with_file_name("kimi.bak")))),
+        // a single file
+        Provider::Copilot if real.ends_with(".local/bin/copilot") => Some(format!("rm -f {}", quoted(real))),
+        Provider::Antigravity if real.ends_with(".local/bin/agy") => Some(format!("rm -f {}", quoted(real))),
+        Provider::Kimi | Provider::Copilot | Provider::Antigravity => None,
+    }
+}
+
 /// One line about an installed CLI for the diagnostics: where it is and its version.
 pub fn describe(cli: &InstalledCli) -> String {
     match (&cli.program, &cli.version) {
@@ -259,12 +307,51 @@ mod tests {
     }
 
     #[test]
+    fn how_to_uninstall_follows_from_where_the_cli_is() {
+        let command = |provider, program: &str, real: &str| uninstall_command(provider, Path::new(program), Path::new(real));
+        let some = |text: &str| Some(text.to_string());
+        // npm, in the folder of that Node.js (Herd's has a space in it)
+        assert_eq!(
+            command(Provider::Kimi, "/U/t/App Support/v24/bin/kimi", "/U/t/App Support/v24/lib/node_modules/@moonshot-ai/kimi-code/dist/main.mjs"),
+            some("npm uninstall -g --prefix '/U/t/App Support/v24' @moonshot-ai/kimi-code")
+        );
+        assert_eq!(command(Provider::Codex, "/b/codex", "/x/lib/node_modules/@openai/codex-other/bin/codex.js"), None, "another package");
+        assert_eq!(command(Provider::Codex, "/b/codex", "/U/t/.bun/install/global/node_modules/@openai/codex/bin/codex.js"), None, "not npm's");
+        // Homebrew
+        assert_eq!(
+            command(Provider::Claude, "/opt/homebrew/bin/claude", "/opt/homebrew/Caskroom/claude-code@latest/2.1.332/claude"),
+            some("brew uninstall --cask claude-code@latest")
+        );
+        assert_eq!(command(Provider::Copilot, "/opt/homebrew/bin/copilot", "/opt/homebrew/Cellar/copilot-cli/1.0/bin/copilot"), some("brew uninstall copilot-cli"));
+        // their own install scripts
+        assert_eq!(
+            command(Provider::Claude, "/U/t/.local/bin/claude", "/U/t/.local/share/claude/versions/2.1.332"),
+            some("rm -f '/U/t/.local/bin/claude' && rm -rf '/U/t/.local/share/claude'")
+        );
+        assert_eq!(
+            command(Provider::Codex, "/U/t/.local/bin/codex", "/U/t/.codex/packages/standalone/releases/0.179.0/bin/codex"),
+            some("rm -f '/U/t/.local/bin/codex' '/U/t/.local/bin/codex-code-mode-host' && rm -rf '/U/t/.codex/packages/standalone'")
+        );
+        assert_eq!(
+            command(Provider::Kimi, "/U/t/.kimi-code/bin/kimi", "/U/t/.kimi-code/bin/kimi"),
+            some("rm -f '/U/t/.kimi-code/bin/kimi' '/U/t/.kimi-code/bin/kimi.bak'")
+        );
+        assert_eq!(command(Provider::Antigravity, "/U/t/.local/bin/agy", "/U/t/.local/bin/agy"), some("rm -f '/U/t/.local/bin/agy'"));
+        // part of an app, or put there by who knows what
+        assert_eq!(command(Provider::Codex, "/A/ChatGPT.app/C/codex", "/A/ChatGPT.app/C/codex"), None);
+        for provider in Provider::ALL {
+            assert_eq!(command(provider, "/usr/local/bin/x", "/usr/local/bin/x"), None);
+        }
+    }
+
+    #[test]
     fn a_cli_is_described_by_its_place_and_version() {
         let cli = |program: Option<&str>, version: Option<&str>| InstalledCli {
             provider: Provider::Claude,
             program: program.map(PathBuf::from),
             version: version.map(String::from),
             update: UpdateWay::Unknown,
+            uninstall: None,
         };
         assert_eq!(describe(&cli(None, None)), "not found");
         assert_eq!(describe(&cli(Some("/bin/claude"), Some("2.1.332"))), "/bin/claude (2.1.332)");

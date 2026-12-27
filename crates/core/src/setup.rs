@@ -173,7 +173,7 @@ pub fn setup_step(provider: Provider, readiness: Readiness, npm: Npm) -> Option<
 }
 
 /// `path` as one word of a shell command.
-fn quoted(path: &Path) -> String {
+pub(crate) fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 

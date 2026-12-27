@@ -45,6 +45,9 @@ pub enum SettingsEvent {
     /// Update was clicked for an agent's CLI: type `command` into a terminal. `version` is the
     /// one installed now, to tell when the update is done.
     UpdateCli { provider: Provider, command: String, version: String },
+    /// Uninstall was clicked for an agent's CLI: ask, then type `command` into a terminal.
+    /// `program` is the copy it removes.
+    UninstallCli { provider: Provider, command: String, program: PathBuf },
     /// "Edit workspace…" was clicked: close Settings and open the Edit workspace dialog of the
     /// open workspace (its repos, their setup commands, the issue tracker link).
     EditWorkspace,
@@ -682,6 +685,22 @@ impl SettingsDialog {
         self.cli_row_with(provider, about, state, cx)
     }
 
+    /// The button that removes an agent's CLI; `None` when it is not here or Tandom does not know
+    /// how. DeepSeek has no program of its own: Claude Code's row removes that.
+    fn uninstall_button(&self, provider: Provider, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let found = self.clis.iter().find(|cli| cli.provider == provider && provider != Provider::DeepSeek)?.installed.as_ref()?;
+        let (command, program) = found.uninstall.clone().zip(found.program.clone())?;
+        let label = format!("Uninstall {}", provider.cli_name());
+        let id = SharedString::from(format!("settings-{}-uninstall", provider.name().to_ascii_lowercase()));
+        let button = ui::icon_button(id, assets::ICON_TRASH, false)
+            .aria_label(label.clone())
+            .explain(label)
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(SettingsEvent::UninstallCli { provider, command: command.clone(), program: program.clone() })
+            }));
+        Some(button.into_any_element())
+    }
+
     /// An agent of the Agents card: its mark, its version, and whether new sessions use it.
     fn cli_row_with(&self, provider: Provider, about: SharedString, state: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let accent = theme::active_accent(cx).color();
@@ -713,6 +732,7 @@ impl SettingsDialog {
                     .on_click(cx.listener(move |this, _, _, cx| this.change_claude(|s| s.provider = provider, cx)))
                     .into_any_element()
             })
+            .children(self.uninstall_button(provider, cx))
             .into_any_element()
     }
 

@@ -230,6 +230,10 @@ impl Page {
                 "Issue tracker",
                 "Links for Herd and Valet",
                 "symlinks",
+                "Reopen workspaces",
+                "Startup",
+                "Restart",
+                "Remember",
             ],
             Page::GitAccounts => &[
                 "GitHub",
@@ -1497,7 +1501,15 @@ impl SettingsDialog {
             |s| s.site_links = !s.site_links,
             cx,
         );
-        vec![card("Projects folder", vec![folder.into_any_element(), links]), titled(title, self.open_workspace_rows(cx))]
+        let keep = self.ui_switch(
+            "settings-keep-workspaces",
+            self.settings.keep_workspaces,
+            "Reopen workspaces",
+            "Start with the workspaces that were open, until you close them yourself. Off starts with only the last one.",
+            |s| s.keep_workspaces = !s.keep_workspaces,
+            cx,
+        );
+        vec![card("Projects folder", vec![folder.into_any_element(), links]), card("Startup", vec![keep]), titled(title, self.open_workspace_rows(cx))]
     }
 
     /// The open workspace's git repos (and issue tracker link) with a button to the Edit

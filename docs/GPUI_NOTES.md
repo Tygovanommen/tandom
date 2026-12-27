@@ -933,7 +933,7 @@ under Xvfb unless a line says otherwise.
 | `GitError { kind, message }`, `GitErrorKind` | `CannotFastForward`, `Credentials` (message ends with a "run it once in a terminal" hint), `NoUpstream`, `LocalChanges`, `Conflict`, `Rejected`, `Invalid`, `Other`. |
 | `notify_native(title, body)` | *instant*. macOS `osascript`, Linux `notify-send`; nothing when none works. |
 | `AppState.ui: UiSettings { editor_font_size, notify_in_app, notify_native, reduce_motion }` | Defaults 13, on, on, off; `ui.font_size()` clamps to 9..28. A missing or malformed `ui` loads as the default. |
-| `AppState.rail: Vec<PathBuf>` | Workspace folders on the rail, newest first. Saved, but the rail is per session: the shell clears it at start and adds the workspace it shows. |
+| `AppState.rail: Vec<PathBuf>` | Workspace folders on the rail, newest first. Restored at start; with Settings → Workspaces → Reopen workspaces off (`UiSettings.keep_workspaces`) the shell clears it and adds only the workspace it shows. |
 
 ## Round 3: view tabs in the editor pane
 

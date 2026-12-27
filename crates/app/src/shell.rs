@@ -602,8 +602,9 @@ impl Shell {
     /// Reads the saved state and finds the workspaces, then shows the ticket that was active.
     fn load(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
-            let (state, ui_state, drafts, projects_dir, workspaces) = cx
+            let (first_start, state, ui_state, drafts, projects_dir, workspaces) = cx
                 .background_spawn(async move {
+                    let first_start = !AppState::file().exists();
                     let state = AppState::load();
                     // TANDOM_PROJECTS_DIR points the app at another projects folder (tests, demos)
                     // without changing the saved one.
@@ -612,7 +613,7 @@ impl Shell {
                         .map(PathBuf::from)
                         .unwrap_or_else(|| state.projects_dir.clone());
                     let workspaces = find_workspaces(&projects_dir, &state.folders);
-                    (state, ui_state::load(), drafts::load(), projects_dir, workspaces)
+                    (first_start, state, ui_state::load(), drafts::load(), projects_dir, workspaces)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -623,10 +624,13 @@ impl Shell {
                 this.workspaces = workspaces;
                 this.loaded = true;
                 this.apply_ui_settings(cx);
-                // The rail is for this session: it starts with the workspace shown below and gets
-                // the ones opened from the workspace switcher. The last ticket per workspace is
-                // still remembered, so reopening one goes back to where it was.
-                this.state.rail.clear();
+                // The rail is as it was left, or (the setting is off) starts with only the workspace
+                // shown below. The last ticket per workspace is remembered either way, so opening
+                // one goes back to where it was.
+                let keep = this.state.ui.keep_workspaces;
+                if !keep {
+                    this.state.rail.clear();
+                }
 
                 // The last ticket per workspace: open tabs are kept in most-recently-used order.
                 for dir in this.state.open_tabs.clone() {
@@ -638,9 +642,15 @@ impl Shell {
                 let first = wanted
                     .filter(|dir| this.find_ticket(dir).is_some())
                     .or_else(|| this.state.open_tabs.iter().rev().find(|dir| this.find_ticket(dir).is_some()).cloned())
-                    .or_else(|| this.workspaces.first().and_then(|ws| ws.tickets.first()).map(|t| t.dir.clone()));
-                if let Some(dir) = first {
-                    this.activate(dir, window, cx);
+                    .or_else(|| {
+                        // Who closed every workspace starts without one.
+                        let rail = this.rail_workspaces().first().copied();
+                        let ws = this.workspaces.get(rail.or((first_start || !keep).then_some(0))?)?;
+                        ws.tickets.first().map(|t| t.dir.clone())
+                    });
+                match first {
+                    Some(dir) => this.activate(dir, window, cx),
+                    None => this.update_title(window, cx),
                 }
                 this.check_setup(cx);
                 cx.notify();

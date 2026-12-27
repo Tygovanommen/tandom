@@ -1,0 +1,8 @@
+# Read by cargo-audit, which scripts/release.sh runs before every release.
+[advisories]
+ignore = [
+  # zbus (D-Bus): only in the Linux part of gpui, not in the macOS app, the only one released.
+  # accesskit_unix, ashpd and atspi still need zbus 5, which has no fix. Remove this once they use
+  # zbus 6.9 or later, and before releasing a Linux build.
+  "RUSTSEC-2026-0724",
+]

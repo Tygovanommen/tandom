@@ -180,11 +180,11 @@ impl Render for SignInView {
         let column = div().flex().flex_col().gap(px(8.));
         match &self.state {
             State::Idle => column,
-            State::Starting => column.child(line(format!("Asking {label} for a sign-in…"), theme::text_soft())),
+            State::Starting => column.child(ui::loading_small(format!("Asking {label} for a sign-in…"))),
             State::Failed(why) => column.child(line(why.to_string(), theme::red_text())).child(div().flex().child(cancel("OK", cx))),
             State::Waiting(None) => column
                 .child(line(format!("Allow access on the {label} page that opened in your browser."), theme::text()))
-                .child(div().flex().child(cancel("Cancel", cx))),
+                .child(div().flex().items_center().gap(px(8.)).child(cancel("Cancel", cx)).child(ui::loading_small("Waiting for you in the browser…"))),
             State::Waiting(Some((code, url))) => {
                 let (copy, url) = (code.to_string(), url.clone());
                 column
@@ -207,7 +207,7 @@ impl Render for SignInView {
                             .gap(px(6.))
                             .child(ui::small_button("sign-in-open", "Open the page again").on_click(move |_, _, cx| cx.open_url(&url)))
                             .child(cancel("Cancel", cx))
-                            .child(line("Waiting for you in the browser…".into(), theme::muted())),
+                            .child(ui::loading_small("Waiting for you in the browser…")),
                     )
             }
             State::Token { input, checking, error, .. } => {
@@ -226,11 +226,11 @@ impl Render for SignInView {
                             .items_center()
                             .gap(px(6.))
                             .child(div().flex_1().min_w_0().child(Input::new(input).text_size(theme::font_size()).bg(theme::input_bg()).id("sign-in-token").aria_label("API token").small()))
-                            .child(
-                                ui::small_button("sign-in-save", if checking { "Checking…" } else { "Sign in" })
-                                    .when(checking, |b| b.opacity(0.45))
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_token(cx))),
-                            )
+                            .child(if checking {
+                                ui::busy_small_button("sign-in-save", "Checking…")
+                            } else {
+                                ui::small_button("sign-in-save", "Sign in").on_click(cx.listener(|this, _, _, cx| this.save_token(cx)))
+                            })
                             .child(cancel("Cancel", cx)),
                     )
                     .when_some(error.clone(), |d, why| d.child(line(why.to_string(), theme::red_text())))

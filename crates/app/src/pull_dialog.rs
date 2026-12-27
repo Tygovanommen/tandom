@@ -304,7 +304,7 @@ impl Render for PullDialog {
             )
             .child(repos)
             .child(match &self.phase {
-                Phase::Reading => div().text_size(theme::font_small()).text_color(theme::text_soft()).child("Reading the branches…"),
+                Phase::Reading => ui::loading_small("Reading the branches…"),
                 Phase::Creating => div().text_size(theme::font_small()).text_color(theme::text_soft()).child(format!("Pushing and opening the {noun}…")),
                 Phase::Failed(errors) => div().flex().flex_col().gap(px(4.)).children(errors.iter().map(|e| ui::error_text(e.clone()))),
                 Phase::Editing => match problem {
@@ -331,7 +331,7 @@ impl Render for PullDialog {
                             n => format!("Create {n} {noun}s"),
                         }
                     };
-                    ui::button("pull-create", label, ui::ButtonKind::Primary(accent), disabled)
+                    ui::job_button("pull-create", label, ui::ButtonKind::Primary(accent), disabled, busy)
                         .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.create(window, cx))))
                 }),
             )

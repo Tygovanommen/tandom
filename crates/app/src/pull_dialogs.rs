@@ -118,7 +118,7 @@ impl Render for PickDialog {
                     .overflow_y_scroll()
                     .children(rows)
                     .when(none, |list| list.child(note("Nothing found.", theme::muted()).p(px(8.))))
-                    .when(self.all.is_none() && self.error.is_none(), |list| list.child(note("Reading…", theme::muted()).p(px(8.)))),
+                    .when(self.all.is_none() && self.error.is_none(), |list| list.child(ui::loading_small("Reading…").p(px(8.)))),
             )
             .children(self.error.clone().map(ui::error_text))
             .child(ui::dialog_footer(ui::cancel_button("pick-cancel", "Cancel", false)).child(
@@ -438,7 +438,7 @@ impl Render for MergeDialog {
             })
             .children(problem.filter(|p| !p.is_empty()).map(|p| note(p, theme::muted())))
             .child(ui::dialog_footer(ui::cancel_button("merge-cancel", if self.rows.iter().any(|r| r.done.is_some()) { "Close" } else { "Cancel" }, running)).child(
-                ui::button("merge-confirm", label, ui::ButtonKind::Primary(accent), disabled).when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.merge(window, cx)))),
+                ui::job_button("merge-confirm", label, ui::ButtonKind::Primary(accent), disabled, running).when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.merge(window, cx)))),
             ))
     }
 }
@@ -669,17 +669,16 @@ impl Render for OpenPullsDialog {
                     .overflow_y_scroll()
                     .children(rows)
                     .when(empty, |list| {
-                        let text = match (reading, self.only_mine) {
-                            (true, _) => "Asking the hosts…",
-                            (_, true) => "Nothing waits for your review.",
-                            _ => "No open requests.",
-                        };
+                        if reading {
+                            return list.child(ui::loading_small("Asking the hosts…").p(px(8.)));
+                        }
+                        let text = if self.only_mine { "Nothing waits for your review." } else { "No open requests." };
                         list.child(note(text, theme::muted()).p(px(8.)))
                     }),
             )
             .children(errors.into_iter().map(ui::error_text))
             .children(self.error.clone().map(ui::error_text))
-            .children(self.busy.clone().map(|text| note(text, theme::text_soft())))
+            .children(self.busy.clone().map(|text| ui::working_line(text, theme::text_soft()).text_size(theme::font_small())))
             .child(ui::dialog_footer(ui::cancel_button("open-pulls-close", "Close", busy)))
     }
 }

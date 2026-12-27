@@ -1044,7 +1044,7 @@ impl Render for NewWorkspaceDialog {
                             (false, true) => "Creating…",
                             (false, false) => "Create workspace",
                         };
-                        ui::button("new-ws-create", label, ui::ButtonKind::Primary(accent), disabled)
+                        ui::job_button("new-ws-create", label, ui::ButtonKind::Primary(accent), disabled, busy)
                             .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
                     }),
             )

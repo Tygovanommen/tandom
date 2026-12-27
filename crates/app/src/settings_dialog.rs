@@ -366,6 +366,9 @@ pub struct SettingsDialog {
     /// first shown, as it runs the hosts' CLIs.
     git_accounts: [Option<Account>; 3],
     git_asked: bool,
+    /// The account button that was pressed, by its id, with the host (as in `FORGES`) it is of;
+    /// until that host is asked again who is signed in.
+    git_busy: Option<(usize, SharedString)>,
     git_error: Option<SharedString>,
     #[cfg(target_os = "macos")]
     extensions: Entity<crate::extensions_page::ExtensionsPage>,
@@ -557,6 +560,7 @@ impl SettingsDialog {
             new_skill_name,
             git_accounts: [None, None, None],
             git_asked: false,
+            git_busy: None,
             git_error: None,
             #[cfg(target_os = "macos")]
             extensions,
@@ -630,25 +634,26 @@ impl SettingsDialog {
     /// copy is known.
     fn agent_row(&self, provider: Provider, cx: &mut Context<Self>) -> AnyElement {
         let quiet = |text: SharedString| hint(text, theme::muted()).flex_none().into_any_element();
+        let said = |text: SharedString| hint(text, theme::muted()).truncate();
         let Some(cli) = self.clis.iter().find(|cli| cli.provider == provider).and_then(|cli| cli.installed.as_ref().map(|found| (found, &cli.latest)))
         else {
-            return self.cli_row_with(provider, "Looking for it on this computer…".into(), quiet("".into()), cx);
+            return self.cli_row_with(provider, ui::loading_small("Looking for it on this computer…"), quiet("".into()), cx);
         };
         let (found, latest) = cli;
         let Some(program) = &found.program else {
-            return self.cli_row_with(provider, provider.not_found().into(), quiet("".into()), cx);
+            return self.cli_row_with(provider, said(provider.not_found().into()), quiet("".into()), cx);
         };
         // it runs in Claude Code, whose own row has the version and the update
         if provider == Provider::DeepSeek {
             let about = if api::deepseek_ready() { "Runs in Claude Code, with your DeepSeek API key" } else { provider.sign_in_hint() };
-            return self.cli_row_with(provider, about.into(), quiet("".into()), cx);
+            return self.cli_row_with(provider, said(about.into()), quiet("".into()), cx);
         }
         // the home folder as `~`: shorter, and the path is only there to tell two copies apart
         let place = dirs::home_dir()
             .and_then(|home| program.strip_prefix(home).ok().map(|rest| format!("~/{}", rest.display())))
             .unwrap_or_else(|| program.display().to_string());
         let Some(version) = &found.version else {
-            return self.cli_row_with(provider, format!("It did not say its version. {place}").into(), quiet("".into()), cx);
+            return self.cli_row_with(provider, said(format!("It did not say its version. {place}").into()), quiet("".into()), cx);
         };
         let latest_word = match (&found.update, latest) {
             (api::UpdateWay::WithApp(app), _) => format!(", updates with the {app} app"),
@@ -658,7 +663,7 @@ impl SettingsDialog {
         let about: SharedString = format!("{version}{latest_word}, {place}").into();
         let state = match (&found.update, latest) {
             (api::UpdateWay::WithApp(_), _) => quiet("".into()),
-            (_, None) => quiet("Checking…".into()),
+            (_, None) => ui::loading_small("Checking…").flex_none().into_any_element(),
             (_, Some(Err(why))) => {
                 let why: SharedString = why.clone().into();
                 div()
@@ -686,7 +691,7 @@ impl SettingsDialog {
             }
             (_, Some(Ok(latest))) => quiet(format!("{latest} is out. Update it the way you installed it").into()),
         };
-        self.cli_row_with(provider, about, state, cx)
+        self.cli_row_with(provider, said(about), state, cx)
     }
 
     /// The button that removes an agent's CLI; `None` when it is not here or Tandom does not know
@@ -706,7 +711,7 @@ impl SettingsDialog {
     }
 
     /// An agent of the Agents card: its mark, its version, and whether new sessions use it.
-    fn cli_row_with(&self, provider: Provider, about: SharedString, state: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    fn cli_row_with(&self, provider: Provider, about: Div, state: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let accent = theme::active_accent(cx).color();
         let starts = self.claude.provider == provider;
         let id = SharedString::from(format!("settings-{}-start", provider.name().to_ascii_lowercase()));
@@ -726,7 +731,7 @@ impl SettingsDialog {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().font_weight(FontWeight::MEDIUM).child(marked(provider.cli_name(), &self.query, accent)))
-                    .child(hint(about, theme::muted()).truncate()),
+                    .child(about),
             )
             .child(state)
             .child(if starts {
@@ -1566,6 +1571,9 @@ impl SettingsDialog {
                 let account = cx.background_spawn(async move { api::forge_account(forge, "") }).await;
                 this.update(cx, |this, cx| {
                     this.git_accounts[at] = Some(account);
+                    if this.git_busy.as_ref().is_some_and(|(of, _)| *of == at) {
+                        this.git_busy = None;
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -1581,8 +1589,11 @@ impl SettingsDialog {
         cx.notify();
     }
 
-    /// Runs a change of the accounts off the UI thread, then looks who is signed in now.
-    fn change_git_account(&mut self, change: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+    /// Runs a change of the accounts off the UI thread, then looks who is signed in now. `button`
+    /// shows it is busy until then.
+    fn change_git_account(&mut self, forge: Forge, button: SharedString, change: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        self.git_busy = FORGES.iter().position(|of| *of == forge).map(|at| (at, button));
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { change() }).await;
             this.update(cx, |this, cx| this.git_accounts_changed(result, cx)).ok();
@@ -1593,6 +1604,8 @@ impl SettingsDialog {
     /// An account: its name, whether it is the one in use, and what can be done with it.
     fn account_row(&self, forge: Forge, ix: usize, user: &str, about: &'static str, in_use: bool, cx: &mut Context<Self>) -> AnyElement {
         let (switch_to, leave) = (user.to_string(), user.to_string());
+        let busy = self.git_busy.is_some();
+        let running = |button: &SharedString| self.git_busy.as_ref().is_some_and(|(_, pressed)| pressed == button);
         let name = if user.is_empty() { "Signed in".to_string() } else { user.to_string() };
         let id = |what: &str| SharedString::from(format!("settings-git-{what}-{}-{ix}", forge.label().to_ascii_lowercase()));
         let badge = if forge == Forge::GitHub && !user.is_empty() {
@@ -1631,15 +1644,31 @@ impl SettingsDialog {
                     .child(hint(format!("{}, {about}", forge.default_host()), theme::muted()).truncate()),
             )
             .when(!in_use, |row| {
-                row.child(ui::button(id("use"), "Use", ui::ButtonKind::Secondary, false).on_click(cx.listener(move |this, _, _, cx| {
-                    let user = switch_to.clone();
-                    this.change_git_account(move || api::forge_switch_account(forge, "", &user), cx)
-                })))
+                let button = id("use");
+                row.child(if running(&button) {
+                    ui::busy_button(button, "Switching…", ui::ButtonKind::Secondary)
+                } else {
+                    ui::button(button.clone(), "Use", ui::ButtonKind::Secondary, busy).when(!busy, |b| {
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            let user = switch_to.clone();
+                            this.change_git_account(forge, button.clone(), move || api::forge_switch_account(forge, "", &user), cx)
+                        }))
+                    })
+                })
             })
-            .child(ui::ghost_button(id("sign-out"), "Sign out").on_click(cx.listener(move |this, _, _, cx| {
-                let user = leave.clone();
-                this.change_git_account(move || api::forge_sign_out(forge, "", &user), cx)
-            })))
+            .child({
+                let button = id("sign-out");
+                if running(&button) {
+                    ui::busy_button(button, "Signing out…", ui::ButtonKind::Secondary)
+                } else {
+                    ui::ghost_button(button.clone(), "Sign out").when(busy, |b| b.opacity(0.45).unusable(true)).when(!busy, |b| {
+                        b.on_click(cx.listener(move |this, _, _, cx| {
+                            let user = leave.clone();
+                            this.change_git_account(forge, button.clone(), move || api::forge_sign_out(forge, "", &user), cx)
+                        }))
+                    })
+                }
+            })
             .into_any_element()
     }
 
@@ -1658,7 +1687,7 @@ impl SettingsDialog {
             let mut offer: Option<(&'static str, SharedString)> = None;
             let sign_in = "Sign in";
             match account {
-                None => rows.push(host_row(forge, hint("Looking who is signed in…", theme::muted())).into_any_element()),
+                None => rows.push(host_row(forge, ui::loading_small("Looking who is signed in…")).into_any_element()),
                 Some(Account::NoCli) => {
                     let command = forge.install_hint();
                     let about = format!("Needs the {} tool. Run this in a terminal first: {command}", forge.cli());
@@ -1670,7 +1699,12 @@ impl SettingsDialog {
                             )
                             .child(
                                 ui::ghost_button(ui::eid("settings-git-check", at), "Check again")
-                                    .on_click(cx.listener(|this, _, _, cx| this.load_git_accounts(cx))),
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        // back to "Looking who is signed in…"
+                                        this.git_accounts[at] = None;
+                                        this.load_git_accounts(cx);
+                                        cx.notify();
+                                    })),
                             )
                             .into_any_element(),
                     );

@@ -194,7 +194,7 @@ impl Render for PushDialog {
                 None => {
                     return ui::box_row()
                         .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(repo.name.clone()))
-                        .child(ui::menu_hint("Reading…"))
+                        .child(ui::loading_small("Reading…").flex_none())
                         .into_any_element()
                 }
                 Some(Err(message)) => {
@@ -295,7 +295,7 @@ impl CompareDialog {
 impl Render for CompareDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body: AnyElement = match &self.files {
-            None => div().text_color(theme::muted()).child("Comparing…").into_any_element(),
+            None => ui::loading("Comparing…").into_any_element(),
             Some(Err(message)) => div().text_color(theme::red_text()).child(message.clone()).into_any_element(),
             Some(Ok(files)) if files.is_empty() => div().text_color(theme::muted()).child("No files differ.").into_any_element(),
             Some(Ok(files)) => {

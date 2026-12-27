@@ -411,7 +411,7 @@ impl GitLogView {
         // the tab says which repo
         let place = self.target.path.as_ref().map(|path| format!("{} / {}", self.target.repo.name, path.replace('/', " / "))).unwrap_or_default();
         let count = if self.loading && self.data.commits.is_empty() {
-            "Reading…".to_string()
+            String::new()
         } else if self.filter.is_empty() {
             let n = self.data.commits.len();
             format!("{n}{} commit{}", if self.data.more { "+" } else { "" }, if n == 1 { "" } else { "s" })
@@ -489,7 +489,10 @@ impl GitLogView {
         if let Some(error) = &self.error {
             return div().flex_1().flex().flex_col().child(message(error.clone())).into_any_element();
         }
-        if !self.loading && self.data.commits.is_empty() {
+        if self.loading && self.data.commits.is_empty() {
+            return div().flex_1().flex().flex_col().child(ui::loading_area("Reading the log…")).into_any_element();
+        }
+        if self.data.commits.is_empty() {
             let text = if self.target.path.is_some() { "No commits touch this path yet." } else { "No commits yet." };
             return div().flex_1().flex().flex_col().child(message(text.into())).into_any_element();
         }
@@ -569,10 +572,10 @@ impl GitLogView {
             return side.child(message("Select a commit to see its changes.".into()));
         };
         let details = match &self.details {
-            None => return side.child(message("Reading…".into())),
+            None => return side.child(ui::loading_area("Reading…").text_size(theme::font_small())),
             Some(Err(error)) => return side.child(message(error.clone())),
             Some(Ok(details)) if details.hash == commit.hash => details,
-            Some(Ok(_)) => return side.child(message("Reading…".into())),
+            Some(Ok(_)) => return side.child(ui::loading_area("Reading…").text_size(theme::font_small())),
         };
         side.child(self.render_details(details, cx))
             .child(div().h(px(1.)).mx(px(16.)).flex_none().bg(theme::border()))

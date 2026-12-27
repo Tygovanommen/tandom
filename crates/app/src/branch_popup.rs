@@ -198,6 +198,8 @@ enum Item {
     Group { repo: usize, section: Section, path: String, label: String, depth: usize, expanded: bool },
     Branch(BranchRow),
     Note(String),
+    /// The branches of a repo are still being read.
+    Reading,
 }
 
 impl Item {
@@ -383,7 +385,7 @@ impl BranchPopup {
             let overview = match self.branches.get(ix).cloned().flatten() {
                 None => {
                     items.push(Item::Header(if multi { repo.name.clone() } else { "Branches".into() }));
-                    items.push(Item::Note("Reading branches…".into()));
+                    items.push(Item::Reading);
                     continue;
                 }
                 Some(Err(message)) => {
@@ -767,6 +769,7 @@ impl BranchPopup {
                 .child(text.clone())
                 .into_any_element(),
             Item::Separator => ui::menu_separator().into_any_element(),
+            Item::Reading => div().h(row_height()).flex().items_center().px(px(10.)).child(ui::loading_small("Reading branches…")).into_any_element(),
             Item::Note(text) => div().h(row_height()).flex().items_center().px(px(10.)).text_size(theme::font_small()).text_color(theme::muted()).child(text.clone()).into_any_element(),
             Item::Top(top) => {
                 let top = *top;
@@ -916,7 +919,9 @@ impl BranchPopup {
                     .into_any_element()
             })
             .collect();
-        div().flex_none().ml(px(-4.) - over).mt(top).child(ui::popup().id("branch-submenu").w(width).children(rows))
+        // One id for every row's submenu: it fades in when it opens, not again on each next row.
+        let menu = div().child(ui::popup().id("branch-submenu").w(width).children(rows));
+        div().flex_none().ml(px(-4.) - over).mt(top).child(ui::pop_in("branch-submenu-pop", menu))
     }
 }
 
@@ -976,9 +981,9 @@ impl Render for BranchPopup {
             .size(px(28.))
             .rounded(theme::radius())
             .when(!fetching, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())))
-            .when(fetching, |b| b.opacity(0.5).unusable(true))
+            .when(fetching, |b| b.unusable(true))
             .explain(if fetching { "Fetching…" } else { "Fetch" })
-            .child(ui::glyph(assets::ICON_FETCH, px(15.), theme::text_soft()))
+            .child(if fetching { ui::spinner(px(14.), theme::text_soft()).into_any_element() } else { ui::glyph(assets::ICON_FETCH, px(15.), theme::text_soft()).into_any_element() })
             .when(!fetching, |b| b.on_click(cx.listener(|_, _, _, cx| cx.emit(BranchPopupEvent::Action(VcsAction::Fetch)))));
         // The submenu sits next to the popup in the same row, so a click on it is a click
         // inside the popup's element (the shell closes the popup on a click outside).

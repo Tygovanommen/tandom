@@ -532,7 +532,7 @@ impl ClaudePanel {
                 .children(rows)
                 .into_any_element()
         } else if open.searching {
-            note("Searching…").into_any_element()
+            div().px_2().pb(px(6.)).child(ui::loading("Searching…")).into_any_element()
         } else {
             note("No file matches").into_any_element()
         };

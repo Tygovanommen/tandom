@@ -136,8 +136,7 @@ impl Shell {
                                         .max_w(px(260.))
                                         .truncate()
                                         .text_size(theme::font_small())
-                                        .text_color(theme::amber_text())
-                                        .child(running),
+                                        .child(ui::late("git-running-line", ui::working_line(running, theme::amber_text()))),
                                 )
                             }),
                     )
@@ -231,14 +230,15 @@ impl Shell {
                     .when_some(self.vcs.branch_popup.clone().filter(|_| open), |anchor, popup| {
                         anchor.child(
                             div().absolute().top(px(30.)).left_0().child(
-                                deferred(
+                                deferred(ui::pop_in(
+                                    "branch-popup-pop",
                                     div()
                                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                                             this.vcs.branch_popup = None;
                                             this.close_menu(cx);
                                         }))
                                         .child(popup),
-                                )
+                                ))
                                 .with_priority(1),
                             ),
                         )

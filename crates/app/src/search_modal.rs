@@ -313,7 +313,7 @@ impl SearchModal {
                         .map(|ix| {
                             let row = &results.rows[ix];
                             let selected = results.selected == Some(ix);
-                            let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_));
+                            let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_) | SearchRow::Searching);
                             let view = view.clone();
                             let line = ui::clickable(ui::eid("result", ix))
                                 .list_row(Role::ListBoxOption, search_view::said(row, &results, &repo_names), selected, false)

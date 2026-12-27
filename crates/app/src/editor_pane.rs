@@ -2103,6 +2103,7 @@ impl EditorPane {
         let at = tab.editor.read(cx).cursor_position();
         let path = std::iter::once(tab.repo.as_ref()).chain(tab.rel.split('/')).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" / ");
         let saved = match () {
+            _ if tab.loading => "",
             _ if tab.saving => "Saving…",
             _ if tab.modified => "Not saved",
             _ => "Saved",
@@ -2237,6 +2238,13 @@ impl Render for EditorPane {
                             }
                             None => editor().into_any_element(),
                         },
+                    };
+                    // over the editor and not in its place: the editor keeps the focus
+                    let content = if tab.loading {
+                        let reading = div().absolute().top_0().left_0().size_full().flex().child(ui::loading_area("Reading…"));
+                        div().relative().flex_1().min_h_0().flex().flex_col().child(content).child(reading).into_any_element()
+                    } else {
+                        content
                     };
                     let content = match &tab.disk_change {
                         Some(change) => div()

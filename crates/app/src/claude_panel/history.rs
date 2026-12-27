@@ -144,7 +144,7 @@ impl ClaudePanel {
         // whose session it is only matters when there are both
         let mixed = self.history.iter().any(|past| past.provider != self.history[0].provider);
         let empty = if !self.history_loaded {
-            Some("Looking for earlier sessions…")
+            None
         } else if self.history.is_empty() {
             Some("No earlier sessions in this worktree yet.")
         } else if rows.is_empty() {
@@ -194,6 +194,7 @@ impl ClaudePanel {
                         Input::new(&self.history_list.search).text_size(theme::font_size()).id("claude-history-search").aria_label("Search earlier sessions").appearance(false).bordered(false).focus_bordered(false),
                     )),
             )
+            .when(!self.history_loaded, |list| list.child(div().px_2().py(px(8.)).child(ui::loading("Looking for earlier sessions…"))))
             .children(empty.map(|text| div().px_2().py(px(8.)).text_color(theme::muted()).child(text)))
             // the thin scrollbar sits in the popover's padding, clear of the times
             .child(

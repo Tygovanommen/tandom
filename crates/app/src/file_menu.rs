@@ -117,7 +117,7 @@ impl Render for NameDialog {
             .child(
                 ui::dialog_footer(ui::cancel_button("new-entry-cancel", "Cancel", busy))
                     .child(
-                        ui::button("new-entry-create", if busy { "Creating…" } else { "Create" }, ui::ButtonKind::Primary(accent), disabled)
+                        ui::job_button("new-entry-create", if busy { "Creating…" } else { "Create" }, ui::ButtonKind::Primary(accent), disabled, busy)
                             .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))),
                     ),
             );

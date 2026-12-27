@@ -27,8 +27,10 @@ pub enum SearchRow {
     TextFile(usize),
     /// Index into `text`.
     Text(usize),
-    /// "No results", "Searching…".
+    /// "No results".
     Info(SharedString),
+    /// The search is still going on.
+    Searching,
 }
 
 /// Where a result leads: the file and, for text hits, the 1-based line and column.
@@ -49,7 +51,7 @@ pub struct SearchResults {
 
 impl SearchResults {
     pub fn searching() -> Self {
-        SearchResults { rows: vec![SearchRow::Info("Searching…".into())], ..Default::default() }
+        SearchResults { rows: vec![SearchRow::Searching], ..Default::default() }
     }
 
     /// A one-line note instead of results (e.g. "Keep typing…").
@@ -133,7 +135,7 @@ impl SearchResults {
             SearchRow::Class(ix) => self.classes.get(*ix).map(|hit| (hit.path.clone(), Some((hit.line, hit.column)))),
             SearchRow::Text(ix) => self.text.get(*ix).map(|hit| (hit.path.clone(), Some((hit.line, hit.column)))),
             SearchRow::TextFile(ix) => self.text.get(*ix).map(|hit| (hit.path.clone(), None)),
-            SearchRow::Header(_) | SearchRow::Info(_) => None,
+            SearchRow::Header(_) | SearchRow::Info(_) | SearchRow::Searching => None,
         }
     }
 }
@@ -238,6 +240,7 @@ pub fn render_row(row: &SearchRow, results: &SearchResults, repo_names: &[String
             .text_color(theme::muted())
             .child(label.clone()),
         SearchRow::Info(label) => div().flex().items_center().px(px(10.)).text_color(theme::muted()).child(label.clone()),
+        SearchRow::Searching => div().flex().items_center().px(px(10.)).child(ui::loading("Searching…")),
         SearchRow::File(ix) => match results.files.get(*ix) {
             Some(hit) => file_row(&hit.path, &hit.rel, repo(hit.root), &hit.positions).px(px(12.)),
             None => div(),
@@ -299,6 +302,7 @@ pub fn said(row: &SearchRow, results: &SearchResults, repo_names: &[String]) -> 
     };
     let said = match row {
         SearchRow::Header(label) | SearchRow::Info(label) => Some(label.to_string()),
+        SearchRow::Searching => Some("Searching…".to_string()),
         SearchRow::File(ix) => results.files.get(*ix).map(|hit| place(&hit.rel, hit.root)),
         SearchRow::Class(ix) => results.classes.get(*ix).map(|hit| format!("{}, {}", hit.name, place(&hit.rel, hit.root))),
         SearchRow::TextFile(ix) => results.text.get(*ix).map(|hit| place(&hit.rel, hit.root)),

@@ -586,9 +586,7 @@ impl DiffView {
             0
         };
         let editable = self.is_editable();
-        let summary = if self.loading && self.edit.is_none() {
-            "Reading…".to_string()
-        } else if self.message.is_some() {
+        let summary = if (self.loading && self.edit.is_none()) || self.message.is_some() {
             String::new()
         } else if let Some(ix) = self.current.filter(|ix| *ix < count) {
             format!("Change {} of {count} · +{} −{}", ix + 1, self.added, self.deleted)
@@ -796,7 +794,7 @@ impl Render for DiffView {
                 .child(message.clone())
                 .into_any_element(),
             None if self.is_editable() => self.render_editable(window, cx),
-            None if self.loading => div().flex_1().into_any_element(),
+            None if self.loading => ui::loading_area("Reading…").into_any_element(),
             None => {
                 let view = cx.entity().downgrade();
                 let mut diff = Diff::new(&self.state)

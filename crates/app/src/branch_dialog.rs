@@ -173,7 +173,7 @@ impl Render for BranchDialog {
             })
             .child(
                 ui::dialog_footer(ui::cancel_button("branch-cancel", "Cancel", busy)).child(
-                    ui::button("branch-create", label, ui::ButtonKind::Primary(accent), disabled)
+                    ui::job_button("branch-create", label, ui::ButtonKind::Primary(accent), disabled, busy)
                         .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))),
                 ),
             );

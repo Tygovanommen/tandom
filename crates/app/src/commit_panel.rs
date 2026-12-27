@@ -1169,7 +1169,11 @@ impl Render for CommitPanel {
                 .px(px(24.))
                 .py(px(32.))
                 .text_center()
-                .child(div().font_weight(FontWeight::MEDIUM).child(if loaded { "No changes yet" } else { "Reading git…" }))
+                .child(if loaded {
+                    div().font_weight(FontWeight::MEDIUM).child("No changes yet")
+                } else {
+                    div().flex().justify_center().child(ui::loading("Reading git…"))
+                })
                 .child(div().text_size(theme::font_small()).text_color(theme::muted()).child("Files Claude edits in this session show up here."))
                 .into_any_element()
         } else if total == 0 {
@@ -1180,7 +1184,11 @@ impl Render for CommitPanel {
                 .justify_center()
                 .px(px(16.))
                 .text_color(theme::muted())
-                .child(div().w_full().min_w_0().text_center().child(if loaded { "No local changes. Edited files show up here." } else { "Reading git…" }))
+                .child(if loaded {
+                    div().w_full().min_w_0().text_center().child("No local changes. Edited files show up here.")
+                } else {
+                    div().child(ui::loading("Reading git…"))
+                })
                 .into_any_element()
         } else {
             self.render_list(window, cx).into_any_element()
@@ -1222,20 +1230,10 @@ impl Render for CommitPanel {
                     )
                     .child(div().flex_1())
                     .when(busy, |row| {
-                        row.child(
-                            div()
-                                .text_size(theme::font_small())
-                                .text_color(theme::muted())
-                                .child("Committing…"),
-                        )
+                        row.child(ui::loading_small("Committing…"))
                     })
                     .when(generating, |row| {
-                        row.child(
-                            div()
-                                .text_size(theme::font_small())
-                                .text_color(theme::muted())
-                                .child("Writing message…"),
-                        )
+                        row.child(ui::loading_small("Writing message…"))
                     }),
             )
             .child(

@@ -3175,17 +3175,7 @@ impl Render for Shell {
                 div().flex_1().min_w_0().h_full().overflow_hidden().child(rows).into_any_element()
             }
             None if self.loaded => self.render_welcome(cx),
-            None => div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme::radius_panel())
-                .bg(theme::panel())
-                .text_color(theme::muted())
-                .child("Loading workspaces…")
-                .into_any_element(),
+            None => crate::ui::loading_area("Loading workspaces…").h_full().rounded(theme::radius_panel()).bg(theme::panel()).into_any_element(),
         };
 
         div()

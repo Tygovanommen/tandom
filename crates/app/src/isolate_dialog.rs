@@ -399,7 +399,7 @@ impl Render for IsolateDialog {
         let busy = matches!(self.phase, Phase::Saving);
         let soft = |text: &'static str| div().text_color(theme::text_soft()).child(access::prose(text));
         if matches!(self.phase, Phase::Reading) {
-            return ui::dialog_body().child(soft("Reading the settings of the repos…")).into_any_element();
+            return ui::dialog_body().child(ui::loading("Reading the settings of the repos…")).into_any_element();
         }
         let problem = self.problem(cx);
         let boxes: Vec<AnyElement> = self.repos.iter().enumerate().map(|(ix, repo)| self.repo_box(ix, repo, busy, cx)).collect();

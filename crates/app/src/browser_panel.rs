@@ -27,6 +27,7 @@ use block2::RcBlock;
 use futures::channel::{mpsc, oneshot};
 use futures::StreamExt as _;
 
+use gpui_kit::base::motion::{transition, Transition};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::Icon;
@@ -491,6 +492,8 @@ pub struct BrowserPanel {
     /// The webview is mounted (shown in place of the empty state) once a URL has been requested.
     loaded: bool,
     is_loading: bool,
+    /// Counts the loads, so the progress bar of each starts at its own beginning.
+    loads: usize,
     /// The reload icon turning while a page loads.
     spin: ui::Spin,
     /// 0 to 1; shown as a thin bar under the toolbar while `is_loading`.
@@ -680,6 +683,7 @@ impl BrowserPanel {
             address,
             loaded: false,
             is_loading: false,
+            loads: 0,
             spin: ui::Spin::default(),
             progress: 0.,
             can_go_back: false,
@@ -992,6 +996,7 @@ impl BrowserPanel {
         if self.is_loading != is_loading {
             self.is_loading = is_loading;
             if is_loading {
+                self.loads += 1;
                 self.spin.start();
             } else {
                 self.spin.stop(cx, |this| &mut this.spin);
@@ -2177,7 +2182,7 @@ impl BrowserDelegate {
 // ---------------------------------------------------------------------------------------------
 
 impl Render for BrowserPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = |id: &'static str, icon: &'static str, enabled: bool| {
             let name = match id {
                 "browser-back" => "Back",
@@ -2383,15 +2388,16 @@ impl Render for BrowserPanel {
             }))
             .child(more_menu);
 
-        let progress_bar = self.is_loading.then(|| {
-            div()
-                .flex_none()
-                .w_full()
-                .h(px(2.))
-                .bg(theme::border())
-                .overflow_hidden()
-                .child(div().h_full().bg(theme::accent()).w(relative(self.progress.clamp(0., 1.) as f32)))
-        });
+        // It glides to where the page is, runs full when the page is in and then fades. Its room
+        // stays, so the page under it does not move up and down with each load.
+        let progress_bar = {
+            let (done, seen) = if self.is_loading { (self.progress.clamp(0., 1.) as f32, 1.) } else { (1., 0.) };
+            let done = transition(ui::eid("browser-progress", self.loads), done, Transition::new(Duration::from_millis(200)), window, cx);
+            let seen = transition(ui::eid("browser-progress-seen", self.loads), seen, Transition::new(Duration::from_millis(350)), window, cx);
+            div().flex_none().w_full().h(px(2.)).overflow_hidden().when(seen > 0., |bar| {
+                bar.child(div().size_full().bg(theme::border()).opacity(seen).child(div().h_full().bg(theme::accent()).w(relative(done))))
+            })
+        };
 
         let content: AnyElement = if self.loaded {
             let page = div().h_full().max_w_full().map(|page| match self.page_width {
@@ -2553,7 +2559,7 @@ impl Render for BrowserPanel {
                 }
             }))
             .child(toolbar)
-            .children(progress_bar)
+            .child(progress_bar)
             .child(
                 div()
                     .flex_1()

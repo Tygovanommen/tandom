@@ -862,7 +862,8 @@ impl PullView {
             _ => return None,
         };
         let row = div().id("pull-notice").test_support().flex_none().px(px(16.)).py(px(6.)).border_b_1().border_color(theme::border());
-        Some(row.text_size(theme::font_small()).text_color(color).child(text).into_any_element())
+        let row = row.text_size(theme::font_small());
+        Some(if self.busy.is_some() { row.child(ui::working_line(text, color)) } else { row.text_color(color).child(text) }.into_any_element())
     }
 
     /// The first failing check, with its log one click away; the Checks page has them all.
@@ -1144,7 +1145,9 @@ impl PullView {
 
     fn render_files(&mut self, of: &PullDetails, cx: &mut Context<Self>) -> AnyElement {
         let Some(changes) = self.changes.clone() else {
-            let text = self.changes_error.clone().unwrap_or_else(|| "Reading the changes…".into());
+            let Some(text) = self.changes_error.clone() else {
+                return ui::loading_area("Reading the changes…").into_any_element();
+            };
             return div().flex_1().flex().items_center().justify_center().p(px(24.)).text_color(theme::muted()).child(text).into_any_element();
         };
         if changes.files.is_empty() {
@@ -1348,7 +1351,7 @@ impl PullView {
         };
         let mono = cx.theme().mono_font_family.clone();
         let body = match &log.text {
-            None => div().p(px(16.)).text_color(theme::muted()).child("Reading the log…").into_any_element(),
+            None => div().p(px(16.)).child(ui::loading("Reading the log…")).into_any_element(),
             Some(Err(error)) => div().p(px(16.)).child(ui::error_text(error.clone())).into_any_element(),
             Some(Ok(lines)) => {
                 let shown = lines.clone();
@@ -1455,7 +1458,7 @@ impl Render for PullView {
                         this.reload(cx);
                     })),
                 ),
-                None => div().text_color(theme::muted()).child("Reading it…"),
+                None => div().child(ui::loading("Reading it…")),
             };
             return base.child(div().flex_1().flex().items_center().justify_center().p(px(24.)).child(text));
         };

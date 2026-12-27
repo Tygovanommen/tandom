@@ -139,7 +139,7 @@ impl Render for FinishDialog {
         let body = ui::dialog_body();
 
         match &self.phase {
-            Phase::Checking => body.child(soft(format!("Checking {name} for work that is not committed or pushed…"))).child(buttons().child(cancel("Cancel"))),
+            Phase::Checking => body.child(ui::loading(format!("Checking {name} for work that is not committed or pushed…"))).child(buttons().child(cancel("Cancel"))),
             Phase::Ready => body
                 .child(soft(format!(
                     "Removes the worktrees of {name} and its folder. Your clones in main stay as they are."
@@ -181,7 +181,7 @@ impl Render for FinishDialog {
                             .on_click(cx.listener(|this, _, window, cx| this.finish(false, window, cx))),
                     ),
                 ),
-            Phase::Finishing => body.child(soft(format!("Finishing {name}…"))),
+            Phase::Finishing => body.child(ui::working_line(format!("Finishing {name}…"), theme::text_soft())),
             Phase::Refused(message) => body
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Not finished. Nothing was removed."))
                 .child(div().text_color(theme::amber_text()).child(message.clone()))

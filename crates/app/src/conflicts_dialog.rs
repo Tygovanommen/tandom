@@ -222,7 +222,7 @@ impl Render for ConflictsDialog {
         let multi = shown.len() > 1;
         let sections: Vec<AnyElement> = shown.iter().map(|(ix, repo, state)| self.render_repo(*ix, repo, state, multi, cx).into_any_element()).collect();
         let content = ui::dialog_body()
-            .when(reading, |c| c.child(div().text_color(theme::muted()).child("Reading…")))
+            .when(reading, |c| c.child(ui::loading("Reading…")))
             .when(!reading && shown.is_empty(), |c| c.child(div().text_color(theme::muted()).child("Nothing is in progress any more.")))
             .child(div().id("conflicts-list").flex().flex_col().gap(px(16.)).max_h(px(460.)).overflow_y_scroll().track_scroll(&self.scroll).children(sections))
             .when(!shown.is_empty(), |c| {

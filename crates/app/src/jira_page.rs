@@ -281,7 +281,7 @@ impl JiraPage {
     fn site_row(&self, ix: usize, site: &str, cx: &mut Context<Self>) -> AnyElement {
         let account = self.accounts.iter().find(|(of, _)| of == site).map(|(_, account)| account);
         let (about, again) = match account {
-            None => (hint("Looking who is signed in…", theme::muted()), false),
+            None => (ui::loading_small("Looking who is signed in…"), false),
             Some(Ok(name)) => (hint(format!("Signed in as {name}"), theme::muted()), false),
             Some(Err(jira::Error::SignIn)) => (hint("Jira does not accept the login any more.", theme::amber_text()), true),
             Some(Err(jira::Error::Other(why))) => (hint(why.clone(), theme::amber_text()), false),
@@ -410,7 +410,7 @@ impl JiraPage {
         rows.push(self.switch("jira-review-on-pull", "Move to in review", "When you open the worktree's pull requests, unless they are drafts.", self.settings.review_on_pull, |s| s.review_on_pull = !s.review_on_pull, cx));
         let result = match (&self.found, self.site_to_try().filter(|_| !self.settings.jql.is_empty())) {
             (_, None) => hint("With a filter here, \u{201c}Own filter\u{201d} is one of the choices in the list of issues.", theme::muted()),
-            (None, Some(_)) => hint("Trying it\u{2026}", theme::muted()),
+            (None, Some(_)) => ui::loading_small("Trying it\u{2026}"),
             (Some(Ok(0)), Some(site)) => hint(format!("Finds no issues on {site}."), theme::amber_text()),
             (Some(Ok(1)), Some(site)) => hint(format!("Finds 1 issue on {site}."), theme::muted()),
             (Some(Ok(count)), Some(site)) => hint(format!("Finds about {count} issues on {site}."), theme::muted()),

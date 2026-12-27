@@ -905,11 +905,13 @@ impl ClaudePanel {
             let content = v_flex().w(px(310.)).child(ui::menu_title(title)).children(rows).when(missing, |menu| {
                 menu.child(ui::menu_separator()).child(div().px(px(10.)).pb(px(4.)).text_size(theme::font_small()).text_color(theme::muted()).child(about)).child(
                     h_flex().px(px(10.)).pt(px(2.)).pb(px(6.)).child(
-                        ui::small_button("claude-provider-check", if checking { "Checking…" } else { "Check again" })
-                            .explain("Looks for agents and keys added since")
-                            .text_size(theme::font_small())
-                            .when(checking, |button| button.opacity(0.6))
-                            .on_click(cx.listener(|this, _, _, cx| this.check_agents_again(cx))),
+                        if checking {
+                            ui::busy_small_button("claude-provider-check", "Checking…")
+                        } else {
+                            ui::small_button("claude-provider-check", "Check again").on_click(cx.listener(|this, _, _, cx| this.check_agents_again(cx)))
+                        }
+                        .explain("Looks for agents and keys added since")
+                        .text_size(theme::font_small()),
                     ),
                 )
             });

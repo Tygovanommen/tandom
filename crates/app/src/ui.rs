@@ -276,6 +276,54 @@ pub fn fade_in(id: impl Into<ElementId>, content: Div) -> impl IntoElement {
     content.with_animation(id, Animation::new(POP_IN), |content, t| content.opacity(t))
 }
 
+/// How long work may take before the screen says it is going on ([`late`]): most reads are done
+/// sooner, and a spinner that is gone again at once only flickers.
+const LATE: Duration = Duration::from_millis(150);
+
+/// How long it then takes to fade in.
+const LATE_FADE: Duration = Duration::from_millis(120);
+
+/// `content`, unseen for [`LATE`] and then fading in. It takes its room from the start, so nothing
+/// moves. `id` must stay the same while the wait goes on. With reduced motion it is simply there.
+pub fn late(id: impl Into<ElementId>, content: Div) -> impl IntoElement {
+    let whole = LATE + LATE_FADE;
+    let start = LATE.as_secs_f32() / whole.as_secs_f32();
+    content.with_animation(id, Animation::new(whole), move |content, t| content.opacity(((t - start) / (1. - start)).clamp(0., 1.)))
+}
+
+/// The turning mark of work that is going on, `size` wide.
+pub fn spinner(size: Pixels, colour: Hsla) -> Div {
+    div().flex_none().child(Spinner::new().with_size(size).color(colour))
+}
+
+/// A line that says what is going on, after a spinner. For a read that is usually done at once,
+/// take [`loading`].
+pub fn working_line(text: impl Into<SharedString>, colour: Hsla) -> Div {
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(7.))
+        .text_color(colour)
+        .child(spinner(px(12.), colour))
+        .child(div().min_w_0().child(access::prose(text)))
+}
+
+/// What is being read, where its result will be: a [`working_line`] that comes [`late`].
+pub fn loading(text: impl Into<SharedString>) -> impl IntoElement {
+    late("loading", working_line(text, theme::muted()))
+}
+
+/// [`loading`] in small text.
+pub fn loading_small(text: impl Into<SharedString>) -> Div {
+    div().text_size(theme::font_small()).child(loading(text))
+}
+
+/// [`loading`] in the middle of a view that has nothing else to show yet.
+pub fn loading_area(text: impl Into<SharedString>) -> Div {
+    div().flex_1().flex().items_center().justify_center().p(px(24.)).child(loading(text))
+}
+
 /// An element id made of a name and a number: `row-12`.
 pub fn eid(name: &str, ix: usize) -> ElementId {
     ElementId::Name(format!("{name}-{ix}").into())
@@ -619,7 +667,10 @@ pub fn menu_popup<V: MenuOwner>(width: Pixels, cx: &mut Context<V>) -> Div {
 /// A right-click menu (`menu`, usually a [`menu_popup`]) at `at`, over everything else and kept
 /// inside the window.
 pub fn context_menu(at: Point<Pixels>, priority: usize, menu: impl IntoElement) -> Deferred {
-    deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(access::menu("context-menu", menu))).with_priority(priority)
+    // by its place, so that a second right-click elsewhere fades in again
+    let id = SharedString::from(format!("context-menu-{}-{}", at.x.as_f32(), at.y.as_f32()));
+    let menu = access::menu("context-menu", pop_in(id, div().child(menu)));
+    deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(priority)
 }
 
 /// How a [`button`] looks.
@@ -654,8 +705,14 @@ pub fn busy_button(id: impl Into<ElementId>, label: impl Into<SharedString>, kin
     };
     button_frame(id, kind, true)
         .gap(px(6.))
-        .child(div().flex_none().child(Spinner::new().with_size(px(13.)).color(colour)))
+        .child(spinner(px(13.), colour))
         .child(label.into())
+}
+
+/// The button that sets a job going: a [`busy_button`] while the job runs, a [`button`] otherwise.
+/// Like that one it must not get an `on_click` while it is `disabled` or `busy`.
+pub fn job_button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: ButtonKind, disabled: bool, busy: bool) -> Fade {
+    if busy { busy_button(id, label, kind) } else { button(id, label, kind, disabled) }
 }
 
 /// The look of a button without its contents, so a plain one and a busy one are the same button.
@@ -867,6 +924,23 @@ pub fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .rounded(theme::radius_row())
         .cursor_pointer()
         .active(|s| s.opacity(0.82))
+        .child(label.into())
+}
+
+/// A [`small_button`] whose job is running: dimmed, with a spinner. It must not get an `on_click`.
+pub fn busy_small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Fade {
+    fade(id, theme::border_input(), theme::border_input())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(24.))
+        .px(px(10.))
+        .rounded(theme::radius_row())
+        .opacity(0.6)
+        .unusable(true)
+        .child(spinner(px(11.), theme::text()))
         .child(label.into())
 }
 

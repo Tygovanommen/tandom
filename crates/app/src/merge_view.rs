@@ -725,7 +725,7 @@ impl MergeView {
             self.editor_moved(pane, cx);
         }
         let Some(editors) = self.editors.as_ref() else {
-            return div().flex_1().flex().items_center().justify_center().text_color(theme::muted()).child("Reading…").into_any_element();
+            return ui::loading_area("Reading…").into_any_element();
         };
         if self.focus.is_focused(window) {
             editors.result.read(cx).focus_handle(cx).focus(window, cx);

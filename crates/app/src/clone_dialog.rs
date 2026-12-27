@@ -700,7 +700,10 @@ impl CloneDialog {
                             .when(can_test, |b| b.on_click(cx.listener(|this, _, window, cx| this.test_url(window, cx)))),
                     ),
             )
-            .when_some(result, |col, (text, colour)| col.child(div().id("clone-test-result").text_size(theme::font_small()).text_color(colour).child(text)))
+            .when_some(result, |col, (text, colour)| {
+                let line = if matches!(self.test, Test::Running) { ui::working_line(text, colour) } else { div().text_color(colour).child(text) };
+                col.child(line.id("clone-test-result").text_size(theme::font_small()))
+            })
             .child(
                 div()
                     .mt(px(6.))
@@ -842,10 +845,10 @@ impl CloneDialog {
         let body: AnyElement = match &pane.status {
             _ if !pane.sign_in.read(cx).is_idle() => message(Vec::new()).child(pane.sign_in.clone()).into_any_element(),
             HostStatus::Idle | HostStatus::Loading => {
-                message(vec![(format!("Loading your repositories on {host_shown}…"), theme::text_soft())]).into_any_element()
+                message(Vec::new()).child(ui::loading(format!("Loading your repositories on {host_shown}…"))).into_any_element()
             }
             HostStatus::Switching(user) => {
-                message(vec![(format!("Switching {} to {user} on {host_shown}…", forge.cli()), theme::text_soft())]).into_any_element()
+                message(Vec::new()).child(ui::loading(format!("Switching {} to {user} on {host_shown}…", forge.cli()))).into_any_element()
             }
             HostStatus::NoCli => message(vec![(
                 format!("Signing in to {} goes through its {} tool. Install it in a terminal, then Refresh:", forge.label(), forge.cli()),
@@ -1133,7 +1136,7 @@ impl Render for CloneDialog {
                     .child(ui::cancel_button("clone-cancel", "Cancel", busy))
                     .child({
                         let disabled = busy || problem.is_some();
-                        ui::button("clone-go", if busy { "Cloning…" } else { "Clone" }, ui::ButtonKind::Primary(accent), disabled)
+                        ui::job_button("clone-go", if busy { "Cloning…" } else { "Clone" }, ui::ButtonKind::Primary(accent), disabled, busy)
                             .when(!disabled, |b| b.on_click(cx.listener(|this, _, window, cx| this.clone_repo(window, cx))))
                     }),
             )

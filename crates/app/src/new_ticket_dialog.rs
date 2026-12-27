@@ -1,18 +1,20 @@
-//! The New ticket dialog: a key, the branch it gets, and per repo whether it gets a worktree
-//! and from which branch. The key can be typed, or picked from Jira's issues
+//! The New ticket dialog: a key, and per repo whether it gets a worktree and from which branch, with
+//! the branch and folder that gives and what is in the way of it. The key can be typed, or picked from Jira's issues
 //! (`jira_picker.rs`); a typed key is looked up there too, for the issue's title.
+
+use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, RepoChoice, SetupRun, Ticket, Workspace};
+use tandom_core::api::{self, RepoChoice, RepoOutcome, SetupRun, Ticket, TicketCheck, Workspace};
 use tandom_core::{config, git, jira, model};
 
 use crate::jira_picker::{JiraPicker, JiraPickerEvent, PAUSE};
 use crate::theme::px;
-use crate::{theme, ui};
+use crate::{access, theme, ui};
 
 pub enum NewTicketEvent {
     /// The ticket exists on disk now (possibly with warnings, which the dialog keeps showing).
@@ -35,6 +37,9 @@ struct RepoRow {
     setup: String,
 }
 
+/// What a [`TicketCheck`] is of: the key, the branch and the repos.
+type Checked = (String, String, Vec<RepoChoice>);
+
 enum Phase {
     Editing,
     Creating,
@@ -56,6 +61,11 @@ pub struct NewTicketDialog {
     /// What the worktree gets for itself, a line per repo, for the name and repos it was read for.
     own: Vec<SharedString>,
     own_for: (String, Vec<String>),
+    /// What creating would run into, and for which form that was read.
+    check: Option<(Checked, TicketCheck)>,
+    /// The form it was asked for last; `None` asks again.
+    check_for: Option<Checked>,
+    _check: Task<()>,
     jira: jira::Settings,
     /// The list of Jira issues, while it is open.
     picker: Option<(Entity<JiraPicker>, Subscription)>,
@@ -71,6 +81,9 @@ pub struct NewTicketDialog {
 /// The name shown in the empty field, and in what the worktree gets while there is none yet.
 const EXAMPLE: &str = "LOGIN-42";
 
+/// How long the form has to stay the same before git is asked about it.
+const CHECK_PAUSE: Duration = Duration::from_millis(200);
+
 /// How many of the steps so far stay on screen: enough to see progress, few enough that the
 /// dialog does not grow while it works.
 const STEPS_SHOWN: usize = 4;
@@ -82,7 +95,7 @@ impl NewTicketDialog {
         let key = cx.new(|cx| InputState::new(window, cx).placeholder(EXAMPLE));
         let repo_names: Vec<String> =
             workspace.tickets.first().map(|main| main.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default();
-        let repos = repo_names
+        let repos: Vec<RepoRow> = repo_names
             .iter()
             .map(|name| RepoRow {
                 name: name.clone(),
@@ -91,7 +104,7 @@ impl NewTicketDialog {
                 setup: String::new(),
             })
             .collect();
-        let subscriptions = vec![cx.subscribe_in(&key, window, |this, _, event: &InputEvent, window, cx| match event {
+        let mut subscriptions = vec![cx.subscribe_in(&key, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
                 if matches!(this.phase, Phase::Failed(_)) {
                     this.phase = Phase::Editing;
@@ -102,6 +115,23 @@ impl NewTicketDialog {
             InputEvent::PressEnter { .. } => this.create(window, cx),
             _ => {}
         })];
+        subscriptions.extend(repos.iter().map(|row| {
+            cx.subscribe(&row.base, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if matches!(this.phase, Phase::Failed(_)) {
+                        this.phase = Phase::Editing;
+                    }
+                    cx.notify();
+                }
+            })
+        }));
+        // branches and folders can have changed in a terminal meanwhile
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_for = None;
+                cx.notify();
+            }
+        }));
         let this = NewTicketDialog {
             workspace,
             branch_pattern: config::DEFAULT_BRANCH_PATTERN.to_string(),
@@ -111,6 +141,9 @@ impl NewTicketDialog {
             steps: Vec::new(),
             own: Vec::new(),
             own_for: Default::default(),
+            check: None,
+            check_for: None,
+            _check: Task::ready(()),
             picker: None,
             picked: None,
             _lookup: Task::ready(()),
@@ -258,10 +291,78 @@ impl NewTicketDialog {
         if self.workspace.tickets.iter().any(|t| t.name.eq_ignore_ascii_case(&folder)) {
             return Some(format!("{folder} already exists in {}.", self.workspace.name).into());
         }
+        if folder.eq_ignore_ascii_case(model::MAIN) {
+            return Some(format!("{folder} is the folder worktrees are made from. Choose another name.").into());
+        }
         if !self.repos.iter().any(|r| r.worktree) {
             return Some("Choose at least one repo.".into());
         }
-        None
+        let check = self.current_check(cx)?;
+        if let Some(problem) = &check.problem {
+            return Some(problem.clone().into());
+        }
+        // one that can be made is enough; what is wrong with each is said at the repo
+        let none = check.repos.iter().all(|repo| matches!(repo.outcome, RepoOutcome::Problem(_)));
+        none.then(|| "".into())
+    }
+
+    /// The branch the worktrees get, when they are called `key`.
+    fn branch(&self, key: &str) -> String {
+        config::branch_name(&self.branch_pattern, key)
+    }
+
+    /// The repos as the form has them now.
+    fn choices(&self, cx: &App) -> Vec<RepoChoice> {
+        self.repos
+            .iter()
+            .map(|row| {
+                let base = row.base.read(cx).value().trim().to_string();
+                RepoChoice { repo: row.name.clone(), worktree: row.worktree, base_branch: (!base.is_empty()).then_some(base) }
+            })
+            .collect()
+    }
+
+    fn form(&self, cx: &App) -> Checked {
+        let key = self.key_text(cx);
+        let branch = self.branch(&key);
+        (key, branch, self.choices(cx))
+    }
+
+    /// What creating would run into; `None` while that is not known for what the form has now.
+    fn current_check(&self, cx: &App) -> Option<&TicketCheck> {
+        self.check.as_ref().filter(|(of, _)| *of == self.form(cx)).map(|(_, check)| check)
+    }
+
+    /// Reads [`Self::check`] again when the form has changed, once typing pauses.
+    fn read_check(&mut self, cx: &mut Context<Self>) {
+        // while it is being made, its own folder and branches would be in the way
+        if !matches!(self.phase, Phase::Editing | Phase::Failed(_)) {
+            return;
+        }
+        let form = self.form(cx);
+        if self.check_for.as_ref() == Some(&form) {
+            return;
+        }
+        self.check_for = Some(form.clone());
+        if !model::is_valid_ticket_key(&form.0) {
+            self._check = Task::ready(());
+            return;
+        }
+        let workspace = self.workspace.clone();
+        self._check = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHECK_PAUSE).await;
+            let (form, check) = cx
+                .background_spawn(async move {
+                    let check = api::check_ticket(&workspace, &form.0, &form.1, &form.2);
+                    (form, check)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.check = Some((form, check));
+                cx.notify();
+            })
+            .ok();
+        });
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -269,15 +370,10 @@ impl NewTicketDialog {
             return;
         }
         let key = self.key_text(cx);
-        let branch = self.branch_pattern.replace("{ticket}", &key);
-        let choices: Vec<RepoChoice> = self
-            .repos
-            .iter()
-            .map(|row| {
-                let base = row.base.read(cx).value().trim().to_string();
-                RepoChoice { repo: row.name.clone(), worktree: row.worktree, base_branch: (!base.is_empty()).then_some(base) }
-            })
-            .collect();
+        let branch = self.branch(&key);
+        let choices = self.choices(cx);
+        self._check = Task::ready(());
+        self.check_for = None;
         let issue = self.issue(cx).cloned();
         let site = self.jira();
         let start_work = self.start_work && self.moves_issue(cx);
@@ -382,6 +478,38 @@ impl NewTicketDialog {
         .detach();
     }
 
+    /// Under a ticked repo: the branch and the folder it gets, and what is to be said about them.
+    /// Without a name that can be, `…` stands for it, so that the form keeps its size.
+    fn preview(&self, ix: usize, key: &str, check: Option<&TicketCheck>) -> Div {
+        let repo = &self.repos[ix].name;
+        let key = if model::is_valid_ticket_key(key) { key } else { "…" };
+        let line = |label: &'static str, id: &'static str, value: String| {
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(div().w(px(42.)).flex_none().text_color(theme::muted()).child(access::prose(label)))
+                .child(div().flex_1().min_w_0().text_color(theme::text_soft()).child(access::text(ui::eid(id, ix), value)))
+        };
+        let outcome = check.and_then(|check| check.repos.iter().find(|r| r.repo == *repo)).map(|r| &r.outcome);
+        let said = match outcome {
+            Some(RepoOutcome::Note(text)) => Some((text, theme::muted())),
+            Some(RepoOutcome::Problem(text)) => Some((text, theme::amber_text())),
+            _ => None,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            // under the repo's name, past its check box
+            .pl(px(36.))
+            .pr(px(12.))
+            .pb(px(8.))
+            .text_size(theme::font_small())
+            .child(line("Branch", "new-ticket-branch", self.branch(key)))
+            .child(line("Folder", "new-ticket-folder", ui::short_path(&api::ticket_checkout(&self.workspace, key, repo))))
+            .children(said.map(|(text, color)| div().text_color(color).child(access::text(ui::eid("new-ticket-check", ix), text.clone()))))
+    }
+
     /// Which setup commands will run once it is created (Edit workspace sets them), or `None`.
     fn setup_note(&self) -> Option<String> {
         let runs: Vec<String> = self
@@ -436,9 +564,9 @@ impl NewTicketDialog {
 impl Render for NewTicketDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.read_own(cx);
+        self.read_check(cx);
         let accent = theme::active_accent(cx).color();
         let key = self.key_text(cx);
-        let branch = if key.is_empty() { self.branch_pattern.clone() } else { self.branch_pattern.replace("{ticket}", &key) };
         let problem = self.problem(cx);
         let busy = matches!(self.phase, Phase::Creating);
 
@@ -467,8 +595,9 @@ impl Render for NewTicketDialog {
         }
 
         let single = self.repos.len() == 1;
+        let check = self.current_check(cx);
         let repo_rows = self.repos.iter().enumerate().map(|(ix, row)| {
-            ui::box_row()
+            let controls = ui::box_row()
                 .child(
                     ui::checkbox(ui::eid("new-ticket-repo", ix), row.worktree, row.name.clone(), div().font_weight(FontWeight::MEDIUM).truncate().child(row.name.clone()))
                         .flex_1()
@@ -483,8 +612,8 @@ impl Render for NewTicketDialog {
                         }),
                 )
                 .child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child("from"))
-                .child(div().w(px(150.)).flex_none().child(Input::new(&row.base).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ticket-base", ix)).aria_label("Branch to start from").disabled(!row.worktree || busy)))
-                .into_any_element()
+                .child(div().w(px(150.)).flex_none().child(Input::new(&row.base).text_size(theme::font_size()).bg(theme::input_bg()).id(ui::eid("new-ticket-base", ix)).aria_label("Branch to start from").disabled(!row.worktree || busy)));
+            div().flex().flex_col().child(controls).when(row.worktree, |col| col.child(self.preview(ix, &key, check))).into_any_element()
         });
 
         ui::dialog_body()
@@ -510,7 +639,6 @@ impl Render for NewTicketDialog {
                             }),
                     )
                     .children(self.issue(cx).map(|issue| div().id("new-ticket-issue").truncate().child(issue.title.clone())))
-                    .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!("Creates the branch {}", branch.replace("{ticket}", "…"))))
                     .children(self.picker.as_ref().map(|(picker, _)| picker.clone())),
             )
             .child(
@@ -573,7 +701,7 @@ impl Render for NewTicketDialog {
             .child(match (&self.phase, &problem) {
                 (Phase::Creating, _) => self.progress(),
                 (Phase::Failed(message), _) => ui::error_text(message.clone()),
-                (_, Some(problem)) if !problem.is_empty() => div().text_size(theme::font_small()).text_color(theme::amber_text()).child(problem.clone()),
+                (_, Some(problem)) if !problem.is_empty() => div().text_size(theme::font_small()).text_color(theme::amber_text()).child(access::prose(problem.clone())),
                 _ => div().hidden(),
             })
             .child(

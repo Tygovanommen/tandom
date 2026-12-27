@@ -1158,6 +1158,8 @@ marked *instant*. Errors are `String`s written for the user. Nothing panics.
 |---|---|
 | `create_ticket(&Workspace, key, branch, &[RepoChoice]) -> Result<CreateResult, String>` | Creates the folder, worktrees, copies, links, config entry. Fetches, so it can take a while. `Err` = nothing was created. |
 | `RepoChoice { repo, worktree, base_branch }` | `worktree: false` (or leaving the repo out) creates nothing for that repo; it shows as `Attached`. `base_branch: None` = configured or default branch. |
+| `ticket_checkout(&Workspace, key, repo) -> PathBuf` | *instant*. The folder `create_ticket` gives `repo`. |
+| `check_ticket(&Workspace, key, branch, &[RepoChoice]) -> TicketCheck` | What `create_ticket` would run into, without the network: `problem` stops all of it, `repos` has a `RepoOutcome` each (`New`, `Note`, `Problem`). For the preview in New worktree. |
 | `CreateResult { ticket, warnings }` | The ticket exists; show `warnings` (a repo that failed, a failed fetch or copy or link). |
 | `check_before_finish(&Ticket) -> Vec<Problem>` | What a finish would lose. Empty = safe. |
 | `Problem { repo, kind, message }`, `ProblemKind` | `Uncommitted` and `Error` make a finish without `force` refuse; `Unpushed` (commits stay on the branch in main) and `Leftover` (the folder is kept) are warnings. `repo` is empty for folder-level problems. |

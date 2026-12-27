@@ -120,6 +120,11 @@ impl Default for RepoConfig {
     }
 }
 
+/// The branch `pattern` (`branchPattern`) gives a ticket called `key`.
+pub fn branch_name(pattern: &str, key: &str) -> String {
+    pattern.trim().replace("{ticket}", key)
+}
+
 impl WorkspaceConfig {
     pub fn load(file: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(file).map_err(|e| format!("Could not read {}: {e}", file.display()))?;
@@ -155,7 +160,7 @@ impl WorkspaceConfig {
 
     /// The branch for a new ticket; `key` may contain '/' (LOGIN-42/login-form).
     pub fn branch_for(&self, key: &str) -> String {
-        self.branch_pattern.replace("{ticket}", key)
+        branch_name(&self.branch_pattern, key)
     }
 
     pub fn set_ticket_branch(&mut self, ticket: &str, branch: &str) {

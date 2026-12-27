@@ -156,6 +156,12 @@ pub(crate) struct Ctx {
     pub(crate) cfg: WorkspaceConfig,
 }
 
+/// Where `repo` is checked out in folder `ticket` of the workspace at `root`; *instant*.
+pub(crate) fn checkout_dir(root: &Path, single_repo: bool, ticket: &str, repo: &str) -> PathBuf {
+    let dir = root.join(ticket);
+    if single_repo { dir } else { dir.join(repo) }
+}
+
 impl Ctx {
     pub(crate) fn config_file(&self) -> PathBuf {
         self.root.join(FILE_NAME)
@@ -171,11 +177,7 @@ impl Ctx {
 
     /// Where `repo` is checked out in a ticket (or main): `<ticket>/<repo>`, or the ticket folder itself.
     pub(crate) fn repo_dir(&self, ticket: &str, repo: &str) -> PathBuf {
-        if self.single_repo {
-            self.ticket_dir(ticket)
-        } else {
-            self.ticket_dir(ticket).join(repo)
-        }
+        checkout_dir(&self.root, self.single_repo, ticket, repo)
     }
 
     /// The real clone of `repo`: `main/<repo>`, or `main/` in a single-repo workspace.
@@ -569,31 +571,16 @@ fn add_worktree_in(
     }
 
     let given = base_branch.map(str::trim).filter(|b| !b.is_empty());
-    let mut base = match given {
+    let base = match given {
         Some(b) => b.to_string(),
-        None => configured_base(ctx, repo, &main_repo),
+        None => configured_base(ctx.repo_config(repo), &main_repo),
     };
-    let mut base_remote: Option<String> = None;
-    let mut explicit = true;
-    if let Some(name) = base.strip_prefix("refs/heads/") {
-        base = name.to_string();
-    } else if let Some(rest) = base.strip_prefix("refs/remotes/") {
-        let (remote, name) = match rest.split_once('/') {
-            Some((remote, name)) if !remote.is_empty() => (remote.to_string(), name.to_string()),
-            _ => (String::new(), String::new()),
-        };
-        if !git::remotes(&main_repo).contains(&remote) {
-            return Err(format!("Unknown remote in {}", given.unwrap_or_default()));
-        }
-        base_remote = Some(remote);
-        base = name;
-    } else {
-        explicit = false;
-    }
+    let remotes = git::remotes(&main_repo);
+    let Base { name: base, remote: base_remote, explicit } = Base::parse(&base, &remotes)?;
     check_branch_name(&main_repo, branch)?;
     check_branch_name(&main_repo, &base)?;
 
-    let has_origin = git::remotes(&main_repo).iter().any(|r| r == "origin");
+    let has_origin = remotes.iter().any(|r| r == "origin");
     // always fetch the base, also for a local pick (that one is still used as it is)
     let fetch_from = base_remote.clone().or_else(|| has_origin.then(|| "origin".to_string()));
     if let Some(remote) = &fetch_from {
@@ -721,15 +708,43 @@ fn base_name(base: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn configured_base(ctx: &Ctx, repo: &str, main_repo: &Path) -> String {
-    match ctx.repo_config(repo).and_then(|rc| rc.base_branch.as_deref()).map(str::trim) {
+/// The branch to start from, taken apart.
+pub(crate) struct Base {
+    pub(crate) name: String,
+    /// Picked from this remote (`refs/remotes/<remote>/<name>`).
+    pub(crate) remote: Option<String>,
+    /// Given as a full ref: it must exist.
+    pub(crate) explicit: bool,
+}
+
+impl Base {
+    /// `base` as in [`RepoChoice::base_branch`], `remotes` being those of the repo.
+    pub(crate) fn parse(base: &str, remotes: &[String]) -> Result<Base, String> {
+        if let Some(name) = base.strip_prefix("refs/heads/") {
+            return Ok(Base { name: name.to_string(), remote: None, explicit: true });
+        }
+        let Some(rest) = base.strip_prefix("refs/remotes/") else {
+            return Ok(Base { name: base.to_string(), remote: None, explicit: false });
+        };
+        match rest.split_once('/') {
+            Some((remote, name)) if remotes.iter().any(|r| r == remote) => {
+                Ok(Base { name: name.to_string(), remote: Some(remote.to_string()), explicit: true })
+            }
+            _ => Err(format!("Unknown remote in {base}")),
+        }
+    }
+}
+
+/// The base branch of a repo with config `config`, when none is picked.
+pub(crate) fn configured_base(config: Option<&RepoConfig>, main_repo: &Path) -> String {
+    match config.and_then(|rc| rc.base_branch.as_deref()).map(str::trim) {
         Some(base) if !base.is_empty() => base.to_string(),
         _ => git::default_branch(main_repo),
     }
 }
 
 /// Rejects names git wouldn't accept as a branch, including ones starting with '-' (read as an option).
-fn check_branch_name(repo: &Path, name: &str) -> Result<(), String> {
+pub(crate) fn check_branch_name(repo: &Path, name: &str) -> Result<(), String> {
     if name.is_empty() || name.starts_with('-') || !git::run(repo, &["check-ref-format", "--branch", name]).ok() {
         return Err(format!("Invalid branch name: {name}"));
     }
@@ -738,7 +753,7 @@ fn check_branch_name(repo: &Path, name: &str) -> Result<(), String> {
 
 /// The ref to branch from. A picked branch must exist; a plain name is the local branch, else
 /// origin's, else `None` (the caller falls back to HEAD).
-fn start_point(repo: &Path, base: &str, remote: Option<&str>, explicit: bool) -> Result<Option<String>, String> {
+pub(crate) fn start_point(repo: &Path, base: &str, remote: Option<&str>, explicit: bool) -> Result<Option<String>, String> {
     if let Some(remote) = remote {
         let full = format!("refs/remotes/{remote}/{base}");
         if git::ref_exists(repo, &full) {

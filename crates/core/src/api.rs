@@ -326,6 +326,8 @@ pub fn create_ticket_reporting(
     Ok(CreateResult { ticket, warnings: log.warnings, setup })
 }
 
+pub use crate::ticket_check::{check_ticket, ticket_checkout, RepoCheck, RepoOutcome, TicketCheck};
+
 /// What finishing `ticket` would lose or leave behind, read from disk and git now. Empty means
 /// it can be finished without `force` and its folder will be removed. `main` gives an empty
 /// list (it can never be finished). A ticket that may not be finished at all gives one

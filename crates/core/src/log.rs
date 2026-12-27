@@ -316,6 +316,12 @@ fn local_offset(secs: i64) -> Option<i64> {
     Some(unsafe { tm.assume_init() }.tm_gmtoff as i64)
 }
 
+/// The day of a Unix time, in UTC: `2026-12-27`.
+pub(crate) fn date(secs: i64) -> String {
+    let (y, m, d, ..) = civil(secs);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// (year, month, day, hour, minute, second) of a Unix time (days-from-civil, Howard Hinnant).
 fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = secs.div_euclid(86_400);

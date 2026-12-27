@@ -108,8 +108,10 @@ MariaDB, PostgreSQL and SQLite on your own computer, also when they run in Docke
 - **Jira is optional.** Install it in *Settings → Extensions*. It then has its own page there, where
   you sign in to Jira Cloud with your email address and an API token; *New worktree* then has *Pick
   from Jira…*. That list starts with your open issues. Filter it by person, project, sprint or your
-  own JQL, or type to search all of Jira. The Jira page sets how the worktree is named and whether the
-  issue moves to in progress. Git's credential helper keeps the token (the Keychain on a Mac).
+  own JQL, or type to search all of Jira. The issue's description and acceptance criteria are then ready
+  in Claude's input, for you to edit and send. The Jira page can turn that off, and sets how the worktree
+  is named and whether the issue moves to in progress. Git's credential helper keeps the token (the
+  Keychain on a Mac).
 - **Checks never start by themselves**, because a test suite can empty a database. The command is
   guessed; change it in the Checks tab, or as `check` per repo in `.workspace.json`.
 - **Finish deletes the worktree's folder.** It refuses while there is uncommitted work, and your

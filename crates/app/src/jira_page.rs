@@ -364,6 +364,28 @@ impl JiraPage {
         })
     }
 
+    /// A setting that is on or off, as a row.
+    fn switch(&self, id: &'static str, label: &'static str, about: &'static str, on: bool, flip: fn(&mut Settings), cx: &mut Context<Self>) -> AnyElement {
+        ui::toggle(id, on)
+            .aria_label(label)
+            .gap(px(16.))
+            .min_h(px(56.))
+            .px(px(14.))
+            .py(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                    .child(hint(about, theme::muted())),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.change(flip, cx)))
+            .into_any_element()
+    }
+
     fn options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let naming = self.choice(
             "jira-naming",
@@ -383,26 +405,8 @@ impl JiraPage {
         );
         let mut rows = vec![setting_row("Name of the worktree", "What picking an issue fills in. You can still change it.", naming)];
         rows.push(setting_row("Move to in progress", "When the worktree is made and nobody works on the issue yet.", start));
-        rows.push(
-            ui::toggle("jira-title-in-pulls", self.settings.title_in_pulls)
-                .aria_label("Title of pull requests")
-                .gap(px(16.))
-                .min_h(px(56.))
-                .px(px(14.))
-                .py(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(div().font_weight(FontWeight::MEDIUM).child("Title of pull requests"))
-                        .child(hint("Start with the issue's title when there is more than one commit.", theme::muted())),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.change(|s| s.title_in_pulls = !s.title_in_pulls, cx)))
-                .into_any_element(),
-        );
+        rows.push(self.switch("jira-text-in-prompt", "Issue in the prompt", "A new worktree starts with the issue's description in the agent's input. You send it yourself.", self.settings.text_in_prompt, |s| s.text_in_prompt = !s.text_in_prompt, cx));
+        rows.push(self.switch("jira-title-in-pulls", "Title of pull requests", "Start with the issue's title when there is more than one commit.", self.settings.title_in_pulls, |s| s.title_in_pulls = !s.title_in_pulls, cx));
         let result = match (&self.found, self.site_to_try().filter(|_| !self.settings.jql.is_empty())) {
             (_, None) => hint("With a filter here, \u{201c}Own filter\u{201d} is one of the choices in the list of issues.", theme::muted()),
             (None, Some(_)) => hint("Trying it\u{2026}", theme::muted()),

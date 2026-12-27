@@ -36,7 +36,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, SetupRun, Ticket, UiSettings, Workspace};
-use tandom_core::drafts::{self, Drafts};
+use tandom_core::drafts::{self, DraftPrompt, Drafts, SessionDraft};
 
 use crate::theme::px;
 use crate::claude_contract::{Capture, ClaudePanelEvent, PanelContext};
@@ -2501,8 +2501,8 @@ impl Shell {
         let title = format!("New worktree in {}", workspace.name);
         let dialog = cx.new(|cx| NewTicketDialog::new(workspace, self.state.ui.jira.clone(), window, cx));
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, dialog, event: &NewTicketEvent, window, cx| {
-            let (ticket, setup) = match event {
-                NewTicketEvent::Created(ticket, setup) => (ticket, setup),
+            let (ticket, setup, prompt) = match event {
+                NewTicketEvent::Created(ticket, setup, prompt) => (ticket, setup, prompt),
                 NewTicketEvent::Isolate => {
                     // on top of this one, which keeps what is typed in it
                     if let Some((ws_ix, _)) = this.active_workspace() {
@@ -2531,6 +2531,11 @@ impl Shell {
                 }
             };
             this.pending_setup = (!setup.is_empty()).then(|| (ticket.dir.clone(), setup.clone()));
+            if let Some(text) = prompt {
+                // its view takes it when it opens, like what was not sent in the last run
+                let input = DraftPrompt { text: text.clone(), attachments: Vec::new() };
+                this.drafts.insert(AppState::key(&ticket.dir), vec![SessionDraft { input, ..Default::default() }]);
+            }
             this.reload_workspaces(Some(ticket.dir.clone()), window, cx);
         }));
         let content = dialog.clone();

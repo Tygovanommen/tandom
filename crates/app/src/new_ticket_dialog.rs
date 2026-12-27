@@ -17,7 +17,8 @@ use crate::{theme, ui};
 pub enum NewTicketEvent {
     /// The ticket exists on disk now (possibly with warnings, which the dialog keeps showing).
     /// The setup commands of its new worktrees are for the shell to run in their terminals.
-    Created(Ticket, Vec<SetupRun>),
+    /// The text is that of its Jira issue, for the agent's input.
+    Created(Ticket, Vec<SetupRun>, Option<String>),
     /// "Ports and databases…" was clicked: open that dialog on top of this one.
     Isolate,
     /// The login for Jira does not work any more: open its settings instead of this dialog.
@@ -280,6 +281,7 @@ impl NewTicketDialog {
         let issue = self.issue(cx).cloned();
         let site = self.jira();
         let start_work = self.start_work && self.moves_issue(cx);
+        let text_in_prompt = self.jira.text_in_prompt;
         self.picker = None;
         let workspace = self.workspace.clone();
         self.phase = Phase::Creating;
@@ -307,6 +309,7 @@ impl NewTicketDialog {
                         send_step.send_blocking(step.to_string()).ok();
                     };
                     let mut created = api::create_ticket_reporting(&workspace, &key, &branch, &choices, &mut report)?;
+                    let mut prompt = None;
                     if let Some(issue) = issue {
                         if let Err(error) = api::save_issue_title(&workspace, &created.ticket.name, &issue.title) {
                             created.warnings.push(error);
@@ -315,18 +318,25 @@ impl NewTicketDialog {
                         if let Some(site) = site.as_ref().filter(|_| workspace.issue_url.is_none() && !workspace.folder) {
                             created.warnings.extend(api::set_issue_url(&workspace.root, &jira::issue_url(site)).err());
                         }
+                        if let Some(site) = site.as_ref().filter(|_| text_in_prompt) {
+                            report(&format!("Jira: reading {}", issue.key));
+                            match jira::prompt(site, &issue.key) {
+                                Ok(text) => prompt = Some(text),
+                                Err(error) => created.warnings.push(error),
+                            }
+                        }
                         if let Some(site) = site.filter(|_| start_work) {
                             report(&format!("Jira: moving {} to in progress", issue.key));
                             created.warnings.extend(jira::start_work(&site, &issue.key).err());
                         }
                     }
-                    Ok::<_, String>(created)
+                    Ok::<_, String>((created, prompt))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(created) => {
-                        cx.emit(NewTicketEvent::Created(created.ticket, created.setup));
+                    Ok((created, prompt)) => {
+                        cx.emit(NewTicketEvent::Created(created.ticket, created.setup, prompt));
                         if created.warnings.is_empty() {
                             window.close_dialog(cx);
                         } else {

@@ -1,5 +1,5 @@
 //! Jira Cloud (`<site>.atlassian.net`): finding issues for the New worktree dialog (a list by a [`View`]
-//! and a search through all of them), and moving one to "in progress".
+//! and a search through all of them), the text of one for an agent, and moving one to "in progress".
 //!
 //! The user signs in to one or more sites in Settings → Extensions → Jira ([`Settings`]); a workspace uses the one of its
 //! `issueUrl` ([`Settings::site_for`]). The login is an Atlassian API token with the
@@ -8,6 +8,8 @@
 //! given for. Jira on a server of one's own has another API and other logins; it is not supported.
 //!
 //! All functions block (network) unless they say *instant*.
+
+mod adf;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +33,12 @@ const PROJECTS_PAGE: usize = 100;
 const MAX_PROJECT_PAGES: usize = 10;
 /// How much of a title goes in a worktree's name.
 const MAX_SLUG: usize = 40;
+/// How many characters of an issue's text go in a prompt.
+const MAX_TEXT: usize = 20_000;
+/// All fields with text, those of the site's own too; not the long lists that are no part of the question.
+const TEXT_FIELDS: &str = "*all,-comment,-attachment,-worklog,-issuelinks,-subtasks";
+/// What the field for acceptance criteria is called: Jira has none itself, sites add their own.
+const CRITERIA: [&str; 2] = ["acceptance criteria", "acceptatiecriteria"];
 
 /// Settings → Extensions → Jira, stored in [`crate::state::UiSettings`]. No logins: git's credential helper has those.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +54,8 @@ pub struct Settings {
     pub jql: String,
     pub naming: Naming,
     pub start_work: StartWork,
+    /// A new worktree starts with the text of its issue in the agent's input, not sent.
+    pub text_in_prompt: bool,
     /// A pull request starts with the title of the issue its worktree was made for.
     pub title_in_pulls: bool,
     /// What New worktree lists, by the workspace's root. Not in here: the default.
@@ -100,7 +110,7 @@ pub enum StartWork {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { installed: false, enabled: true, sites: Vec::new(), jql: String::new(), naming: Naming::Key, start_work: StartWork::Ask, title_in_pulls: true, views: BTreeMap::new() }
+        Settings { installed: false, enabled: true, sites: Vec::new(), jql: String::new(), naming: Naming::Key, start_work: StartWork::Ask, text_in_prompt: true, title_in_pulls: true, views: BTreeMap::new() }
     }
 }
 
@@ -350,6 +360,16 @@ pub fn count(site: &str, jql: &str) -> Result<u64, Error> {
     Client::signed_in(site)?.count(jql)
 }
 
+/// A prompt with issue `key`: its title, address, description and acceptance criteria.
+pub fn prompt(site: &str, key: &str) -> Result<String, String> {
+    let text = Client::signed_in(site).and_then(|client| client.text(key));
+    let text = text.map_err(|e| match e {
+        Error::SignIn => format!("The text of {key} was not read: not signed in to Jira."),
+        Error::Other(why) => format!("The text of {key} was not read: {why}"),
+    })?;
+    Ok(prompt_of(key, &issue_url(site).replace("{ticket}", key), &text))
+}
+
 /// Moves issue `key` to the first status that counts as "in progress".
 pub fn start_work(site: &str, key: &str) -> Result<(), String> {
     let moved = Client::signed_in(site).and_then(|client| client.start_work(key));
@@ -422,6 +442,11 @@ impl Client {
             return self.check_login().map(|_| None);
         }
         Ok(parse_issue(&Self::read(answer)?))
+    }
+
+    /// The fields of an issue, with their names next to them.
+    fn text(&self, key: &str) -> Result<Value, Error> {
+        self.call("GET", &format!("/issue/{}?fields={}&expand=names", encode(key), encode(TEXT_FIELDS)), None)
     }
 
     fn search(&self, text: &str, project: &str) -> Result<Vec<Issue>, Error> {
@@ -506,6 +531,29 @@ fn parse_issue(item: &Value) -> Option<Issue> {
     };
     // the key becomes a folder and a branch
     (crate::model::issue_key(&issue.key).as_deref() == Some(issue.key.as_str())).then_some(issue)
+}
+
+/// The prompt for the answer to [`Client::text`].
+fn prompt_of(key: &str, address: &str, issue: &Value) -> String {
+    // a field is a document, or plain text when it has one line
+    let text = |field: &Value| field.as_str().map(|text| text.trim().to_string()).unwrap_or_else(|| adf::markdown(field));
+    let field = |id: &str| issue.get("fields").and_then(|fields| fields.get(id)).map(text).unwrap_or_default();
+    let mut body = vec![field("description")];
+    for (id, name) in issue.get("names").and_then(Value::as_object).into_iter().flatten() {
+        let name = name.as_str().unwrap_or_default().trim();
+        let is_criteria = CRITERIA.iter().any(|criteria| name.to_lowercase().contains(criteria));
+        let text = if is_criteria { field(id) } else { String::new() };
+        if !text.is_empty() {
+            body.push(format!("## {name}\n\n{text}"));
+        }
+    }
+    body.retain(|part| !part.is_empty());
+    let mut body = body.join("\n\n");
+    if let Some((end, _)) = body.char_indices().nth(MAX_TEXT) {
+        body.truncate(end);
+        body.push_str("\n\n(The rest is in Jira.)");
+    }
+    format!("{key}: {}\n{address}\n\n{body}", field("summary")).trim_end().to_string()
 }
 
 /// The step to a status that counts as "in progress": the one called so when there are more ("In review").
@@ -717,6 +765,27 @@ mod tests {
         assert_eq!(client.count("project = \"A\""), Ok(23));
         assert_eq!(client.count("project A"), Err(Error::Other("Expecting either 'OR' or 'AND'.".into())));
         assert!(server.join().unwrap()[0].ends_with(r#"{"jql":"project = \"A\""}"#));
+    }
+
+    #[test]
+    fn the_text_of_an_issue_is_a_prompt() {
+        let (client, server) = jira(&[(
+            200,
+            r#"{"key":"LOGIN-42","names":{"summary":"Summary","description":"Description","customfield_1":"Acceptance Criteria","customfield_2":"Team","customfield_3":"Acceptance criteria (old)"},
+                "fields":{"summary":" Login form ","customfield_2":"Web","customfield_3":null,
+                "customfield_1":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Wrong password says so"}]}]},
+                "description":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Users can log in."}]}]}}}"#,
+        )]);
+        let prompt = prompt_of("LOGIN-42", "https://acme.atlassian.net/browse/LOGIN-42", &client.text("LOGIN-42").unwrap());
+        assert_eq!(prompt, "LOGIN-42: Login form\nhttps://acme.atlassian.net/browse/LOGIN-42\n\nUsers can log in.\n\n## Acceptance Criteria\n\nWrong password says so");
+        let asked = &server.join().unwrap()[0];
+        assert!(asked.starts_with("GET /rest/api/3/issue/LOGIN-42?fields=%2Aall%2C-comment"), "{asked}");
+        assert!(asked.contains("&expand=names "), "{asked}");
+
+        let of = |description: &str| prompt_of("A-1", "https://x", &json!({ "fields": { "summary": "T", "description": description } }));
+        assert_eq!(of(""), "A-1: T\nhttps://x", "an issue without a description");
+        let long = of(&"é".repeat(MAX_TEXT + 1));
+        assert!(long.ends_with("é\n\n(The rest is in Jira.)") && long.chars().count() < MAX_TEXT + 100);
     }
 
     #[test]

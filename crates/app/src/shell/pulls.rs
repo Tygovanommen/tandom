@@ -645,9 +645,33 @@ impl Shell {
             let title = format!("Opened {} {} · {}", api::pull_noun(pr.forge), pr.reference(), repo.name);
             self.push_card(about.as_deref(), title, &pr.title, Tone::Info, Some(CardAction::Pull(repo.clone(), pr.number)), cx);
         }
+        if created.iter().any(|(_, pr)| pr.state == PrState::Open) {
+            self.issue_to_review(window, cx);
+        }
         // The branches were pushed.
         self.refresh_git(window, cx);
         cx.notify();
+    }
+
+    /// Moves the active worktree's Jira issue to review, when that is turned on, and says so.
+    fn issue_to_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let jira = &self.state.ui.jira;
+        let site = self.active_workspace().and_then(|(_, ws)| jira.site_for(ws.issue_url.as_deref())).filter(|_| jira.review_on_pull);
+        let key = self.active_ticket().and_then(|ticket| api::issue_key(&ticket.name)).filter(|key| key.contains('-'));
+        let (Some(site), Some(key), about) = (site, key, self.active.clone()) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let of = key.clone();
+            let moved = cx.background_spawn(async move { tandom_core::jira::to_review(&site, &of) }).await;
+            this.update(cx, |this, cx| match moved {
+                Ok(None) => {}
+                Ok(Some(status)) => this.push_card(about.as_deref(), format!("Moved {key} to {status}"), "", Tone::Info, None, cx),
+                Err(why) => this.push_card(about.as_deref(), "Jira issue not moved", &why, Tone::Error, None, cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // ----- Update from base branch -----------------------------------------------------------------

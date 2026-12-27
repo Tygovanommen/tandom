@@ -407,6 +407,7 @@ impl JiraPage {
         rows.push(setting_row("Move to in progress", "When the worktree is made and nobody works on the issue yet.", start));
         rows.push(self.switch("jira-text-in-prompt", "Issue in the prompt", "A new worktree starts with the issue's description in the agent's input. You send it yourself.", self.settings.text_in_prompt, |s| s.text_in_prompt = !s.text_in_prompt, cx));
         rows.push(self.switch("jira-title-in-pulls", "Title of pull requests", "Start with the issue's title when there is more than one commit.", self.settings.title_in_pulls, |s| s.title_in_pulls = !s.title_in_pulls, cx));
+        rows.push(self.switch("jira-review-on-pull", "Move to in review", "When you open the worktree's pull requests, unless they are drafts.", self.settings.review_on_pull, |s| s.review_on_pull = !s.review_on_pull, cx));
         let result = match (&self.found, self.site_to_try().filter(|_| !self.settings.jql.is_empty())) {
             (_, None) => hint("With a filter here, \u{201c}Own filter\u{201d} is one of the choices in the list of issues.", theme::muted()),
             (None, Some(_)) => hint("Trying it\u{2026}", theme::muted()),

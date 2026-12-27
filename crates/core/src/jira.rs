@@ -58,6 +58,8 @@ pub struct Settings {
     pub text_in_prompt: bool,
     /// A pull request starts with the title of the issue its worktree was made for.
     pub title_in_pulls: bool,
+    /// Opening the pull requests of a worktree moves its issue to "in review".
+    pub review_on_pull: bool,
     /// What New worktree lists, by the workspace's root. Not in here: the default.
     pub views: BTreeMap<PathBuf, View>,
 }
@@ -110,7 +112,7 @@ pub enum StartWork {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { installed: false, enabled: true, sites: Vec::new(), jql: String::new(), naming: Naming::Key, start_work: StartWork::Ask, text_in_prompt: true, title_in_pulls: true, views: BTreeMap::new() }
+        Settings { installed: false, enabled: true, sites: Vec::new(), jql: String::new(), naming: Naming::Key, start_work: StartWork::Ask, text_in_prompt: true, title_in_pulls: true, review_on_pull: false, views: BTreeMap::new() }
     }
 }
 
@@ -379,6 +381,15 @@ pub fn start_work(site: &str, key: &str) -> Result<(), String> {
     })
 }
 
+/// Moves issue `key` to the status for a review, and gives that status. `None` when it already is in one, or done.
+pub fn to_review(site: &str, key: &str) -> Result<Option<String>, String> {
+    let moved = Client::signed_in(site).and_then(|client| client.to_review(key));
+    moved.map_err(|e| match e {
+        Error::SignIn => format!("{key} was not moved: not signed in to Jira."),
+        Error::Other(why) => format!("{key} was not moved to review: {why}"),
+    })
+}
+
 struct Client {
     /// `https://acme.atlassian.net`
     root: String,
@@ -496,6 +507,18 @@ impl Client {
             .ok_or_else(|| Error::Other("its workflow has no such step from here.".into()))?;
         self.call("POST", &path, Some(&json!({ "transition": { "id": id } }))).map(|_| ())
     }
+
+    fn to_review(&self, key: &str) -> Result<Option<String>, Error> {
+        let issue = self.issue(key)?.ok_or_else(|| Error::Other("Jira does not have it, or you may not see it.".into()))?;
+        if issue.done || issue.status.to_lowercase().contains("review") {
+            return Ok(None);
+        }
+        let path = format!("/issue/{}/transitions", encode(key));
+        let (id, status) = review_step(&self.call("GET", &path, None)?)
+            .ok_or_else(|| Error::Other(format!("from {} its workflow has no step to a review.", issue.status)))?;
+        self.call("POST", &path, Some(&json!({ "transition": { "id": id } })))?;
+        Ok(Some(status))
+    }
 }
 
 /// Jira's own words for a failed request.
@@ -563,6 +586,16 @@ fn to_in_progress(answer: &Value) -> Option<String> {
     let first = steps.clone().next()?;
     let named = steps.find(|step| step.pointer("/to/name").and_then(Value::as_str).is_some_and(|name| name.to_lowercase().contains("progress")));
     Some(named.unwrap_or(first).get("id")?.as_str()?.to_string())
+}
+
+/// The step to a status for a review ("In review", "Code review") and that status. "Reviewed" is past it.
+fn review_step(answer: &Value) -> Option<(String, String)> {
+    answer.get("transitions").and_then(Value::as_array)?.iter().find_map(|step| {
+        let status = step.pointer("/to/name").and_then(Value::as_str)?;
+        let name = status.to_lowercase();
+        let done = step.pointer("/to/statusCategory/key").and_then(Value::as_str) == Some("done");
+        (!done && name.contains("review") && !name.contains("reviewed")).then(|| Some((step.get("id")?.as_str()?.to_string(), status.to_string())))?
+    })
 }
 
 #[cfg(test)]
@@ -786,6 +819,26 @@ mod tests {
         assert_eq!(of(""), "A-1: T\nhttps://x", "an issue without a description");
         let long = of(&"é".repeat(MAX_TEXT + 1));
         assert!(long.ends_with("é\n\n(The rest is in Jira.)") && long.chars().count() < MAX_TEXT + 100);
+    }
+
+    #[test]
+    fn an_issue_is_moved_to_review_once() {
+        let issue = r#"{"key":"LOGIN-42","fields":{"summary":"Login","status":{"name":"In Progress","statusCategory":{"key":"indeterminate"}}}}"#;
+        let steps = r#"{"transitions":[{"id":"11","to":{"name":"Reviewed","statusCategory":{"key":"indeterminate"}}},
+            {"id":"31","to":{"name":"Code Review","statusCategory":{"key":"indeterminate"}}}]}"#;
+        let (client, server) = jira(Box::leak(Box::new([(200, issue), (200, steps), (204, "")])));
+        assert_eq!(client.to_review("LOGIN-42"), Ok(Some("Code Review".into())));
+        assert!(server.join().unwrap()[2].ends_with(r#"{"transition":{"id":"31"}}"#));
+
+        // the second repo's pull request: it is there already
+        let there = r#"{"key":"LOGIN-42","fields":{"summary":"Login","status":{"name":"Code Review","statusCategory":{"key":"indeterminate"}}}}"#;
+        let (client, server) = jira(Box::leak(Box::new([(200, there)])));
+        assert_eq!(client.to_review("LOGIN-42"), Ok(None));
+        server.join().unwrap();
+
+        let (client, server) = jira(Box::leak(Box::new([(200, issue), (200, r#"{"transitions":[]}"#)])));
+        assert_eq!(client.to_review("LOGIN-42"), Err(Error::Other("from In Progress its workflow has no step to a review.".into())));
+        server.join().unwrap();
     }
 
     #[test]

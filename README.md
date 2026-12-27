@@ -111,7 +111,8 @@ MariaDB, PostgreSQL and SQLite on your own computer, also when they run in Docke
   from Jira…*. That list starts with your open issues. Filter it by person, project, sprint or your
   own JQL, or type to search all of Jira. The issue's description and acceptance criteria are then ready
   in Claude's input, for you to edit and send. The Jira page can turn that off, and sets how the worktree
-  is named and whether the issue moves to in progress. Git's credential helper keeps the token (the
+  is named, whether the issue moves to in progress, and whether it moves to in review when you open the
+  pull requests. Git's credential helper keeps the token (the
   Keychain on a Mac).
 - **Checks never start by themselves**, because a test suite can empty a database. The command is
   guessed; change it in the Checks tab, or as `check` per repo in `.workspace.json`.

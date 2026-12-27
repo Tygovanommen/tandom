@@ -233,14 +233,20 @@ impl ClaudePanel {
             .in_list()
             .role(Role::ListBoxOption)
             .aria_selected(selected)
-            .aria_label(past.title.clone())
+            .aria_label(past.full_title.clone())
             .aria_description(logic::history_when(now, past.modified_unix))
             .when(mixed, |row| row.child(provider_mark(past.provider, px(12.))))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().child(SharedString::from(past.title.clone())))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("claude-history-title-{}", past.id)))
+                            .truncate()
+                            .child(SharedString::from(past.title.clone()))
+                            .explain_full(past.full_title.clone()),
+                    )
                     .children(past.last_prompt.as_ref().map(|last| {
                         div().truncate().text_size(theme::font_small()).text_color(quiet).child(format!("Last: {last}"))
                     })),

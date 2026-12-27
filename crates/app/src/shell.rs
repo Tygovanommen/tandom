@@ -39,7 +39,7 @@ use tandom_core::api::{self, AppState, ClaudeSettings, RepoKind, RepoStatus, Set
 use tandom_core::drafts::{self, DraftPrompt, Drafts, SessionDraft};
 
 use crate::theme::px;
-use crate::claude_contract::{Capture, ClaudePanelEvent, PanelContext};
+use crate::claude_contract::{AgentTask, Capture, ClaudePanelEvent, PanelContext};
 use crate::collapse::{PanelSlide, SidePanel};
 use crate::claude_panel::{Beside, ClaudePanel};
 use crate::diff_view::DiffView;
@@ -134,12 +134,11 @@ enum Menu {
     Limits,
 }
 
-/// A subagent still running, for the title bar's background tasks dropdown.
+/// A subagent or background command, for the title bar's background tasks dropdown.
 struct BackgroundTask {
     ticket_dir: PathBuf,
     ticket_name: String,
-    label: String,
-    started: Instant,
+    task: AgentTask,
 }
 
 /// Changed files and commits to push of a ticket, over its own checkouts.
@@ -276,6 +275,8 @@ pub struct Shell {
     menu: Option<Menu>,
     /// The menu a click outside just closed, so the click on its own button does not reopen it.
     menu_closed: Option<(Menu, Instant)>,
+    /// The background tasks as last drawn in the title bar; see `background_tasks_changed`.
+    tasks_drawn: std::cell::RefCell<Vec<background_tasks::Mark>>,
     /// Files and editor | Claude, above the terminal.
     columns: Entity<ResizableState>,
     /// Files | editor, inside the left column.
@@ -452,6 +453,7 @@ impl Shell {
             statuses: HashMap::new(),
             menu: None,
             menu_closed: None,
+            tasks_drawn: Default::default(),
             columns: cx.new(|_| ResizableState::default()),
             work_columns: cx.new(|_| ResizableState::default()),
             agentic_columns: cx.new(|_| ResizableState::default()),
@@ -693,7 +695,8 @@ impl Shell {
         Some(summary)
     }
 
-    /// Subagents and background commands still running, over every open ticket, oldest first.
+    /// Subagents and background commands over every open ticket, oldest first: what runs, ended
+    /// a moment ago, or failed and was not looked at yet.
     fn background_tasks(&self, cx: &App) -> Vec<BackgroundTask> {
         let mut tasks: Vec<BackgroundTask> = self
             .views
@@ -701,15 +704,14 @@ impl Shell {
             .flat_map(|view| {
                 let ticket_dir = view.ticket.dir.clone();
                 let ticket_name = view.ticket.name.clone();
-                view.claude.read(cx).running_agent_tasks().into_iter().map(move |task| BackgroundTask {
+                view.claude.read(cx).agent_tasks().into_iter().map(move |task| BackgroundTask {
                     ticket_dir: ticket_dir.clone(),
                     ticket_name: ticket_name.clone(),
-                    label: task.label,
-                    started: task.started,
+                    task,
                 })
             })
             .collect();
-        tasks.sort_by_key(|task| task.started);
+        tasks.sort_by_key(|task| task.task.started);
         tasks
     }
 
@@ -823,11 +825,13 @@ impl Shell {
                 move |this, _, event: &EditorEvent, window, cx| this.on_editor_event(&dir, event, window, cx)
             }),
             // The list of sessions shows those of every open worktree, also of one that is not
-            // on screen (the shown one draws the shell along with itself).
+            // on screen (the shown one draws the shell along with itself), and the title bar their
+            // background tasks.
             cx.observe(&claude, {
                 let dir = dir.clone();
                 move |this, _, cx| {
-                    if this.state.agentic_mode && this.active.as_deref() != Some(dir.as_path()) {
+                    let hidden = this.active.as_deref() != Some(dir.as_path());
+                    if hidden && (this.state.agentic_mode || this.background_tasks_changed(cx)) {
                         cx.notify();
                     }
                 }

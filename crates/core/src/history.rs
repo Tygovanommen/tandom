@@ -38,6 +38,9 @@ const TAIL_BYTES: u64 = 256 * 1024;
 /// How much of a prompt the history list can be searched by, in characters.
 const SEARCH_CHARS: usize = 500;
 
+/// Longest [`PastSession::full_title`], in characters.
+const FULL_TITLE_CHARS: usize = 300;
+
 /// Texts of `user` lines that the CLI wrote itself (commands, their output, reminders).
 const NOT_A_PROMPT: &[&str] = &["<command-", "<local-command-", "<system-reminder>", "<bash-", "Caveat: "];
 
@@ -111,7 +114,7 @@ pub(crate) fn past_session(provider: Provider, id: String, first: &str, latest: 
         search_text.push('\n');
         search_text.push_str(&one_line(&latest, SEARCH_CHARS).to_lowercase());
     }
-    PastSession { provider, id, title, last_prompt, search_text, modified_unix }
+    PastSession { provider, id, title, full_title: one_line(first, FULL_TITLE_CHARS), last_prompt, search_text, modified_unix }
 }
 
 /// The last line in the end of `file` that `read` gets something out of. Transcripts grow to tens
@@ -373,6 +376,8 @@ mod tests {
         assert_eq!(found[0].title, "Fix the héader 👍");
         assert_eq!(found[1].title, "Why does the login form lose its state when the page reload…");
         assert_eq!(found[1].title.chars().count(), TITLE_CHARS);
+        assert!(found[1].full_title.starts_with("Why does the login form lose its state when the page reload"));
+        assert!(found[1].full_title.chars().count() > TITLE_CHARS && !found[1].full_title.ends_with('…'));
         // only a conversation that went on has a latest prompt; the search sees past the cut
         assert_eq!(found[0].last_prompt, None);
         assert_eq!(found[0].search_text, "fix the héader 👍");

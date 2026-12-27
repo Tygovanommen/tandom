@@ -15,8 +15,10 @@
 //!   open panel once an update of that agent's CLI is done; its sessions then start the new
 //!   program before their next turn)
 //! - `pub fn is_running(&self) -> bool` (a turn is in progress; the shell may show it on the tab)
-//! - `pub fn running_agent_tasks(&self) -> Vec<AgentTask>` (subagents and background commands
-//!   in progress, for the shell's background tasks list)
+//! - `pub fn agent_tasks(&self) -> Vec<AgentTask>` (subagents and background commands in
+//!   progress, and those that ended a moment ago or failed, for the shell's background tasks list)
+//! - `pub fn show_task(&mut self, key: u64, task_id: &str, cx)` (one of that list was clicked:
+//!   opens its details in the session's card)
 //! - `pub fn active_session_key(&self) -> Option<u64>` (the session whose tab is shown)
 //! - `pub fn show_session(&mut self, key: u64, window, cx)` (a notification was clicked)
 //! - `pub fn mark_seen(&mut self, cx)` (the shown session is in view: clear its tab's dot)
@@ -25,17 +27,27 @@
 //!   or the terminal shows, as [`Capture`]s). Both only fill the input; the user sends.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tandom_core::api::{ClaudeSettings, Provider, SessionInfo};
+use tandom_core::api::{AgentOutcome, ClaudeSettings, Provider, SessionInfo};
 
 /// A subagent (`Task`/`Agent` tool call) or background command (`Bash` with
-/// `run_in_background`) still running in a panel.
+/// `run_in_background`) of a panel: one that runs, ended a moment ago, or failed.
 #[derive(Debug, Clone)]
 pub struct AgentTask {
+    /// The key of the session it is in.
+    pub session: u64,
+    /// The CLI's id of it, for `show_task`; `None` when the CLI does not report its tasks.
+    pub task_id: Option<String>,
     /// Its own description, as given to the tool.
     pub label: String,
+    /// What it is, what it does now and how it ended ("finished · background command").
+    pub detail: String,
     pub started: Instant,
+    /// How long it has run, or ran.
+    pub took: Duration,
+    /// `None` while it runs.
+    pub ended: Option<AgentOutcome>,
 }
 
 /// Something another part of the app captured for the Claude input: "Add to Claude" in a

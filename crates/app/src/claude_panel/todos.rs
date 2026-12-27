@@ -11,7 +11,7 @@
 use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use tandom_core::api::{Todo, TodoList, TodoStatus};
+use tandom_core::api::{AgentOutcome, Todo, TodoList, TodoStatus};
 
 use crate::access::Explained as _;
 use super::session::Session;
@@ -135,9 +135,15 @@ impl ClaudePanel {
         agents.iter_mut().for_each(|agent| agent.tool_uses = 0);
         if !agents.is_empty() {
             let left = agents.iter().filter(|row| row.ended.is_none()).count();
-            let side = if left > 0 { format!("{left} running") } else { "Done".to_string() };
+            let failed = agents.iter().filter(|row| row.ended == Some(AgentOutcome::Failed)).count();
+            let side = match (left, failed) {
+                (0, 0) => "Done".to_string(),
+                (0, failed) => format!("{failed} failed"),
+                (left, 0) => format!("{left} running"),
+                (left, failed) => format!("{left} running, {failed} failed"),
+            };
             let title = if agents.iter().any(|row| row.shell) { "In the background" } else { "Subagents" };
-            sections.push(section(title, side, agents.iter().enumerate().map(|(ix, row)| super::agents::render_row(key, ix, row, &mono)).collect()));
+            sections.push(section(title, side, agents.iter().enumerate().map(|(ix, row)| super::agents::render_row(key, ix, row, &mono, cx)).collect()));
         }
         sections
     }

@@ -544,6 +544,27 @@ pub(crate) fn line_counts(added: u32, removed: u32, mono: &SharedString) -> Div 
         .when(removed > 0, |counts| counts.child(div().text_color(theme::red_text()).child(format!("\u{2212}{removed}"))))
 }
 
+/// A small title with selectable text below it, that wraps, and scrolls (with `scroll`, when
+/// given) when it is higher than `most`.
+pub(super) fn detail_part(id: SharedString, title: &'static str, text: SharedString, most: Pixels, scroll: Option<&ScrollHandle>, mono: &SharedString) -> Div {
+    let text = SelectableText::new(SharedString::from(format!("{id}-text")), text);
+    v_flex()
+        .flex_none()
+        .py(px(8.))
+        .gap(px(4.))
+        .child(div().flex_none().px(px(10.)).text_size(theme::font_tiny()).text_color(theme::muted()).child(title))
+        .child(
+            v_flex()
+                .id(id)
+                .flex_none()
+                .max_h(most)
+                .overflow_y_scroll()
+                .when_some(scroll, |part, scroll| part.track_scroll(scroll))
+                .px(px(10.))
+                .child(div().flex_none().w_full().font_family(mono.clone()).text_color(theme::text_soft()).child(text)),
+        )
+}
+
 /// What the call of `row` was given and what it gave back, each under its own small title, below
 /// the row: selectable text that wraps, and scrolls when it is long.
 fn tool_details(key: u64, ix: usize, row_ix: usize, row: &ToolRow, mono: &SharedString) -> AnyElement {
@@ -560,23 +581,9 @@ fn tool_details(key: u64, ix: usize, row_ix: usize, row: &ToolRow, mono: &Shared
         _ => "Output",
     };
     let part = |title: &'static str, text: &String| {
-        v_flex()
-            .id(SharedString::from(format!("claude-tool-{title}-{key}-{ix}-{row_ix}")))
-            .flex_none()
-            .max_h(px(260.))
-            .overflow_y_scroll()
-            .px(px(10.))
-            .py(px(8.))
-            .gap(px(4.))
+        detail_part(format!("claude-tool-{title}-{key}-{ix}-{row_ix}").into(), title, text.clone().into(), px(240.), None, mono)
             .border_t_1()
             .border_color(theme::border())
-            .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(title))
-            .child(
-                div().flex_none().w_full().font_family(mono.clone()).text_color(theme::text_soft()).child(SelectableText::new(
-                    SharedString::from(format!("claude-tool-{title}-text-{key}-{ix}-{row_ix}")),
-                    text.clone(),
-                )),
-            )
     };
     let silent = match row.ok {
         None => Some("Still running: the output shows once it is done."),

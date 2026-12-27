@@ -128,12 +128,13 @@ impl Shell {
                 None => {
                     for (at, info) in self.state.sessions_for(&ticket.dir).iter().enumerate() {
                         let title = if info.title.trim().is_empty() { "New session".to_string() } else { info.title.clone() };
+                        let full = claude_panel::full_title(info);
                         let dir = ticket.dir.clone();
                         rows.push(
                             session_row(ui::eid(&format!("sessions-saved-{ix}"), at), false)
-                                .aria_label(title.clone())
+                                .aria_label(full.clone())
                                 .child(div().pt(px(2.)).child(ui::status(ui::Status::Idle, px(13.))))
-                                .child(div().flex_1().min_w_0().truncate().child(title))
+                                .child(div().id(ui::eid(&format!("sessions-saved-title-{ix}"), at)).flex_1().min_w_0().truncate().child(title).explain_full(full))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.activate(dir.clone(), window, cx);
                                     if let Some(view) = this.views.get(&dir) {
@@ -152,7 +153,7 @@ impl Shell {
             let title = past.title.clone();
             let when = logic::ago(now, past.modified_unix);
             ui::fade_row(ui::eid("sessions-earlier", ix), theme::hover())
-                .aria_label(title.clone())
+                .aria_label(past.full_title.clone())
                 .aria_description(when.clone())
                 .flex()
                 .items_center()
@@ -163,7 +164,7 @@ impl Shell {
                 .cursor_pointer()
                 .text_color(theme::text_soft())
                 .child(ui::glyph(assets::ICON_HISTORY, px(12.), theme::muted()))
-                .child(div().flex_1().min_w_0().truncate().child(title))
+                .child(div().id(("sessions-earlier-title", ix)).flex_1().min_w_0().truncate().child(title).explain_full(past.full_title.clone()))
                 .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(when))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(view) = this.active_view() {
@@ -238,7 +239,7 @@ impl Shell {
                 }
             }));
         session_row(id("sessions-row"), selected)
-            .aria_label(session.title.clone())
+            .aria_label(session.full_title.clone())
             .aria_description(session.line.clone())
             .aria_selected(selected)
             .group("session")
@@ -263,7 +264,15 @@ impl Shell {
                                     if session.provider == Provider::Claude { theme::hsla(claude_panel::CLAUDE_MARK) } else { theme::text() },
                                 ))
                             })
-                            .child(div().min_w_0().truncate().when(selected || session.status == ui::Status::NeedsYou, |title| title.font_weight(FontWeight::MEDIUM)).child(session.title)),
+                            .child(
+                                div()
+                                    .id(id("sessions-title"))
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(selected || session.status == ui::Status::NeedsYou, |title| title.font_weight(FontWeight::MEDIUM))
+                                    .child(session.title)
+                                    .explain_full(session.full_title),
+                            ),
                     )
                     .child(div().truncate().text_size(theme::font_small()).text_color(if session.status == ui::Status::NeedsYou { theme::amber_text() } else { theme::muted() }).child(session.line)),
             )

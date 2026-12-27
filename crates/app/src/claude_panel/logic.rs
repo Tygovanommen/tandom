@@ -15,19 +15,35 @@ pub const NEW_SESSION_TITLE: &str = "New session";
 /// Longest session title, in characters (including the "…" of a cut one).
 pub const TITLE_CHARS: usize = 40;
 
+/// Longest [`full_title`], in characters.
+pub const FULL_TITLE_CHARS: usize = 300;
+
 /// A turn shorter than this ends without a sound: the user is still looking at it.
 pub const QUIET_TURN: Duration = Duration::from_secs(3);
 
 /// The session title for a first prompt: one line, at most [`TITLE_CHARS`] characters.
 /// An empty prompt (only attachments) gives the name of the first attachment.
 pub fn title_from_prompt(prompt: &str, first_attachment: Option<&str>) -> String {
+    cut_title(prompt_line(prompt, first_attachment), TITLE_CHARS)
+}
+
+/// The same with room to read it (a tooltip): at most [`FULL_TITLE_CHARS`] characters. `None`
+/// when [`title_from_prompt`] already has all of it.
+pub fn full_title(prompt: &str, first_attachment: Option<&str>) -> Option<String> {
+    let line = prompt_line(prompt, first_attachment);
+    (line.chars().count() > TITLE_CHARS).then(|| cut_title(line, FULL_TITLE_CHARS))
+}
+
+fn prompt_line(prompt: &str, first_attachment: Option<&str>) -> String {
     let words: Vec<&str> = prompt.split_whitespace().collect();
-    let line = words.join(" ");
-    let line = if line.is_empty() { first_attachment.unwrap_or(NEW_SESSION_TITLE).to_string() } else { line };
-    if line.chars().count() <= TITLE_CHARS {
+    if words.is_empty() { first_attachment.unwrap_or(NEW_SESSION_TITLE).to_string() } else { words.join(" ") }
+}
+
+fn cut_title(line: String, most: usize) -> String {
+    if line.chars().count() <= most {
         return line;
     }
-    let mut cut: String = line.chars().take(TITLE_CHARS - 1).collect();
+    let mut cut: String = line.chars().take(most - 1).collect();
     cut.truncate(cut.trim_end().len());
     cut.push('…');
     cut
@@ -1084,7 +1100,7 @@ mod tests {
     use super::{
         history_day, history_rows, history_when, moment_label, HistoryRow, link_file, split_line, ago, denied_reason, effort_hint, effort_label, friendly_model, login_needed,
         pasted_paths, permission_hint, permission_label, permission_short, picker_label, session_permission_mode,
-        sound_for_turn, tab_strip_scroll_fix, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
+        sound_for_turn, tab_strip_scroll_fix, full_title, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
         prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
     };
     use super::{coming_label, compact_tokens, context_window, fraction, level, limit_hit, limit_label, percent, percent_left, resets_in, resets_line, Level, RateWindow};
@@ -1324,6 +1340,16 @@ mod tests {
         assert_eq!(title_from_prompt("", None), "New session");
         // cut on a character boundary
         assert_eq!(title_from_prompt(&"é".repeat(60), None).chars().count(), 40);
+
+        // all of it only when the title is cut
+        assert_eq!(full_title("  Add a login\n endpoint ", None), None);
+        assert_eq!(full_title(&"é".repeat(40), None), None);
+        assert_eq!(
+            full_title("Review every API route in the backend\nand list the ones without tests", None).as_deref(),
+            Some("Review every API route in the backend and list the ones without tests")
+        );
+        assert_eq!(full_title(&"é".repeat(400), None).map(|title| title.chars().count()), Some(300));
+        assert_eq!(full_title("", Some("a-screenshot-with-a-very-long-name-of-the-login.png")).as_deref(), Some("a-screenshot-with-a-very-long-name-of-the-login.png"));
     }
 
     #[test]
@@ -1657,6 +1683,7 @@ mod tests {
             provider: Provider::Claude,
             id: id.into(),
             title: text.into(),
+            full_title: text.into(),
             last_prompt: None,
             search_text: text.to_lowercase(),
             modified_unix: now - days * 86_400,

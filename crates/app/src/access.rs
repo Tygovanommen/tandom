@@ -379,6 +379,13 @@ pub trait Explained: StatefulInteractiveElement + Sized {
         let text = text.into();
         self.aria_description(text.clone()).tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
     }
+
+    /// The whole of a text that is cut where it stands, wrapped when it is long. The control it
+    /// is in has the whole text as its name, so a screen reader is told nothing twice.
+    fn explain_full(self, text: impl Into<SharedString>) -> Self {
+        let text = text.into();
+        self.tooltip(move |window, cx| Tooltip::new(text.clone()).max_w(crate::theme::px(420.)).build(window, cx))
+    }
 }
 impl<E: StatefulInteractiveElement + Sized> Explained for E {}
 

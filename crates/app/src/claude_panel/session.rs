@@ -707,8 +707,8 @@ impl ClaudePanel {
             ClaudeEvent::AgentStarted { task_id, description, kind, background, tool_use_id } => {
                 session.agents.started(task_id, description, kind, background, tool_use_id);
             }
-            ClaudeEvent::CommandStarted { task_id, description } => {
-                session.agents.command_started(task_id, description);
+            ClaudeEvent::CommandStarted { task_id, description, tool_use_id } => {
+                session.agents.command_started(task_id, description, tool_use_id);
             }
             ClaudeEvent::TurnBegan => session.agents.turn_began(),
             ClaudeEvent::ProcessReplaced => {
@@ -722,7 +722,10 @@ impl ClaudePanel {
             ClaudeEvent::AgentProgress { task_id, activity, tool_uses, tokens } => {
                 session.agents.progress(&task_id, activity, tool_uses, tokens);
             }
-            ClaudeEvent::AgentEnded { task_id, outcome } => {
+            ClaudeEvent::AgentEnded { task_id, outcome, exit_code, report, output_file } => {
+                if let Some(run) = session.agents.run_mut(&task_id) {
+                    (run.exit_code, run.report, run.output_file) = (exit_code, report.map(SharedString::from), output_file);
+                }
                 if let Some(call) = session.agents.ended(&task_id, outcome) {
                     finish_agent_tools(session, &call, outcome == AgentOutcome::Completed);
                 }
@@ -769,6 +772,8 @@ impl ClaudePanel {
         if await_report {
             self.await_report(key, window, cx);
         }
+        // also of a panel that is not on screen: the title bar lists its tasks
+        self.keep_ticking(cx);
         redraw
     }
 
@@ -1038,6 +1043,14 @@ pub(super) fn finish_agent_tools(session: &mut Session, call: &str, ok: bool) {
             }
         }
     }
+}
+
+/// The row of the call with this id.
+pub(super) fn call_row<'a>(items: &'a [Item], id: &str) -> Option<&'a ToolRow> {
+    items.iter().rev().find_map(|item| match item {
+        Item::Tools(group) => group.rows.iter().find(|row| row.id.as_deref() == Some(id)),
+        _ => None,
+    })
 }
 
 /// The row of the call that asks the user something: the one with its id, else (an older CLI

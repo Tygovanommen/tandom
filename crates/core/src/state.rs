@@ -20,6 +20,10 @@ pub struct SessionInfo {
     pub id: Option<String>,
     /// What the session tab shows; empty until the UI names it (e.g. after the first prompt).
     pub title: String,
+    /// The prompt `title` was cut from, for where there is room to read it; `None` when nothing
+    /// was cut, and for sessions saved before this was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_title: Option<String>,
     /// The model chosen for it; `None` is the CLI's default.
     pub model: Option<String>,
     /// Claude section: the model id the CLI last reported for this conversation
@@ -469,7 +473,7 @@ pub(crate) fn sessions_from_any<'de, D: Deserializer<'de>>(
     Ok(out)
 }
 
-/// One session: an object with `provider`, `id`, `title`, `model`, `resolvedModel`, `effort`
+/// One session: an object with `provider`, `id`, `title`, `fullTitle`, `model`, `resolvedModel`, `effort`
 /// and `permissionMode` (each optional), or just the id.
 fn session_from(value: &Value) -> Option<SessionInfo> {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
@@ -480,6 +484,7 @@ fn session_from(value: &Value) -> Option<SessionInfo> {
             provider: fields.get("provider").and_then(|v| Provider::deserialize(v).ok()).unwrap_or_default(),
             id: text(fields.get("id")),
             title: text(fields.get("title")).unwrap_or_default(),
+            full_title: text(fields.get("fullTitle")),
             model: text(fields.get("model")),
             resolved_model: text(fields.get("resolvedModel")),
             effort: text(fields.get("effort")),
@@ -631,6 +636,7 @@ mod tests {
                     provider: Provider::Claude,
                     id: Some("abc".into()),
                     title: "Fix the login".into(),
+                    full_title: Some("Fix the login of the backend".into()),
                     model: Some("opus".into()),
                     resolved_model: Some("claude-opus-5-5".into()),
                     effort: Some("xhigh".into()),

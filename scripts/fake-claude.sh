@@ -23,7 +23,9 @@
 #                 long after the turn did, with a call of its own that is still running when the
 #                 turn ends. For the subagents card and the status bar's dropdown
 #   ...bgcommand... a Bash call with run_in_background (a build) that ends
-#                 FAKE_CLAUDE_COMMAND_SECONDS (default 8) after the turn, with the CLI's task lines
+#                 FAKE_CLAUDE_COMMAND_SECONDS (default 8) after the turn, with the CLI's task
+#                 lines and its output in a file
+#   ...bgbreaks... the same, but the build fails with exit code 101
 #   ...links...   an answer naming addresses with and without a scheme, in code and in a fence
 #   ...subcalls... one subagent that makes a dozen calls of its own (lines with its
 #                 parent_tool_use_id), FAKE_CLAUDE_SUBCALL_SECONDS (default 0.6) apart
@@ -230,20 +232,30 @@ while IFS= read -r line; do
       delta "The dev server runs at http://localhost:5173. See the [Vite docs](https://vite.dev/guide/) for options."
       text "The dev server runs at http://localhost:5173. See the [Vite docs](https://vite.dev/guide/) for options."
       ok ;;
-    *bgcommand*)
+    *bgcommand*|*bgbreaks*)
       init
+      # an id of its own, as the real CLI gives each: the app ignores one it has already
+      bgs=$((${bgs:-0} + 1)) bg="bg$$-$bgs" bgcall="b$$-$bgs"
+      bgout="$log/$bg.output"
+      : > "$bgout"
       delta "I'll build the release app in the background."
       text "I'll build the release app in the background."
-      tool b1 Bash '{"command":"cargo build --release","description":"Build the release app","run_in_background":true}'
-      printf '{"type":"system","subtype":"task_started","task_id":"bg1","tool_use_id":"b1","description":"Build the release app","is_backgrounded":true,"task_type":"local_bash","session_id":"%s"}\n' "$sid"
-      printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b1","is_error":false,"content":"Command running in background with ID: bg1"}]},"parent_tool_use_id":null}\n'
+      tool "$bgcall" Bash '{"command":"cargo build --release","description":"Build the release app for macOS and Linux with every feature on","run_in_background":true}'
+      printf '{"type":"system","subtype":"task_started","task_id":"%s","tool_use_id":"%s","description":"Build the release app for macOS and Linux with every feature on","is_backgrounded":true,"task_type":"local_bash","session_id":"%s"}\n' "$bg" "$bgcall" "$sid"
+      printf '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"%s","is_error":false,"content":"Command running in background with ID: %s. Output is being written to: %s. You will be notified when it completes. To check interim output, use Read on that file path."}]},"parent_tool_use_id":null}\n' "$bgcall" "$bg" "$bgout"
       sleep "$step"
       delta "The build runs; I'll tell you when it is done."
       text "The build runs; I'll tell you when it is done."
       ok
+      status=completed code=0
+      case "$line" in *bgbreaks*) status=failed code=101 ;; esac
       # the command ends after the turn, as a real background command does
-      ( sleep "${FAKE_CLAUDE_COMMAND_SECONDS:-8}"
-        printf '{"type":"system","subtype":"task_notification","task_id":"bg1","tool_use_id":"b1","status":"completed","summary":"Background command \\"Build the release app\\" completed (exit code 0)","session_id":"%s"}\n' "$sid" ) & ;;
+      ( for n in $(seq 1 "${FAKE_CLAUDE_COMMAND_SECONDS:-8}"); do
+          printf '   Compiling crate_%s v0.%s.0\n' "$n" "$n" >> "$bgout"
+          sleep 1
+        done
+        [ "$code" = 0 ] && echo '    Finished release' >> "$bgout" || echo 'error: could not compile `tandom`' >> "$bgout"
+        printf '{"type":"system","subtype":"task_notification","task_id":"%s","tool_use_id":"%s","status":"%s","output_file":"%s","summary":"Background command \\"Build the release app\\" %s (exit code %s)","session_id":"%s"}\n' "$bg" "$bgcall" "$status" "$bgout" "$status" "$code" "$sid" ) & ;;
     *links*)
       init
       delta 'Addresses: open localhost:3000/login, the API at `http://127.0.0.1:8000`, the Herd site klant-x.test, docs at www.rust-lang.org and https://vite.dev/guide/.\n\n```sh\ncurl localhost:3000\n```'

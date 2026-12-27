@@ -197,6 +197,8 @@
 //! the final result's `permission_denials` ([`denied_tools`]), and Claude usually says in its
 //! answer that it was not allowed.
 
+pub mod task_output;
+
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -452,7 +454,8 @@ fn parse_catalog(line: &str) -> Option<Catalog> {
 /// - `task_progress`: `task_id`, `description` ("Running Pause for 4 seconds"),
 ///   `usage` (`total_tokens`, `tool_uses`, `duration_ms`), `last_tool_name`.
 /// - `task_notification`: `task_id`, `status` (`completed`, and per the SDK's types `failed` or
-///   `stopped`), `summary`, `usage`. Shells get one too.
+///   `stopped`), `summary` (what the subagent answered when `summary_is_report`), `output_file`,
+///   `usage`. Shells get one too.
 ///
 /// A background shell (checked on 2026-12-18): `task_started` with `task_type` `local_bash`,
 /// `is_backgrounded` true and the `description` of its `Bash` call; its `task_notification` has
@@ -471,16 +474,16 @@ fn parse_task(value: &Value) -> Vec<ClaudeEvent> {
         Some("task_started") => {
             let background = value.get("is_backgrounded").and_then(Value::as_bool).unwrap_or(false);
             let of_subagent = value.get("owned_by_subagent").and_then(Value::as_bool).unwrap_or(false);
+            let tool_use_id = str_field(value, "tool_use_id").filter(|id| !id.is_empty()).map(String::from);
             if str_field(value, "task_type") == Some("local_bash") && background && !of_subagent {
                 let description = one_line(str_field(value, "description").unwrap_or_default(), SUMMARY_CHARS);
-                return vec![ClaudeEvent::CommandStarted { task_id, description }];
+                return vec![ClaudeEvent::CommandStarted { task_id, description, tool_use_id }];
             }
             if str_field(value, "task_type") != Some("local_agent") {
                 return Vec::new();
             }
             let description = one_line(str_field(value, "description").unwrap_or_default(), SUMMARY_CHARS);
             let kind = str_field(value, "subagent_type").map(str::trim).filter(|k| !k.is_empty()).map(String::from);
-            let tool_use_id = str_field(value, "tool_use_id").filter(|id| !id.is_empty()).map(String::from);
             ClaudeEvent::AgentStarted { task_id, description, kind, background, tool_use_id }
         }
         Some("task_progress") => {
@@ -493,13 +496,19 @@ fn parse_task(value: &Value) -> Vec<ClaudeEvent> {
             ClaudeEvent::AgentProgress { task_id, activity, tool_uses: number("tool_uses"), tokens: number("total_tokens") }
         }
         Some("task_notification") => {
+            let summary = str_field(value, "summary").unwrap_or_default();
+            let exit_code = exit_code(summary);
             let outcome = match str_field(value, "status") {
                 Some("failed") | Some("error") => AgentOutcome::Failed,
                 Some("stopped") | Some("killed") | Some("cancelled") => AgentOutcome::Stopped,
-                _ if exit_code(str_field(value, "summary").unwrap_or_default()).is_some_and(|code| code != 0) => AgentOutcome::Failed,
+                _ if exit_code.is_some_and(|code| code != 0) => AgentOutcome::Failed,
                 _ => AgentOutcome::Completed,
             };
-            ClaudeEvent::AgentEnded { task_id, outcome }
+            // else it only repeats the description and the status
+            let is_report = value.get("summary_is_report").and_then(Value::as_bool).unwrap_or(false);
+            let report = is_report.then(|| capped(summary, OUTPUT_CHARS)).flatten();
+            let output_file = str_field(value, "output_file").map(PathBuf::from).filter(|file| file.is_absolute());
+            ClaudeEvent::AgentEnded { task_id, outcome, exit_code, report, output_file }
         }
         _ => return Vec::new(),
     };
@@ -2288,6 +2297,10 @@ mod tests {
         assert_eq!(parse_line(result), vec![self::result(true, "3 files", "t")]);
     }
 
+    fn ended(task_id: &str, outcome: AgentOutcome, exit_code: Option<i64>, report: Option<&str>, file: &str) -> ClaudeEvent {
+        ClaudeEvent::AgentEnded { task_id: task_id.into(), outcome, exit_code, report: report.map(String::from), output_file: Some(file.into()) }
+    }
+
     #[test]
     fn subagent_tasks() {
         // as the CLI (v2.1.332) printed them for a background subagent, on 2026-12-18
@@ -2315,10 +2328,13 @@ mod tests {
         let done = r#"{"type":"system","subtype":"task_notification","task_id":"a41a689d456e78724","tool_use_id":"toolu_01KN","status":"completed","output_file":"/tmp/x.output","summary":"done","summary_is_report":true,"usage":{"total_tokens":22711,"tool_uses":1,"duration_ms":5910},"session_id":"s1"}"#;
         assert_eq!(
             parse_line(done),
-            vec![ClaudeEvent::AgentEnded { task_id: "a41a689d456e78724".into(), outcome: AgentOutcome::Completed }]
+            vec![ended("a41a689d456e78724", AgentOutcome::Completed, None, Some("done"), "/tmp/x.output")]
         );
+        // a summary that is no report only says how it ended
+        let bare = done.replace(r#""summary_is_report":true"#, r#""summary_is_report":false"#);
+        assert_eq!(parse_line(&bare), vec![ended("a41a689d456e78724", AgentOutcome::Completed, None, None, "/tmp/x.output")]);
         let failed = done.replace(r#""status":"completed""#, r#""status":"failed""#);
-        assert_eq!(parse_line(&failed), vec![ClaudeEvent::AgentEnded { task_id: "a41a689d456e78724".into(), outcome: AgentOutcome::Failed }]);
+        assert_eq!(parse_line(&failed), vec![ended("a41a689d456e78724", AgentOutcome::Failed, None, Some("done"), "/tmp/x.output")]);
 
         // a shell a subagent runs is a task too, but not an agent, nor a command of the session
         let shell = r#"{"type":"system","subtype":"task_started","task_id":"bdufvaf05","owned_by_subagent":true,"tool_use_id":"toolu_012R","description":"Pause for 4 seconds","is_backgrounded":false,"parent_task_id":"a5ac1d89210f47e3f","task_type":"local_bash","session_id":"s1"}"#;
@@ -2339,12 +2355,16 @@ mod tests {
         let started = r#"{"type":"system","subtype":"task_started","task_id":"bqaq1l7ht","run_id":"0mxtcqt5q-6f678d99","tool_use_id":"toolu_011X","description":"Background sleep then echo done","is_backgrounded":true,"task_type":"local_bash","uuid":"8609","session_id":"s1"}"#;
         assert_eq!(
             parse_line(started),
-            vec![ClaudeEvent::CommandStarted { task_id: "bqaq1l7ht".into(), description: "Background sleep then echo done".into() }]
+            vec![ClaudeEvent::CommandStarted {
+                task_id: "bqaq1l7ht".into(),
+                description: "Background sleep then echo done".into(),
+                tool_use_id: Some("toolu_011X".into()),
+            }]
         );
         let done = r#"{"type":"system","subtype":"task_notification","task_id":"bqaq1l7ht","run_id":"0mxtcqt5q-6f678d99","tool_use_id":"toolu_011X","status":"completed","output_file":"/tmp/b.output","summary":"Background command \"Background sleep then echo done\" completed (exit code 0)","uuid":"1f67","session_id":"s1"}"#;
-        assert_eq!(parse_line(done), vec![ClaudeEvent::AgentEnded { task_id: "bqaq1l7ht".into(), outcome: AgentOutcome::Completed }]);
+        assert_eq!(parse_line(done), vec![ended("bqaq1l7ht", AgentOutcome::Completed, Some(0), None, "/tmp/b.output")]);
         let failed = done.replace("(exit code 0)", "(exit code 101)");
-        assert_eq!(parse_line(&failed), vec![ClaudeEvent::AgentEnded { task_id: "bqaq1l7ht".into(), outcome: AgentOutcome::Failed }]);
+        assert_eq!(parse_line(&failed), vec![ended("bqaq1l7ht", AgentOutcome::Failed, Some(101), None, "/tmp/b.output")]);
         // a long command in the foreground is a task as well, but its tool row shows it
         let foreground = started.replace(r#""is_backgrounded":true"#, r#""is_backgrounded":false"#);
         assert_eq!(parse_line(&foreground), vec![]);

@@ -172,7 +172,15 @@ impl ClaudePanel {
                     .min_w_0()
                     .gap(px(9.))
                     .child(ui::status(status_of(session), px(13.)))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(tab_title(&session.info)))
+                    .child(
+                        div()
+                            .id(("claude-title", session.key as usize))
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tab_title(&session.info))
+                            .explain_full(full_title(&session.info)),
+                    )
             }))
             .children(history)
             .child(more)
@@ -238,11 +246,18 @@ impl ClaudePanel {
                 .when_some(state_tip.clone(), |mark, text| mark.explain(text));
             tabs.push(
                 ui::fade_on(tab, group.clone(), rest, rest)
-                    .tab(tab_title(&session.info), selected)
+                    .tab(full_title(&session.info), selected)
                     .aria_description(state_tip.unwrap_or_default())
                     .child(mark)
                     .when(mixed, |tab| tab.child(provider_mark(session.info.provider, px(11.))))
-                    .child(div().min_w_0().truncate().child(tab_title(&session.info)))
+                    .child(
+                        div()
+                            .id(("claude-tab-title", key as usize))
+                            .min_w_0()
+                            .truncate()
+                            .child(tab_title(&session.info))
+                            .explain_full(full_title(&session.info)),
+                    )
                     .child(close)
                     .on_click(cx.listener(move |this, _, window, cx| this.select(ix, window, cx)))
                     .into_any_element(),
@@ -557,7 +572,7 @@ impl ClaudePanel {
         cx.notify();
     }
 
-    pub(super) fn render_conversation(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let Some(session) = self.sessions.get_mut(self.active) else {
             return div().flex_1().into_any_element();
@@ -580,7 +595,7 @@ impl ClaudePanel {
         });
         // with the changes next to it, that panel lists them
         let card_rows = if self.beside.changes { Vec::new() } else { Self::agent_card_rows(session) };
-        let card_room = (!card_rows.is_empty()).then(|| agents::card_height(card_rows.len(), self.agents_folded));
+        let card_room = (!card_rows.is_empty()).then(|| agents::card_height(&card_rows, self.agents_folded));
         let messages = session.items.len();
         let list_state = session.list.clone();
         let panel = cx.entity().downgrade();
@@ -633,7 +648,7 @@ impl ClaudePanel {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| this.open_chat_menu(event.position, None, None, window, cx)),
             )
             .child(rows.size_full());
-        let card = self.render_agents_card(key, card_rows, &mono, cx);
+        let card = self.render_agents_card(key, card_rows, &mono, window, cx);
         div().flex_1().min_h_0().relative().child(chat).vertical_scrollbar(&list_state).children(card).into_any_element()
     }
 

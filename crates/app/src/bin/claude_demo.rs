@@ -124,7 +124,7 @@ impl Render for Demo {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.panel.read(cx).is_running();
         // what the shell's background tasks dropdown would list
-        let agents = self.panel.read(cx).running_agent_tasks().len();
+        let agents = self.panel.read(cx).agent_tasks().iter().filter(|task| task.ended.is_none()).count();
         v_flex()
             .size_full()
             .bg(theme::background())

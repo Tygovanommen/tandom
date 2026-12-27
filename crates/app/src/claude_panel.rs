@@ -64,6 +64,7 @@ use tandom_core::api::{
     SessionInfo, TranscriptItem,
 };
 use tandom_core::checkpoint::{self, Snapshot};
+use tandom_core::claude::task_output;
 use tandom_core::drafts::{DraftAttachment, DraftPrompt, SessionDraft};
 use tandom_core::setup::{npm, readiness, setup_step, Npm, Readiness, SetupStep};
 use tandom_core::{dev_server, weblinks};
@@ -140,6 +141,8 @@ pub fn observe_usage<T: 'static>(cx: &mut Context<T>, mut changed: impl FnMut(&m
 pub struct SessionRow {
     pub key: u64,
     pub title: SharedString,
+    /// The title before it was cut to fit a tab.
+    pub full_title: SharedString,
     pub status: ui::Status,
     /// What it does now, or when it was last used.
     pub line: SharedString,
@@ -583,6 +586,7 @@ impl ClaudePanel {
             SessionRow {
                 key: session.key,
                 title: tab_title(&session.info),
+                full_title: full_title(&session.info),
                 status,
                 line: line.into(),
                 clock: session.turn_started.filter(|_| session.running).map(|at| logic::clock(at.elapsed())),
@@ -651,20 +655,82 @@ impl ClaudePanel {
         }
     }
 
-    /// Subagents and background commands still running, over every session of this ticket.
-    pub fn running_agent_tasks(&self) -> Vec<AgentTask> {
+    /// The subagents and background commands over every session of this ticket: what runs, and
+    /// what ended and is still in its session's card.
+    pub fn agent_tasks(&self) -> Vec<AgentTask> {
         self.sessions
             .iter()
-            .flat_map(|session| -> Vec<AgentTask> {
-                let run = |run: &agents::AgentRun| AgentTask { label: run.description.to_string(), started: run.started };
-                if session.agents.reported {
-                    session.agents.running().map(run).collect()
-                } else {
-                    let rows = Self::agent_rows(session).map(|row| AgentTask { label: row.line.detail.clone(), started: row.started });
-                    rows.chain(session.agents.commands().filter(|c| c.ended.is_none()).map(run)).collect()
-                }
+            .flat_map(|session| {
+                Self::agent_card_rows(session).into_iter().map(|row| AgentTask {
+                    session: session.key,
+                    label: row.name().to_string(),
+                    detail: agents::row_detail(&row),
+                    task_id: row.task_id,
+                    started: row.started,
+                    took: row.took,
+                    ended: row.ended,
+                })
             })
             .collect()
+    }
+
+    /// Shows what the task `task_id` of a session was given and what came of it, in its card.
+    pub fn show_task(&mut self, key: u64, task_id: &str, cx: &mut Context<Self>) {
+        self.agents_folded = false;
+        if let Some(run) = self.session_mut(key).and_then(|session| session.agents.run_mut(task_id)) {
+            run.open = true;
+        }
+        self.read_task_outputs(cx);
+        cx.notify();
+    }
+
+    /// Opens or closes the details of a task in the card.
+    fn toggle_task(&mut self, key: u64, task_id: &str, cx: &mut Context<Self>) {
+        if let Some(run) = self.session_mut(key).and_then(|session| session.agents.run_mut(task_id)) {
+            run.open = !run.open;
+        }
+        self.read_task_outputs(cx);
+        cx.notify();
+    }
+
+    /// Takes a task that ended out of the card.
+    fn dismiss_task(&mut self, key: u64, task_id: &str, cx: &mut Context<Self>) {
+        if let Some(session) = self.session_mut(key) {
+            session.agents.dismiss(task_id);
+            cx.notify();
+        }
+    }
+
+    /// Reads again what the commands whose details are open have printed.
+    fn read_task_outputs(&mut self, cx: &mut Context<Self>) {
+        for session in &mut self.sessions {
+            let key = session.key;
+            for run in session.agents.runs.iter_mut().filter(|run| run.wants_output()) {
+                run.read_at = Some(Instant::now());
+                // named when the command ends, before that only in the result of its call
+                let file = run.output_file.clone().or_else(|| {
+                    let call = call_row(&session.items, run.tool_use_id.as_deref()?)?;
+                    task_output::task_output_file(call.output.as_deref()?)
+                });
+                let Some(file) = file else {
+                    continue;
+                };
+                let task_id = run.task_id.clone();
+                cx.spawn(async move |this, cx| {
+                    let Some(text) = cx.background_spawn(async move { task_output::read_task_output(&file) }).await else {
+                        return;
+                    };
+                    this.update(cx, |this, cx| {
+                        let run = this.session_mut(key).and_then(|session| session.agents.run_mut(&task_id));
+                        if run.is_some_and(|run| run.printed(text)) {
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
     }
 
     /// The `Agent`/`Task` tool rows of `session` that have no result yet: its subagents, for a
@@ -683,11 +749,16 @@ impl ClaudePanel {
 
     /// What the subagents card of `session` lists.
     fn agent_card_rows(session: &Session) -> Vec<agents::CardRow> {
+        let row = |run: &agents::AgentRun| agents::CardRow::of(run, run.tool_use_id.as_deref().filter(|_| run.open).and_then(|id| call_row(&session.items, id)));
         if session.agents.reported {
-            return session.agents.runs.iter().map(agents::CardRow::of).collect();
+            return session.agents.runs.iter().map(row).collect();
         }
         Self::agent_rows(session)
             .map(|row| agents::CardRow {
+                task_id: None,
+                started: row.started,
+                exit_code: None,
+                details: None,
                 description: row.line.detail.clone().into(),
                 kind: None,
                 background: false,
@@ -697,7 +768,7 @@ impl ClaudePanel {
                 tool_uses: 0,
                 ended: None,
             })
-            .chain(session.agents.commands().map(agents::CardRow::of))
+            .chain(session.agents.commands().map(row))
             .collect()
     }
 
@@ -972,8 +1043,9 @@ impl ClaudePanel {
             self.select(ix, window, cx);
             return;
         }
-        let title = logic::title_from_prompt(&past.title, None);
-        let info = SessionInfo { id: Some(past.id), title, ..self.new_info_for(past.provider) };
+        let title = logic::title_from_prompt(&past.full_title, None);
+        let full_title = logic::full_title(&past.full_title, None);
+        let info = SessionInfo { id: Some(past.id), title, full_title, ..self.new_info_for(past.provider) };
         let session = self.make_session(info, window, cx);
         self.sessions.push(session);
         self.select(self.sessions.len() - 1, window, cx);
@@ -1124,6 +1196,15 @@ impl ClaudePanel {
                 } else {
                     format!("Resumed session. Earlier messages come from {}'s history.", provider.cli_name())
                 };
+                // a session saved before the whole title was kept
+                if session.info.full_title.is_none() {
+                    let first = transcript.iter().find_map(|item| match item {
+                        TranscriptItem::User(text) => Some(text),
+                        _ => None,
+                    });
+                    session.info.full_title =
+                        first.filter(|text| logic::title_from_prompt(text, None) == session.info.title).and_then(|text| logic::full_title(text, None));
+                }
                 let mut earlier = Vec::new();
                 for item in transcript {
                     match item {
@@ -1409,10 +1490,13 @@ impl ClaudePanel {
 
         let mut titled = false;
         if session.info.title.is_empty() {
-            session.info.title = logic::title_from_prompt(&text, names.first().map(|name| name.as_ref()));
+            let attached = names.first().map(|name| name.as_ref());
+            session.info.title = logic::title_from_prompt(&text, attached);
+            session.info.full_title = logic::full_title(&text, attached);
             titled = true;
         }
-        // a task list on which everything was done has had its say
+        // a task list on which everything was done has had its say, and so have failed tasks
+        session.agents.dismiss_failed();
         if session.todos.all_done() {
             session.todos.clear();
         }
@@ -1875,7 +1959,8 @@ impl ClaudePanel {
             Pick::Defaults => {}
         }
         if fresh {
-            let info = SessionInfo { title: self.sessions[ix].info.title.clone(), ..info };
+            let old = &self.sessions[ix].info;
+            let info = SessionInfo { title: old.title.clone(), full_title: old.full_title.clone(), ..info };
             let session = &mut self.sessions[ix];
             session.info = info;
             session.stale = false;
@@ -2016,6 +2101,7 @@ impl ClaudePanel {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let go_on = this
                 .update(cx, |this, cx| {
+                    this.read_task_outputs(cx);
                     // finished subagents leave the card after a while
                     for session in &mut this.sessions {
                         session.agents.prune();
@@ -2036,10 +2122,10 @@ impl ClaudePanel {
         .detach();
     }
 
-    /// A turn runs, or a subagent (perhaps one in the background, after its turn ended) is
-    /// listed in a card: something has a clock that moves.
+    /// A turn runs, or a subagent (perhaps one in the background, after its turn ended) runs or
+    /// is about to leave its card: something has a clock that moves.
     fn needs_ticks(&self) -> bool {
-        self.sessions.iter().any(|session| session.running || !session.agents.runs.is_empty())
+        self.sessions.iter().any(|session| session.running || session.agents.need_ticks())
     }
 
     fn open_picker(&mut self, picker: Picker, open: bool, cx: &mut Context<Self>) {
@@ -2104,6 +2190,11 @@ fn tab_title(info: &SessionInfo) -> SharedString {
     } else {
         info.title.clone().into()
     }
+}
+
+/// The title before it was cut to fit a tab.
+pub fn full_title(info: &SessionInfo) -> SharedString {
+    info.full_title.clone().map_or_else(|| tab_title(info), SharedString::from)
 }
 
 fn image_format(media_type: &str) -> Option<ImageFormat> {

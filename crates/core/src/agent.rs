@@ -323,15 +323,19 @@ pub enum ClaudeEvent {
     /// A shell command started in the background (a `Bash` call with `run_in_background`; the
     /// CLI's `task_started` line with `task_type` `local_bash` and `is_backgrounded`).
     /// `description` is the one the call was given ("Build the release app"). It ends with an
-    /// [`AgentEnded`](ClaudeEvent::AgentEnded) of the same `task_id`. Only sent by Claude Code.
-    CommandStarted { task_id: String, description: String },
+    /// [`AgentEnded`](ClaudeEvent::AgentEnded) of the same `task_id`. `tool_use_id` is the id of
+    /// the `Bash` call. Only sent by Claude Code.
+    CommandStarted { task_id: String, description: String, tool_use_id: Option<String> },
     /// What a running subagent does now (`system`/`task_progress`): `activity` is the step it
     /// is on ("Pause for 4 seconds"), `tool_uses` and `tokens` its totals so far. A `task_id`
     /// that was never started (a shell of a subagent) is to be ignored.
     AgentProgress { task_id: String, activity: Option<String>, tool_uses: Option<u64>, tokens: Option<u64> },
     /// A subagent or background command finished (`system`/`task_notification`). Also sent for
-    /// other tasks: ignore a `task_id` no `AgentStarted` or `CommandStarted` named.
-    AgentEnded { task_id: String, outcome: AgentOutcome },
+    /// other tasks: ignore a `task_id` no `AgentStarted` or `CommandStarted` named. `exit_code`
+    /// is a command's, when the CLI names it; `report` what a subagent answered, over several
+    /// lines; `output_file` where the CLI wrote what the task printed (for a command its plain
+    /// output, for a subagent its transcript).
+    AgentEnded { task_id: String, outcome: AgentOutcome, exit_code: Option<i64>, report: Option<String>, output_file: Option<PathBuf> },
     /// The CLI began a turn (its `system`/`init` line, printed at the start of every turn): one
     /// the user sent, or one it runs on its own to report a background task that ended. Its
     /// [`Done`](ClaudeEvent::Done) follows. Only sent by Claude Code.
@@ -815,6 +819,8 @@ pub struct PastSession {
     pub id: String,
     /// The first prompt of the conversation, on one line, at most 60 characters.
     pub title: String,
+    /// The same, cut much later: for where there is room to read it.
+    pub full_title: String,
     /// The latest prompt, cut like `title`: what the conversation came to be about. `None` when
     /// it is the first one, or is not found near the end of the transcript.
     pub last_prompt: Option<String>,

@@ -451,6 +451,19 @@ fn apply(connection: &Connection, agent: &Agent, session: &str, config: &mut Con
 /// What each agent last offered, and when it was asked.
 static OFFERED: Mutex<Vec<(Provider, Config)>> = Mutex::new(Vec::new());
 static ASKED: Mutex<Vec<(Provider, Instant)>> = Mutex::new(Vec::new());
+/// Why an agent did not list its models the last time. Not in here: it did, or was not asked yet.
+static FAILED: Mutex<Vec<(Provider, String)>> = Mutex::new(Vec::new());
+
+/// Keeps how asking `provider` went; true for a failure that was not the last one too. An agent
+/// that is not signed in is asked again and again, and the log needs to say that only once.
+fn is_new_failure(failed: &mut Vec<(Provider, String)>, provider: Provider, error: Option<&str>) -> bool {
+    let known = failed.iter().any(|(of, why)| *of == provider && Some(why.as_str()) == error);
+    if !known {
+        failed.retain(|(of, _)| *of != provider);
+        failed.extend(error.map(|why| (provider, why.to_string())));
+    }
+    error.is_some() && !known
+}
 
 fn remember(provider: Provider, config: &Config) {
     let mut offered = lock(&OFFERED);
@@ -488,8 +501,12 @@ pub fn refresh_models(again: bool) {
                 asked.push((provider, Instant::now()));
             }
             scope.spawn(move || {
-                if let Err(e) = ask_models(agent, None) {
-                    crate::log::info(&format!("{} did not list its models: {e}", provider.cli_name()));
+                let error = ask_models(agent, None).err();
+                let is_new = is_new_failure(&mut lock(&FAILED), provider, error.as_deref());
+                if let Some(e) = error {
+                    if is_new {
+                        crate::log::info(&format!("{} did not list its models: {e}", provider.cli_name()));
+                    }
                     // it may be signed in by the next time
                     lock(&ASKED).retain(|(known, _)| *known != provider);
                 }
@@ -1585,6 +1602,18 @@ mod tests {
             ClaudeEvent::ToolResult { ok, output, .. } => Some((*ok, output.clone())),
             _ => None,
         })
+    }
+
+    #[test]
+    fn the_same_failure_is_logged_once() {
+        let mut failed = Vec::new();
+        let mut is_new = |provider, error| is_new_failure(&mut failed, provider, error);
+        assert!(is_new(Provider::Kimi, Some("not logged in")));
+        assert!(!is_new(Provider::Kimi, Some("not logged in")));
+        assert!(is_new(Provider::Copilot, Some("not logged in")), "each agent has its own");
+        assert!(is_new(Provider::Kimi, Some("no answer")), "another reason is news");
+        assert!(!is_new(Provider::Kimi, None));
+        assert!(is_new(Provider::Kimi, Some("no answer")), "it worked in between");
     }
 
     // The updates below are as the CLIs printed them, shortened.

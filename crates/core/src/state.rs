@@ -85,7 +85,7 @@ pub struct AppState {
     #[serde(deserialize_with = "lenient")]
     pub rail: Vec<PathBuf>,
     /// Folders opened with "Open folder…" ([`load_folder`]), in the order they were opened.
-    /// They are listed with the workspaces of the projects folder until closed from the rail.
+    /// They are listed with the workspaces of the projects folder until taken off that list; closing one keeps it.
     #[serde(deserialize_with = "lenient")]
     pub folders: Vec<PathBuf>,
     /// The terminal panel under the files and the editor is shown.

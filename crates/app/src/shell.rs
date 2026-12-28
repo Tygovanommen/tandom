@@ -968,9 +968,6 @@ impl Shell {
         self.state.rail.retain(|r| *r != root);
         self.state.open_tabs.retain(|tab| !dirs.contains(tab));
         self.last_ticket.remove(&root);
-        // A folder opened with "Open folder…" is forgotten; "Open folder…" brings it back.
-        let opened = self.state.folders.contains(&root);
-        self.state.folders.retain(|f| *f != root);
         if was_active {
             self.active = None;
             // The next workspace on the rail takes over; without one the window is empty.
@@ -987,10 +984,22 @@ impl Shell {
             self.state.active_tab = active.and_then(|active| self.state.open_tabs.iter().position(|tab| *tab == active));
         }
         self.save_state(cx);
-        if opened {
-            self.reload_workspaces(None, window, cx);
-        }
         cx.notify();
+    }
+
+    /// Whether the workspace is listed only because it was opened with "Open folder…" and is
+    /// closed now: then it can be taken off the list ([`Shell::forget_folder`]).
+    fn can_forget_folder(&self, ws: &Workspace) -> bool {
+        let found_anyway = !ws.folder && ws.root.parent() == Some(self.projects_dir.as_path());
+        self.state.folders.contains(&ws.root) && !found_anyway && !self.state.rail.contains(&ws.root)
+    }
+
+    /// Takes a closed folder off the list of workspaces. Nothing on disk changes; "Open folder…"
+    /// brings it back.
+    fn forget_folder(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.folders.retain(|f| f != root);
+        self.save_state(cx);
+        self.reload_workspaces(None, window, cx);
     }
 
     fn update_title(&self, window: &mut Window, _cx: &mut Context<Self>) {

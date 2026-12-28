@@ -1,7 +1,10 @@
 //! The workspace switcher's menu: every workspace found in the projects folder and the folders
 //! opened with "Open folder…", filtered by typing. Choosing one opens it and puts it on the rail
-//! (the rail shows the workspaces opened this session). Below the list: Edit workspace…, New
+//! (the rail shows the workspaces opened this session). A folder stays listed after it is closed,
+//! until the cross on its row takes it off. Below the list: Edit workspace…, New
 //! workspace…, Open folder… and Clone repository….
+
+use std::path::PathBuf;
 
 use gpui_kit::component::input::{Escape, Input, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -9,6 +12,7 @@ use gpui_kit::*;
 
 use super::title_bar::badge;
 use super::Shell;
+use crate::access::Explained as _;
 use crate::theme::px;
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
@@ -79,7 +83,7 @@ impl Shell {
         let selected = self.all_selected.min(hits.len().saturating_sub(1));
         let total = self.workspaces.len();
         let editable = self.active_workspace().is_some_and(|(_, ws)| Self::can_edit_workspace(ws));
-        let rows: Vec<(usize, SharedString, WorkspaceAccent, SharedString, bool)> = hits
+        let rows: Vec<(usize, SharedString, WorkspaceAccent, SharedString, bool, Option<PathBuf>)> = hits
             .iter()
             .map(|&ws_ix| {
                 let ws = &self.workspaces[ws_ix];
@@ -96,25 +100,55 @@ impl Shell {
                         n => format!("{n} worktrees"),
                     }
                 };
-                (ws_ix, ws.name.clone().into(), self.workspace_accent(ws_ix), note.into(), active == Some(ws_ix))
+                let forget = self.can_forget_folder(ws).then(|| ws.root.clone());
+                (ws_ix, ws.name.clone().into(), self.workspace_accent(ws_ix), note.into(), active == Some(ws_ix), forget)
             })
             .collect();
         let count = rows.len();
         let view = cx.entity();
-        let said = rows.get(selected).map(|(_, name, _, note, _)| format!("{name}, {note}")).unwrap_or_default();
+        let said = rows.get(selected).map(|(_, name, _, note, _, _)| format!("{name}, {note}")).unwrap_or_default();
         let list = uniform_list("all-workspaces-list", count, move |range, _window, _cx| {
             range
                 .map(|ix| {
-                    let (_, name, accent, note, is_active) = rows[ix].clone();
+                    let (_, name, accent, note, is_active, forget) = rows[ix].clone();
+                    let forget = forget.map(|root| {
+                        let view = view.clone();
+                        ui::clickable(ui::eid("all-ws-forget", ix))
+                            .in_list()
+                            .aria_label(format!("Remove {name} from the list"))
+                            .explain("Remove from the list")
+                            // Over the hint at the end of the row while the pointer is on it.
+                            .absolute()
+                            .right(px(6.))
+                            .top(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .bg(if ix == selected { theme::selected_raised() } else { theme::border_input() })
+                            .invisible()
+                            .group_hover("all-ws-row", |s| s.visible())
+                            .hover(|s| s.bg(theme::border_popover()))
+                            .child(ui::glyph(assets::ICON_CLOSE, px(10.), theme::text_soft()))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                view.update(cx, |this, cx| this.forget_folder(&root, window, cx));
+                            })
+                    });
                     let view = view.clone();
                     let row = ui::menu_row(ui::eid("all-ws-item", ix), ix == selected)
                         .in_list()
                         .aria_label(name.clone())
                         .aria_description(note.clone())
                         .w_full()
+                        .relative()
+                        .group("all-ws-row")
                         .child(badge(&name, accent, px(20.), px(5.), px(10.)))
                         .child(div().flex_1().min_w_0().truncate().when(is_active, |d| d.font_weight(FontWeight::SEMIBOLD)).child(name))
-                        .child(ui::menu_hint(note))
+                        .child(ui::menu_hint(note.clone()).when(forget.is_some(), |hint| hint.group_hover("all-ws-row", |s| s.invisible())))
+                        .children(forget)
                         .on_click(move |_, window, cx| {
                             view.update(cx, |this, cx| this.all_workspaces_choose(ix, window, cx));
                         });

@@ -356,7 +356,7 @@ impl Shell {
                 ui::menu_row("rail-close", false)
                     .aria_label("Close workspace")
                     .child(div().flex_1().child("Close"))
-                    .child(ui::menu_hint(if self.state.folders.contains(&ws.root) { "forgets the folder" } else { "removes it from the rail" }))
+                    .child(ui::menu_hint("removes it from the rail"))
                     .on_click(cx.listener(move |this, _, window, cx| this.request_close_workspace(ws_ix, window, cx))),
             );
         Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(ui::pop_menu("rail-menu", menu))).with_priority(1))

@@ -35,7 +35,7 @@ pub(crate) async fn run(shell: &WeakEntity<Shell>, name: &str, args: &Value, dir
     match name {
         "workspace_list" => shell.read_with(cx, |shell, cx| ToolReply::text(shell.describe_workspaces(dir, cx))).map_err(|_| CLOSED.to_string()),
         "workspace_open" => workspace_open(shell, args, cx).await,
-        "workspace_close" => workspace_close(shell, args, dir, cx).await,
+        "workspace_close" => workspace_close(shell, args, dir, cx),
         "worktree_open" => worktree_open(shell, args, dir, cx),
         "worktree_create" => worktree_create(shell, args, dir, cx).await,
         "worktree_finish" => worktree_finish(shell, args, dir, cx).await,
@@ -274,9 +274,9 @@ async fn workspace_open(shell: &WeakEntity<Shell>, args: &Value, cx: &mut AsyncW
     Ok(ToolReply::text(format!("Opened {name} ({}); the user sees it now.", dir.display())))
 }
 
-async fn workspace_close(shell: &WeakEntity<Shell>, args: &Value, dir: &Path, cx: &mut AsyncWindowContext) -> Reply {
+fn workspace_close(shell: &WeakEntity<Shell>, args: &Value, dir: &Path, cx: &mut AsyncWindowContext) -> Reply {
     let given = text_arg(args, "workspace").ok_or("Say which workspace (workspace).")?;
-    let (reply, root) = shell
+    shell
         .update_in(cx, |shell, window, cx| {
             let ix = shell.workspace_named(given)?;
             let ws = shell.workspaces[ix].clone();
@@ -284,23 +284,17 @@ async fn workspace_close(shell: &WeakEntity<Shell>, args: &Value, dir: &Path, cx
                 return Err(format!("You run in {}: closing it would stop you. The user can close it on the rail.", ws.name));
             }
             if !shell.state.rail.contains(&ws.root) && !ws.tickets.iter().any(|ticket| shell.views.contains_key(&ticket.dir)) {
-                return Ok((ToolReply::text(format!("{} is not open.", ws.name)), None));
+                return Ok(ToolReply::text(format!("{} is not open.", ws.name)));
             }
             let lines = shell.in_the_way(&ws.tickets, cx);
             if !lines.is_empty() {
                 return Err(format!("Not closed, because this would be stopped or lost:\n{}\nThe user can close it on the rail.", lines.join("\n")));
             }
-            // a folder opened by its path is forgotten, which reads the workspaces again
-            let forgotten = shell.state.folders.contains(&ws.root).then(|| ws.root.clone());
             shell.close_workspace(ix, window, cx);
             let text = format!("Closed {}. Nothing on disk changed; workspace_open with {} opens it again.", ws.name, ws.root.display());
-            Ok::<_, String>((ToolReply::text(text), forgotten))
+            Ok(ToolReply::text(text))
         })
-        .map_err(|_| CLOSED)??;
-    if let Some(root) = root {
-        until(shell, cx, |shell| !shell.workspaces.iter().any(|ws| ws.root == root)).await;
-    }
-    Ok(reply)
+        .map_err(|_| CLOSED)?
 }
 
 fn worktree_open(shell: &WeakEntity<Shell>, args: &Value, dir: &Path, cx: &mut AsyncWindowContext) -> Reply {

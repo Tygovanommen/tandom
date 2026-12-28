@@ -543,6 +543,11 @@ mod browser {
     async fn on_tab(editor: &Entity<EditorPane>, tab: &Tab, name: &str, args: &Value, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
         let browser = &tab.browser;
         let prefix = format!("Browser tab {}: ", tab.number);
+        // a tab from the last run that nobody looked at yet
+        if browser.update(cx, |browser, cx| browser.load_waiting(cx)) {
+            cx.background_executor().timer(SETTLE).await;
+            wait_loaded(browser, LOAD_WAIT, cx).await;
+        }
         if name != "browser_navigate" && browser.read_with(cx, |browser, cx| browser.holds_a_login(cx)).await {
             return Err(format!("{prefix}the user opened their password manager on this page, or a password is filled in, so it is off limits. It is available again once they are past it; browser_open can open another page."));
         }

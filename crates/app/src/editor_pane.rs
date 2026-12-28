@@ -30,6 +30,7 @@ use crate::image_view::ImageView;
 use crate::markdown_preview::{self, MarkdownDoc, MdMode, PreviewAction, PREVIEW_DELAY};
 use crate::scripts_bar::{self, ManifestScripts};
 use crate::{assets, file_icons, keys, theme, ui};
+use crate::ui_state::{SavedView, TicketUi};
 
 /// Which tab is shown: an open file, or a view tab (browser, preview, diff), which come after
 /// the files.
@@ -355,6 +356,71 @@ impl EditorPane {
     pub fn active_file(&self) -> Option<PathBuf> {
         let Some(Tab::File(ix)) = self.active else { return None };
         self.tabs.get(ix).map(|tab| tab.path.clone())
+    }
+
+    /// The tabs after the files that come back at the next start (web pages, pictures and PDFs;
+    /// not diffs and the like, which are of the moment), and which of them is shown.
+    pub fn views_to_keep(&self, cx: &App) -> (Vec<SavedView>, Option<usize>) {
+        let (mut views, mut shown) = (Vec::new(), None);
+        for (ix, tab) in self.views.iter().enumerate() {
+            let Some(view) = Self::view_to_keep(tab, cx) else {
+                continue;
+            };
+            if self.active == Some(Tab::View(ix)) {
+                shown = Some(views.len());
+            }
+            views.push(view);
+        }
+        (views, shown)
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] // the browser panel is macOS only
+    fn view_to_keep(tab: &ViewTab, cx: &App) -> Option<SavedView> {
+        if let Some(path) = tab.key.strip_prefix("image:").or_else(|| tab.key.strip_prefix("pdf:")) {
+            return Some(SavedView::File(path.into()));
+        }
+        #[cfg(target_os = "macos")]
+        if tab.key.starts_with("browser-") {
+            let browser = tab.view.clone().downcast::<BrowserPanel>().ok()?;
+            return browser.read(cx).url_to_keep(cx).map(SavedView::Page);
+        }
+        None
+    }
+
+    /// Opens the tabs of the last run. The keyboard focus stays where it is. Pages load when
+    /// their tab is first shown; pictures and PDFs that are gone are skipped.
+    pub fn restore(&mut self, saved: &TicketUi, window: &mut Window, cx: &mut Context<Self>) {
+        for file in &saved.files {
+            self.open(file.clone(), None, false, window, cx);
+        }
+        let mut front = self.active.and_then(|tab| self.tab_id(tab));
+        for (ix, view) in saved.views.iter().enumerate() {
+            let opened = match view {
+                SavedView::File(path) if path.exists() => {
+                    self.open(path.clone(), None, false, window, cx);
+                    true
+                }
+                SavedView::File(_) => false,
+                #[cfg(target_os = "macos")]
+                SavedView::Page(url) => {
+                    let browser = cx.new(|cx| BrowserPanel::new(window, cx));
+                    browser.update(cx, |browser, cx| browser.restore(url.clone(), window, cx));
+                    self.add_browser_tab(browser, false, window, cx);
+                    true
+                }
+                #[cfg(not(target_os = "macos"))]
+                SavedView::Page(_) => false,
+            };
+            if opened && (saved.active_view == Some(ix) || front.is_none()) {
+                front = self.active.and_then(|tab| self.tab_id(tab));
+            }
+        }
+        if let Some(tab) = front.and_then(|id| self.find_tab(&id)) {
+            self.activate_tab(tab, false, window, cx);
+        }
+        if let Some(active) = &saved.active {
+            self.activate_path(active, window, cx);
+        }
     }
 
     pub fn open_paths(&self) -> Vec<PathBuf> {
@@ -1175,6 +1241,16 @@ impl EditorPane {
     /// What a browser tab asks of the pane: new tabs, Add to Claude, closing.
     #[cfg(target_os = "macos")]
     fn watch_browser(&mut self, browser: &Entity<BrowserPanel>, window: &mut Window, cx: &mut Context<Self>) {
+        // The address is remembered for the next start.
+        let mut kept = browser.read(cx).url_to_keep(cx);
+        cx.observe(browser, move |_, browser, cx| {
+            let now = browser.read(cx).url_to_keep(cx);
+            if now != kept {
+                kept = now;
+                cx.emit(EditorEvent::Changed);
+            }
+        })
+        .detach();
         cx.subscribe_in(browser, window, move |this, browser, event: &BrowserEvent, window, cx| match event {
             BrowserEvent::NewTab(url) => this.new_browser_tab(url.clone(), window, cx),
             BrowserEvent::AddToClaude(captures) => cx.emit(EditorEvent::AddToClaude(captures.clone())),

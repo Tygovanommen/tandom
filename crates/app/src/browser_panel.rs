@@ -494,6 +494,9 @@ pub struct BrowserPanel {
     address: Entity<InputState>,
     /// The webview is mounted (shown in place of the empty state) once a URL has been requested.
     loaded: bool,
+    /// A tab from the last run whose page is not loaded yet: its address, loaded when the tab is
+    /// first shown or an agent uses it ([`Self::load_waiting`]).
+    waiting: Option<String>,
     is_loading: bool,
     /// Counts the loads, so the progress bar of each starts at its own beginning.
     loads: usize,
@@ -685,6 +688,7 @@ impl BrowserPanel {
             native,
             address,
             loaded: false,
+            waiting: None,
             is_loading: false,
             loads: 0,
             spin: ui::Spin::default(),
@@ -714,6 +718,31 @@ impl BrowserPanel {
         }
     }
 
+    /// A tab from the last run: shows its address, and loads it once the tab is looked at. A start
+    /// with many tabs would load them all at once otherwise.
+    pub fn restore(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.address.update(cx, |input, cx| input.set_value(url.clone(), window, cx));
+        // SAFETY: a freshly built Foundation object used only for this call.
+        self.host = NSURL::URLWithString(&NSString::from_str(&url)).and_then(|url| url.host()).map(|host| host.to_string());
+        self.waiting = Some(url);
+        cx.notify();
+    }
+
+    /// Loads the page of a restored tab, when that did not happen yet; whether it does now.
+    pub fn load_waiting(&mut self, cx: &mut Context<Self>) -> bool {
+        let waits = self.waiting.is_some();
+        if waits {
+            self.navigate(cx);
+        }
+        waits
+    }
+
+    /// The address to open this tab with at the next start; `None` for a tab without a page, and
+    /// for one that only exists in this run (`about:blank`, `blob:`, an extension's own page).
+    pub fn url_to_keep(&self, cx: &App) -> Option<String> {
+        self.url(cx).filter(|url| can_keep(url))
+    }
+
     /// What the tab shows: the page title, else the host, else "Browser".
     pub fn tab_title(&self) -> SharedString {
         self.page_title.clone().or_else(|| self.host.clone()).unwrap_or_else(|| "Browser".into()).into()
@@ -735,7 +764,7 @@ impl BrowserPanel {
         shown
             .filter(|s| !s.is_empty())
             .or_else(typed)
-            .filter(|_| self.loaded)
+            .filter(|_| self.loaded || self.waiting.is_some())
     }
 
     /// The page shown, without the part after `#`.
@@ -788,6 +817,7 @@ impl BrowserPanel {
     }
 
     fn navigate(&mut self, cx: &mut Context<Self>) {
+        self.waiting = None;
         let typed = self.address.read(cx).value().trim().to_string();
         if typed.is_empty() {
             return;
@@ -1451,6 +1481,15 @@ impl BrowserPanel {
             _ => return false,
         }
         true
+    }
+}
+
+/// Whether a tab with this address can be opened again in another run.
+fn can_keep(url: &str) -> bool {
+    match tandom_core::dev_server::split_scheme(url) {
+        Some((scheme, _)) => ["http", "https", "file"].iter().any(|kept| scheme.eq_ignore_ascii_case(kept)),
+        // typed without one ("localhost:3000"), and not loaded far enough to have got it
+        None => !["about:", "data:", "blob:", "javascript:"].iter().any(|scheme| url.starts_with(scheme)),
     }
 }
 
@@ -2214,6 +2253,7 @@ impl BrowserDelegate {
 
 impl Render for BrowserPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_waiting(cx);
         let nav = |id: &'static str, icon: &'static str, enabled: bool| {
             let name = match id {
                 "browser-back" => "Back",
@@ -2625,7 +2665,17 @@ impl Render for BrowserPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{download_name, fetch_favicon, is_flat_png, page_name, page_report, PageState, Picked};
+    use super::{can_keep, download_name, fetch_favicon, is_flat_png, page_name, page_report, PageState, Picked};
+
+    #[test]
+    fn only_pages_that_can_be_opened_again_are_kept() {
+        for url in ["http://localhost:3000/a", "https://example.com/?next=blob:x", "localhost:5173", "app.test/login?to=http://x", "file:///t/a.pdf"] {
+            assert!(can_keep(url), "{url}");
+        }
+        for url in ["about:blank", "blob:http://localhost/1-2", "data:text/html,hi", "webkit-extension://abc/popup.html"] {
+            assert!(!can_keep(url), "{url}");
+        }
+    }
 
     #[test]
     fn a_download_gets_a_plain_visible_name() {

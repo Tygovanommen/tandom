@@ -435,9 +435,11 @@ impl Shell {
             }
         });
         let app_tools = crate::app_tools::start(window, cx);
-        // Every way out (Quit, an update, the Dock, logging out) keeps what was not sent.
+        // Every way out (Quit, an update, the Dock, logging out) keeps what was not sent and the
+        // open tabs.
         cx.on_app_quit(|this, cx| {
             this.save_drafts(cx);
+            this.save_tabs(cx);
             async {}
         })
         .detach();
@@ -856,15 +858,8 @@ impl Shell {
             }),
         ];
 
-        // Tabs from the last run. Files that are gone show their error in the tab; skip them.
-        editor.update(cx, |pane, cx| {
-            for file in &saved.files {
-                pane.open(file.clone(), None, false, window, cx);
-            }
-            if let Some(active) = &saved.active {
-                pane.activate_path(active, window, cx);
-            }
-        });
+        // Tabs from the last run.
+        editor.update(cx, |pane, cx| pane.restore(&saved, window, cx));
         TicketView { ticket: ticket.clone(), files, editor, claude, terminal, git, _subscriptions: subscriptions }
     }
 
@@ -2060,17 +2055,40 @@ impl Shell {
         let Some(view) = self.views.get(dir) else {
             return;
         };
-        let editor = view.editor.read(cx);
-        let ui = TicketUi {
-            files: editor.open_paths(),
-            active: editor.active_file(),
-            dirs: view.files.read(cx).expanded_dirs(),
-        };
+        let ui = Self::ticket_ui(view, cx);
         if self.ui_state.get(dir) == Some(&ui) {
             return;
         }
         self.ui_state.insert(dir.to_path_buf(), ui);
         self.save_ui_state(cx);
+    }
+
+    fn ticket_ui(view: &TicketView, cx: &App) -> TicketUi {
+        let editor = view.editor.read(cx);
+        let (views, active_view) = editor.views_to_keep(cx);
+        TicketUi {
+            files: editor.open_paths(),
+            active: editor.active_file(),
+            views,
+            active_view,
+            dirs: view.files.read(cx).expanded_dirs(),
+        }
+    }
+
+    /// Writes the tabs of every worktree as they are now: [`Self::save_ui_state`] waits a moment,
+    /// and the app is about to be gone. Blocks.
+    fn save_tabs(&mut self, cx: &App) {
+        // not read yet: what is in the file is still to be put back
+        if !self.loaded {
+            return;
+        }
+        for (dir, view) in &self.views {
+            self.ui_state.insert(dir.clone(), Self::ticket_ui(view, cx));
+        }
+        self.ui_save = None;
+        if let Err(message) = ui_state::save(&self.ui_state) {
+            tandom_core::log::error(&format!("saving the open tabs: {message}"));
+        }
     }
 
     fn save_ui_state(&mut self, cx: &mut Context<Self>) {
@@ -2175,6 +2193,7 @@ impl Shell {
         if unsaved.is_empty() && running.is_empty() {
             // closing the window drops the shell before the app quits
             self.save_drafts(cx);
+            self.save_tabs(cx);
             return true;
         }
         // Cmd+Q again while it asks

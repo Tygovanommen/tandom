@@ -160,6 +160,8 @@ async fn look_at_page(editor: &Entity<EditorPane>, cx: &mut AsyncWindowContext) 
         return Err("Open the page in a browser tab first.".into());
     };
     cx.update(|window, cx| editor.update(cx, |editor, cx| editor.show_browser_tab(number, window, cx))).map_err(gone)?;
+    // a tab from the last run that nobody looked at yet, in a worktree that is not on screen
+    browser.update(cx, |browser, cx| browser.load_waiting(cx));
     let timer = cx.background_executor().clone();
     timer.timer(DRAW).await;
     let mut waited = Duration::ZERO;

@@ -1,10 +1,11 @@
-//! What the window remembers per ticket besides `AppState`: the open editor tabs, the active
-//! one and the open folders of the tree. Kept in its own small file next to the app state
+//! What the window remembers per ticket besides `AppState`: the open tabs (files, web pages,
+//! pictures and PDFs), the active one and the open folders of the tree. Kept in its own small file next to the app state
 //! (`<config dir>/tandom/ui-state.txt`) because `AppState` has no place for it.
 //!
-//! The format is one record per line, `kind<TAB>path`, where a `ticket` line starts a ticket
-//! and the `file`, `active` and `dir` lines after it belong to it. Paths that contain a tab or
-//! a line break are left out. Reading and writing go through `tandom_core::api` (blocking: call
+//! The format is one record per line, `kind<TAB>value`, where a `ticket` line starts a ticket
+//! and the lines after it belong to it: `file`, `active` and `dir` with a path, `page` with an
+//! address, `view` with the path of a picture or PDF. A `front` line after a `page` or `view`
+//! says that tab is the active one. Values that contain a tab or a line break are left out. Reading and writing go through `tandom_core::api` (blocking: call
 //! from the background executor).
 
 use std::collections::BTreeMap;
@@ -12,10 +13,23 @@ use std::path::{Path, PathBuf};
 
 use tandom_core::api::{self, AppState};
 
+/// A tab after the files that comes back at the next start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedView {
+    /// A browser tab, by its address.
+    Page(String),
+    /// A picture or a PDF.
+    File(PathBuf),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TicketUi {
     pub files: Vec<PathBuf>,
+    /// The active tab, when it is a file.
     pub active: Option<PathBuf>,
+    pub views: Vec<SavedView>,
+    /// The active tab, when it is one of `views`: its index.
+    pub active_view: Option<usize>,
     pub dirs: Vec<PathBuf>,
 }
 
@@ -32,7 +46,8 @@ pub fn load() -> UiState {
 
 /// Writes the file. The folder is created by saving the app state, which always comes first.
 pub fn save(state: &UiState) -> Result<(), String> {
-    api::write_text(&file(), &format(state))
+    // addresses can hold what is nobody else's business
+    tandom_core::files::write_private(&file(), &format(state))
 }
 
 fn usable(path: &Path) -> Option<&str> {
@@ -41,16 +56,19 @@ fn usable(path: &Path) -> Option<&str> {
 
 pub fn format(state: &UiState) -> String {
     let mut out = String::new();
-    let mut line = |kind: &str, path: &Path| {
-        if let Some(path) = usable(path) {
+    // Says whether it was written.
+    let mut line = |kind: &str, value: &Path| match usable(value) {
+        Some(value) => {
             out.push_str(kind);
             out.push('\t');
-            out.push_str(path);
+            out.push_str(value);
             out.push('\n');
+            true
         }
+        None => false,
     };
     for (ticket, ui) in state {
-        if usable(ticket).is_none() || (ui.files.is_empty() && ui.dirs.is_empty()) {
+        if usable(ticket).is_none() || (ui.files.is_empty() && ui.views.is_empty() && ui.dirs.is_empty()) {
             continue;
         }
         line("ticket", ticket);
@@ -59,6 +77,15 @@ pub fn format(state: &UiState) -> String {
         }
         if let Some(active) = &ui.active {
             line("active", active);
+        }
+        for (ix, view) in ui.views.iter().enumerate() {
+            let written = match view {
+                SavedView::Page(url) => line("page", Path::new(url)),
+                SavedView::File(path) => line("view", path),
+            };
+            if written && ui.active_view == Some(ix) {
+                line("front", Path::new("yes"));
+            }
         }
         for dir in &ui.dirs {
             line("dir", dir);
@@ -89,6 +116,9 @@ pub fn parse(text: &str) -> UiState {
         match kind {
             "file" => ui.files.push(path),
             "active" => ui.active = Some(path),
+            "page" => ui.views.extend(path.to_str().map(|url| SavedView::Page(url.to_string()))),
+            "view" => ui.views.push(SavedView::File(path)),
+            "front" => ui.active_view = ui.views.len().checked_sub(1),
             "dir" => ui.dirs.push(path),
             _ => {}
         }
@@ -98,7 +128,7 @@ pub fn parse(text: &str) -> UiState {
 
 #[cfg(test)]
 mod tests {
-    use super::{format, parse, TicketUi, UiState};
+    use super::{format, parse, SavedView, TicketUi, UiState};
     use std::path::PathBuf;
 
     #[test]
@@ -110,6 +140,7 @@ mod tests {
                 files: vec!["/p/acme/LOGIN-42/backend/a b.php".into(), "/p/acme/LOGIN-42/frontend/x.vue".into()],
                 active: Some("/p/acme/LOGIN-42/frontend/x.vue".into()),
                 dirs: vec!["/p/acme/LOGIN-42/backend/app".into()],
+                ..TicketUi::default()
             },
         );
         state.insert(PathBuf::from("/p/chat/main"), TicketUi { dirs: vec!["/p/chat/main/src".into()], ..TicketUi::default() });
@@ -128,5 +159,28 @@ mod tests {
         let mut odd = UiState::new();
         odd.insert(PathBuf::from("/t"), TicketUi { files: vec!["/t/a\tb".into(), "/t/ok".into()], ..TicketUi::default() });
         assert_eq!(parse(&format(&odd))[&PathBuf::from("/t")].files, vec![PathBuf::from("/t/ok")]);
+    }
+
+    #[test]
+    fn pages_and_pictures_come_back_in_order() {
+        let page = |url: &str| SavedView::Page(url.into());
+        let mut state = UiState::new();
+        let mut ui = TicketUi {
+            views: vec![page("http://localhost:3000/a?b=c#d"), SavedView::File("/t/logo a.png".into()), page("https://example.com/")],
+            active_view: Some(1),
+            ..TicketUi::default()
+        };
+        // Tabs alone are enough to write a ticket.
+        state.insert(PathBuf::from("/t"), ui.clone());
+        assert_eq!(parse(&format(&state)), state);
+
+        // A tab that can not be stored does not move the mark to another one.
+        ui.views.insert(0, page("http://x/a\tb"));
+        ui.active_view = Some(2);
+        let mut odd = UiState::from([(PathBuf::from("/t"), ui.clone())]);
+        assert_eq!(parse(&format(&odd)), state);
+        ui.active_view = Some(0);
+        odd.insert(PathBuf::from("/t"), ui);
+        assert_eq!(parse(&format(&odd))[&PathBuf::from("/t")].active_view, None);
     }
 }

@@ -19,6 +19,7 @@ mod checks_view;
 mod claude_panel;
 mod clone_dialog;
 mod collapse;
+mod colour_picker;
 mod commit_panel;
 mod conflicts_dialog;
 mod diagnostics;

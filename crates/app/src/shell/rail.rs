@@ -14,6 +14,7 @@ use tandom_core::api::Workspace;
 use crate::access::Explained as _;
 use super::title_bar::badge;
 use super::{BottomTool, Menu, Shell};
+use crate::colour_picker::{ColourPicked, ColourPicker};
 use crate::theme::px;
 use crate::theme::{self, WorkspaceAccent};
 use crate::{assets, ui};
@@ -113,6 +114,7 @@ impl Shell {
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         this.rail_hover = None;
+                        this.rail_picker = None;
                         this.menu = Some(Menu::RailContext { rail, at: event.position });
                         cx.notify();
                     }),
@@ -319,22 +321,46 @@ impl Shell {
         )
     }
 
+    /// Folds the colour picker in the right-click menu of a badge out, or in again.
+    fn toggle_rail_picker(&mut self, ws_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.rail_picker.take().is_some() {
+            return;
+        }
+        let Some(root) = self.workspaces.get(ws_ix).map(|ws| ws.root.clone()) else {
+            return;
+        };
+        let colour = self.workspace_accent(ws_ix).picked();
+        let picker = cx.new(|cx| ColourPicker::new(colour, window, cx));
+        let picked = cx.subscribe(&picker, move |this, _, ColourPicked(colour), cx| {
+            // the list may have changed since
+            if let Some(ws_ix) = this.workspaces.iter().position(|ws| ws.root == root) {
+                this.set_workspace_colour(ws_ix, &theme::hex(*colour), cx);
+            }
+        });
+        self.rail_picker = Some((picker, picked));
+    }
+
     /// The right-click menu of a badge.
     pub(super) fn render_rail_menu(&self, rail: usize, at: Point<Pixels>, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let ws_ix = *self.rail_workspaces().get(rail)?;
         let ws = self.workspaces.get(ws_ix)?;
         let view = cx.entity();
-        let colours = ui::colour_dots("rail-colour", self.workspace_accent(ws_ix).name, move |name, _, cx| {
+        let pick = move |name: &'static str, _: &mut Window, cx: &mut App| {
             view.update(cx, |this, cx| {
                 this.close_menu(cx);
                 this.set_workspace_colour(ws_ix, name, cx);
             })
-        });
+        };
+        let view = cx.entity();
+        let custom = move |window: &mut Window, cx: &mut App| view.update(cx, |this, cx| this.toggle_rail_picker(ws_ix, window, cx));
+        let colours = ui::colour_dots("rail-colour", self.workspace_accent(ws_ix), pick, custom);
         let menu = ui::popup()
             .w(px(220.))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_menu(cx)))
             .child(ui::menu_title(ws.name.clone()))
             .child(colours.px(px(6.)).pb(px(2.)))
+            .children(self.rail_picker.as_ref().map(|(picker, _)| div().px(px(10.)).py(px(8.)).child(picker.clone())))
             .child(ui::menu_separator())
             .when(Self::can_edit_workspace(ws), |menu| {
                 menu.child(

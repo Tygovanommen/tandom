@@ -270,7 +270,7 @@ pub fn brighten(color: Hsla, factor: f32) -> Hsla {
 /// The colour that marks one workspace: its rail badge, tab underlines and primary buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceAccent {
-    /// What the picker calls it, and how a picked one is saved.
+    /// What the picker calls it, and how a picked one is saved ([`WorkspaceAccent::saved`]).
     pub name: &'static str,
     /// Underlines, rings, primary buttons. 0xRRGGBB.
     pub color: u32,
@@ -278,7 +278,43 @@ pub struct WorkspaceAccent {
     pub badge_fg: u32,
 }
 
-/// The colours a workspace can have.
+/// The name of every [`WorkspaceAccent::custom`].
+const CUSTOM: &str = "Custom";
+
+/// `color` as "#rrggbb".
+pub fn hex(color: u32) -> String {
+    format!("#{color:06x}")
+}
+
+/// Reads "#rrggbb", also without the "#".
+pub fn parse_hex(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    let valid = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    valid.then(|| u32::from_str_radix(digits, 16).ok()).flatten()
+}
+
+fn channels(color: u32) -> [f32; 3] {
+    [16, 8, 0].map(|shift| ((color >> shift) & 0xff) as f32 / 255.)
+}
+
+/// `color` with `part` (0 to 1) of `other` in it.
+fn mix(color: u32, other: u32, part: f32) -> u32 {
+    let (from, to) = (channels(color), channels(other));
+    (0..3).fold(0, |mixed, ix| mixed << 8 | ((from[ix] + (to[ix] - from[ix]) * part.min(1.)) * 255.).round() as u32)
+}
+
+/// How well two colours can be told apart, from 1 to 21 (the contrast ratio of WCAG).
+fn contrast(a: u32, b: u32) -> f32 {
+    let luminance = |color: u32| {
+        let [r, g, b] = channels(color).map(|c| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The colours a workspace can have without making one.
 pub const ACCENTS: &[WorkspaceAccent] = &[
     WorkspaceAccent { name: "Amber", color: AMBER, badge_bg: AMBER, badge_fg: ON_ACCENT },
     WorkspaceAccent { name: "Violet", color: 0xb9a5f5, badge_bg: 0x2a2440, badge_fg: 0xb9a5f5 },
@@ -292,9 +328,33 @@ impl WorkspaceAccent {
     pub fn for_index(index: usize) -> WorkspaceAccent {
         ACCENTS[index % ACCENTS.len()]
     }
-    /// The accent called `name`; `None` for one that does not exist.
+    /// The accent that was saved as `name`: one of [`ACCENTS`], or a hex code for a colour of the
+    /// user's own. `None` for one that does not exist.
     pub fn named(name: &str) -> Option<WorkspaceAccent> {
-        ACCENTS.iter().copied().find(|accent| accent.name == name)
+        ACCENTS.iter().copied().find(|accent| accent.name == name).or_else(|| parse_hex(name).map(WorkspaceAccent::custom))
+    }
+    /// A colour of the user's own. The badge has exactly that colour; lines and buttons a lighter
+    /// one when it would be hard to see on a panel, or under the dark text of a button.
+    pub fn custom(color: u32) -> WorkspaceAccent {
+        let badge_fg = if contrast(color, ON_ACCENT) >= contrast(color, WHITE) { ON_ACCENT } else { WHITE };
+        let mut line = color;
+        let mut white = 0.;
+        while contrast(line, PANEL) < 4.5 {
+            white += 0.02;
+            line = mix(color, 0xffffff, white);
+        }
+        WorkspaceAccent { name: CUSTOM, color: line, badge_bg: color, badge_fg }
+    }
+    pub fn is_custom(&self) -> bool {
+        self.name == CUSTOM
+    }
+    /// The colour as it was picked, 0xRRGGBB.
+    pub fn picked(&self) -> u32 {
+        if self.is_custom() { self.badge_bg } else { self.color }
+    }
+    /// How it is saved; [`WorkspaceAccent::named`] reads it back.
+    pub fn saved(&self) -> String {
+        if self.is_custom() { hex(self.badge_bg) } else { self.name.to_string() }
     }
     pub fn color(&self) -> Hsla {
         hsla(self.color)
@@ -506,4 +566,40 @@ pub fn set_active_accent(accent: WorkspaceAccent, cx: &mut App) {
 /// The accent of the workspace on screen; amber before any workspace is shown.
 pub fn active_accent(cx: &App) -> WorkspaceAccent {
     cx.try_global::<ActiveAccent>().map(|a| a.0).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{contrast, parse_hex, WorkspaceAccent, ACCENTS, ON_ACCENT, PANEL};
+
+    #[test]
+    fn a_saved_accent_is_read_back() {
+        for accent in ACCENTS.iter().copied().chain([WorkspaceAccent::custom(0x0a1b2c)]) {
+            assert_eq!(WorkspaceAccent::named(&accent.saved()), Some(accent));
+        }
+        assert_eq!(WorkspaceAccent::custom(0x0a1b2c).saved(), "#0a1b2c");
+        assert_eq!(WorkspaceAccent::named("Mauve"), None);
+    }
+
+    #[test]
+    fn only_whole_hex_codes_are_colours() {
+        assert_eq!(parse_hex(" #E2a53A "), Some(0xe2a53a));
+        assert_eq!(parse_hex("e2a53a"), Some(0xe2a53a));
+        for text in ["", "#", "#e2a", "#e2a53", "#e2a53a0", "#+2a53a", "ééé"] {
+            assert_eq!(parse_hex(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn every_custom_colour_can_be_read() {
+        for color in [0x000000, 0xffffff, 0x000080, 0xff0000, 0x808080, 0x1e1f22, 0xffff00, 0x5b21b6] {
+            let accent = WorkspaceAccent::custom(color);
+            assert_eq!(accent.badge_bg, color);
+            assert!(contrast(accent.badge_bg, accent.badge_fg) >= 4., "initials on {color:06x}");
+            assert!(contrast(accent.color, PANEL) >= 4.5, "line of {color:06x}");
+            assert!(contrast(accent.color, ON_ACCENT) >= 4.5, "button of {color:06x}");
+        }
+        // one that is light enough stays as it is
+        assert_eq!(WorkspaceAccent::custom(0xffcc00).color, 0xffcc00);
+    }
 }

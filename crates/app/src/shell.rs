@@ -42,6 +42,7 @@ use tandom_core::drafts::{self, DraftPrompt, Drafts, SessionDraft};
 use crate::theme::px;
 use crate::claude_contract::{AgentTask, Capture, ClaudePanelEvent, PanelContext};
 use crate::collapse::{PanelSlide, SidePanel};
+use crate::colour_picker::ColourPicker;
 use crate::claude_panel::{Beside, ClaudePanel};
 use crate::diff_view::DiffView;
 use crate::editor_pane::{EditorEvent, EditorPane};
@@ -278,6 +279,8 @@ pub struct Shell {
     menu: Option<Menu>,
     /// The menu a click outside just closed, so the click on its own button does not reopen it.
     menu_closed: Option<(Menu, Instant)>,
+    /// The colour picker folded out in the right-click menu of a rail badge.
+    rail_picker: Option<(Entity<ColourPicker>, Subscription)>,
     /// The background tasks as last drawn in the title bar; see `background_tasks_changed`.
     tasks_drawn: std::cell::RefCell<Vec<background_tasks::Mark>>,
     /// Files and editor | Claude, above the terminal.
@@ -470,6 +473,7 @@ impl Shell {
             statuses: HashMap::new(),
             menu: None,
             menu_closed: None,
+            rail_picker: None,
             tasks_drawn: Default::default(),
             columns: cx.new(|_| ResizableState::default()),
             work_columns: cx.new(|_| ResizableState::default()),
@@ -1758,7 +1762,7 @@ impl Shell {
             folder: ws.folder,
             repos: ws.tickets.iter().find(|t| t.is_main).map(|t| t.repos.iter().map(|r| r.name.clone()).collect()).unwrap_or_default(),
             issue_url: ws.issue_url.clone(),
-            colour: theme::active_accent(cx).name,
+            colour: theme::active_accent(cx),
         });
         dialog.update(cx, |dialog, cx| dialog.set_open_workspace(open, cx));
         self.settings_dialog = Some(dialog.downgrade());
@@ -1954,8 +1958,8 @@ impl Shell {
         picked.unwrap_or_else(|| WorkspaceAccent::for_index(ws_ix))
     }
 
-    /// Another colour for a workspace, picked in Settings or from its badge's right-click menu:
-    /// saved, and shown everywhere at once.
+    /// Another colour for a workspace, picked in Settings or from its badge's right-click menu
+    /// (`name` as in [`WorkspaceAccent::named`]): saved, and shown everywhere at once.
     fn set_workspace_colour(&mut self, ws_ix: usize, name: &str, cx: &mut Context<Self>) {
         let is_active = self.active_workspace().is_some_and(|(ix, _)| ix == ws_ix);
         let Some((accent, ws)) = WorkspaceAccent::named(name).zip(self.workspaces.get(ws_ix)) else {
@@ -2383,6 +2387,7 @@ impl Shell {
     }
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.rail_picker = None;
         if let Some(menu) = self.menu.take() {
             self.menu_closed = Some((menu, Instant::now()));
             cx.notify();

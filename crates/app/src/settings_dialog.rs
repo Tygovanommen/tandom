@@ -29,6 +29,7 @@ use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, 
 use crate::access::{self, Explained as _};
 use crate::theme::px;
 use crate::claude_panel::{logic, provider_mark};
+use crate::colour_picker::{ColourPicked, ColourPicker};
 use crate::jira_page::{JiraPage, JiraPageEvent};
 use crate::keys_page::{KeysPage, KeysPageEvent};
 use crate::sign_in::{SignInEvent, SignInView};
@@ -53,8 +54,8 @@ pub enum SettingsEvent {
     /// "Edit workspace…" was clicked: close Settings and open the Edit workspace dialog of the
     /// open workspace (its repos, their setup commands, the issue tracker link).
     EditWorkspace,
-    /// A colour was picked for the open workspace, by name ([`theme::WorkspaceAccent::named`]).
-    WorkspaceColour(&'static str),
+    /// A colour was picked for the open workspace: its name or hex code ([`theme::WorkspaceAccent::named`]).
+    WorkspaceColour(String),
     /// Signed in, out or to another git account: ask about pull requests again.
     GitAccounts,
     /// The issues of the open workspace are on this Jira site.
@@ -69,8 +70,7 @@ pub struct OpenWorkspace {
     /// Its repos' names, in config order.
     pub repos: Vec<String>,
     pub issue_url: Option<String>,
-    /// The name of its colour.
-    pub colour: &'static str,
+    pub colour: theme::WorkspaceAccent,
 }
 
 /// The dialog's size; it shrinks with a small window.
@@ -375,6 +375,8 @@ pub struct SettingsDialog {
     /// The open workspace's repos, for the "This workspace" card; `None` when none is open or
     /// it has nothing to edit (a plain folder that is not a git checkout).
     open_workspace: Option<OpenWorkspace>,
+    /// The picker for a colour of the user's own, folded out below the open workspace's colours.
+    colour_picker: Option<(Entity<ColourPicker>, Subscription)>,
     general_instructions: Entity<TextareaState>,
     project_instructions: Entity<TextareaState>,
     commit_message_instructions: Entity<TextareaState>,
@@ -579,6 +581,7 @@ impl SettingsDialog {
             clis: Provider::ALL.into_iter().map(|provider| CliStatus { provider, installed: None, latest: None }).collect(),
             workspace: workspace.map(|(root, name, _)| (root, name)),
             open_workspace: None,
+            colour_picker: None,
             general_instructions,
             project_instructions,
             commit_message_instructions,
@@ -1579,19 +1582,43 @@ impl SettingsDialog {
         ]
     }
 
-    /// The colours the open workspace can have, a ring around the one it has.
-    fn colour_row(&self, current: &'static str, cx: &mut Context<Self>) -> AnyElement {
+    /// The colours the open workspace can have, a ring around the one it has, and the picker for
+    /// one of the user's own below them once it is folded out.
+    fn colour_row(&self, current: theme::WorkspaceAccent, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity();
-        let dots = ui::colour_dots("settings-colour", current, move |name, _, cx| {
+        let pick = move |name: &'static str, _: &mut Window, cx: &mut App| {
             view.update(cx, |this, cx| {
-                if let Some(open) = &mut this.open_workspace {
-                    open.colour = name;
-                }
-                cx.emit(SettingsEvent::WorkspaceColour(name));
-                cx.notify();
+                this.colour_picker = None;
+                this.set_colour(name.to_string(), cx);
             })
-        });
-        setting_row("Colour", "Marks the workspace in the rail and on the main button.", dots)
+        };
+        let view = cx.entity();
+        let custom = move |window: &mut Window, cx: &mut App| view.update(cx, |this, cx| this.toggle_colour_picker(window, cx));
+        let dots = ui::colour_dots("settings-colour", current, pick, custom);
+        let row = setting_row("Colour", "Marks the workspace in the rail and on the main button.", dots);
+        let picker = self.colour_picker.as_ref().map(|(picker, _)| div().flex().justify_end().px(px(14.)).pb(px(14.)).child(div().w(px(240.)).child(picker.clone())));
+        div().child(row).children(picker).into_any_element()
+    }
+
+    fn set_colour(&mut self, name: String, cx: &mut Context<Self>) {
+        if let Some((open, accent)) = self.open_workspace.as_mut().zip(theme::WorkspaceAccent::named(&name)) {
+            open.colour = accent;
+        }
+        cx.emit(SettingsEvent::WorkspaceColour(name));
+        cx.notify();
+    }
+
+    fn toggle_colour_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.colour_picker.take().is_some() {
+            return;
+        }
+        let Some(colour) = self.open_workspace.as_ref().map(|open| open.colour.picked()) else {
+            return;
+        };
+        let picker = cx.new(|cx| ColourPicker::new(colour, window, cx));
+        let picked = cx.subscribe(&picker, |this, _, ColourPicked(colour), cx| this.set_colour(theme::hex(*colour), cx));
+        self.colour_picker = Some((picker, picked));
     }
 
     // ----- git accounts -------------------------------------------------------------------------

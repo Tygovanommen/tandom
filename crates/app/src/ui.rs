@@ -571,29 +571,56 @@ pub fn menu_hint(text: impl Into<SharedString>) -> Div {
     div().flex_none().text_size(theme::font_small()).font_weight(FontWeight::NORMAL).text_color(theme::muted()).child(text.into())
 }
 
-/// The colours a workspace can have, a ring around the one called `current`; a click gives `pick`
-/// the name of the colour. The dots' ids are `<id>-<colour>`, in lower case.
-pub fn colour_dots(id: &'static str, current: &'static str, pick: impl Fn(&'static str, &mut Window, &mut App) + 'static) -> Div {
-    let pick = std::rc::Rc::new(pick);
-    div().flex().items_center().gap(px(4.)).children(theme::ACCENTS.iter().map(|accent| {
-        let name = accent.name;
-        let pick = pick.clone();
+/// The colours a workspace can have, a ring around the one that is `current`; a click gives `pick`
+/// the name of the colour. The last dot is for a colour of the user's own: a click runs `custom`,
+/// which folds the picker (`colour_picker.rs`) out or in. The dots' ids are `<id>-<colour>`, in
+/// lower case.
+pub fn colour_dots(
+    id: &'static str,
+    current: theme::WorkspaceAccent,
+    pick: impl Fn(&'static str, &mut Window, &mut App) + 'static,
+    custom: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
+    let pick = Rc::new(pick);
+    let dot = |name: &'static str, selected: bool| {
         clickable(SharedString::from(format!("{id}-{}", name.to_ascii_lowercase())))
             .flex()
             .items_center()
             .justify_center()
-            .role(Role::RadioButton)
-            .aria_label(name)
-            .aria_toggled((name == current).into())
             .size(px(26.))
             .rounded_full()
             .border_2()
-            .border_color(if name == current { theme::text() } else { gpui_kit::transparent_black() })
+            .border_color(if selected { theme::text() } else { gpui_kit::transparent_black() })
             .cursor_pointer()
+    };
+    let own = current.is_custom();
+    let last = dot("Custom", own)
+        .aria_label("Custom colour")
+        .aria_selected(own)
+        .explain("Custom colour")
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(18.))
+                .rounded_full()
+                .bg(if own { theme::hsla(current.picked()) } else { theme::border_popover() })
+                .child(glyph(assets::ICON_PLUS, px(10.), if own { current.badge_fg() } else { theme::text() })),
+        )
+        .on_click(move |_, window, cx| custom(window, cx));
+    let dots = theme::ACCENTS.iter().map(move |accent| {
+        let name = accent.name;
+        let pick = pick.clone();
+        dot(name, name == current.name)
+            .role(Role::RadioButton)
+            .aria_label(name)
+            .aria_toggled((name == current.name).into())
             .explain(name)
             .child(div().size(px(18.)).rounded_full().bg(accent.color()))
             .on_click(move |_, window, cx| pick(name, window, cx))
-    }))
+    });
+    div().flex().items_center().gap(px(4.)).children(dots).child(last)
 }
 
 /// A view with a right-click menu: what closes it (a click outside, a click on a row).

@@ -66,7 +66,7 @@ pub struct AppState {
     /// [`Workspace::root`]. Missing: no project instructions for that workspace.
     #[serde(deserialize_with = "lenient")]
     pub project_instructions: BTreeMap<String, String>,
-    /// The colour picked for a workspace, by name ("Violet"); same keys. Missing: the colour of
+    /// The colour picked for a workspace, by name ("Violet") or as "#rrggbb"; same keys. Missing: the colour of
     /// its place in the list.
     #[serde(deserialize_with = "lenient")]
     pub workspace_colours: BTreeMap<String, String>,

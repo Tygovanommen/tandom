@@ -569,22 +569,28 @@ impl MergeView {
                 tool("merge-next", assets::ICON_ARROW_DOWN, "Next conflict (F7)", !ready)
                     .when(ready, |b| b.on_click(cx.listener(|this, _, window, cx| this.step(true, window, cx)))),
             )
-            .child(div().ml(px(8.)).flex_none().text_color(theme::text_soft()).child(access::text("merge-summary", summary)))
+            // (asked to confirm, the question says how many are left)
+            .when(!self.confirm_apply, |bar| {
+                bar.child(div().ml(px(8.)).min_w_0().truncate().text_color(theme::text_soft()).child(access::text("merge-summary", summary)))
+            })
             .when_some(self.error.clone(), |bar, error| bar.child(div().ml(px(8.)).min_w_0().truncate().text_color(theme::red_text()).child(error)))
             .child(div().flex_1())
-            .child(
-                small("merge-accept-ours", "Accept Yours", busy)
-                    .explain("Resolve the whole file as your version has it")
-                    .when(!busy, |b| b.on_click(cx.listener(|this, _, _, cx| this.accept(MergeSide::Ours, cx)))),
-            )
-            .child(
-                small("merge-accept-theirs", "Accept Theirs", busy)
-                    .ml(px(6.))
-                    .explain("Resolve the whole file as the incoming version has it")
-                    .when(!busy, |b| b.on_click(cx.listener(|this, _, _, cx| this.accept(MergeSide::Theirs, cx)))),
-            )
+            // while Apply asks, its two answers take the room of these
+            .when(!self.confirm_apply, |bar| {
+                bar.child(
+                    small("merge-accept-ours", "Accept Yours", busy)
+                        .explain("Resolve the whole file as your version has it")
+                        .when(!busy, |b| b.on_click(cx.listener(|this, _, _, cx| this.accept(MergeSide::Ours, cx)))),
+                )
+                .child(
+                    small("merge-accept-theirs", "Accept Theirs", busy)
+                        .ml(px(6.))
+                        .explain("Resolve the whole file as the incoming version has it")
+                        .when(!busy, |b| b.on_click(cx.listener(|this, _, _, cx| this.accept(MergeSide::Theirs, cx)))),
+                )
+            })
             .when(self.confirm_apply, |bar| {
-                bar.child(div().flex_none().mr(px(8.)).text_color(theme::red_text()).child(format!(
+                bar.child(div().min_w_0().truncate().ml(px(8.)).mr(px(8.)).text_color(theme::red_text()).child(format!(
                     "{left} conflict{} not resolved",
                     if left == 1 { " is" } else { "s are" }
                 )))

@@ -7,11 +7,16 @@
 //! The result is edited as text in the window, so the chunks follow the edits ([`Merge::edited`]):
 //! an edit inside a chunk resizes it, an edit elsewhere becomes a chunk of its own, one across
 //! several chunks merges them. Outside the chunks all four texts have the same lines, which is
-//! what lets the three editors stay level.
+//! what lets the three editors stay level. A text that was there before (undo, redo) gets back the
+//! chunks it had then, with what was taken and what was still open.
 //!
 //! Pure computation: no git and no disk. Line numbers are 0-based; ranges are half-open.
 
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 use similar::{Algorithm, DiffOp, TextDiff};
@@ -104,6 +109,34 @@ pub struct Merge {
     pub ours: String,
     pub theirs: String,
     pub chunks: Vec<Chunk>,
+    seen: Seen,
+}
+
+/// The chunks each earlier result text had when it was left, by the hash of that text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Seen {
+    texts: HashMap<u64, Arc<Vec<Chunk>>>,
+    /// The last ones added: typing inside a line does not change them, so the texts share them.
+    last: Arc<Vec<Chunk>>,
+}
+
+impl Seen {
+    fn key(text: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn leave(&mut self, text: &str, chunks: &[Chunk]) {
+        if self.last.as_slice() != chunks {
+            self.last = Arc::new(chunks.to_vec());
+        }
+        self.texts.insert(Self::key(text), self.last.clone());
+    }
+
+    fn back_at(&self, text: &str) -> Option<Vec<Chunk>> {
+        self.texts.get(&Self::key(text)).map(|chunks| chunks.to_vec())
+    }
 }
 
 /// Both sets of changes to `base` in one text, or `None` when they clash (both changed the same
@@ -236,7 +269,7 @@ impl Merge {
         for line in &b[base_line..] {
             push_line(&mut result, line);
         }
-        (Merge { base: base.to_string(), ours: ours.to_string(), theirs: theirs.to_string(), chunks }, result)
+        (Merge { base: base.to_string(), ours: ours.to_string(), theirs: theirs.to_string(), chunks, seen: Seen::default() }, result)
     }
 
     /// Chunks with a side still to decide.
@@ -259,6 +292,7 @@ impl Merge {
         let Some(chunk) = self.chunks.get(ix).cloned() else {
             return result.to_string();
         };
+        self.seen.leave(result, &self.chunks);
         let other = match side {
             Side::Ours => Side::Theirs,
             Side::Theirs => Side::Ours,
@@ -316,6 +350,11 @@ impl Merge {
     pub fn edited(&mut self, old: &str, new: &str) {
         let (start, removed, added) = line_edit(old, new);
         if removed == 0 && added == 0 {
+            return;
+        }
+        self.seen.leave(old, &self.chunks);
+        if let Some(chunks) = self.seen.back_at(new) {
+            self.chunks = chunks;
             return;
         }
         let edit = start..start + removed;
@@ -511,6 +550,34 @@ mod tests {
         assert_eq!(merge.chunks[2].result, 7..8);
         // the rows still line up: the first chunk has 2 result lines against 1 on each side
         assert_eq!(merge.aligned_rows().skip(1).take(2).collect::<Vec<_>>(), [4, 7]);
+    }
+
+    #[test]
+    fn undo_and_redo_bring_the_chunks_back() {
+        let (mut merge, result) = Merge::new(BASE, "a\nO\nc\nd\ne\nf\ng\n", "a\nT\nc\nd\ne\nf\ng\n");
+        let first = merge.chunks.clone();
+        // typed where no side changed anything, and undone: no change is left
+        let typed = "a\nb\nc\nD\ne\nf\ng\n";
+        merge.edited(&result, typed);
+        assert_eq!(merge.chunks.len(), 2);
+        merge.edited(typed, &result);
+        assert_eq!(merge.chunks, first);
+        // a side taken, and undone: the conflict is open again; redo takes it again
+        let taken = merge.apply(&result, 0, Side::Ours);
+        merge.ignore(0, Side::Theirs);
+        assert_eq!(merge.unresolved(), 0);
+        merge.edited(&taken, &result);
+        assert_eq!(merge.chunks, first);
+        assert_eq!(merge.unresolved(), 1);
+        merge.edited(&result, &taken);
+        assert_eq!(merge.unresolved(), 0);
+        // typed over the conflict and lines around it, and undone
+        merge.edited(&taken, &result);
+        let over = "X\nd\ne\nf\ng\n";
+        merge.edited(&result, over);
+        assert_eq!(merge.unresolved(), 0);
+        merge.edited(over, &result);
+        assert_eq!(merge.chunks, first);
     }
 
     #[test]

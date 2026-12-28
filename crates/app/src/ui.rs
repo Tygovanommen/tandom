@@ -1020,35 +1020,27 @@ pub fn checkbox(id: impl Into<ElementId>, checked: bool, name: impl Into<SharedS
         .child(label)
 }
 
-/// The thin scrollbar of the brief: 10 px track, 4 px thumb, radius 5, no track colour.
+/// The scrollbar used everywhere: a 6 px thumb that grows to 8 px while the mouse is on it.
 /// Put it as the last child of a `relative()` parent of the scrolling element.
 pub fn scrollbar<H: ScrollbarHandle + Clone>(handle: &H, vertical: bool) -> Scrollbar {
-    thin(if vertical { Scrollbar::vertical(handle) } else { Scrollbar::horizontal(handle) })
+    slim_track(if vertical { Scrollbar::vertical(handle) } else { Scrollbar::horizontal(handle) })
 }
 
-fn thin(bar: Scrollbar) -> Scrollbar {
+/// The thumb (colours, sizes, the growing) stays the library's own, so it is the same as in the views
+/// that draw their own scrollbar (the chat, the read-only diff). Only the invisible track is narrower
+/// than its 16 px: 4 px inset and the 8 px thumb, so it covers less of the rows below it.
+fn slim_track(bar: Scrollbar) -> Scrollbar {
     bar.styles(|styles| {
-        let thumb = |color: u32| {
-            move |style: gpui_kit::component::scroll::ScrollbarThumbStyle| {
-                style.bg(theme::hsla(color)).width(px(4.)).inset(px(3.)).radius(px(5.))
-            }
-        };
-        styles
-            .track(|style| style.bg(gpui_kit::transparent_black()).width(px(10.)))
-            .track_hover(|style| style.bg(gpui_kit::transparent_black()).width(px(10.)))
-            .track_active(|style| style.bg(gpui_kit::transparent_black()).width(px(10.)))
-            .thumb(thumb(theme::SCROLL_THUMB))
-            .thumb_hover(thumb(theme::SCROLL_THUMB_HOVER))
-            .thumb_active(thumb(theme::SCROLL_THUMB_HOVER))
+        styles.track(|style| style.width(px(12.))).track_hover(|style| style.width(px(12.))).track_active(|style| style.width(px(12.)))
     })
 }
 
-/// Draws a code editor's scrollbars in the same thin style
+/// Draws a code editor's scrollbars in the same style
 /// (`editor_state.set_scrollbar_renderer(Some(ui::editor_scrollbars()))`).
 pub fn editor_scrollbars() -> gpui_kit::base::input::EditorScrollbarRenderer {
     std::rc::Rc::new(|context, _window, _cx| {
         let (axis, placement) = (context.axis(), context.placement());
-        thin(Scrollbar::new(&context).axis(axis).placement(placement)).into_any_element()
+        slim_track(Scrollbar::new(&context).axis(axis).placement(placement)).into_any_element()
     })
 }
 

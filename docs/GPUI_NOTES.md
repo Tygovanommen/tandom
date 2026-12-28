@@ -777,9 +777,9 @@ Found while building the real window (`crates/app/src/shell.rs` and friends). Al
 - **Resizable columns with gaps.** `h_resizable(..).with_state(&entity)` keeps sizes across renders;
   `.with_handle_appearance(Rc::new(|_, _, _| None))` hides the hairline; put half of the gap as
   padding inside each `resizable_panel()` so the invisible handle sits in the middle of the gap.
-- **Thin scrollbars.** `Scrollbar::vertical(&handle).styles(..)` (track and thumb width, inset,
-  radius) as the last child of a `relative()` parent; `UniformListScrollHandle` and `ScrollHandle`
-  both work. The code editor draws its own: give it ours with
+- **Scrollbars.** `ui::scrollbar(&handle, vertical)` (the library's 6 px thumb that grows to 8 px on
+  hover; a fixed width in `.styles(..)` for every state stops that animation) as the last child of a
+  `relative()` parent; `UniformListScrollHandle` and `ScrollHandle` both work. The code editor draws its own: give it ours with
   `editor_state.set_scrollbar_renderer(Some(ui::editor_scrollbars()))` (type in
   `gpui_kit::base::input`). `t.scrollbar_mode = ScrollbarMode::Always` keeps them visible.
 - **Dialogs.** The content is an entity (`dialog.child(entity.clone())`) that draws its own buttons,

@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::agent::Provider;
+use crate::sound::Sound;
 #[cfg(doc)]
 use crate::{agent::ClaudeEvent, api::load_folder, model::{Ticket, Workspace}};
 
@@ -238,6 +239,13 @@ pub struct ClaudeSettings {
     pub sound_done: bool,
     /// Play a sound when an agent needs an answer or a permission.
     pub sound_question: bool,
+    /// The name of the sound for [`Self::sound_done`]; `None` = the default. macOS only, see
+    /// [`crate::sound`].
+    #[serde(deserialize_with = "lenient")]
+    pub sound_done_name: Option<String>,
+    /// The name of the sound for [`Self::sound_question`]; `None` = the default.
+    #[serde(deserialize_with = "lenient")]
+    pub sound_question_name: Option<String>,
     /// Open a dev server an agent started (`npm run dev`, `php artisan serve`, ...) in a browser
     /// tab; see [`crate::dev_server`].
     pub open_dev_servers: bool,
@@ -281,6 +289,23 @@ pub struct ProviderDefaults {
 }
 
 impl ClaudeSettings {
+    /// The name of the sound the user chose for `sound`; `None` = the default.
+    pub fn sound_name(&self, sound: Sound) -> Option<&str> {
+        match sound {
+            Sound::Done => self.sound_done_name.as_deref(),
+            Sound::Question => self.sound_question_name.as_deref(),
+        }
+    }
+
+    /// Chooses the sound for `sound`. The default is stored as `None`.
+    pub fn set_sound_name(&mut self, sound: Sound, name: &str) {
+        let name = (name != sound.default_name()).then(|| name.to_string());
+        match sound {
+            Sound::Done => self.sound_done_name = name,
+            Sound::Question => self.sound_question_name = name,
+        }
+    }
+
     /// What new sessions of `provider` start with, as stored.
     pub fn defaults_for(&self, provider: Provider) -> ProviderDefaults {
         match provider {
@@ -357,6 +382,8 @@ impl Default for ClaudeSettings {
             permission_mode: "acceptEdits".into(),
             sound_done: true,
             sound_question: false,
+            sound_done_name: None,
+            sound_question_name: None,
             open_dev_servers: true,
             general_instructions: String::new(),
             commit_message_instructions: String::new(),
@@ -614,6 +641,22 @@ pub fn save_to(state: &AppState, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chosen_sounds() {
+        // a file from before the choice, and one with nonsense in it, give the defaults
+        for json in [r#"{"soundDone":true}"#, r#"{"soundDoneName":3}"#] {
+            let settings: ClaudeSettings = serde_json::from_str(json).unwrap();
+            assert_eq!(settings.sound_name(Sound::Done), None);
+        }
+        let mut settings = ClaudeSettings::default();
+        settings.set_sound_name(Sound::Question, "Tink");
+        assert_eq!((settings.sound_name(Sound::Done), settings.sound_name(Sound::Question)), (None, Some("Tink")));
+        let read: ClaudeSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(read, settings);
+        settings.set_sound_name(Sound::Question, "Funk");
+        assert_eq!(settings, ClaudeSettings::default());
+    }
 
     #[test]
     fn old_folder_is_moved_once() {

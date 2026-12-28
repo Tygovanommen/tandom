@@ -37,7 +37,7 @@
 //!   [`claude_permission_modes`], [`codex_permission_modes`], [`is_full_access`]),
 //!   [`api_key_in_env`], [`list_past_sessions`] ([`PastSession`]), [`load_past_transcript`]
 //!   ([`TranscriptItem`]).
-//! - **Sound**: [`play_sound`] ([`Sound`]).
+//! - **Sound**: [`play_sound`] ([`Sound`]), [`sound_choices`], [`sound_in_use`].
 //! - **Updates**: in [`crate::update`] (`check`, `download`, `install`, `relaunch_after_exit`).
 //! - **App state**: [`AppState`] (`file`, `load`, `save`), [`SessionInfo`], [`UiSettings`].
 //!
@@ -857,12 +857,27 @@ pub fn load_past_transcript(provider: Provider, cwd: &Path, id: &str) -> Vec<Tra
     }
 }
 
-pub use crate::sound::Sound;
+pub use crate::sound::{Sound, SoundChoices};
 
 /// Plays a short system sound without waiting for it. Never fails: when the platform has no
-/// player, nothing is heard.
-pub fn play_sound(sound: Sound) {
-    crate::sound::play(sound)
+/// player, nothing is heard. `chosen`: the user's choice ([`ClaudeSettings::sound_name`]).
+pub fn play_sound(sound: Sound, chosen: Option<&str>) {
+    crate::sound::play(sound, chosen)
+}
+
+/// The sounds to choose from; `None` where the sound cannot be chosen (Linux).
+pub fn sound_choices() -> Option<SoundChoices> {
+    crate::sound::choices()
+}
+
+/// The folder for the user's own sounds ([`SoundChoices::own`]), made when it is not there yet.
+pub fn own_sounds_dir() -> Result<PathBuf, String> {
+    crate::sound::make_own_dir().map_err(|e| e.to_string())
+}
+
+/// The name of what [`play_sound`] plays: `chosen`, or the default when that file is gone.
+pub fn sound_in_use(sound: Sound, chosen: Option<&str>) -> String {
+    crate::sound::name_in_use(sound, chosen)
 }
 
 #[cfg(test)]

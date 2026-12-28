@@ -1377,7 +1377,7 @@ impl Shell {
                 }
                 let took = Duration::from_secs(*seconds);
                 if let Some(sound) = crate::claude_panel::sound_for_turn(&self.state.claude, took, attention.is_some(), *stopped, watched) {
-                    api::play_sound(sound);
+                    api::play_sound(sound, self.state.claude.sound_name(sound));
                 }
                 if watched {
                     // In view: the tab needs no dot either.
@@ -1430,7 +1430,7 @@ impl Shell {
                     if let Some(sound) =
                         crate::claude_panel::sound_for_turn(&self.state.claude, Duration::ZERO, true, false, false)
                     {
-                        api::play_sound(sound);
+                        api::play_sound(sound, self.state.claude.sound_name(sound));
                     }
                 }
                 let turn = ClaudeTurn { dir, session: *session, session_title, watched };

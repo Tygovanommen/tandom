@@ -24,7 +24,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{FocusableExt as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, Account, Forge, ModelChoice, Provider, UiSettings};
+use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, Account, Forge, ModelChoice, Provider, Sound, UiSettings};
 
 use crate::access::{self, Explained as _};
 use crate::theme::px;
@@ -261,6 +261,9 @@ impl Page {
                 "Cards in the window",
                 "System notifications",
                 "Sounds",
+                "Choose a sound",
+                "Your own sounds",
+                "Custom sounds",
                 "Sound when done",
                 "Sound on a question",
                 "When it needs you",
@@ -385,6 +388,8 @@ pub struct SettingsDialog {
     /// until that host is asked again who is signed in.
     git_busy: Option<(usize, SharedString)>,
     git_error: Option<SharedString>,
+    /// Why the folder for the user's own sounds could not be made.
+    sounds_error: Option<SharedString>,
     #[cfg(target_os = "macos")]
     extensions: Entity<crate::extensions_page::ExtensionsPage>,
     jira: Entity<JiraPage>,
@@ -583,6 +588,7 @@ impl SettingsDialog {
             git_asked: false,
             git_busy: None,
             git_error: None,
+            sounds_error: None,
             #[cfg(target_os = "macos")]
             extensions,
             jira,
@@ -1783,6 +1789,29 @@ impl SettingsDialog {
     fn render_notifications(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let accent = theme::active_accent(cx).color();
         let card = |title, rows| card(title, &self.query, accent, rows);
+        let mut sounds = vec![
+            self.sound_row(
+                "settings-claude-sound-question",
+                Sound::Question,
+                self.claude.sound_question,
+                "When it needs you",
+                "A question, or a command to allow.",
+                |s| s.sound_question = !s.sound_question,
+                cx,
+            ),
+            self.sound_row(
+                "settings-claude-sound-done",
+                Sound::Done,
+                self.claude.sound_done,
+                "When it is done",
+                "",
+                |s| s.sound_done = !s.sound_done,
+                cx,
+            ),
+        ];
+        if cfg!(target_os = "macos") {
+            sounds.push(self.own_sounds_row(cx));
+        }
         vec![
             card(
                 "Where",
@@ -1805,28 +1834,76 @@ impl SettingsDialog {
                     ),
                 ],
             ),
-            card(
-                "Sound",
-                vec![
-                    self.claude_switch(
-                        "settings-claude-sound-question",
-                        self.claude.sound_question,
-                        "When it needs you",
-                        "A question, or a command to allow.",
-                        |s| s.sound_question = !s.sound_question,
-                        cx,
-                    ),
-                    self.claude_switch(
-                        "settings-claude-sound-done",
-                        self.claude.sound_done,
-                        "When it is done",
-                        "",
-                        |s| s.sound_done = !s.sound_done,
-                        cx,
-                    ),
-                ],
-            ),
+            card("Sound", sounds),
         ]
+    }
+
+    /// Where the user's own sounds go, with a button that opens that folder.
+    fn own_sounds_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = ui::button("settings-sounds-folder", "Open folder", ui::ButtonKind::Secondary, false).on_click(cx.listener(|this, _, _, cx| {
+            this.sounds_error = match api::own_sounds_dir() {
+                Ok(dir) => {
+                    cx.open_with_system(&dir);
+                    None
+                }
+                Err(error) => Some(format!("The folder could not be made: {error}").into()),
+            };
+            cx.notify();
+        }));
+        self.row_with_note(
+            "Your own sounds",
+            "Put .aiff, .wav or .caf files of up to 30 seconds in this folder. They then appear in the lists above.",
+            self.sounds_error.clone().map(|error| hint(error, theme::red_text())),
+            open,
+            cx,
+        )
+    }
+
+    /// A sound's switch, with the choice of which sound next to it while it is on. Choosing one
+    /// plays it. Where the sound cannot be chosen (Linux) it is a plain switch row.
+    #[allow(clippy::too_many_arguments)]
+    fn sound_row(
+        &self,
+        id: &'static str,
+        sound: Sound,
+        on: bool,
+        title: &'static str,
+        text: &'static str,
+        flip: fn(&mut ClaudeSettings),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !cfg!(target_os = "macos") {
+            return self.claude_switch(id, on, title, text, flip, cx);
+        }
+        let toggle = ui::toggle(id, on)
+            .aria_label(title)
+            .aria_description(text)
+            .on_click(cx.listener(move |this, _, _, cx| this.change_claude(flip, cx)));
+        let choice = on.then(|| {
+            let view = cx.entity();
+            let current = api::sound_in_use(sound, self.claude.sound_name(sound));
+            picker(SharedString::from(format!("{id}-name")), &format!("Sound, {title}"), current.clone())
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+                    let choices = api::sound_choices().unwrap_or_default();
+                    let item = |name: String| {
+                        let checked = current == name;
+                        PopupMenuItem::new(name.clone()).checked(checked).on_click(window.listener_for(
+                            &view,
+                            move |this: &mut SettingsDialog, _, _, cx| {
+                                this.change_claude(|s| s.set_sound_name(sound, &name), cx);
+                                api::play_sound(sound, Some(&name));
+                            },
+                        ))
+                    };
+                    let menu = choices.system.into_iter().fold(menu.scrollable(true), |menu, name| menu.item(item(name)));
+                    if choices.own.is_empty() {
+                        return menu;
+                    }
+                    let menu = menu.separator().label("Your sounds");
+                    choices.own.into_iter().fold(menu, |menu, name| menu.item(item(name)))
+                })
+        });
+        self.row(title, text, div().flex().items_center().gap(px(12.)).children(choice).child(toggle), cx)
     }
 
     /// The AI agents page: which agent new sessions use, a card per agent (its mark, how it

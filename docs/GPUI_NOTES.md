@@ -1259,7 +1259,7 @@ Several conversations per ticket: one `ClaudeSession` per conversation, each wit
 |---|---|
 | `AppState { projects_dir, open_tabs, active_tab, sessions, active_session }` | Stored as JSON. `sessions: BTreeMap<String, Vec<SessionInfo>>` and `active_session: BTreeMap<String, usize>` are keyed by `AppState::key(ticket_dir)`. |
 | `SessionInfo { id, title, model, resolved_model, effort, permission_mode }` | One conversation. `id: None` until the CLI reported it. `effort` starts as `ClaudeSettings::default_effort`; `permission_mode: None` follows `ClaudeSettings::permission_mode` (choosing the settings' mode in the composer clears it). Files without the two fields load them as `None`. |
-| `ClaudeSettings { connection, default_model, default_effort, permission_mode, sound_done, sound_question }` | `permission_mode` is the default for sessions without their own. |
+| `ClaudeSettings { connection, default_model, default_effort, permission_mode, sound_done, sound_question, sound_done_name, sound_question_name }` | `permission_mode` is the default for sessions without their own. |
 | `AppState::load() -> AppState` | Never fails; a missing or broken file gives the default. Old files (one session id per ticket) are read as a list of one. |
 | `state.save() -> Result<(), String>` | Writes `AppState::file()` in one step. |
 | `AppState::file() -> PathBuf` | `<OS config dir>/tandom/state.json`. |

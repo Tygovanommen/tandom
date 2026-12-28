@@ -37,6 +37,7 @@ mod image_view;
 mod isolate_dialog;
 mod jira_page;
 mod jira_picker;
+mod keep_awake;
 mod keys;
 mod keys_page;
 mod languages;

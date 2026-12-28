@@ -485,6 +485,12 @@ impl ClaudePanel {
         self.sessions.iter().any(|session| session.running)
     }
 
+    /// An agent works in one of the sessions and would stand still if the Mac went to sleep.
+    pub fn needs_awake(&self) -> bool {
+        let now = now_unix();
+        self.sessions.iter().any(|session| session.needs_awake(now))
+    }
+
     /// The sessions that quitting would stop, by the agent's name and their title: a turn runs, or
     /// a subagent or command it left in the background.
     pub fn busy_sessions(&self) -> Vec<(&'static str, SharedString)> {

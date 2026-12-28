@@ -346,7 +346,56 @@ impl Entered {
     }
 }
 
+/// How long after its last turn a session keeps the Mac awake for the commands it left running, in
+/// seconds: long enough for a build or a test run, while a dev server does not do so all night.
+const AWAKE_FOR_COMMANDS: u64 = 60 * 60;
+/// How far off the end of a usage limit may be to stay awake for it, in seconds: the 5-hour limit,
+/// not the weekly one.
+const AWAKE_FOR_LIMIT: u64 = 6 * 60 * 60;
+
+/// What decides whether a session keeps the Mac awake.
+#[derive(Clone, Copy, Default)]
+struct Awake {
+    /// A subagent runs.
+    subagents: bool,
+    /// A turn runs, the user's or one the CLI began.
+    turn: bool,
+    /// A call waits for the user.
+    waits_for_user: bool,
+    /// Commands or other tasks run on in the background.
+    tasks: bool,
+    /// Seconds since the last turn ended.
+    idle: Option<u64>,
+    /// Seconds until it goes on by itself after a usage limit.
+    goes_on_in: Option<u64>,
+}
+
+impl Awake {
+    fn needed(self) -> bool {
+        // others may work on while one call waits for the user
+        self.subagents
+            || (self.turn && !self.waits_for_user)
+            || (!self.turn && self.tasks && self.idle.is_some_and(|idle| idle < AWAKE_FOR_COMMANDS))
+            || self.goes_on_in.is_some_and(|left| left < AWAKE_FOR_LIMIT)
+    }
+}
+
 impl Session {
+    /// The agent works, or will by itself soon: the Mac should not go to sleep now (`now` in Unix
+    /// seconds). Not while all it does is wait for the user.
+    pub(super) fn needs_awake(&self, now: u64) -> bool {
+        let turn = self.running || self.agents.open_turns > 0;
+        Awake {
+            subagents: self.agents.running().any(|run| !run.shell),
+            turn,
+            waits_for_user: turn && self.waits_for_user(),
+            tasks: self.agents.busy(),
+            idle: self.ended.map(|ended| now.saturating_sub(ended)),
+            goes_on_in: self.limit.as_ref().filter(|limit| limit.go_on).map(|limit| limit.resets_at.saturating_sub(now)),
+        }
+        .needed()
+    }
+
     /// A call waits for the user: Allow or Deny, or the answer to a question.
     pub(super) fn waits_for_user(&self) -> bool {
         !self.asking.is_empty()
@@ -1086,7 +1135,7 @@ fn asking_row<'a>(items: &'a mut [Item], id: Option<&str>, is_same: impl Fn(&Too
 mod tests {
     use std::time::Instant;
 
-    use super::{asking_row, logic, push_call_row, ToolRow};
+    use super::{asking_row, logic, push_call_row, Awake, ToolRow, AWAKE_FOR_COMMANDS};
 
     fn row(name: &str, detail: &str, id: Option<&str>) -> ToolRow {
         ToolRow {
@@ -1110,6 +1159,23 @@ mod tests {
 
     /// Two calls at once: the permission of the first must not land on the second, or the user
     /// would allow another command than the card shows.
+    #[test]
+    fn the_mac_stays_awake_only_for_work() {
+        let idle = Awake { idle: Some(60), ..Awake::default() };
+        assert!(!Awake::default().needed() && !idle.needed());
+        let turn = Awake { turn: true, tasks: true, ..idle };
+        assert!(turn.needed());
+        // it waits for the user, unless a subagent works on
+        assert!(!Awake { waits_for_user: true, ..turn }.needed());
+        assert!(Awake { waits_for_user: true, subagents: true, ..turn }.needed());
+        // a build it left running, but not a dev server for ever
+        assert!(Awake { tasks: true, ..idle }.needed());
+        assert!(!Awake { tasks: true, idle: Some(AWAKE_FOR_COMMANDS), ..idle }.needed());
+        // the 5-hour limit, not the weekly one
+        assert!(Awake { goes_on_in: Some(5 * 3600), ..idle }.needed());
+        assert!(!Awake { goes_on_in: Some(3 * 86400), ..idle }.needed());
+    }
+
     #[test]
     fn a_question_goes_to_the_call_it_is_about() {
         let mut items = Vec::new();

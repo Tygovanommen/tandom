@@ -256,6 +256,8 @@ pub struct Shell {
     /// The last thing told to screen readers (`access::announce`).
     said: SharedString,
     state: AppState,
+    /// On while an agent works, when the setting is.
+    awake: crate::keep_awake::KeepAwake,
     ui_state: UiState,
     /// Unsent prompts of the last run, of the worktrees not opened yet in this one.
     drafts: Drafts,
@@ -425,6 +427,8 @@ impl Shell {
                     // for the same reason
                     this.recheck_shown(cx);
                 }
+                // Also for what no panel tells: it was closed, or its last command runs too long.
+                this.update_awake(cx);
                 // Keeps the background tasks dropdown's elapsed times ticking.
                 if !this.background_tasks(cx).is_empty() {
                     cx.notify();
@@ -447,6 +451,7 @@ impl Shell {
             areas: Areas::new(cx),
             said: SharedString::default(),
             state: AppState::default(),
+            awake: Default::default(),
             ui_state: UiState::new(),
             drafts: Drafts::new(),
             quit_asked: None,
@@ -846,6 +851,7 @@ impl Shell {
             cx.observe(&claude, {
                 let dir = dir.clone();
                 move |this, _, cx| {
+                    this.update_awake(cx);
                     let hidden = this.active.as_deref() != Some(dir.as_path());
                     if hidden && (this.state.agentic_mode || this.background_tasks_changed(cx)) {
                         cx.notify();
@@ -1687,6 +1693,13 @@ impl Shell {
         crate::updater::set_enabled(self.state.ui.check_updates, cx);
         tandom_core::links::set_enabled(self.state.ui.site_links);
         crate::keys::set(&self.state.ui.keys, cx);
+        self.update_awake(cx);
+    }
+
+    /// Keeps the Mac awake while an agent works in one of the open worktrees.
+    fn update_awake(&mut self, cx: &App) {
+        let on = self.state.ui.keep_awake && self.views.values().any(|view| view.claude.read(cx).needs_awake());
+        self.awake.set(on);
     }
 
     /// Ports and databases (workspace menu, a badge's right-click menu, New worktree): what new

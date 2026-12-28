@@ -286,6 +286,10 @@ impl Page {
                 "Sandbox",
                 "Dev servers",
                 "browser",
+                "Keep the Mac awake",
+                "Sleep",
+                "Lock screen",
+                "Battery",
             ],
             Page::Instructions => &[
                 "General instructions",
@@ -1826,7 +1830,7 @@ impl SettingsDialog {
     }
 
     /// The AI agents page: which agent new sessions use, a card per agent (its mark, how it
-    /// signs in, what a new session starts with) and dev servers. Every agent in
+    /// signs in, what a new session starts with), dev servers and sleep. Every agent in
     /// [`Provider::ALL`] gets its card; the instructions and the integrations are subpages.
     fn render_agents(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let accent = theme::active_accent(cx).color();
@@ -1851,6 +1855,20 @@ impl SettingsDialog {
                 "Open in a browser tab",
                 "When an agent starts a dev server, its page opens next to your files.",
                 |s| s.open_dev_servers = !s.open_dev_servers,
+                cx,
+            )],
+        ));
+        #[cfg(target_os = "macos")]
+        cards.push(card(
+            "Sleep",
+            &self.query,
+            accent,
+            vec![self.ui_switch(
+                "settings-keep-awake",
+                self.settings.keep_awake,
+                "Keep the Mac awake while an agent works",
+                "Also with the screen locked, and on battery. Closing the lid still puts it to sleep.",
+                |s| s.keep_awake = !s.keep_awake,
                 cx,
             )],
         ));

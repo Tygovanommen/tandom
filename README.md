@@ -106,6 +106,9 @@ MariaDB, PostgreSQL and SQLite on your own computer, also when they run in Docke
 - **Undo covers files, not everything.** Commits, a database and files that git ignores stay as they
   are. A turn can be undone for a week, also after a restart of Tandom. Files you edited in Tandom
   yourself while the agent worked are left out, unless the agent changed them too.
+- **Agents keep working when you lock your Mac.** It stays awake while one works, and goes to sleep as
+  usual once it is done or needs you. Closing the lid still puts it to sleep. Turn this off in
+  *Settings → AI agents*.
 - **Jira is optional.** Install it in *Settings → Extensions*. It then has its own page there, where
   you sign in to Jira Cloud with your email address and an API token; *New worktree* then has *Pick
   from Jira…*. That list starts with your open issues. Filter it by person, project, sprint or your

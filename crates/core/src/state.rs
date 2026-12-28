@@ -131,6 +131,8 @@ pub struct UiSettings {
     /// Start with the workspaces that were open ([`AppState::rail`]) instead of only the one that
     /// was on screen: a workspace then leaves the rail only when it is closed there.
     pub keep_workspaces: bool,
+    /// The Mac does not go to sleep by itself while an agent works, also with the screen locked.
+    pub keep_awake: bool,
     /// Settings → Extensions → Jira.
     pub jira: crate::jira::Settings,
     /// Settings → Keyboard shortcuts: the keys of the commands that do not have their default ones,
@@ -192,6 +194,7 @@ impl Default for UiSettings {
             links_in_app_browser: true,
             site_links: true,
             keep_workspaces: true,
+            keep_awake: true,
             jira: Default::default(),
             keys: BTreeMap::new(),
         }
@@ -779,6 +782,7 @@ mod tests {
             links_in_app_browser: false,
             site_links: false,
             keep_workspaces: false,
+            keep_awake: false,
             jira: crate::jira::Settings { sites: vec!["acme.atlassian.net".into()], views: [("/p/acme".into(), crate::jira::View { sprint: true, ..Default::default() })].into(), ..Default::default() },
             keys: BTreeMap::from([("save".to_string(), vec!["ctrl-alt-s".to_string()]), ("quit".to_string(), Vec::new())]),
         };

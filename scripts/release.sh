@@ -29,6 +29,8 @@ if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
   exit 1
 fi
 
+scripts/check-gpui-fix.py
+
 # Nothing else tests a release: CI does not run while the account is over its Actions limit.
 echo "Checking: clippy and the tests..."
 cargo clippy --quiet --locked --workspace --all-targets -- -D warnings || { echo "Clippy fails; nothing was released." >&2; exit 1; }

@@ -669,6 +669,8 @@ struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
+    /// Tandom: the last scene was not presented, as no drawable was free in time.
+    frame_late: bool,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
@@ -1186,6 +1188,7 @@ impl MacWindow {
                     cursor_visible,
                     frame_source,
                     renderer,
+                    frame_late: false,
                     request_frame_callback: None,
                     event_callback: None,
                     activate_callback: None,
@@ -2257,7 +2260,13 @@ impl PlatformWindow for MacWindow {
         let native_view_layout = native_views::plan_layout(&this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
-        this.renderer.draw(scene);
+        // Tandom: without a free drawable the scene is presented again on the next tick.
+        this.frame_late = !this.renderer.draw(scene);
+        if this.frame_late
+            && let Some(view_link) = &self.2
+        {
+            view_link.wake();
+        }
         drop(this);
         native_views::apply_layout(&self.0, native_view_layout);
     }
@@ -3747,10 +3756,12 @@ extern "C" fn step(view: *mut c_void) {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let require_presentation = lock.frame_late;
         drop(lock);
         callback(RequestFrameOptions {
             signal_at,
             signal_source,
+            require_presentation,
             ..Default::default()
         });
         window_state.lock().request_frame_callback = Some(callback);
@@ -3768,11 +3779,13 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
+    let require_presentation = lock.frame_late;
     drop(lock);
     frames.begin_frame();
     callback(RequestFrameOptions {
         signal_at,
         signal_source: FrameRequestSource::NativeCallback,
+        require_presentation,
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);

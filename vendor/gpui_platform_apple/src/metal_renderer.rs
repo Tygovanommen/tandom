@@ -1,3 +1,4 @@
+use crate::drawable_source::{DrawableSource, NextDrawable};
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
@@ -120,6 +121,8 @@ impl InstanceBufferPool {
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
+    /// Tandom: hands out the layer's drawables without blocking the main thread.
+    drawables: DrawableSource,
     is_apple_gpu: bool,
     is_unified_memory: bool,
     presents_with_transaction: bool,
@@ -389,6 +392,7 @@ impl MetalRenderer {
         Ok(Self {
             device,
             layer,
+            drawables: DrawableSource::default(),
             presents_with_transaction: false,
             is_apple_gpu,
             is_unified_memory,
@@ -458,14 +462,16 @@ impl MetalRenderer {
         // nothing to do
     }
 
-    pub fn draw(&mut self, scene: &Scene) {
+    /// Tandom: returns whether this frame is done with. `false` means that no drawable was free in
+    /// time, so nothing was presented and the scene has to be drawn again on a later tick.
+    pub fn draw(&mut self, scene: &Scene) -> bool {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
                 log::error!(
                     "draw() called on headless renderer - use render_scene_to_image() instead"
                 );
-                return;
+                return true;
             }
         };
         // Native views sit beneath the layer, so it can only be opaque, and
@@ -475,12 +481,16 @@ impl MetalRenderer {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
         }
-        let Some(drawable) = layer.nextDrawable() else {
-            log::error!(
-                "failed to retrieve next drawable, drawable size: {:?}",
-                layer.drawableSize()
-            );
-            return;
+        let drawable = match self.drawables.next(&layer) {
+            NextDrawable::Ready(drawable) => drawable,
+            NextDrawable::Late => return false,
+            NextDrawable::Unavailable => {
+                log::error!(
+                    "failed to retrieve next drawable, drawable size: {:?}",
+                    layer.drawableSize()
+                );
+                return true;
+            }
         };
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
@@ -494,7 +504,7 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
-                return;
+                return true;
             }
         };
 
@@ -506,6 +516,7 @@ impl MetalRenderer {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }
+        true
     }
 
     fn render_frame(

@@ -23,6 +23,10 @@ can refine earlier ones. Do not guess GPUI APIs from memory: they change often. 
 | `gpui-kit-assets` | 1.0.0 | bundled Lucide icons |
 | `tree-sitter` | 0.27.3 | highlighting |
 
+`gpui_platform_apple` and `gpui_platform_macos` come from `vendor/`, with one change that keeps the app
+from standing still while macOS has no drawing buffer free. `vendor/README.md` says what to do with it
+when GPUI is updated.
+
 The fallback (`gpui` + `gpui-component` by git rev) was not needed. `Cargo.lock` is committed-ready
 and pins all 864 packages; do not run `cargo update`.
 

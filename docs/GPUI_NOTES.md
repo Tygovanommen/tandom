@@ -1305,6 +1305,8 @@ GPUI has no window zoom (its scale factor override is test-only), so the app doe
   written through a copy of the index, so the real index, refs and stash stay untouched. One is taken
   before the prompt goes to the CLI (`preparing`; Stop then holds the prompt back) and one after the
   turn. A file is only put back while it is still as the turn left it.
+  A turn that is cut off (quit, session or worktree closed) leaves a `.cut` file in the undo folder;
+  `core::turn_end` reads its changes once the agent has stopped, or at the next start.
 - **Checks tab** (`core::checks`, `checks_view.rs`, `shell/checks.rs`): results keep the snapshot they
   are about and are marked when the files differ. The git poll looks again while the tab is in front,
   because a file that was already changed keeps its git status when it changes more.

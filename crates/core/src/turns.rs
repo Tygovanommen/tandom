@@ -62,14 +62,17 @@ pub fn prompt_start(text: &str) -> String {
     text.trim().chars().take(PROMPT_CHARS).collect()
 }
 
-fn dir() -> PathBuf {
+pub(crate) fn dir() -> PathBuf {
     AppState::file().with_file_name("undo")
 }
 
+/// An id is a file name here: never let it walk out of the folder.
+pub(crate) fn plain(session: &str) -> bool {
+    !session.is_empty() && session.len() <= 200 && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn file_in(dir: &Path, session: &str) -> Option<PathBuf> {
-    // an id is a file name here: never let it walk out of the folder
-    let plain = !session.is_empty() && session.len() <= 200 && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    plain.then(|| dir.join(format!("{session}.json")))
+    plain(session).then(|| dir.join(format!("{session}.json")))
 }
 
 fn read(file: &Path) -> Vec<SavedTurn> {
@@ -82,7 +85,7 @@ pub fn keep(session: &str, turns: Vec<SavedTurn>, gone: Option<u64>, now: u64) -
     keep_in(&dir(), session, turns, gone, now)
 }
 
-fn keep_in(dir: &Path, session: &str, turns: Vec<SavedTurn>, gone: Option<u64>, now: u64) -> Result<(), String> {
+pub(crate) fn keep_in(dir: &Path, session: &str, turns: Vec<SavedTurn>, gone: Option<u64>, now: u64) -> Result<(), String> {
     static WRITING: Mutex<()> = Mutex::new(());
     let _one_at_a_time = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(file) = file_in(dir, session) else {
@@ -103,12 +106,14 @@ fn keep_in(dir: &Path, session: &str, turns: Vec<SavedTurn>, gone: Option<u64>, 
     crate::files::write_private(&file, &serde_json::to_string(&all).map_err(|e| e.to_string())?)
 }
 
-/// The turns of conversation `session` that can still be undone or done again, oldest first.
+/// The turns of conversation `session` that can still be undone or done again, oldest first, also
+/// one that was cut off ([`crate::turn_end`]).
 pub fn load(session: &str, now: u64) -> Vec<SavedTurn> {
     load_in(&dir(), session, now)
 }
 
-fn load_in(dir: &Path, session: &str, now: u64) -> Vec<SavedTurn> {
+pub(crate) fn load_in(dir: &Path, session: &str, now: u64) -> Vec<SavedTurn> {
+    crate::turn_end::settle_in(dir, Some(session), now);
     let mut turns = file_in(dir, session).map(|file| read(&file)).unwrap_or_default();
     turns.retain(|turn| turn.turn + KEEP > now && !turn.steps.is_empty());
     let mut wanted: HashMap<&Path, BTreeSet<&str>> = HashMap::new();

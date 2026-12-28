@@ -412,6 +412,8 @@ impl Shell {
         // Local history older than a week goes.
         cx.background_spawn(async {
             api::history_prune();
+            // turns that were cut off when Tandom quit
+            tandom_core::turn_end::settle(None);
             tandom_core::turns::prune(crate::claude_panel::now_unix());
         })
         .detach();
@@ -440,11 +442,14 @@ impl Shell {
             }
         });
         let app_tools = crate::app_tools::start(window, cx);
-        // Every way out (Quit, an update, the Dock, logging out) keeps what was not sent and the
-        // open tabs.
+        // Every way out (Quit, an update, the Dock, logging out) keeps what was not sent, the open
+        // tabs, and what it takes to undo a turn that is cut off.
         cx.on_app_quit(|this, cx| {
             this.save_drafts(cx);
             this.save_tabs(cx);
+            for view in this.views.values() {
+                view.claude.update(cx, |claude, _| _ = claude.cut_all_off());
+            }
             async {}
         })
         .detach();

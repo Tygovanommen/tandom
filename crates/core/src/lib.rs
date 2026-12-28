@@ -56,6 +56,7 @@ pub mod markdown;
 pub mod scripts;
 pub mod terminal;
 pub mod todos;
+pub mod turn_end;
 pub mod turns;
 pub mod update;
 pub mod search;

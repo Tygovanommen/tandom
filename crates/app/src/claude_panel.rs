@@ -65,7 +65,7 @@ use tandom_core::api::{
     SessionInfo, TranscriptItem,
 };
 use tandom_core::checkpoint::{self, Snapshot};
-use tandom_core::turns;
+use tandom_core::{turn_end, turns};
 use tandom_core::claude::task_output;
 use tandom_core::drafts::{DraftAttachment, DraftPrompt, SessionDraft};
 use tandom_core::setup::{npm, readiness, setup_step, Npm, Readiness, SetupStep};
@@ -249,9 +249,13 @@ impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
 /// process and waits for it (up to seconds): that happens on a thread of its own, not the UI's.
 impl Drop for ClaudePanel {
     fn drop(&mut self) {
+        let cut = self.cut_all_off();
         let live: Vec<Arc<ClaudeSession>> = self.sessions.iter_mut().filter_map(|session| session.claude.take()).collect();
-        if !live.is_empty() {
-            let _ = std::thread::Builder::new().name("claude-shutdown".into()).spawn(move || drop(live));
+        if !live.is_empty() || !cut.is_empty() {
+            let _ = std::thread::Builder::new().name("claude-shutdown".into()).spawn(move || {
+                drop(live);
+                cut.iter().for_each(|id| turn_end::settle(Some(id)));
+            });
         }
     }
 }
@@ -1027,9 +1031,9 @@ impl ClaudePanel {
         // (the model button's CLI default comes from the session shown, the one closed here)
         let info = self.new_info();
         let fresh = self.make_session(info, window, cx);
+        let cut = self.cut_off(key);
         let closed = std::mem::replace(&mut self.sessions[ix], fresh);
-        // Stopping a process can take a moment: not on the UI thread.
-        cx.background_spawn(async move { drop(closed.claude) }).detach();
+        stop_closed(closed.claude, cut, cx);
         self.select(ix, window, cx);
     }
 
@@ -1115,9 +1119,9 @@ impl ClaudePanel {
         let Some(ix) = self.sessions.iter().position(|session| session.key == key) else {
             return;
         };
+        let cut = self.cut_off(key);
         let closed = self.sessions.remove(ix);
-        // Stopping a process can take a moment: not on the UI thread.
-        cx.background_spawn(async move { drop(closed.claude) }).detach();
+        stop_closed(closed.claude, cut, cx);
         if self.sessions.is_empty() {
             let mut info = self.new_info();
             if info.provider == closed.info.provider {
@@ -2228,6 +2232,18 @@ fn image_format(media_type: &str) -> Option<ImageFormat> {
 
 pub(crate) fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Stops the agent of a session that was closed, and then reads what its turn changed when that
+/// was `cut` off. Not on the UI thread: stopping a process can take a moment.
+fn stop_closed(claude: Option<Arc<ClaudeSession>>, cut: Option<String>, cx: &App) {
+    cx.background_spawn(async move {
+        drop(claude);
+        if let Some(id) = cut {
+            turn_end::settle(Some(&id));
+        }
+    })
+    .detach();
 }
 
 /// How [`ClaudePanel::request_end`] ends a session.

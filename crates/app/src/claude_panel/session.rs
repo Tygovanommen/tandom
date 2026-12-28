@@ -993,17 +993,7 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
     session.quiet_since = if tasks_running { started.or_else(|| Some(Instant::now())) } else { None };
     let (input, output) = std::mem::take(&mut session.turn_tokens);
     session.message_tokens.clear();
-    let changed = logic::changed_files(
-        session
-            .items
-            .iter()
-            .skip(session.turn_first_item)
-            .filter_map(|item| match item {
-                Item::Tools(group) => Some(group.rows.iter().filter(|row| row.ok == Some(true)).map(|row| &row.line)),
-                _ => None,
-            })
-            .flatten(),
-    );
+    let changed = logic::changed_files(turn_calls(session).filter(|row| row.ok == Some(true)).map(|row| &row.line));
     if !changed.is_empty() {
         session.items.push(Item::Changes { files: changed, open: false, undo: None, notes: Vec::new() });
     }
@@ -1029,6 +1019,19 @@ pub(super) fn end_turn(session: &mut Session, settings: &ClaudeSettings, ok: boo
             tasks_running: tasks_running || queue_goes_on,
         },
     }
+}
+
+/// The tool calls of the running (or last) turn.
+pub(super) fn turn_calls(session: &Session) -> impl Iterator<Item = &ToolRow> {
+    session
+        .items
+        .iter()
+        .skip(session.turn_first_item)
+        .filter_map(|item| match item {
+            Item::Tools(group) => Some(&group.rows),
+            _ => None,
+        })
+        .flatten()
 }
 
 /// A turn the CLI ran on its own ended (or the process died) while the session was idle. When

@@ -104,7 +104,8 @@ MariaDB, PostgreSQL and SQLite on your own computer, also when they run in Docke
   shield button under the input. *Full access* also runs every command without asking. In the `main`
   tab, Claude works in your real clones.
 - **Undo covers files, not everything.** Commits, a database and files that git ignores stay as they
-  are. A turn can be undone for a week, also after a restart of Tandom. Files you edited in Tandom
+  are. A turn can be undone for a week, also after a restart of Tandom, and also when quitting or
+  closing the session cut it off. Files that changed after that are left out. Files you edited in Tandom
   yourself while the agent worked are left out, unless the agent changed them too.
 - **Agents keep working when you lock your Mac.** It stays awake while one works, and goes to sleep as
   usual once it is done or needs you. Closing the lid still puts it to sleep. Turn this off in

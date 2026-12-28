@@ -38,7 +38,7 @@ pub struct Entry {
 }
 
 /// The files of some checkouts at one moment.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// The root of each checkout and its tree. A repo that could not be read is left out.
     trees: Vec<(PathBuf, String)>,

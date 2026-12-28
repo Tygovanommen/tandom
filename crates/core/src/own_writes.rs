@@ -2,19 +2,21 @@
 //! file made, pasted or deleted in the file tree. An agent can be at work in the same folders, and
 //! git only sees that a file differs; this tells whose change it was.
 //!
-//! Kept in memory, for the turns that run now. A change made in another program (an IDE next to
+//! Kept in memory, for the turns that run now; [`Writes`] is the part of one turn, which goes on disk
+//! when that turn is cut off ([`crate::turn_end`]). A change made in another program (an IDE next to
 //! Tandom) is not in here.
 
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 /// A turn does not take longer than this.
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum What {
     /// Its text as the user left it.
     Text(u64),
@@ -26,10 +28,9 @@ enum What {
 
 static WRITES: Mutex<Option<HashMap<PathBuf, (Instant, What)>>> = Mutex::new(None);
 
+/// FNV-1a: the same in every version of Tandom, which the standard library's does not promise.
 fn hash(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn note(path: &Path, what: What) {
@@ -62,34 +63,43 @@ pub enum Mine {
     Last,
 }
 
-/// *blocking*. What the user did to `path` since `since`, against what is there now.
-pub fn of(path: &Path, since: Instant) -> Mine {
-    let found = {
-        let writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(writes) = writes.as_ref() else {
-            return Mine::No;
-        };
-        let at = |path: &Path| writes.get(path).filter(|(at, _)| *at >= since).map(|(_, what)| *what);
+/// What the user did since some moment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Writes(HashMap<PathBuf, What>);
+
+pub fn since(moment: Instant) -> Writes {
+    let writes = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    Writes(writes.iter().flatten().filter(|(_, (at, _))| *at >= moment).map(|(path, (_, what))| (path.clone(), *what)).collect())
+}
+
+impl Writes {
+    /// *blocking*. What the user did to `path`, against what is there now.
+    pub fn of(&self, path: &Path) -> Mine {
+        let at = |path: &Path| self.0.get(path).copied();
         // a folder counts for what is in it
-        at(path).or_else(|| path.ancestors().skip(1).find_map(|dir| at(dir).filter(|what| !matches!(what, What::Text(_)))))
-    };
-    let there = path.symlink_metadata().is_ok();
-    let last = match found {
-        None => return Mine::No,
-        Some(What::Text(text)) => std::fs::read(path).is_ok_and(|now| hash(&now) == text),
-        Some(What::Pasted) => there,
-        Some(What::Deleted) => !there,
-    };
-    if last {
-        Mine::Last
-    } else {
-        Mine::Partly
+        let found = at(path).or_else(|| path.ancestors().skip(1).find_map(|dir| at(dir).filter(|what| !matches!(what, What::Text(_)))));
+        let there = path.symlink_metadata().is_ok();
+        let last = match found {
+            None => return Mine::No,
+            Some(What::Text(text)) => std::fs::read(path).is_ok_and(|now| hash(&now) == text),
+            Some(What::Pasted) => there,
+            Some(What::Deleted) => !there,
+        };
+        if last {
+            Mine::Last
+        } else {
+            Mine::Partly
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn of(path: &Path, moment: Instant) -> Mine {
+        since(moment).of(path)
+    }
 
     #[test]
     fn a_file_is_the_users_until_something_else_changes_it() {

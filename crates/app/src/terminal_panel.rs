@@ -13,10 +13,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::access::Explained as _;
+use crate::editor_pane::CloseWhich;
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::terminal_view::{CloseTerminalTab, NewTerminalTab, TerminalView, TerminalViewEvent};
-use crate::{assets, theme, ui};
+use crate::{assets, keys, theme, ui};
 
 pub enum TerminalPanelEvent {
     /// The hide button, or the last tab closed: the shell hides the panel.
@@ -48,13 +49,21 @@ pub struct TerminalPanel {
     tabs: Vec<TerminalTab>,
     active: usize,
     tab_scroll: ScrollHandle,
+    /// The right-click menu of a tab: its terminal (a tab can go while the menu is open), and where.
+    tab_menu: Option<(EntityId, Point<Pixels>)>,
 }
 
 impl EventEmitter<TerminalPanelEvent> for TerminalPanel {}
 
+impl ui::MenuOwner for TerminalPanel {
+    fn close_menu(&mut self) {
+        self.tab_menu = None;
+    }
+}
+
 impl TerminalPanel {
     pub fn new(cwd: PathBuf, repos: Vec<RepoRoot>) -> Self {
-        TerminalPanel { cwd, repos, tabs: Vec::new(), active: 0, tab_scroll: ScrollHandle::new() }
+        TerminalPanel { cwd, repos, tabs: Vec::new(), active: 0, tab_scroll: ScrollHandle::new(), tab_menu: None }
     }
 
     /// The ticket's repos changed. Shells already running stay; the next opening uses the new list.
@@ -190,6 +199,63 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    /// Closes several tabs at once, seen from the right-clicked tab `anchor`, which takes over
+    /// when the tab shown is among the closed ones. Closing all of them hides the panel.
+    fn close_tabs(&mut self, which: CloseWhich, anchor: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.position(anchor) else {
+            return;
+        };
+        let shown = self.tabs.get(self.active).map(|tab| tab.view.entity_id());
+        let mut ix = 0;
+        // Dropping the views hangs up their shells, as in `remove`.
+        self.tabs.retain(|_| {
+            ix += 1;
+            !which.closes(ix - 1, pos)
+        });
+        self.active = shown.and_then(|id| self.position(id)).or_else(|| self.position(anchor)).unwrap_or(0);
+        if self.tabs.is_empty() {
+            cx.emit(TerminalPanelEvent::Hide);
+        } else {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Where the tab with terminal `id` is.
+    fn position(&self, id: EntityId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.view.entity_id() == id)
+    }
+
+    /// The right-click menu of a tab: the close variants, as on the editor's tabs.
+    fn render_tab_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (id, at) = self.tab_menu?;
+        let pos = self.position(id)?;
+        let mut rows = vec![ui::menu_item(
+            "terminal-tab-menu-close",
+            "Close Tab",
+            keys::hint("terminal-close-tab", cx),
+            cx,
+            Box::new(move |this: &mut Self, window, cx| {
+                if let Some(ix) = this.position(id) {
+                    this.close(ix, window, cx);
+                }
+            }),
+        )];
+        for (row, label, which) in [
+            ("terminal-tab-menu-close-others", "Close Other Tabs", CloseWhich::Others),
+            ("terminal-tab-menu-close-left", "Close Tabs to the Left", CloseWhich::Left),
+            ("terminal-tab-menu-close-right", "Close Tabs to the Right", CloseWhich::Right),
+            ("terminal-tab-menu-close-all", "Close All Tabs", CloseWhich::All),
+        ] {
+            rows.push(if (0..self.tabs.len()).any(|ix| which.closes(ix, pos)) {
+                ui::menu_item(row, label, "", cx, Box::new(move |this: &mut Self, window, cx| this.close_tabs(which, id, window, cx)))
+            } else {
+                ui::menu_item_disabled(row, label, "")
+            });
+        }
+        Some(ui::context_menu(at, 1, ui::menu_popup(px(240.), cx).id("terminal-tab-menu").children(rows)))
+    }
+
     /// The names of the tabs in which a command runs: quitting stops it.
     pub fn busy_tabs(&self, cx: &App) -> Vec<SharedString> {
         self.tabs.iter().filter(|tab| tab.view.read(cx).busy()).map(|tab| tab.label.clone()).collect()
@@ -303,6 +369,7 @@ impl TerminalPanel {
         let accent = theme::active_accent(cx).color();
         let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
             let active = ix == self.active;
+            let id = tab.view.entity_id();
             ui::clickable(ui::eid("terminal-tab", ix))
                 .tab(tab.label.clone(), active)
                 .group("terminal-tab")
@@ -339,6 +406,13 @@ impl TerminalPanel {
                         })),
                 )
                 .when(active, |el| el.child(div().absolute().left(px(8.)).right(px(8.)).bottom_0().h(px(2.)).rounded(px(1.)).bg(accent)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.tab_menu = Some((id, event.position));
+                        cx.notify();
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
         });
         div()
@@ -436,6 +510,7 @@ impl Render for TerminalPanel {
             .on_action(cx.listener(Self::new_tab_action))
             .child(self.render_header(cx))
             .child(body)
+            .children(self.render_tab_menu(cx))
     }
 }
 
@@ -480,7 +555,18 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{capture_text, command_label, repo_of, shell_quote, unique_label};
+    use crate::editor_pane::CloseWhich;
     use crate::file_tree::RepoRoot;
+
+    #[test]
+    fn close_rows_pick_tabs_around_the_clicked_one() {
+        let closed = |which: CloseWhich, anchor| (0..4).filter(|ix| which.closes(*ix, anchor)).collect::<Vec<_>>();
+        assert_eq!(closed(CloseWhich::Others, 1), [0, 2, 3]);
+        assert_eq!(closed(CloseWhich::Left, 1), [0]);
+        assert_eq!(closed(CloseWhich::Right, 1), [2, 3]);
+        assert_eq!(closed(CloseWhich::All, 1), [0, 1, 2, 3]);
+        assert!(closed(CloseWhich::Left, 0).is_empty() && closed(CloseWhich::Right, 3).is_empty());
+    }
 
     fn root(name: &str, dir: &str) -> RepoRoot {
         RepoRoot { name: name.into(), dir: PathBuf::from(dir) }

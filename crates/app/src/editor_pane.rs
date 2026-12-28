@@ -48,13 +48,25 @@ enum TabId {
     View(SharedString),
 }
 
-/// Which tabs a "Close ..." row of the tab menu closes.
+/// Which tabs a "Close ..." row of a tab menu closes (here and in the terminal panel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CloseWhich {
+pub enum CloseWhich {
     Others,
     Left,
     Right,
     All,
+}
+
+impl CloseWhich {
+    /// Whether the tab at `ix` closes when the tab at `anchor` was right-clicked.
+    pub fn closes(self, ix: usize, anchor: usize) -> bool {
+        match self {
+            CloseWhich::Others => ix != anchor,
+            CloseWhich::Left => ix < anchor,
+            CloseWhich::Right => ix > anchor,
+            CloseWhich::All => true,
+        }
+    }
 }
 
 /// The icon of a view tab.
@@ -1017,12 +1029,7 @@ impl EditorPane {
         let Some(pos) = order.iter().position(|t| *t == anchor) else {
             return Vec::new();
         };
-        match which {
-            CloseWhich::Others => order.into_iter().filter(|t| *t != anchor).collect(),
-            CloseWhich::Left => order[..pos].to_vec(),
-            CloseWhich::Right => order[pos + 1..].to_vec(),
-            CloseWhich::All => order,
-        }
+        order.into_iter().enumerate().filter(|(ix, _)| which.closes(*ix, pos)).map(|(_, tab)| tab).collect()
     }
 
     /// Closes several tabs at once. Tabs without unsaved changes go right away; for the others

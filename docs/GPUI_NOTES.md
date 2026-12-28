@@ -1331,8 +1331,13 @@ GPUI has no window zoom (its scale factor override is test-only), so the app doe
 - **Live tests** need servers and are ignored by default. `TANDOM_LIVE_DATABASES` holds the addresses
   of throwaway servers: `cargo test -p tandom_core live_ -- --ignored`.
 - **Pointing at an element** (`browser_pick.js`, `BrowserPanel::pick_element`): the script runs in the
-  page and holds back all mouse and key events until a click or Escape. Styles are set from script,
+  page and holds back all mouse and key events until a click, Return or Escape. A layer over the page
+  takes the mouse, so disabled buttons and frames can be pointed at too. Styles are set from script,
   because a page's Content-Security-Policy may forbid a `<style>`.
+- **Keys for a webview**: `makeFirstResponder` on it does nothing, since GPUI only lets the view it has
+  focused itself take the keys. Focus the `NativeView`'s handle instead. The page sees every key
+  first; `NativeView::reserve_action` is for bindings that must win from it. Escape is bound to
+  `StopPointing` in the context `BrowserPointing` only, so pages keep it otherwise.
 
 ## Accessibility
 

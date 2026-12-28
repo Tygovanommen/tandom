@@ -151,6 +151,9 @@ pub static COMMANDS: &[Command] = &[
     command!("Browser", Browser, "browser-zoom-reset", "Page at actual size", ["cmd-0"], crate::browser_panel::ZoomReset),
     #[cfg(target_os = "macos")]
     command!("Browser", Browser, "browser-developer-tools", "Developer tools", ["cmd-alt-i"], crate::browser_panel::ShowDevTools),
+    // Works everywhere, so also from the Claude input. The key browsers inspect an element with.
+    #[cfg(target_os = "macos")]
+    command!("Browser", App, "point-at-element", "Point at an element for Claude", ["cmd-shift-c"], crate::PointAtElement),
     command!("Terminal", Terminal, "terminal-copy", "Copy", [terminal_mod!("c")], crate::terminal_view::Copy),
     command!("Terminal", Terminal, "terminal-paste", "Paste", [terminal_mod!("v")], crate::terminal_view::Paste),
     command!("Terminal", Terminal, "terminal-select-all", "Select all", [terminal_mod!("a")], crate::terminal_view::SelectAll),

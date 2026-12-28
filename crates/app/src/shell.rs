@@ -2582,6 +2582,17 @@ impl Shell {
         let _ = (window, cx);
     }
 
+    /// Points at an element of the page in the browser tab, for Claude (Cmd+Shift+C).
+    #[cfg(target_os = "macos")]
+    pub fn point_at_element(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_view().map(|view| view.editor.clone()) else {
+            return;
+        };
+        if !editor.update(cx, |editor, cx| editor.point_at_element(window, cx)) {
+            window.push_notification(Notification::info("Open a page in a browser tab first, then point at an element of it.").closes_after(SHORT), cx);
+        }
+    }
+
     /// New File… (the + next to the editor tabs, Cmd+N): asks for a name, in the folder of the
     /// open file, else in the ticket's first repo.
     pub fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {

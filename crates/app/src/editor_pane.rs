@@ -1144,6 +1144,29 @@ impl EditorPane {
         self.open_browser_tab(url, true, window, cx);
     }
 
+    /// "Point at an element" in the browser tab shown, else in the last one, which then comes to the
+    /// front. False when no tab has a page.
+    #[cfg(target_os = "macos")]
+    pub fn point_at_element(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let browser = |v: &ViewTab| v.view.clone().downcast::<BrowserPanel>().ok();
+        let shown = match self.active {
+            Some(Tab::View(ix)) => self.views.get(ix).and_then(browser),
+            _ => None,
+        };
+        if let Some(browser) = shown {
+            browser.update(cx, |browser, cx| browser.pick_element(true, window, cx));
+            return browser.read(cx).url(cx).is_some();
+        }
+        let last = self.views.iter().enumerate().rev().filter_map(|(ix, v)| Some((ix, browser(v)?))).find(|(_, browser)| browser.read(cx).url(cx).is_some());
+        let Some((ix, browser)) = last else {
+            return false;
+        };
+        self.activate_tab(Tab::View(ix), true, window, cx);
+        // what had the focus may be in the tab that just went
+        browser.update(cx, |browser, cx| browser.pick_element(false, window, cx));
+        true
+    }
+
     /// A dev server Claude started: shows it in a new browser tab, without taking the keyboard
     /// focus (the user may be typing). Nothing happens when a browser tab already shows that
     /// server (same host and port), so a restarted server keeps the tab the user has.

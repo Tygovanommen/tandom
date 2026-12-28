@@ -66,8 +66,16 @@ use crate::{assets, extensions, theme, ui};
 
 actions!(
     browser,
-    [Reload, HardReload, GoBack, GoForward, FocusAddress, ZoomIn, ZoomOut, ZoomReset, FindOnPage, FindNext, FindPrevious, ShowDevTools]
+    [Reload, HardReload, GoBack, GoForward, FocusAddress, ZoomIn, ZoomOut, ZoomReset, FindOnPage, FindNext, FindPrevious, ShowDevTools, StopPointing]
 );
+
+/// The key context of the panel while the user points at an element, besides "Browser".
+const POINTING: &str = "BrowserPointing";
+
+/// Escape ends pointing at an element, also from the address bar. At any other time it is the page's.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([POINTING, "BrowserPointing > Input"].map(|context| KeyBinding::new("escape", StopPointing, Some(context))));
+}
 
 /// How often the toolbar re-reads the webview's loading/back/forward/URL/progress state.
 const POLL: Duration = Duration::from_millis(200);
@@ -528,6 +536,8 @@ pub struct BrowserPanel {
     capturing: Option<PageReport>,
     /// The user is pointing at an element of the page for Claude ([`Self::pick_element`]).
     picking: Option<Task<()>>,
+    /// What had the keyboard focus before, and gets it back when nothing is pointed at.
+    focus_before_picking: Option<FocusHandle>,
     /// The first screenshot of this capture was blank and another one was asked for.
     snapshot_retried: bool,
     find_open: bool,
@@ -618,6 +628,10 @@ impl BrowserPanel {
                 .expect("macOS composites native views")
         };
 
+        // A page could keep these keys for itself.
+        native.reserve_action::<StopPointing>();
+        native.reserve_action::<crate::PointAtElement>();
+
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Open a URL, e.g. localhost:3000"));
         let find_query = cx.new(|cx| InputState::new(window, cx).placeholder("Find on page"));
         let mut subscriptions = vec![cx.subscribe_in(&address, window, |this, _, event: &InputEvent, _window, cx| {
@@ -636,6 +650,12 @@ impl BrowserPanel {
             loop {
                 cx.background_executor().timer(wait).await;
                 let shown = this.update_in(cx, |this, window, cx| {
+                    // Who goes on elsewhere in the app is done pointing, and Escape means something
+                    // else there. (A focus-out event does not come when the click that moves the
+                    // focus also brings the window back to the front.)
+                    if this.picking.is_some() && !this.native.focus_handle(cx).is_focused(window) && !this.focus.contains_focused(window, cx) {
+                        this.stop_picking(false, window, cx);
+                    }
                     // GPUI hides the view's container while it is not painted.
                     let shown = !this.webview.isHiddenOrHasHiddenAncestor();
                     if shown {
@@ -706,6 +726,7 @@ impl BrowserPanel {
             menu_open: false,
             capturing: None,
             picking: None,
+            focus_before_picking: None,
             snapshot_retried: false,
             find_open: false,
             find_query,
@@ -1107,6 +1128,7 @@ impl BrowserPanel {
                 self.agent_typed_page = None;
                 // the page that was pointed at is gone, and its script with it
                 self.picking = None;
+                self.focus_before_picking = None;
             }
             NativeEvent::NavigationFinished => {
                 self.error = None;
@@ -1204,29 +1226,25 @@ impl BrowserPanel {
     }
 
     /// "Point at an element": outlines what is under the mouse, and hands the element that is clicked
-    /// to the Claude input, with a screenshot in which it is outlined. Again, or Escape: never mind.
-    fn pick_element(&mut self, cx: &mut Context<Self>) {
-        if self.picking.take().is_some() {
-            drop(self.call_js(PICK_END));
-            cx.notify();
+    /// to the Claude input, with a screenshot in which it is outlined. Again, or Escape: never mind;
+    /// the keyboard focus then goes back to where it was, if `focus_back`.
+    pub fn pick_element(&mut self, focus_back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking.is_some() {
+            self.stop_picking(true, window, cx);
             return;
         }
-        if !self.loaded || self.capturing.is_some() {
+        if !self.can_pick() {
             return;
         }
         let answer = self.call_js(PICK_SCRIPT);
-        // Escape has to reach the page
-        if let Some(host) = self.webview.window() {
-            host.makeFirstResponder(Some(&self.webview));
-        }
-        self.picking = Some(cx.spawn(async move |this, cx| {
+        // The page gets the keys. Through GPUI: it does not let AppKit give them to a webview that
+        // is not focused here as well.
+        self.focus_before_picking = window.focused(cx).filter(|_| focus_back);
+        window.focus(&self.native.focus_handle(cx), cx);
+        self.picking = Some(cx.spawn_in(window, async move |this, cx| {
             let picked = answer.await.ok().and_then(Result::ok).and_then(|json| Picked::from_json(&json));
             let Some(picked) = picked else {
-                this.update(cx, |this, cx| {
-                    this.picking = None;
-                    cx.notify();
-                })
-                .ok();
+                this.update_in(cx, |this, window, cx| this.stop_picking(true, window, cx)).ok();
                 return;
             };
             let Ok(picture) = this.update(cx, |this, _| this.screenshot()) else {
@@ -1236,6 +1254,7 @@ impl BrowserPanel {
             this.update(cx, |this, cx| {
                 drop(this.call_js(PICK_END));
                 this.picking = None;
+                this.focus_before_picking = None;
                 let name = format!("{} {}", page_name(&picked.url), picked.file_name());
                 let mut captures = Vec::new();
                 if let Some((media_type, data)) = picture {
@@ -1248,6 +1267,25 @@ impl BrowserPanel {
             })
             .ok();
         }));
+        cx.notify();
+    }
+
+    /// Whether there is a page to point at an element of.
+    pub fn can_pick(&self) -> bool {
+        self.loaded && self.capturing.is_none()
+    }
+
+    /// Ends pointing at an element without one; with `focus_back` the keyboard focus goes back to
+    /// where it was before, unless the user moved it since.
+    fn stop_picking(&mut self, focus_back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking.take().is_none() {
+            return;
+        }
+        drop(self.call_js(PICK_END));
+        let before = self.focus_before_picking.take().filter(|_| focus_back);
+        if let Some(before) = before.filter(|_| self.native.focus_handle(cx).is_focused(window)) {
+            window.focus(&before, cx);
+        }
         cx.notify();
     }
 
@@ -2289,7 +2327,8 @@ impl Render for BrowserPanel {
         let clearing_cache = self.clearing_cache;
         let can_find = self.can_find;
         let has_page = self.url(cx).is_some();
-        let can_capture = self.loaded && self.capturing.is_none();
+        let can_capture = self.can_pick();
+        let pointing = self.picking.is_some();
         let more_button = nav("browser-more", assets::ICON_MORE, true)
             .when(!self.menu_open, |b| b.explain("More"))
             .when(self.menu_open, |b| b.bg(theme::raised()));
@@ -2314,6 +2353,12 @@ impl Render for BrowserPanel {
                     .item(item("Reload", Some(assets::ICON_REFRESH), |this, _, cx| this.reload(cx)).action(Box::new(Reload)).disabled(!has_page))
                     // a screenshot, the console and the failed requests
                     .item(item("Add this page to Claude", Some(assets::ICON_ADD_TO_CLAUDE), |this, _, cx| this.add_to_claude(cx)).disabled(!can_capture))
+                    .item(
+                        // once the menu has given the focus back
+                        item("Point at an element", Some(assets::ICON_PICK), |_, window, cx| cx.defer_in(window, |this, window, cx| this.pick_element(true, window, cx)))
+                            .action(Box::new(crate::PointAtElement))
+                            .disabled(!can_capture),
+                    )
                     .separator()
                     .label(format!("Zoom ({zoom_pct}%)"))
                     .item(item("Zoom in", Some(assets::ICON_ZOOM_IN), |this, _, cx| this.zoom_in(cx)).action(Box::new(ZoomIn)).disabled(!can_zoom_in))
@@ -2368,7 +2413,13 @@ impl Render for BrowserPanel {
             )
             .child(div().flex_1().min_w_0().child(Input::new(&self.address).h(px(28.)).text_size(theme::font_size()).bg(theme::input_bg()).id("browser-address").aria_label("Address")))
             .child({
-                let (can, on) = (can_capture, self.picking.is_some());
+                let (can, on) = (can_capture, pointing);
+                let key = crate::keys::hint("point-at-element", cx);
+                let tip = match (on, key.is_empty()) {
+                    (true, _) => "Click an element, or press Escape to stop".to_string(),
+                    (false, true) => "Point at an element for Claude".to_string(),
+                    (false, false) => format!("Point at an element for Claude ({key})"),
+                };
                 ui::clickable("browser-pick")
                     .aria_label("Point at an element for Claude")
                     .aria_toggled(on.into())
@@ -2379,11 +2430,11 @@ impl Render for BrowserPanel {
                     .justify_center()
                     .size(px(24.))
                     .rounded(theme::radius())
-                    .explain(if on { "Click an element, or press Escape to stop" } else { "Point at an element for Claude" })
+                    .explain(tip)
                     .when(on, |b| b.bg(theme::raised()))
                     .child(ui::glyph(assets::ICON_PICK, theme::icon_size(), if on { theme::accent() } else { theme::muted() }))
                     .when(!can, |b| b.opacity(0.4))
-                    .when(can, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(cx.listener(|this, _, _, cx| this.pick_element(cx))))
+                    .when(can, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(cx.listener(|this, _, window, cx| this.pick_element(true, window, cx))))
             })
             .children(extensions::running().into_iter().map(|extension| {
                 let badge = self.badges.iter().find(|(id, _)| *id == extension.id).map(|(_, text)| text.clone()).filter(|text| !text.is_empty());
@@ -2615,7 +2666,8 @@ impl Render for BrowserPanel {
 
         div()
             .track_focus(&self.focus)
-            .key_context("Browser")
+            .key_context(if pointing { "Browser BrowserPointing" } else { "Browser" })
+            .on_action(cx.listener(|this, _: &StopPointing, window, cx| this.stop_picking(true, window, cx)))
             .size_full()
             .flex()
             .flex_col()

@@ -102,6 +102,7 @@ actions!(
         CheckForUpdates,
         NewFile,
         NewBrowserTab,
+        PointAtElement,
         ZoomInterfaceIn,
         ZoomInterfaceOut,
         ZoomInterfaceReset
@@ -158,6 +159,8 @@ pub(crate) fn set_menus(cx: &mut App) {
                 MenuItem::action("New File…", NewFile),
                 #[cfg(target_os = "macos")]
                 MenuItem::action("New Browser Tab", NewBrowserTab),
+                #[cfg(target_os = "macos")]
+                MenuItem::action("Point at an Element", PointAtElement),
                 MenuItem::separator(),
                 MenuItem::action("Open Folder…", OpenFolder),
                 MenuItem::action("Clone Repository…", CloneRepository),
@@ -225,6 +228,8 @@ fn main() {
         vue::register();
 
         access::bind_keys(cx);
+        #[cfg(target_os = "macos")]
+        browser_panel::bind_keys(cx);
         cx.on_action(|_: &ToggleTerminal, cx| with_shell(cx, |shell, window, cx| shell.toggle_terminal(window, cx)));
         // Tests inject Claude panel events through a file (see `Shell::debug_inject`).
         if std::env::var_os("WS_DEBUG_INJECT").is_some() {
@@ -249,6 +254,8 @@ fn main() {
         cx.on_action(|_: &FindUsages, cx| with_shell(cx, |shell, window, cx| shell.look_up_symbol(true, window, cx)));
         cx.on_action(|_: &NewFile, cx| with_shell(cx, |shell, window, cx| shell.new_file(window, cx)));
         cx.on_action(|_: &NewBrowserTab, cx| with_shell(cx, |shell, window, cx| shell.new_browser_tab(window, cx)));
+        #[cfg(target_os = "macos")]
+        cx.on_action(|_: &PointAtElement, cx| with_shell(cx, |shell, window, cx| shell.point_at_element(window, cx)));
         cx.on_action(|_: &ZoomInterfaceIn, cx| with_shell(cx, |shell, window, cx| shell.zoom_ui(Some(true), window, cx)));
         cx.on_action(|_: &ZoomInterfaceOut, cx| with_shell(cx, |shell, window, cx| shell.zoom_ui(Some(false), window, cx)));
         cx.on_action(|_: &ZoomInterfaceReset, cx| with_shell(cx, |shell, window, cx| shell.zoom_ui(None, window, cx)));

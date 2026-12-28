@@ -5,9 +5,9 @@ code patterns come from `crates/app/src/` (`main.rs`, `theme.rs`, `assets.rs` an
 those files for the full context. Sections are in the order they were written, so later sections
 can refine earlier ones. Do not guess GPUI APIs from memory: they change often. Look them up:
 
-- crate sources: `~/.cargo/registry/src/*/gpui-component-1.0.0/src/` (styled components),
-  `gpui-base-1.0.0/src/` (behaviour: `input/`, `tree.rs`, `resizable/`), `gpui-0.3.0/src/` (GPUI)
-- the library's own docs (`git clone --depth 1 --branch v1.0.0 https://github.com/longbridge/gpui-kit`):
+- crate sources: `~/.cargo/registry/src/*/gpui-component-1.2.0/src/` (styled components),
+  `gpui-base-1.2.0/src/` (behaviour: `input/`, `tree.rs`, `resizable/`), `gpui-0.3.0/src/` (GPUI)
+- the library's own docs (`git clone --depth 1 --branch v1.2.0 https://github.com/longbridge/gpui-kit`):
   `skills/gpui-kit/SKILL.md` (component catalogue with import paths), `skills/gpui-kit/references/`
   (`usage.md`, `gpui/async.md`, `gpui/action.md`, `gpui/layout-style.md`, ...), `examples/editor`,
   `examples/dock`
@@ -17,10 +17,10 @@ can refine earlier ones. Do not guess GPUI APIs from memory: they change often. 
 
 | Crate | Version | Role |
 |---|---|---|
-| `gpui-kit` | `=1.0.0` (crates.io) | the only UI dependency; re-exports everything below |
+| `gpui-kit` | `=1.2.0` (crates.io) | the only UI dependency; re-exports everything below |
 | `gpui` | 0.3.0 (official crates.io release, chosen by gpui-kit's default `gpui-pre` feature) | framework |
-| `gpui-component` / `gpui-base` | 1.0.0 | styled components / behaviour |
-| `gpui-kit-assets` | 1.0.0 | bundled Lucide icons |
+| `gpui-component` / `gpui-base` | 1.2.0 | styled components / behaviour |
+| `gpui-kit-assets` | 1.2.0 | bundled Lucide icons |
 | `tree-sitter` | 0.27.3 | highlighting |
 
 `gpui_platform_apple` and `gpui_platform_macos` come from `vendor/`, with one change that keeps the app
@@ -28,14 +28,14 @@ from standing still while macOS has no drawing buffer free. `vendor/README.md` s
 when GPUI is updated.
 
 The fallback (`gpui` + `gpui-component` by git rev) was not needed. `Cargo.lock` is committed-ready
-and pins all 864 packages; do not run `cargo update`.
+and pins all 896 packages; do not run `cargo update`.
 
 `crates/app/Cargo.toml`:
 
 ```toml
 [dependencies]
 tandom_core = { path = "../core" }
-gpui-kit = { version = "=1.0.0", features = [
+gpui-kit = { version = "=1.2.0", features = [
     "tree-sitter",              # editor highlighting; includes JSON
     "tree-sitter-php",          # and one feature per language, see the file
 ] }
@@ -594,7 +594,7 @@ Editor::new(&self.editor)
 ```
 
 Language names are those accepted by `Language::from_str` in
-`gpui-component-1.0.0/src/highlighter/languages.rs` (file extensions like `"ts"`, `"md"` also
+`gpui-component-1.2.0/src/highlighter/languages.rs` (file extensions like `"ts"`, `"md"` also
 work); unknown names give plain text. `Editor::readonly(true)` exists. Undo/redo, selection,
 folding, indent guides and line numbers come built in. A find/replace panel exists but is off by
 default: `EditorState::new(..).searchable(true)` (not tried).
@@ -702,7 +702,7 @@ cosmetic, to be fixed when the dialogs are built.
 
 Library icons (Lucide): `Icon::new(IconName::Folder).small().text_color(theme::accent())`, or pass
 `IconName::Plus` straight to `Button::icon`. `gpui_kit::assets::Assets` bundles only the ~100 icons
-in `~/.cargo/registry/src/*/gpui-kit-assets-1.0.0/default-icons.txt`; an `IconName` outside that
+in `~/.cargo/registry/src/*/gpui-kit-assets-1.2.0/default-icons.txt`; an `IconName` outside that
 list renders blank unless `gpui_kit::assets::AllAssets` (all ~1800, bigger binary) is used instead.
 
 Our own SVGs:

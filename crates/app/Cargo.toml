@@ -9,7 +9,7 @@ authors.workspace = true
 [dependencies]
 tandom_core = { path = "../core" }
 serde_json = { version = "1", features = ["preserve_order"] }
-gpui-kit = { version = "=1.0.0", features = [
+gpui-kit = { version = "=1.2.0", features = [
     # The editor's languages; which file gets which is `language_for` in core.
     "tree-sitter",
     "tree-sitter-markdown",

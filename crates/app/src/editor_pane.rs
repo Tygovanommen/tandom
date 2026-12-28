@@ -29,7 +29,7 @@ use crate::browser_panel::{BrowserEvent, BrowserPanel};
 use crate::image_view::ImageView;
 use crate::markdown_preview::{self, MarkdownDoc, MdMode, PreviewAction, PREVIEW_DELAY};
 use crate::scripts_bar::{self, ManifestScripts};
-use crate::{assets, file_icons, theme, ui};
+use crate::{assets, file_icons, keys, theme, ui};
 
 /// Which tab is shown: an open file, or a view tab (browser, preview, diff), which come after
 /// the files.
@@ -1821,11 +1821,12 @@ impl EditorPane {
                 },
             ))
         };
+        let new_browser = if cfg!(target_os = "macos") { keys::hint("new-browser-tab", cx) } else { "".into() };
         let menu = self.add_menu_open.then(|| {
             let surface = ui::menu_popup(px(240.), cx)
-                .child(item("editor-add-file", "New File…", ui::shortcut("N"), Box::new(crate::NewFile), cx))
+                .child(item("editor-add-file", "New File…", keys::hint("new-file", cx), Box::new(crate::NewFile), cx))
                 .when(cfg!(target_os = "macos"), |menu| {
-                    menu.child(item("editor-add-browser", "New Browser Tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab), cx))
+                    menu.child(item("editor-add-browser", "New Browser Tab", new_browser.clone(), Box::new(crate::NewBrowserTab), cx))
                 });
             div().absolute().top(px(32.)).left_0().child(deferred(ui::pop_menu("editor-add-popup", surface)).with_priority(1))
         });
@@ -1845,21 +1846,22 @@ impl EditorPane {
     /// What the empty editor shows: the things to start with and their keys, as PhpStorm's
     /// empty editor. Each row also works as a button.
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let new_browser = if cfg!(target_os = "macos") { keys::hint("new-browser-tab", cx) } else { "".into() };
         let mut rows: Vec<(&'static str, &'static str, SharedString, Box<dyn Action>)> = vec![
-            ("editor-empty-search", "Search Files and Text", ui::search_shortcut(), Box::new(crate::FocusSearch)),
-            ("editor-empty-new-file", "New File", ui::shortcut("N"), Box::new(crate::NewFile)),
+            ("editor-empty-search", "Search Files and Text", keys::hint("search", cx), Box::new(crate::FocusSearch)),
+            ("editor-empty-new-file", "New File", keys::hint("new-file", cx), Box::new(crate::NewFile)),
         ];
         if cfg!(target_os = "macos") {
-            rows.push(("editor-empty-browser", "New Browser Tab", "⇧⌘B".into(), Box::new(crate::NewBrowserTab)));
+            rows.push(("editor-empty-browser", "New Browser Tab", new_browser, Box::new(crate::NewBrowserTab)));
         }
         rows.push((
             "editor-empty-terminal",
             "Terminal",
-            if cfg!(target_os = "macos") { "⌥F12".into() } else { "Alt+F12".into() },
+            keys::hint("toggle-terminal", cx),
             Box::new(crate::ToggleTerminal),
         ));
         if self.has_git {
-            rows.push(("editor-empty-commit", "Commit", ui::shortcut("K"), Box::new(crate::GitCommit)));
+            rows.push(("editor-empty-commit", "Commit", keys::hint("git-commit", cx), Box::new(crate::GitCommit)));
         }
         let rows = rows.into_iter().map(|(id, label, keys, action)| {
             ui::clickable(id)
@@ -1892,7 +1894,7 @@ impl EditorPane {
         };
         let close = |id: &'static str, label: &'static str, which: Option<CloseWhich>, cx: &mut Context<Self>| {
             let enabled = which.is_none_or(|which| !self.tabs_to_close(which, tab).is_empty());
-            let hint = which.is_none().then(|| ui::shortcut("W"));
+            let hint = which.is_none().then(|| keys::hint("close-tab", cx));
             row(id, label, hint, enabled).when(enabled, |row| {
                 row.on_click(cx.listener(move |this, _, window, cx| {
                     this.tab_menu = None;
@@ -1951,7 +1953,7 @@ impl EditorPane {
                     },
                 )))
             })
-            .child(row("tab-menu-reopen", "Reopen Closed Tab", Some(reopen_shortcut()), can_reopen).when(can_reopen, |row| {
+            .child(row("tab-menu-reopen", "Reopen Closed Tab", Some(keys::hint("reopen-tab", cx)), can_reopen).when(can_reopen, |row| {
                 row.on_click(cx.listener(|this, _, window, cx| {
                     this.tab_menu = None;
                     this.reopen_closed(window, cx);
@@ -1999,14 +2001,14 @@ impl EditorPane {
                     el.child(row(
                         "text-menu-definition",
                         "Go to Definition",
-                        Some(ui::shortcut("B")),
+                        Some(keys::hint("go-to-definition", cx)),
                         true,
                         || Box::new(crate::GoToSymbol),
                     ))
                     .child(row(
                         "text-menu-usages",
                         "Find Usages",
-                        Some(if cfg!(target_os = "macos") { "⌥F7" } else { "Alt+F7" }.into()),
+                        Some(keys::hint("find-usages", cx)),
                         true,
                         || Box::new(crate::FindUsages),
                     ))
@@ -2290,14 +2292,5 @@ impl Render for EditorPane {
             .children(menu)
             .children(text_menu)
             .children(link_menu)
-    }
-}
-
-/// The "Reopen Closed Tab" shortcut, as shown in the tab menu.
-fn reopen_shortcut() -> SharedString {
-    if cfg!(target_os = "macos") {
-        "⇧⌘T".into()
-    } else {
-        "Ctrl+Shift+T".into()
     }
 }

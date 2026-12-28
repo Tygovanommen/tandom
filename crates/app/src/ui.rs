@@ -1057,16 +1057,8 @@ pub fn initials(name: &str) -> SharedString {
     name.chars().filter(|c| c.is_alphanumeric()).take(2).flat_map(char::to_uppercase).collect::<String>().into()
 }
 
-/// The modifier key name for hints: "⌘" on macOS, "Ctrl" elsewhere.
-/// The search shortcut, as shown in hints: double Shift, written as PhpStorm does.
-pub fn search_shortcut() -> SharedString {
-    if cfg!(target_os = "macos") {
-        "Double ⇧".into()
-    } else {
-        "Double Shift".into()
-    }
-}
-
+/// A key of text fields for hints: "⌘C" on macOS, "Ctrl+C" elsewhere. The keys of commands are in
+/// `keys::hint`, since the user can change them.
 pub fn shortcut(key: &str) -> SharedString {
     if cfg!(target_os = "macos") {
         format!("⌘{key}").into()

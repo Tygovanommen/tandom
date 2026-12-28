@@ -1304,6 +1304,10 @@ GPUI has no window zoom (its scale factor override is test-only), so the app doe
 - **Checks tab** (`core::checks`, `checks_view.rs`, `shell/checks.rs`): results keep the snapshot they
   are about and are marked when the files differ. The git poll looks again while the tab is in front,
   because a file that was already changed keeps its git status when it changes more.
+- **Keyboard shortcuts** (`keys.rs`, `keys_page.rs`): add a command to `COMMANDS` instead of calling
+  `bind_keys`; the binding, the settings row and the conflict checks come from that table, and hints ask
+  `keys::hint(id, cx)`. Ids are saved in the state file (`ui.keys`), so never rename one. A changed key
+  rebuilds the whole keymap, so bindings outside the table must be made before `keys::install`.
 - **Symbols** (`core::search::find_definitions`, `symbols.rs`): by text, one set of patterns per
   language family, without a language server. The editor only learns that there is a place (a made-up
   link); `show_document` opens the real one.

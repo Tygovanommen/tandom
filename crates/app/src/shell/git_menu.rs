@@ -45,16 +45,6 @@ impl GitOp {
     }
 }
 
-/// "⌘K" on macOS, "Ctrl+K" elsewhere; with shift "⇧⌘K" / "Ctrl+Shift+K".
-pub(super) fn shortcut(key: &str, shift: bool) -> String {
-    match (cfg!(target_os = "macos"), shift) {
-        (true, false) => format!("⌘{key}"),
-        (true, true) => format!("⇧⌘{key}"),
-        (false, false) => format!("Ctrl+{key}"),
-        (false, true) => format!("Ctrl+Shift+{key}"),
-    }
-}
-
 impl Shell {
     /// The repos of the ticket on screen.
     pub(super) fn active_repos(&self) -> Vec<RepoRoot> {

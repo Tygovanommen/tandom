@@ -64,7 +64,10 @@ use crate::theme::px;
 use tandom_core::extensions::Extension;
 use crate::{assets, extensions, theme, ui};
 
-actions!(browser, [ZoomIn, ZoomOut, ZoomReset, FindOnPage, ShowDevTools]);
+actions!(
+    browser,
+    [Reload, HardReload, GoBack, GoForward, FocusAddress, ZoomIn, ZoomOut, ZoomReset, FindOnPage, FindNext, FindPrevious, ShowDevTools]
+);
 
 /// How often the toolbar re-reads the webview's loading/back/forward/URL/progress state.
 const POLL: Duration = Duration::from_millis(200);
@@ -842,6 +845,11 @@ impl BrowserPanel {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load_again(false, cx);
+    }
+
+    /// Loads the page again; `fresh` asks the server for everything instead of using the cache.
+    fn load_again(&mut self, fresh: bool, cx: &mut Context<Self>) {
         // SAFETY: see `navigate`.
         if unsafe { self.webview.URL() }.is_none() {
             // the first page never showed (nothing was listening): there is nothing to reload,
@@ -849,7 +857,13 @@ impl BrowserPanel {
             self.navigate(cx);
         } else {
             // SAFETY: see `navigate`.
-            unsafe { self.webview.reload() };
+            unsafe {
+                if fresh {
+                    self.webview.reloadFromOrigin();
+                } else {
+                    self.webview.reload();
+                }
+            }
         }
         // Turns at once, before the next look at the webview says it is loading.
         self.spin.start();
@@ -927,6 +941,23 @@ impl BrowserPanel {
                 &NSDate::distantPast(),
                 &completion,
             );
+        }
+    }
+
+    /// The cursor in the address bar with the address selected, to type another one over it.
+    fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.address.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.address.update(cx, |input, cx| input.select_all(window, cx));
+    }
+
+    /// The next or previous match; opens the find bar when there is nothing to look for yet.
+    fn find_again(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_open || self.find_query.read(cx).value().trim().is_empty() {
+            self.open_find(&FindOnPage, window, cx);
+        }
+        if self.find_open {
+            self.find(backwards, cx);
         }
     }
 
@@ -2240,6 +2271,7 @@ impl Render for BrowserPanel {
                         })
                         .disabled(!has_page),
                     )
+                    .item(item("Reload", Some(assets::ICON_REFRESH), |this, _, cx| this.reload(cx)).action(Box::new(Reload)).disabled(!has_page))
                     // a screenshot, the console and the failed requests
                     .item(item("Add this page to Claude", Some(assets::ICON_ADD_TO_CLAUDE), |this, _, cx| this.add_to_claude(cx)).disabled(!can_capture))
                     .separator()
@@ -2547,6 +2579,23 @@ impl Render for BrowserPanel {
             .size_full()
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &Reload, _, cx| {
+                this.go("reload", cx);
+            }))
+            .on_action(cx.listener(|this, _: &HardReload, _, cx| {
+                if this.loaded {
+                    this.load_again(true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GoBack, _, cx| {
+                this.go("back", cx);
+            }))
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| {
+                this.go("forward", cx);
+            }))
+            .on_action(cx.listener(Self::focus_address))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| this.find_again(false, window, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.find_again(true, window, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_in(cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_out(cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom_reset(cx)))

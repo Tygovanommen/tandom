@@ -34,8 +34,8 @@ const ICONS: &[(&str, &[u8])] = embed!(
 const STATUS_ICONS: &[(&str, &[u8])] =
     embed!("icons", ["status-working", "status-needs", "status-done", "status-failed", "status-idle"]);
 
-/// The mode switch in the title bar and the buttons of the message box (Lucide, as below).
-const COMPOSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square", "code", "paperclip", "shield"]);
+/// The mode switch in the title bar, the buttons of the message box and a page of Settings (Lucide, as below).
+const COMPOSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square", "code", "paperclip", "shield", "keyboard"]);
 
 /// Lucide icons of the git workflow that gpui-kit's default bundle (`default-icons.txt`) leaves
 /// out: its `Assets` only serves the listed ~100 icons, so these are copied into

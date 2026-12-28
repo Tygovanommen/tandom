@@ -4,7 +4,8 @@
 //! right: a title, a line about what it is for, and its settings in rounded cards, each row with
 //! its explanation on the left and its control on the right.
 //!
-//! The pages: Appearance (font size, reduced motion, where links open), Workspaces (the projects folder, and the
+//! The pages: Appearance (font size, reduced motion, where links open), Keyboard shortcuts
+//! (`keys_page.rs`), Workspaces (the projects folder, and the
 //! open workspace's repos with a button to the Edit workspace dialog), Git accounts (signing in to
 //! GitHub, GitLab and Bitbucket),
 //! Notifications (cards, system notifications, sounds), Extensions (`extensions_page.rs`: a catalog of add-ons for the browser tabs, and Jira, which has a subpage
@@ -29,6 +30,7 @@ use crate::access::{self, Explained as _};
 use crate::theme::px;
 use crate::claude_panel::{logic, provider_mark};
 use crate::jira_page::{JiraPage, JiraPageEvent};
+use crate::keys_page::{KeysPage, KeysPageEvent};
 use crate::sign_in::{SignInEvent, SignInView};
 use crate::{assets, collapse, theme, ui};
 
@@ -80,6 +82,8 @@ fn sidebar_width() -> Pixels { px(212.) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Appearance,
+    /// Every command's keys (`keys_page.rs`).
+    Keys,
     Workspaces,
     GitAccounts,
     Notifications,
@@ -96,11 +100,12 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 10] = [
+    const ALL: [Page; 11] = [
         Page::Appearance,
         Page::Workspaces,
         Page::GitAccounts,
         Page::Notifications,
+        Page::Keys,
         Page::Extensions,
         Page::Jira,
         Page::Agents,
@@ -148,6 +153,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Appearance => "Appearance",
+            Page::Keys => "Keyboard shortcuts",
             Page::Workspaces => "Workspaces",
             Page::GitAccounts => "Git accounts",
             Page::Jira => "Jira",
@@ -164,6 +170,7 @@ impl Page {
     fn intro(self) -> SharedString {
         match self {
             Page::Appearance => "".into(),
+            Page::Keys => "".into(),
             Page::Workspaces => "".into(),
             Page::GitAccounts => "Used to clone, push and show pull requests.".into(),
             Page::Jira => "Pick your issues when you make a worktree.".into(),
@@ -180,6 +187,7 @@ impl Page {
     fn icon(self) -> Option<&'static str> {
         match self {
             Page::Appearance => Some("icons/palette.svg"),
+            Page::Keys => Some("icons/keyboard.svg"),
             Page::Workspaces => Some(assets::ICON_FOLDER),
             Page::GitAccounts => Some(assets::ICON_GIT),
             Page::Notifications => Some("icons/bell.svg"),
@@ -194,6 +202,7 @@ impl Page {
     fn id(self) -> &'static str {
         match self {
             Page::Appearance => "settings-page-appearance",
+            Page::Keys => "settings-page-keys",
             Page::Workspaces => "settings-page-workspaces",
             Page::GitAccounts => "settings-page-git-accounts",
             Page::Jira => "settings-page-jira",
@@ -210,6 +219,7 @@ impl Page {
     fn keywords(self) -> &'static [&'static str] {
         match self {
             Page::Appearance => &["Zoom", "Interface", "size", "bigger", "smaller", "Font size", "Editor", "Reduce motion", "animation", "Motion", "Agentic mode", "Focus", "Links", "Browser", "Default browser"],
+            Page::Keys => &["Keys", "Hotkeys", "Keymap", "Key bindings", "Keybindings"],
             Page::Workspaces => &[
                 "Projects folder",
                 "directory",
@@ -296,6 +306,7 @@ impl Page {
         let has = |text: &str| text.to_ascii_lowercase().contains(query);
         has(self.title())
             || self.keywords().iter().any(|k| has(k))
+            || (self == Page::Keys && crate::keys_page::matches(query))
             || (self == Page::Extensions && tandom_core::extensions::CATALOG.iter().any(|extension| extension.matches(query)))
             || (self == Page::Agents
                 && Provider::ALL
@@ -373,6 +384,7 @@ pub struct SettingsDialog {
     #[cfg(target_os = "macos")]
     extensions: Entity<crate::extensions_page::ExtensionsPage>,
     jira: Entity<JiraPage>,
+    keys: Entity<KeysPage>,
     /// The sign-in to each of [`FORGES`].
     sign_ins: Vec<Entity<SignInView>>,
     _subscriptions: Vec<Subscription>,
@@ -472,6 +484,7 @@ impl SettingsDialog {
             cx.subscribe_in(&search, window, |this, search, event: &InputEvent, _, cx| {
                 if let InputEvent::Change = event {
                     this.query = search.read(cx).value().trim().to_ascii_lowercase();
+                    this.keys.update(cx, |keys, cx| keys.set_outer(&this.query, cx));
                     // The open page stays if it matches; otherwise the first page that does.
                     let pages = Page::listed(&this.query, this.settings.jira.installed);
                     if !this.query.is_empty() && !pages.contains(&this.page) {
@@ -524,6 +537,10 @@ impl SettingsDialog {
                 cx.emit(SettingsEvent::WorkspaceJira(site.clone()));
             }
         }));
+        let keys = cx.new(|cx| KeysPage::new(settings.keys.clone(), window, cx));
+        subscriptions.push(cx.subscribe(&keys, |this: &mut Self, _, event: &KeysPageEvent, cx| match event {
+            KeysPageEvent::Changed(keys) => this.change(|s| s.keys = keys.clone(), cx),
+        }));
         #[cfg(target_os = "macos")]
         let extensions = cx.new(|cx| crate::extensions_page::ExtensionsPage::new(window, cx));
         // both are drawn (partly) by this view
@@ -565,6 +582,7 @@ impl SettingsDialog {
             #[cfg(target_os = "macos")]
             extensions,
             jira,
+            keys,
             sign_ins,
             _subscriptions: subscriptions,
         };
@@ -768,6 +786,7 @@ impl SettingsDialog {
     fn select(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
             self.scroll = ScrollHandle::new();
+            self.keys.update(cx, |keys, cx| keys.stop(cx));
         }
         self.page = page;
         if page == Page::GitAccounts && !self.git_asked {
@@ -1268,6 +1287,7 @@ impl SettingsDialog {
     fn render_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let cards = match self.page {
             Page::Appearance => self.render_appearance(cx),
+            Page::Keys => vec![div().child(self.keys.clone())],
             Page::Workspaces => self.render_workspaces(cx),
             Page::GitAccounts => self.render_git_accounts(cx),
             Page::Notifications => self.render_notifications(cx),
@@ -1438,7 +1458,7 @@ impl SettingsDialog {
             card(
                 "Size",
                 vec![
-                    self.row("Zoom", "Everything in the window. Also ⌘ + and ⌘ −.", zoom_stepper, cx),
+                    self.row("Zoom", "Everything in the window.", zoom_stepper, cx),
                     self.row("Code font size", "The editor, diffs and the terminal.", stepper, cx),
                 ],
             ),
@@ -2286,6 +2306,8 @@ mod tests {
     fn search_finds_pages_by_title_and_words() {
         let found = |query: &str| Page::listed(query, false);
         assert_eq!(found("font"), vec![Page::Appearance]);
+        assert_eq!(found("keyboard"), vec![Page::Keys]);
+        assert_eq!(found("developer tools"), vec![Page::Keys]);
         assert_eq!(found("bitwarden"), vec![Page::Extensions]);
         assert_eq!(found("sound"), vec![Page::Notifications]);
         assert_eq!(found("bitbucket"), vec![Page::GitAccounts]);
@@ -2294,7 +2316,7 @@ mod tests {
         assert!(!found("").contains(&Page::Jira) && Page::listed("", true).contains(&Page::Jira));
         assert_eq!(found("projects"), vec![Page::Workspaces]);
         assert_eq!(found("setup command"), vec![Page::Workspaces]);
-        assert_eq!(found("repos"), vec![Page::Workspaces]);
+        assert_eq!(found("repos"), vec![Page::Workspaces, Page::Keys]);
         assert_eq!(found("branch name"), vec![Page::Workspaces]);
         assert_eq!(found("herd"), vec![Page::Workspaces]);
         assert_eq!(found("model"), vec![Page::Agents]);

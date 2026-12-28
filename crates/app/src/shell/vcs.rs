@@ -10,7 +10,7 @@ use gpui_kit::*;
 use tandom_core::api::{self, FileChange, GitError, GitErrorKind, GitPrefs, UpdateMethod};
 
 use super::cards::Tone;
-use super::git_menu::{shortcut, GitOp};
+use super::git_menu::GitOp;
 use super::{ahead_of, Menu, Shell};
 use crate::symbols::Leads;
 use crate::theme::px;
@@ -83,7 +83,7 @@ impl Shell {
             return;
         }
         let repos = self.active_repos();
-        let shortcuts = [shortcut("T", false), shortcut("K", false), shortcut("K", true)];
+        let shortcuts = ["git-update", "git-commit", "git-push"].map(|id| crate::keys::hint(id, cx).to_string());
         let tree_state = self.vcs.tree_state.clone();
         let popup = cx.new(|cx| BranchPopup::new(repos, shortcuts, tree_state, window, cx));
         self.vcs._popup_subscription = Some(cx.subscribe_in(&popup, window, |this, popup, event: &BranchPopupEvent, window, cx| {

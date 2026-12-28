@@ -1683,14 +1683,15 @@ impl Shell {
 
     // ----- settings ------------------------------------------------------------------------
 
-    /// Pushes the saved settings into the running app: zoom, editor font size, reduced motion and
-    /// where links open.
+    /// Pushes the saved settings into the running app: zoom, editor font size, reduced motion,
+    /// where links open and the keyboard shortcuts.
     fn apply_ui_settings(&mut self, cx: &mut Context<Self>) {
         theme::set_ui_zoom(self.state.ui.zoom(), self.state.ui.font_size(), cx);
         cx.set_reduce_motion(self.state.ui.reduce_motion || crate::access::less_motion());
         crate::ui::set_links_in_app_browser(self.state.ui.links_in_app_browser, cx);
         crate::updater::set_enabled(self.state.ui.check_updates, cx);
         tandom_core::links::set_enabled(self.state.ui.site_links);
+        crate::keys::set(&self.state.ui.keys, cx);
     }
 
     /// Ports and databases (workspace menu, a badge's right-click menu, New worktree): what new

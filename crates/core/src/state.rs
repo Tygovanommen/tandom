@@ -133,6 +133,10 @@ pub struct UiSettings {
     pub keep_workspaces: bool,
     /// Settings → Extensions → Jira.
     pub jira: crate::jira::Settings,
+    /// Settings → Keyboard shortcuts: the keys of the commands that do not have their default ones,
+    /// by the command's id. An empty list: no keys at all.
+    #[serde(deserialize_with = "lenient")]
+    pub keys: BTreeMap<String, Vec<String>>,
 }
 
 impl UiSettings {
@@ -189,6 +193,7 @@ impl Default for UiSettings {
             site_links: true,
             keep_workspaces: true,
             jira: Default::default(),
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -775,6 +780,7 @@ mod tests {
             site_links: false,
             keep_workspaces: false,
             jira: crate::jira::Settings { sites: vec!["acme.atlassian.net".into()], views: [("/p/acme".into(), crate::jira::View { sprint: true, ..Default::default() })].into(), ..Default::default() },
+            keys: BTreeMap::from([("save".to_string(), vec!["ctrl-alt-s".to_string()]), ("quit".to_string(), Vec::new())]),
         };
         state.rail = vec!["/p/chat".into(), "/p/acme".into()];
         state.folders = vec!["/elsewhere/notes".into()];
@@ -921,5 +927,11 @@ mod tests {
     #[test]
     fn default_file_location() {
         assert!(default_file().ends_with("tandom/state.json"));
+    }
+
+    #[test]
+    fn broken_keys_leave_the_other_settings_alone() {
+        let ui: UiSettings = serde_json::from_str(r#"{"uiZoom": 125.0, "keys": {"save": 5}}"#).unwrap();
+        assert!(ui.zoom() == 125.0 && ui.keys.is_empty());
     }
 }

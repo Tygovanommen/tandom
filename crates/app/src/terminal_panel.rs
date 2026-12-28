@@ -105,6 +105,11 @@ impl TerminalPanel {
             }
             TerminalViewEvent::Exited { quick_failure: true } => {}
             TerminalViewEvent::OpenLink(url) => cx.emit(TerminalPanelEvent::OpenLink(url.clone())),
+            TerminalViewEvent::AddToClaude(text) => {
+                if let Some(tab) = this.tabs.iter().find(|tab| tab.view == view) {
+                    cx.emit(TerminalPanelEvent::AddToClaude { label: tab.label.to_string(), dir: tab.dir.clone(), text: text.clone(), selection: true });
+                }
+            }
         });
         self.tabs.push(TerminalTab { view: view.clone(), label: label.into(), dir: cwd, base, agent_command: None, _subscription: subscription });
         self.active = self.tabs.len() - 1;

@@ -625,6 +625,18 @@ impl Terminal {
         }
     }
 
+    /// What a right-click at a visible cell takes: the selection when the click is on it, else the
+    /// word there. A click on an empty stretch leaves the selection as it is.
+    pub fn select_at(&self, line: usize, column: usize) {
+        let mut term = self.term.lock();
+        let point = viewport_point(&term, line, column);
+        let on_selection = term.selection.as_ref().filter(|s| !s.is_empty()).and_then(|s| s.to_range(&*term)).is_some_and(|range| range.contains(point));
+        let c = term.grid()[point].c;
+        if !on_selection && c != '\0' && !c.is_whitespace() {
+            term.selection = Some(Selection::new(SelectionType::Semantic, point, Side::Left));
+        }
+    }
+
     /// Selects everything, history included.
     pub fn select_all(&self) {
         let mut term = self.term.lock();
@@ -1372,7 +1384,19 @@ mod tests {
         terminal.select_update(0, 1, true);
         assert_eq!(terminal.selection_text().as_deref(), Some("hi"));
         assert!(terminal.screen().rows[0][0].selected);
+        // a right-click keeps the selection it is on, or takes the word under it
+        terminal.select_start(0, 0, false, SelectionKind::Simple);
+        terminal.select_update(0, 0, true);
+        terminal.select_at(0, 0);
+        assert_eq!(terminal.selection_text().as_deref(), Some("h"));
+        terminal.select_at(0, 20);
+        assert_eq!(terminal.selection_text().as_deref(), Some("h"));
+        terminal.select_at(1, 1);
+        assert_eq!(terminal.selection_text().as_deref(), Some("hi"));
+        assert!(terminal.screen().rows[1][0].selected);
         terminal.term.lock().selection = None;
+        assert_eq!(terminal.selection_text(), None);
+        terminal.select_at(0, 20);
         assert_eq!(terminal.selection_text(), None);
         // the typed line and cat's echo, without the empty rest of the screen
         assert_eq!(terminal.recent_text(100), "hi\nhi");

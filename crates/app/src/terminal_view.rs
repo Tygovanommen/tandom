@@ -19,7 +19,7 @@ use tandom_core::terminal::{CursorShape, KeyMods, Palette, Rgb, Screen, ScreenLi
 
 use gpui_kit::prelude::FluentBuilder as _;
 use crate::theme::px;
-use crate::{theme, ui};
+use crate::{keys, theme, ui};
 
 actions!(terminal, [Copy, Paste, SelectAll, NewTerminalTab, CloseTerminalTab]);
 
@@ -44,6 +44,18 @@ pub enum TerminalViewEvent {
     /// Cmd+click (Ctrl+click off macOS) on a web address, or Open Link in its right-click
     /// menu: open it.
     OpenLink(String),
+    /// "Add to Claude" in the right-click menu, with the selected text.
+    AddToClaude(String),
+}
+
+/// The right-click menu.
+struct TextMenu {
+    at: Point<Pixels>,
+    /// The web address that was clicked.
+    link: Option<String>,
+    /// The text selected when the menu opened: output that comes in while it is open can take
+    /// the selection away.
+    selected: Option<String>,
 }
 
 /// Where the cells were drawn in the last frame, for mapping the mouse to cells.
@@ -94,8 +106,7 @@ pub struct TerminalView {
     hovered_link: Option<ScreenLink>,
     /// Cmd (Ctrl off macOS) is held: the address under the mouse opens on a click.
     link_modifier: bool,
-    /// The right-click menu of a web address: the address, and where it opened.
-    link_menu: Option<(String, Point<Pixels>)>,
+    menu: Option<TextMenu>,
     _events: Task<()>,
     _run: Option<Task<()>>,
 }
@@ -104,7 +115,7 @@ impl EventEmitter<TerminalViewEvent> for TerminalView {}
 
 impl ui::MenuOwner for TerminalView {
     fn close_menu(&mut self) {
-        self.link_menu = None;
+        self.menu = None;
     }
 }
 
@@ -167,7 +178,7 @@ impl TerminalView {
             mouse: None,
             hovered_link: None,
             link_modifier: false,
-            link_menu: None,
+            menu: None,
             _events: events,
             _run: None,
         }
@@ -454,23 +465,47 @@ impl TerminalView {
         }
     }
 
-    /// A right-click on a web address: its menu (Open Link, Open in Default Browser, Copy Link).
-    fn on_right_mouse_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    /// A right-click: the menu for the selection, or else for the word under the mouse, which gets
+    /// selected. On a web address the menu also has the rows for that.
+    fn on_right_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
         let Some(terminal) = &self.terminal else {
             return;
         };
         let (line, column, _) = self.layout.get().cell_at(event.position);
-        if let Some(link) = terminal.link_at(line, column) {
-            self.link_menu = Some((link.url, event.position));
-            cx.notify();
+        let link = terminal.link_at(line, column).map(|link| link.url);
+        // (an address has Copy Link; as a word it would be cut off at the colon)
+        if link.is_none() {
+            terminal.select_at(line, column);
         }
+        self.selecting = false;
+        self.menu = Some(TextMenu { at: event.position, link, selected: terminal.selection_text() });
+        cx.notify();
     }
 
-    fn render_link_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (url, at) = self.link_menu.as_ref()?;
-        let open = url.clone();
-        let rows = ui::link_menu_rows("terminal-link-menu", url, cx, Box::new(move |_, _, cx| cx.emit(TerminalViewEvent::OpenLink(open.clone()))));
-        Some(ui::context_menu(*at, 1, ui::menu_popup(px(220.), cx).id("terminal-link-menu").children(rows)))
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let TextMenu { at, link, selected } = self.menu.as_ref()?;
+        let mut popup = ui::menu_popup(px(220.), cx).id("terminal-menu");
+        if let Some(url) = link {
+            let open = url.clone();
+            let rows = ui::link_menu_rows("terminal-link-menu", url, cx, Box::new(move |_, _, cx| cx.emit(TerminalViewEvent::OpenLink(open.clone()))));
+            popup = popup.children(rows).child(ui::menu_separator());
+        }
+        let copy_hint = keys::hint("terminal-copy", cx);
+        let (copy, add) = match selected {
+            Some(text) => {
+                let (copied, added) = (text.clone(), text.clone());
+                (
+                    ui::menu_item("terminal-menu-copy", "Copy", copy_hint, cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copied.clone())))),
+                    ui::menu_item("terminal-menu-add-to-claude", "Add to Claude", "", cx, Box::new(move |_, _, cx| cx.emit(TerminalViewEvent::AddToClaude(added.clone())))),
+                )
+            }
+            None => (ui::menu_item_disabled("terminal-menu-copy", "Copy", copy_hint), ui::menu_item_disabled("terminal-menu-add-to-claude", "Add to Claude", "")),
+        };
+        let paste = ui::menu_item("terminal-menu-paste", "Paste", keys::hint("terminal-paste", cx), cx, Box::new(|this: &mut Self, window, cx| this.paste(&Paste, window, cx)));
+        let select_all = ui::menu_item("terminal-menu-select-all", "Select All", keys::hint("terminal-select-all", cx), cx, Box::new(|this: &mut Self, window, cx| this.select_all(&SelectAll, window, cx)));
+        let popup = popup.child(copy).child(paste).child(select_all).child(ui::menu_separator()).child(add);
+        Some(ui::context_menu(*at, 1, popup))
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
@@ -694,6 +729,6 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(body)
-            .children(self.render_link_menu(cx))
+            .children(self.render_menu(cx))
     }
 }

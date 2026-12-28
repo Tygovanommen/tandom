@@ -1113,7 +1113,7 @@ impl BrowserPanel {
     }
 
     /// The cursor in the address bar with the address selected, to type another one over it.
-    fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.address.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         self.address.update(cx, |input, cx| input.select_all(window, cx));

@@ -25,7 +25,7 @@ use tandom_core::api;
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
 #[cfg(target_os = "macos")]
-use crate::browser_panel::{BrowserEvent, BrowserPanel};
+use crate::browser_panel::{BrowserEvent, BrowserPanel, FocusAddress};
 use crate::image_view::ImageView;
 use crate::markdown_preview::{self, MarkdownDoc, MdMode, PreviewAction, PREVIEW_DELAY};
 use crate::scripts_bar::{self, ManifestScripts};
@@ -1138,7 +1138,8 @@ impl EditorPane {
 
     // ----- browser tabs (macOS) -----------------------------------------------------------
 
-    /// Opens a new browser tab, optionally loading `url` right away.
+    /// Opens a new browser tab, optionally loading `url` right away. Without one the cursor is in
+    /// the address bar, to type where to go.
     #[cfg(target_os = "macos")]
     pub fn new_browser_tab(&mut self, url: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_browser_tab(url, true, window, cx);
@@ -1188,10 +1189,14 @@ impl EditorPane {
     #[cfg(target_os = "macos")]
     fn open_browser_tab(&mut self, url: Option<String>, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let browser = cx.new(|cx| BrowserPanel::new(window, cx));
+        let blank = url.is_none();
         if let Some(url) = url {
             browser.update(cx, |browser, cx| browser.open_url(&url, window, cx));
         }
-        self.add_browser_tab(browser, take_focus, window, cx);
+        self.add_browser_tab(browser.clone(), take_focus, window, cx);
+        if blank && take_focus {
+            browser.update(cx, |browser, cx| browser.focus_address(&FocusAddress, window, cx));
+        }
     }
 
     /// A browser tab for `browser`, after the others; its number (see [`Self::browser_tabs`]).

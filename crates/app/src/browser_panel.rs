@@ -122,6 +122,16 @@ const HOVER_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Tells when a login is filled in ([`BrowserPanel::holds_a_login`]). Runs in [`guard_world`].
+const GUARD_SCRIPT: &str = include_str!("browser_guard.js");
+const GUARD_HANDLER: &str = "tandomGuard";
+
+/// The JavaScript world of [`GUARD_SCRIPT`], which pages and agents can not reach.
+fn guard_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
+    // SAFETY: on the main thread.
+    unsafe { WKContentWorld::worldWithName(&NSString::from_str(GUARD_HANDLER), mtm) }
+}
+
 /// Delegated to every page before its own scripts run: keeps what the page logs and which
 /// requests fail, for "Add to Claude" ([`PAGE_STATE_SCRIPT`] reads it). The page's own console
 /// keeps working: every call goes on to the original. The last [`MAX_LOG`] entries are kept, a
@@ -155,6 +165,7 @@ const CONSOLE_SCRIPT: &str = r#"
     function add(kind, text) {
         text = String(text);
         if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT) + '…';
+        text = hide(text);
         seq += 1;
         var last = log[log.length - 1];
         if (last && last.kind === kind && last.text === text) { last.count += 1; last.seq = seq; return; }
@@ -187,11 +198,27 @@ const CONSOLE_SCRIPT: &str = r#"
         if (clear) { requests = []; droppedRequests = 0; }
         return kept;
     } });
-    var SECRET = '(?:passw|passphrase|secret|token|otp|api[_-]?key|private[_-]?key|credential|authorization|card[_-]?number|cvc|cvv)';
+    var SECRET = '(?:passw|passphrase|passcode|pass(?![a-z])|pwd|jwt|secret|token|otp|api[_-]?key|private[_-]?key|credential|authorization|card[_-]?number|cvc|cvv)';
     // also a value the cut went through, which has no closing quote
     var SECRET_JSON = new RegExp('("[^"\\\\]{0,60}' + SECRET + '[^"\\\\]{0,60}"\\s*:\\s*)(?:"(?:[^"\\\\]|\\\\[^])*(?:"|\\\\?$)|-?[0-9][0-9.]*)', 'gi');
     var SECRET_FORM = new RegExp('((?:^|[?&\\n])[^=&?\\s]{0,60}' + SECRET + '[^=&?\\s]{0,60}=)[^&#\\n]*', 'gi');
-    function hide(text) { return text.replace(SECRET_JSON, '$1"[hidden]"').replace(SECRET_FORM, '$1[hidden]'); }
+    // What is filled in as a password is hidden under any name it is sent as.
+    function hideFilledIn(text) {
+        document.querySelectorAll('input[type=password]').forEach(function (field) {
+            if (!field.value) return;
+            text = text.split(':' + JSON.stringify(field.value)).join(':"[hidden]"');
+            [field.value, encodeURIComponent(field.value), new URLSearchParams({ v: field.value }).toString().slice(2)].forEach(function (value) {
+                text = text.split(/([&\n])/).map(function (part) {
+                    return part.endsWith('=' + value) ? part.slice(0, -value.length) + '[hidden]' : part;
+                }).join('');
+            });
+        });
+        return text;
+    }
+    function hide(text) {
+        try { text = hideFilledIn(text); } catch (e) {}
+        return text.replace(SECRET_JSON, '$1"[hidden]"').replace(SECRET_FORM, '$1[hidden]');
+    }
     function cut(text) {
         var long = text.length > MAX_BODY;
         return hide(long ? text.slice(0, MAX_BODY) : text) + (long ? '\n… (cut here)' : '');
@@ -416,6 +443,12 @@ enum DownloadState {
 /// `Context`. `window.update_in` on the receiving end is the only thing that can touch the panel.
 enum NativeEvent {
     NavigationStarted,
+    /// The new page took the place of the old one, which is there until now.
+    NavigationCommitted,
+    /// A frame in the page can be asked for logins ([`GUARD_SCRIPT`]).
+    Frame(Retained<WKFrameInfo>),
+    /// The user went to a password field.
+    LoginField,
     NavigationFinished,
     /// A real failure (a cancelled or download-redirected navigation is filtered out already).
     NavigationFailed(String),
@@ -472,6 +505,13 @@ impl WebViewParts {
         }
         WebViewParts { webview, delegate, sender, receiver }
     }
+}
+
+/// What the user was about to do when the warning about an agent's script came.
+enum ScriptWarning {
+    Field,
+    /// Clicked the icon of a password manager, at this place in the window.
+    Extension(&'static Extension, Pixels),
 }
 
 pub struct BrowserPanel {
@@ -554,8 +594,10 @@ pub struct BrowserPanel {
     /// The page a password manager was opened on: agents are kept off it (see
     /// [`Self::holds_a_login`]).
     login_page: Option<String>,
-    /// The page an agent typed into itself: a password there may be its own.
-    agent_typed_page: Option<String>,
+    /// The frames in the page, each with a [`GUARD_SCRIPT`] of its own; some may be gone.
+    frames: Rc<RefCell<Vec<Retained<WKFrameInfo>>>>,
+    /// The user is about to log in on a page an agent ran a script in, which could listen along.
+    script_warning: Option<ScriptWarning>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -597,6 +639,16 @@ impl BrowserPanel {
                 true,
             );
             controller.addUserScript(&console);
+            let world = guard_world(mtm);
+            controller.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(&*hover_handler), &world, &NSString::from_str(GUARD_HANDLER));
+            let guard = WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(GUARD_SCRIPT),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                false,
+                &world,
+            );
+            controller.addUserScript(&guard);
             extensions::attach(&configuration);
             // "Inspect Element" in the page's right-click menu, and the Web Inspector
             // (`show_inspector`). Not in the public API; Safari's Develop menu sets the same.
@@ -694,7 +746,8 @@ impl BrowserPanel {
             webview,
             badges: Vec::new(),
             login_page: None,
-            agent_typed_page: None,
+            frames: Rc::default(),
+            script_warning: None,
             _delegate: delegate,
             sender,
             _bridge: bridge,
@@ -793,32 +846,96 @@ impl BrowserPanel {
         self.url(cx).map(|url| url.split('#').next().unwrap_or_default().to_string())
     }
 
-    /// A click on an extension's icon, at `x` in the window.
+    /// A click on an extension's icon, at `x` in the window. A password manager first warns on a
+    /// page an agent ran a script in.
     fn open_extension(&mut self, extension: &'static Extension, x: Pixels, cx: &mut Context<Self>) {
-        if extension.fills_logins {
-            self.login_page = self.page(cx);
+        if !extension.fills_logins {
+            return self.show_extension(extension, x, cx);
         }
+        // from now on, also while the warning is there
+        self.login_page = self.page(cx);
+        let scripted = self.ask_guard("return String(tandomGuard.scripted())", None);
+        cx.spawn(async move |this, cx| {
+            let scripted = matches!(scripted.await, Ok(Ok(answer)) if answer == "true");
+            this.update(cx, |this, cx| {
+                if scripted {
+                    this.script_warning = Some(ScriptWarning::Extension(extension, x));
+                    cx.notify();
+                } else {
+                    this.show_extension(extension, x, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_extension(&mut self, extension: &'static Extension, x: Pixels, cx: &mut Context<Self>) {
         extensions::click(extension, &self.webview, f64::from(f32::from(x)), cx);
     }
 
-    /// An agent types into the page.
-    pub fn agent_types(&mut self, cx: &App) {
-        self.agent_typed_page = self.page(cx);
+    /// The user goes on without loading the page again.
+    fn ignore_script_warning(&mut self, cx: &mut Context<Self>) {
+        if let Some(ScriptWarning::Extension(extension, x)) = self.script_warning.take() {
+            self.show_extension(extension, x, cx);
+        }
+        cx.notify();
     }
 
-    /// Whether a password manager may have filled a login in this page: it was opened here, or a
-    /// password is filled in that no agent typed. An agent could read it out of the page. Also
-    /// for the password manager's own pages.
+    /// Runs `body` where [`GUARD_SCRIPT`] is, in the page itself or in one of its frames.
+    fn ask_guard(&self, body: &str, frame: Option<&WKFrameInfo>) -> oneshot::Receiver<Result<String, String>> {
+        let mtm = MainThreadMarker::new().expect("the UI runs on the main thread");
+        call_js_in(&self.webview, &format!("{GUARD_SCRIPT}\n{body}"), frame, &guard_world(mtm))
+    }
+
+    /// An agent typed `text`, or pressed a key (then it is empty unless the key gives text): what
+    /// is in the password fields now is its own.
+    pub fn agent_typed(&self, text: &str) -> impl std::future::Future<Output = ()> + 'static {
+        let told = self.ask_guard(&format!("tandomGuard.agentTyped({})", serde_json::Value::from(text)), None);
+        async move {
+            told.await.ok();
+        }
+    }
+
+    /// An agent is about to run a script of its own in the page. It may stay there and listen, so
+    /// the user is warned before logging in.
+    pub fn agent_scripts(&self) -> impl std::future::Future<Output = ()> + 'static {
+        let told = self.ask_guard("tandomGuard.script()", None);
+        async move {
+            told.await.ok();
+        }
+    }
+
+    /// Whether a login may be filled in on this page: a password manager was opened here, or a
+    /// password is filled in that no agent typed, also in a frame. An agent could read it out of
+    /// the page. Also for the password manager's own pages.
     pub fn holds_a_login(&self, cx: &App) -> impl std::future::Future<Output = bool> + 'static {
         let page = self.page(cx);
         let opened = page.is_some() && self.login_page == page || page.as_deref().is_some_and(extensions::is_own_page);
-        let look = !opened && extensions::running().iter().any(|extension| extension.fills_logins) && self.agent_typed_page != page;
-        let filled = look.then(|| self.call_js("return String([...document.querySelectorAll('input[type=password]')].some(i => i.value))"));
+        // without a password manager, only the user fills in a password that is not the page's own
+        let any = extensions::running().iter().any(|extension| extension.fills_logins);
+        let body = format!("return tandomGuard.id + ' ' + tandomGuard.holds({any})");
+        let main = (!opened).then(|| self.ask_guard(&body, None));
+        let asked: Vec<_> = if opened { Vec::new() } else { self.frames.borrow().iter().map(|frame| (frame.clone(), self.ask_guard(&body, Some(frame)))).collect() };
+        let frames = self.frames.clone();
         async move {
-            match filled {
-                Some(filled) => matches!(filled.await, Ok(Ok(answer)) if answer == "true"),
-                None => opened,
+            let Some(main) = main else { return true };
+            let mut held = matches!(main.await, Ok(Ok(answer)) if answer.ends_with(" true"));
+            // a frame that is gone does not answer, and one that loaded again is there twice
+            let mut seen = std::collections::HashSet::new();
+            for (frame, answer) in asked {
+                let keep = match answer.await {
+                    Ok(Ok(answer)) => {
+                        held |= answer.ends_with(" true");
+                        seen.insert(answer.split(' ').next().unwrap_or_default().to_string())
+                    }
+                    _ => false,
+                };
+                if !keep {
+                    frames.borrow_mut().retain(|other| !std::ptr::eq(&**other, &*frame));
+                }
             }
+            held
         }
     }
 
@@ -1124,11 +1241,30 @@ impl BrowserPanel {
         match event {
             NativeEvent::NavigationStarted => {
                 self.error = None;
-                self.login_page = None;
-                self.agent_typed_page = None;
                 // the page that was pointed at is gone, and its script with it
                 self.picking = None;
                 self.focus_before_picking = None;
+            }
+            NativeEvent::NavigationCommitted => {
+                self.login_page = None;
+                self.script_warning = None;
+                self.frames.borrow_mut().clear();
+            }
+            NativeEvent::Frame(frame) => self.frames.borrow_mut().push(frame),
+            NativeEvent::LoginField => {
+                if self.script_warning.is_none() {
+                    let scripted = self.ask_guard("return String(tandomGuard.scripted())", None);
+                    cx.spawn(async move |this, cx| {
+                        if matches!(scripted.await, Ok(Ok(answer)) if answer == "true") {
+                            this.update(cx, |this, cx| {
+                                this.script_warning = Some(ScriptWarning::Field);
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                    })
+                    .detach();
+                }
             }
             NativeEvent::NavigationFinished => {
                 self.error = None;
@@ -1407,36 +1543,10 @@ impl BrowserPanel {
     /// `await` works) and hands back the string it returned (empty for anything else), or
     /// what went wrong: a syntax error, an exception outside the body's own `try`.
     pub fn call_js(&self, body: &str) -> oneshot::Receiver<Result<String, String>> {
-        let (sender, receiver) = oneshot::channel();
-        let sender = std::cell::Cell::new(Some(sender));
-        let completion = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
-            let Some(sender) = sender.take() else {
-                return;
-            };
-            // SAFETY: WebKit hands valid objects, or nil, for the duration of this call.
-            let answer = match unsafe { error.as_ref() } {
-                Some(error) => Err(script_error(error)),
-                None => Ok(unsafe { result.as_ref() }
-                    .and_then(|result| result.downcast_ref::<NSString>())
-                    .map(|text| text.to_string())
-                    .unwrap_or_default()),
-            };
-            let _ = sender.send(answer);
-        });
         let mtm = MainThreadMarker::new().expect("the UI runs on the main thread");
-        // SAFETY: `webview` is a live `WKWebView`; the arguments are fresh Foundation objects;
-        // the block outlives the call (WebKit retains it until it has run).
-        unsafe {
-            let world = WKContentWorld::pageWorld(mtm);
-            self.webview.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
-                &NSString::from_str(body),
-                None,
-                None,
-                &world,
-                Some(&completion),
-            );
-        }
-        receiver
+        // SAFETY: on the main thread.
+        let world = unsafe { WKContentWorld::pageWorld(mtm) };
+        call_js_in(&self.webview, body, None, &world)
     }
 
     /// A picture of the part of the page in view, as for "Add to Claude"; `None` when none
@@ -1529,6 +1639,38 @@ fn can_keep(url: &str) -> bool {
         // typed without one ("localhost:3000"), and not loaded far enough to have got it
         None => !["about:", "data:", "blob:", "javascript:"].iter().any(|scheme| url.starts_with(scheme)),
     }
+}
+
+/// [`BrowserPanel::call_js`] in a frame (`None`: the page itself) and a JavaScript world.
+fn call_js_in(webview: &WKWebView, body: &str, frame: Option<&WKFrameInfo>, world: &WKContentWorld) -> oneshot::Receiver<Result<String, String>> {
+    let (sender, receiver) = oneshot::channel();
+    let sender = std::cell::Cell::new(Some(sender));
+    let completion = RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
+        let Some(sender) = sender.take() else {
+            return;
+        };
+        // SAFETY: WebKit hands valid objects, or nil, for the duration of this call.
+        let answer = match unsafe { error.as_ref() } {
+            Some(error) => Err(script_error(error)),
+            None => Ok(unsafe { result.as_ref() }
+                .and_then(|result| result.downcast_ref::<NSString>())
+                .map(|text| text.to_string())
+                .unwrap_or_default()),
+        };
+        let _ = sender.send(answer);
+    });
+    // SAFETY: `webview` is a live `WKWebView`; the arguments are fresh Foundation objects;
+    // the block outlives the call (WebKit retains it until it has run).
+    unsafe {
+        webview.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(body),
+            None,
+            frame,
+            world,
+            Some(&completion),
+        );
+    }
+    receiver
 }
 
 /// What a script that failed in the page says: WebKit's message of the exception, else the
@@ -2044,6 +2186,11 @@ define_class!(
             self.ivars().sender.unbounded_send(NativeEvent::NavigationStarted).ok();
         }
 
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn did_commit_navigation(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            self.ivars().sender.unbounded_send(NativeEvent::NavigationCommitted).ok();
+        }
+
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish_navigation(&self, _web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             self.ivars().sender.unbounded_send(NativeEvent::NavigationFinished).ok();
@@ -2246,6 +2393,20 @@ define_class!(
             // come here too: they go to the webview that sent them.
             // SAFETY: as above.
             let view = unsafe { message.webView() }.and_then(|view| view.downcast::<TandomWebView>().ok());
+            // SAFETY: as above.
+            let (name, frame) = unsafe { (message.name().to_string(), message.frameInfo()) };
+            if name == GUARD_HANDLER {
+                let event = match href.as_deref() {
+                    Some("login") => NativeEvent::LoginField,
+                    // SAFETY: as above.
+                    Some("frame") if !unsafe { frame.isMainFrame() } => NativeEvent::Frame(frame),
+                    _ => return,
+                };
+                if let Some(view) = view {
+                    view.ivars().sender.unbounded_send(event).ok();
+                }
+                return;
+            }
             match view {
                 Some(view) => {
                     view.ivars().hovered.replace(href.clone());
@@ -2580,6 +2741,29 @@ impl Render for BrowserPanel {
                 )
         });
 
+        let script_warning = self.script_warning.as_ref().map(|warning| {
+            let go_on = match warning {
+                ScriptWarning::Field => "Ignore".to_string(),
+                ScriptWarning::Extension(extension, _) => format!("Open {} anyway", extension.name),
+            };
+            h_flex()
+                .flex_none()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .bg(theme::panel())
+                .border_b_1()
+                .border_color(theme::border())
+                .child(ui::glyph(assets::ICON_ALERT_TRIANGLE, theme::icon_size(), theme::muted()))
+                .child(div().flex_1().min_w_0().text_size(small_size()).child(
+                    "An agent ran a script on this page, which could read a password you fill in. Reload the page before you log in.",
+                ))
+                .child(ui::small_button("browser-script-reload", "Reload").on_click(cx.listener(|this, _, _, cx| this.reload(cx))))
+                .child(ui::small_button("browser-script-ignore", go_on).on_click(cx.listener(|this, _, _, cx| this.ignore_script_warning(cx))))
+        });
+
         let hover_status = self.hovered_link.clone().map(|href| {
             div()
                 .absolute()
@@ -2701,6 +2885,7 @@ impl Render for BrowserPanel {
             }))
             .child(toolbar)
             .child(progress_bar)
+            .children(script_warning)
             .child(
                 div()
                     .flex_1()

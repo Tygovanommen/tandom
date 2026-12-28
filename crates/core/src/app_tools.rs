@@ -256,6 +256,19 @@ pub fn allowed_tools_arg() -> String {
     AUTO_ALLOWED.iter().map(|tool| format!("mcp__{SERVER_NAME}__{tool}")).collect::<Vec<_>>().join(",")
 }
 
+/// The `--disallowedTools` value: the files in which the in-app browser keeps password managers'
+/// data, cookies and what sites store. The CLI holds its own file tools to it in every permission
+/// mode, and the shell commands it recognises; a script can still read them.
+pub(crate) fn disallowed_tools_arg() -> String {
+    // the app's bundle, and a binary without one
+    ["io.github.tygovanommen.tandom", "tandom"]
+        .iter()
+        .flat_map(|app| [format!("WebKit/{app}/**"), format!("HTTPStorages/{app}/**"), format!("HTTPStorages/{app}.binarycookies")])
+        .flat_map(|path| ["Read", "Edit"].map(|tool| format!("{tool}(~/Library/{path})")))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 pub(crate) fn random_token() -> Option<String> {
     let mut bytes = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
@@ -880,6 +893,10 @@ mod tests {
     #[test]
     fn allowed_tools_are_named_for_claude() {
         assert!(allowed_tools_arg().starts_with("mcp__tandom__browser_tabs,mcp__tandom__browser_open,"));
+        let denied = disallowed_tools_arg();
+        for rule in ["Read(~/Library/WebKit/io.github.tygovanommen.tandom/**)", "Read(~/Library/HTTPStorages/io.github.tygovanommen.tandom.binarycookies)"] {
+            assert!(denied.split(',').any(|denied| denied == rule), "{rule}");
+        }
     }
 
     /// The whole path: a bridge process's lines over a real socket to a fake app.

@@ -548,12 +548,36 @@ mod browser {
             cx.background_executor().timer(SETTLE).await;
             wait_loaded(browser, LOAD_WAIT, cx).await;
         }
-        if name != "browser_navigate" && browser.read_with(cx, |browser, cx| browser.holds_a_login(cx)).await {
+        if name == "browser_navigate" {
+            return act(editor, tab, name, args, &prefix, cx).await;
+        }
+        off_limits(browser, &prefix, cx).await?;
+        if name == "browser_evaluate" {
+            // a script can reach into another tab that this page opened
+            let others: Vec<_> = editor.read_with(cx, |editor, _| editor.browser_tabs()).into_iter().filter(|(number, _, _)| *number != tab.number).collect();
+            for (number, other, _) in others {
+                if other.read_with(cx, |other, cx| other.holds_a_login(cx)).await {
+                    return Err(format!("{prefix}the user is logging in on browser tab {number}, so no script can run now. The other tools work here."));
+                }
+            }
+            browser.read_with(cx, |browser, _| browser.agent_scripts()).await;
+        }
+        let reply = act(editor, tab, name, args, &prefix, cx).await;
+        // a login that was filled in meanwhile may be in the answer
+        off_limits(browser, &prefix, cx).await?;
+        reply
+    }
+
+    /// Fails while a login is filled in on the page.
+    async fn off_limits(browser: &Entity<BrowserPanel>, prefix: &str, cx: &mut AsyncWindowContext) -> Result<(), String> {
+        if browser.read_with(cx, |browser, cx| browser.holds_a_login(cx)).await {
             return Err(format!("{prefix}the user opened their password manager on this page, or a password is filled in, so it is off limits. It is available again once they are past it; browser_open can open another page."));
         }
-        if name == "browser_type" {
-            browser.update(cx, |browser, cx| browser.agent_types(cx));
-        }
+        Ok(())
+    }
+
+    async fn act(editor: &Entity<EditorPane>, tab: &Tab, name: &str, args: &Value, prefix: &str, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+        let browser = &tab.browser;
         match name {
             "browser_navigate" => {
                 let action = args.get("action").and_then(Value::as_str).unwrap_or_default();
@@ -596,7 +620,17 @@ mod browser {
                 let tool = &name["browser_".len()..];
                 let tool = if tool == "press_key" { "press" } else { tool };
                 wait_loaded(browser, LOAD_WAIT, cx).await;
+                // the user may have filled in a login during the wait
+                off_limits(browser, prefix, cx).await?;
                 let done = agent(browser, tool, args.clone(), cx).await?;
+                let typed = match tool {
+                    "type" => Some(args.get("text").and_then(Value::as_str).unwrap_or_default()),
+                    "press" => Some(args.get("key").and_then(Value::as_str).filter(|key| key.chars().count() == 1).unwrap_or_default()),
+                    _ => None,
+                };
+                if let Some(typed) = typed {
+                    browser.read_with(cx, |browser, _| browser.agent_typed(typed)).await;
+                }
                 cx.background_executor().timer(SETTLE).await;
                 let finished = wait_loaded(browser, LOAD_WAIT, cx).await;
                 // a page that is gone answers no more: run `after` in the new one

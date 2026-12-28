@@ -994,6 +994,11 @@ pub fn build_args_with(
         args.push("--mcp-config".into());
         args.push(config.into());
     }
+    // with the browser comes what it keeps: the vaults and the cookies of the user's logins
+    if mcp_servers.iter().any(|s| s.enabled && s.name == crate::app_tools::SERVER_NAME) {
+        args.push("--disallowedTools".into());
+        args.push(crate::app_tools::disallowed_tools_arg().into());
+    }
     // Tandom's own tools: reading the page, clicking and typing run without asking
     if mcp_servers.iter().any(|s| s.enabled && s.name == crate::app_tools::SERVER_NAME) {
         args.push("--allowedTools".into());

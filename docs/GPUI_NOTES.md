@@ -1334,6 +1334,13 @@ GPUI has no window zoom (its scale factor override is test-only), so the app doe
   page and holds back all mouse and key events until a click, Return or Escape. A layer over the page
   takes the mouse, so disabled buttons and frames can be pointed at too. Styles are set from script,
   because a page's Content-Security-Policy may forbid a `<style>`.
+- **Agents and logins** (`browser_guard.js`, `BrowserPanel::holds_a_login`): the browser tools refuse a
+  page while a password is filled in that no agent typed. The script runs in each frame in its own
+  `WKContentWorld`, out of reach of the page; a frame reports itself, since WebKit only runs script in
+  a frame whose `WKFrameInfo` it gave. `browser_evaluate` marks the page, and the user is warned on it
+  before logging in, as that script may still listen. Claude also gets `--disallowedTools` for the
+  files with vaults and cookies. None of this stops an agent that runs its own programs: those run as
+  the user.
 - **Keys for a webview**: `makeFirstResponder` on it does nothing, since GPUI only lets the view it has
   focused itself take the keys. Focus the `NativeView`'s handle instead. The page sees every key
   first; `NativeView::reserve_action` is for bindings that must win from it. Escape is bound to

@@ -212,7 +212,9 @@ impl ui::MenuOwner for CommitPanel {
 
 impl CommitPanel {
     pub fn new(repos: Vec<RepoRoot>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let message = cx.new(|cx| TextareaState::new(window, cx).placeholder("Commit message").auto_grow(3, 10));
+        // Grows with the text, then scrolls. No fixed `.h()` on the `Textarea`: that only shrinks
+        // the frame, and the rows would run on over the buttons below it.
+        let message = cx.new(|cx| TextareaState::new(window, cx).placeholder("Commit message").auto_grow(3, 8));
         let subscriptions = vec![
             cx.subscribe(&message, |this: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -1206,7 +1208,7 @@ impl Render for CommitPanel {
             .child(
                 ui::clickable("commit-message")
                     .relative()
-                    .child(Textarea::new(&self.message).aria_label("Commit message").bg(theme::input_bg()).h(px(if wide { 72. } else { 88. })).text_size(theme::font_size()).disabled(busy || generating))
+                    .child(Textarea::new(&self.message).aria_label("Commit message").bg(theme::input_bg()).text_size(theme::font_size()).disabled(busy || generating))
                     .child(div().absolute().right(px(4.)).bottom(px(4.)).child(
                         tool("commit-generate-message", assets::ICON_SPARKLES, "Write the message with Claude", !can_generate).when(can_generate, |b| {
                             b.on_click(cx.listener(|this, _, window, cx| {

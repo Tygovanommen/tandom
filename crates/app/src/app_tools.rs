@@ -57,6 +57,9 @@ async fn run(shell: WeakEntity<Shell>, call: ToolCall, cx: &mut AsyncWindowConte
         },
         "editor_open" => editor_open(&shell, args, &call.dir, cx).unwrap_or_else(ToolReply::error),
         "diff_open" => diff_open(&shell, args, &call.dir, cx).await.unwrap_or_else(ToolReply::error),
+        name if name.starts_with("workspace_") || name.starts_with("worktree_") => {
+            crate::shell::workspace_tools::run(&shell, name, args, &call.dir, cx).await.unwrap_or_else(ToolReply::error)
+        }
         #[cfg(target_os = "macos")]
         name if name.starts_with("browser_") => browser::run(&editor, name, args, &call.dir, cx).await,
         name => {

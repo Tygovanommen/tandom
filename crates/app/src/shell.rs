@@ -17,6 +17,7 @@ pub(crate) use rail::small_badge;
 mod title_bar;
 mod vcs;
 mod welcome;
+pub(crate) mod workspace_tools;
 
 pub(crate) use git_menu::change_word;
 
@@ -747,10 +748,7 @@ impl Shell {
         let ws_root = self.workspaces[ws_ix].root.clone();
         let accent = self.workspace_accent(ws_ix);
         theme::set_active_accent(accent, cx);
-        if !self.views.contains_key(&dir) {
-            let view = self.build_view(&ticket, &ws_root, accent, window, cx);
-            self.views.insert(dir.clone(), view);
-        }
+        self.ensure_view(&ticket, &ws_root, accent, window, cx);
         self.active = Some(dir.clone());
         self.menu = None;
         self.rail_hover = None;
@@ -777,6 +775,14 @@ impl Shell {
         self.push_statuses(cx);
         self.refresh_git(window, cx);
         cx.notify();
+    }
+
+    /// Creates the panels of a ticket when it has none yet.
+    fn ensure_view(&mut self, ticket: &Ticket, ws_root: &Path, accent: WorkspaceAccent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.views.contains_key(&ticket.dir) {
+            let view = self.build_view(ticket, ws_root, accent, window, cx);
+            self.views.insert(ticket.dir.clone(), view);
+        }
     }
 
     fn build_view(&mut self, ticket: &Ticket, ws_root: &Path, accent: WorkspaceAccent, window: &mut Window, cx: &mut Context<Self>) -> TicketView {
@@ -2923,8 +2929,10 @@ impl Shell {
             .find_ticket(&ticket.dir)
             .and_then(|(ws, _)| self.workspaces[ws].tickets.first())
             .map(|main| main.dir.clone());
+        // an agent can finish one that is not on screen: the user then stays where they are
+        let was_active = self.active.as_deref() == Some(ticket.dir.as_path());
         if removed {
-            if self.active.as_deref() == Some(ticket.dir.as_path()) {
+            if was_active {
                 self.active = None;
             }
             self.forget_ticket(&ticket.dir, cx);
@@ -2933,7 +2941,7 @@ impl Shell {
             }
         }
         // The folder, its worktrees or just the config changed: read the workspace again.
-        self.reload_workspaces(if removed { main } else { None }, window, cx);
+        self.reload_workspaces(if removed && was_active { main } else { None }, window, cx);
         cx.notify();
     }
 }

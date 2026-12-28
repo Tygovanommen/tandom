@@ -52,6 +52,8 @@ impl Touches {
             logic::ToolKind::Edit | logic::ToolKind::Create => Some(line.path.clone().map_or(Touches::Anything, Touches::File)),
             _ if READS.contains(&name) || name.starts_with("mcp__tandom__browser_") => None,
             _ if matches!(name, "mcp__tandom__terminal_read" | "mcp__tandom__terminal_tabs") => None,
+            // other worktrees than the one the turn is in
+            _ if name.starts_with("mcp__tandom__workspace_") || name.starts_with("mcp__tandom__worktree_") => None,
             _ => Some(Touches::Anything),
         }
     }

@@ -784,6 +784,9 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
         "Task" | "Agent" => "description",
         "mcp__tandom__terminal_run" => "command",
         "mcp__tandom__terminal_stop" => "tab",
+        "mcp__tandom__workspace_open" | "mcp__tandom__workspace_close" => "workspace",
+        "mcp__tandom__worktree_open" | "mcp__tandom__worktree_finish" => "worktree",
+        "mcp__tandom__worktree_create" => "name",
         "mcp__tandom__editor_open" | "mcp__tandom__diff_open" => "path",
         _ => return String::new(),
     };

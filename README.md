@@ -123,6 +123,10 @@ MariaDB, PostgreSQL and SQLite on your own computer, also when they run in Docke
   commits stay on the branch. Files that git ignores, such as a changed `.env`, go with the folder;
   the dialog lists the ones that differ from `main/` first. It also deletes the database Tandom made
   for the worktree, unless you untick that. It never touches a database Tandom did not make.
+- **An agent can manage worktrees for you.** Ask it to open or close a workspace, or to create, show or
+  finish a worktree. It never force-finishes: work that is not committed stays, and it can not close
+  anything where an agent or command still runs. Unless the session has *Full access*, it asks you
+  before all of these except showing one. A Codex session in a sandbox can only list and show them.
 - **Something wrong?** *Settings → About → Copy diagnostics* copies your version, system and the end
   of the log. Paste it into an [issue](https://github.com/Tygovanommen/tandom/issues).
 

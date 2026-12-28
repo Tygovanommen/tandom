@@ -4,7 +4,8 @@
 //! see or use it. With these tools it can open a page, read it, click, type, take a screenshot,
 //! read the console and failed requests, and read what a dev server prints in a terminal tab:
 //! check a frontend change itself instead of asking the user to look. It can also put a file or
-//! its changes in front of the user, in the editor.
+//! its changes in front of the user, in the editor, and open, make, close and finish the
+//! workspaces and worktrees of the app.
 //!
 //! # How it is wired
 //!
@@ -30,10 +31,10 @@
 //! page, clicking, typing, reading the terminals, showing a file) is passed as `--allowedTools`: asking for every click
 //! would make the tools useless. `browser_evaluate` (any script in the page) and the
 //! [`COMMAND_TOOLS`] (they run, answer and stop commands in the user's shell) are left to the session's
-//! permission mode.
+//! permission mode, and so are the [`WORKSPACE_TOOLS`].
 //!
 //! Codex can not ask: it runs every tool it is given, and a command in one of our terminals is
-//! outside its sandbox. So a sandboxed Codex gets a server without the command tools
+//! outside its sandbox. So a sandboxed Codex gets a server without the command and workspace tools
 //! ([`without_commands`]): its bridge holds another token, and the app knows by the token what a
 //! connection may do.
 
@@ -80,10 +81,16 @@ pub const AUTO_ALLOWED: &[&str] = &[
     "terminal_read",
     "editor_open",
     "diff_open",
+    "workspace_list",
+    "worktree_open",
 ];
 
 /// Tools that act on the user's shell: they ask first, and a sandboxed agent does not get them.
 pub const COMMAND_TOOLS: &[&str] = &["terminal_run", "terminal_input", "terminal_stop"];
+
+/// Tools that change which workspaces and worktrees there are. They reach outside the agent's own
+/// worktree (and a new one runs its setup commands), so they are treated as [`COMMAND_TOOLS`].
+pub const WORKSPACE_TOOLS: &[&str] = &["workspace_open", "workspace_close", "worktree_create", "worktree_finish"];
 
 /// The keys `terminal_input` presses, as the terminal names them.
 pub const INPUT_KEYS: &[&str] = &["enter", "escape", "tab", "space", "backspace", "up", "down", "left", "right", "ctrl+d"];
@@ -96,12 +103,16 @@ elements to click or type into), act on it, and look at browser_console for erro
 page's requests sent and got. A \
 screenshot (browser_screenshot) shows how it looks. A dev server the user started runs in a terminal tab: \
 terminal_read shows what it printed. When the user asks where something is or wants to see it, editor_open shows \
-them a file at a line and diff_open its changes; do not open what they did not ask to see.";
+them a file at a line and diff_open its changes; do not open what they did not ask to see. In Tandom a project is a \
+workspace, and each ticket in it a worktree: workspace_list lists them all, and worktree_open puts one on the user's \
+screen when they ask for it.";
 /// The same about [`COMMAND_TOOLS`], for an agent that has them.
 const COMMAND_INSTRUCTIONS: &str = " Start a dev server, a watcher or another long-running command the user should see with \
 terminal_run instead of in the background of your own shell: it runs in a terminal tab, outlives your turn, and \
 the user can stop it. When it asks something, answer with terminal_input. First look in terminal_tabs whether it runs already. To restart one: terminal_stop, then \
-terminal_run. Run short commands (tests, git, builds) in your own shell.";
+terminal_run. Run short commands (tests, git, builds) in your own shell. When the user asks for it, workspace_open and \
+workspace_close open and close a project, worktree_create makes a worktree (use it instead of git worktree add: it \
+also copies .env files and runs the setup), and worktree_finish removes one.";
 
 /// A tool call for the app: which tool, with what, for the worktree in `dir`.
 #[derive(Debug, Clone)]
@@ -156,7 +167,8 @@ struct Serving {
     tokens: Tokens,
 }
 
-/// A bridge must show one of these; which one says whether it has the [`COMMAND_TOOLS`].
+/// A bridge must show one of these; which one says whether it has the [`COMMAND_TOOLS`] and
+/// [`WORKSPACE_TOOLS`].
 #[derive(Clone)]
 struct Tokens {
     all: String,
@@ -236,7 +248,7 @@ pub fn server_config(dir: &Path) -> Option<McpServerConfig> {
 }
 
 /// `server` for an agent that runs in a sandbox and can not ask: when it is Tandom's own, without
-/// the [`COMMAND_TOOLS`]. Any other server is left as it is.
+/// the [`COMMAND_TOOLS`] and [`WORKSPACE_TOOLS`]. Any other server is left as it is.
 pub fn without_commands(server: &McpServerConfig) -> McpServerConfig {
     let mut server = server.clone();
     if let Some(serving) = SERVING.get() {
@@ -418,10 +430,10 @@ fn target_properties(required: bool) -> (Value, Option<&'static str>) {
 
 const TAB: &str = "The browser tab's number from browser_tabs. Default: the tab shown, else the last one opened.";
 
-/// The tools an agent has: all of them, or without the [`COMMAND_TOOLS`].
+/// The tools an agent has: all of them, or without the [`COMMAND_TOOLS`] and [`WORKSPACE_TOOLS`].
 fn tools_for(commands: bool) -> Vec<Value> {
     let mut tools = tool_definitions();
-    tools.retain(|tool| commands || !tool["name"].as_str().is_some_and(|name| COMMAND_TOOLS.contains(&name)));
+    tools.retain(|tool| commands || !tool["name"].as_str().is_some_and(|name| COMMAND_TOOLS.contains(&name) || WORKSPACE_TOOLS.contains(&name)));
     tools
 }
 
@@ -722,6 +734,83 @@ pub fn tool_definitions() -> Vec<Value> {
             },
             "annotations": acts,
         }),
+        json!({
+            "name": "workspace_list",
+            "title": "List workspaces and worktrees",
+            "description": "The workspaces (projects) Tandom knows and the worktrees in each: name, folder, which are open, which one the user has on screen, which one you are in, and where an agent is working.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": read_only,
+        }),
+        json!({
+            "name": "workspace_open",
+            "title": "Open a workspace",
+            "description": "Opens a workspace (project) in Tandom and shows it to the user: one from workspace_list, or any folder on this computer by its path. Only when the user asks for it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "workspace": { "type": "string", "description": "Its name from workspace_list, or the absolute path of a folder (~ works)." } },
+                "required": ["workspace"],
+            },
+            "annotations": acts,
+        }),
+        json!({
+            "name": "workspace_close",
+            "title": "Close a workspace",
+            "description": "Closes a workspace (project) in Tandom, with the tabs, terminals and agents of all its worktrees. Nothing on disk changes, and workspace_open brings it back. Refused for the workspace you are in, and while an agent or command runs there or something is not saved or sent. Only when the user asks for it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "workspace": { "type": "string", "description": "Its name or folder from workspace_list." } },
+                "required": ["workspace"],
+            },
+            "annotations": acts,
+        }),
+        json!({
+            "name": "worktree_open",
+            "title": "Show a worktree",
+            "description": "Puts a worktree on the user's screen, opening it when it is not open yet. You keep working in your own. Only when the user asks for it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "worktree": { "type": "string", "description": "Its name (\"LOGIN-42\", \"main\") or folder from workspace_list." },
+                    "workspace": { "type": "string", "description": "The workspace it is in. Default: the one you are in." },
+                },
+                "required": ["worktree"],
+            },
+            "annotations": acts,
+        }),
+        json!({
+            "name": "worktree_create",
+            "title": "Create a worktree",
+            "description": "Makes a worktree for a ticket: a folder with a checkout of the workspace's repos on a new branch (or on the branch when it exists), with files such as .env copied from main. The setup commands of the repos then run in its terminal tabs. It opens in the background, unless show is set. Fetches first, so it can take minutes. Only when the user asks for it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The ticket, e.g. \"LOGIN-42\": letters, digits, '-', '_' and '.'." },
+                    "workspace": { "type": "string", "description": "The workspace to make it in. Default: the one you are in." },
+                    "branch": { "type": "string", "description": "Default: the workspace's own pattern, e.g. feature/LOGIN-42." },
+                    "base": { "type": "string", "description": "The branch to start from, in every repo. Default: each repo's base branch." },
+                    "repos": { "type": "array", "items": { "type": "string" }, "description": "Only these repos get a checkout; the others are used from main. Default: all of them." },
+                    "prompt": { "type": "string", "description": "Text to put in the agent's input there. It is not sent: the user reads it and sends it." },
+                    "show": { "type": "boolean", "description": "Put it on the user's screen when it is made." },
+                },
+                "required": ["name"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true },
+        }),
+        json!({
+            "name": "worktree_finish",
+            "title": "Finish a worktree",
+            "description": "Removes a worktree that is done: its checkouts, its folder, and its branch where that is fully merged. Commits stay on the branch. Refused for main and the worktree you are in, while an agent or command runs there, and when files would be lost (not committed, not saved, or ignored by git and different from main): the user can still do that with Finish in Tandom. Only when the user asks for it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "worktree": { "type": "string", "description": "Its name or folder from workspace_list." },
+                    "workspace": { "type": "string", "description": "The workspace it is in. Default: the one you are in." },
+                    "drop_databases": { "type": "boolean", "description": "Also delete the databases Tandom made for it, with what is in them (default false). Only when the user says so." },
+                },
+                "required": ["worktree"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
+        }),
     ]
 }
 
@@ -823,25 +912,27 @@ mod tests {
         }
         assert!(names.contains(&"browser_evaluate"));
         assert!(!AUTO_ALLOWED.contains(&"browser_evaluate"));
-        for command in COMMAND_TOOLS {
+        for command in COMMAND_TOOLS.iter().chain(WORKSPACE_TOOLS) {
             assert!(names.contains(command) && !AUTO_ALLOWED.contains(command), "{command}");
         }
     }
 
-    /// An agent that can not ask neither sees the command tools nor can call them.
+    /// An agent that can not ask neither sees the command and workspace tools nor can call them.
     #[test]
     fn a_limited_agent_has_no_command_tools() {
         let ask = |message: Value| handle_message(&message, Path::new("/w"), false, &|_| ToolReply::text("ran")).unwrap();
         let answer = ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         let names: Vec<&str> = answer["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"terminal_read"));
-        for command in COMMAND_TOOLS {
+        assert!(names.contains(&"workspace_list"));
+        for command in COMMAND_TOOLS.iter().chain(WORKSPACE_TOOLS) {
             assert!(!names.contains(command), "{command}");
             let answer = ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": command, "arguments": {} } }));
             assert_eq!(answer["error"]["code"], -32602);
         }
         let answer = ask(json!({ "jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {} }));
         assert!(!answer["result"]["instructions"].as_str().unwrap().contains("terminal_run"));
+        assert!(!answer["result"]["instructions"].as_str().unwrap().contains("worktree_create"));
     }
 
     fn tokens() -> Tokens {

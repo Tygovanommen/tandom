@@ -358,6 +358,12 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
         "mcp__tandom__terminal_stop" => (ToolKind::Other, "Stop terminal"),
         "mcp__tandom__editor_open" => (ToolKind::Other, "Show file"),
         "mcp__tandom__diff_open" => (ToolKind::Other, "Show changes"),
+        "mcp__tandom__workspace_list" => (ToolKind::Other, "List workspaces"),
+        "mcp__tandom__workspace_open" => (ToolKind::Other, "Open workspace"),
+        "mcp__tandom__workspace_close" => (ToolKind::Other, "Close workspace"),
+        "mcp__tandom__worktree_open" => (ToolKind::Other, "Show worktree"),
+        "mcp__tandom__worktree_create" => (ToolKind::Other, "Create worktree"),
+        "mcp__tandom__worktree_finish" => (ToolKind::Other, "Finish worktree"),
         "" => (ToolKind::Other, "Tool"),
         other => (ToolKind::Other, other),
     };

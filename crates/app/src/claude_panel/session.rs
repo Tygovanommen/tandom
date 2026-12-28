@@ -418,6 +418,10 @@ impl Session {
             "Bash" | "mcp__tandom__terminal_run" => "Wants to run a command",
             "mcp__tandom__terminal_input" => "Wants to answer a command",
             "mcp__tandom__terminal_stop" => "Wants to stop a command",
+            "mcp__tandom__workspace_open" => "Wants to open a workspace",
+            "mcp__tandom__workspace_close" => "Wants to close a workspace",
+            "mcp__tandom__worktree_create" => "Wants to create a worktree",
+            "mcp__tandom__worktree_finish" => "Wants to finish a worktree",
             "Edit" | "MultiEdit" | "NotebookEdit" | "Write" => "Wants to edit a file",
             _ => "Wants permission",
         })

@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/app"]
+exclude = ["vendor"]
+
+# GPUI's macOS backend with one change: see vendor/README.md.
+[patch.crates-io]
+gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
+gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
 
 [workspace.package]
 version = "1.2.41"

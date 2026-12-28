@@ -126,7 +126,8 @@ pub(crate) fn failure(result: &GitResult, command: &str, repo: &Path) -> GitErro
         || text.contains("please commit your changes or stash them")
     {
         GitErrorKind::LocalChanges
-    } else if text.contains("[rejected]") || text.contains("failed to push some refs") {
+    } else if text.contains("[rejected]") {
+        // Not "failed to push some refs": git also ends with that when a hook or the server refused.
         GitErrorKind::Rejected
     } else {
         GitErrorKind::Other
@@ -256,11 +257,21 @@ pub fn push(repo: &Path) -> GitDone {
             result
         }
     };
-    let mut error = failure(&result, "push", repo);
-    if error.kind == GitErrorKind::Rejected {
-        error.message = format!("{}\nThe remote has commits you do not have. Pull first, then push again.", error.message);
-    }
-    Err(error)
+    Err(push_failure(&result, repo, "The remote has commits you do not have. Pull first, then push again."))
+}
+
+/// A failed push, with what to do about it: `behind` when the remote has commits this branch lacks.
+fn push_failure(result: &GitResult, repo: &Path, behind: &str) -> GitError {
+    let mut error = failure(result, "push", repo);
+    let hint = if error.kind == GitErrorKind::Rejected {
+        behind
+    } else if result.stderr.contains("without `workflow` scope") {
+        "Your GitHub login may not change workflow files. Sign in again in Settings → Git accounts, then push again."
+    } else {
+        return error;
+    };
+    error.message = format!("{}\n{hint}", error.message);
+    error
 }
 
 /// Commits exactly `paths` (relative to `repo`, as [`crate::git::FileChange::path`] gives them)
@@ -1247,11 +1258,7 @@ pub fn push_branch(repo: &Path, branch: &str) -> GitDone {
             result
         }
     };
-    let mut error = failure(&result, "push", repo);
-    if error.kind == GitErrorKind::Rejected {
-        error.message = format!("{}\nThe remote has commits {branch} does not have. Update it first, then push again.", error.message);
-    }
-    Err(error)
+    Err(push_failure(&result, repo, &format!("The remote has commits {branch} does not have. Update it first, then push again.")))
 }
 
 /// "Rename…": `git branch -m <old> <new>` for a local branch (also the current one). Refuses a
@@ -1800,6 +1807,42 @@ mod tests {
         assert_eq!(error.kind, GitErrorKind::Rejected, "{}", error.message);
         assert!(error.message.contains("Pull first"), "{}", error.message);
         assert_eq!(git(&origin, &["rev-parse", "main"]), remote_before);
+    }
+
+    /// Pulling does not help when a hook or the server refuses the push, so that is not the advice.
+    #[cfg(unix)]
+    #[test]
+    fn a_push_that_is_refused_is_not_told_to_pull() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, origin, work, _other) = fixture();
+        fs::write(work.join("a.txt"), "mine\n").unwrap();
+        git(&work, &["commit", "-q", "-am", "mine"]);
+        let hook = |path: std::path::PathBuf, says: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("#!/bin/sh\necho '{says}' >&2\nexit 1\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        hook(origin.join("hooks/pre-receive"), "main is protected");
+        let error = push(&work).unwrap_err();
+        assert_eq!(error.kind, GitErrorKind::Other, "{}", error.message);
+        assert!(error.message.contains("[remote rejected]") && !error.message.contains("Pull first"), "{}", error.message);
+
+        hook(work.join(".git/hooks/pre-push"), "the tests fail");
+        let error = push(&work).unwrap_err();
+        assert_eq!(error.kind, GitErrorKind::Other, "{}", error.message);
+        assert!(error.message.contains("the tests fail") && !error.message.contains("Pull first"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_push_without_the_workflow_scope_says_to_sign_in_again() {
+        let result = GitResult {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: " ! [remote rejected] main -> main (refusing to allow an OAuth App to create or update workflow `.github/workflows/build.yml` without `workflow` scope)\nerror: failed to push some refs to 'https://github.com/a/b.git'\n".into(),
+        };
+        let error = push_failure(&result, Path::new("/repo"), "Pull first.");
+        assert!(error.message.contains("Settings → Git accounts") && !error.message.contains("Pull first"), "{}", error.message);
     }
 
     #[test]

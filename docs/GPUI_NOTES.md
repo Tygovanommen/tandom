@@ -1326,8 +1326,8 @@ GPUI has no window zoom (its scale factor override is test-only), so the app doe
 - **Format**: the module docs of `core::isolate` explain the keys in `.workspace.json` (`env`,
   `database`, `teardown`, and `ports` and `databases` per worktree) and the places such as `{port}`.
 - **Proposal** (`core::isolate_suggest`, `isolate_dialog.rs`): reads the files of the repos and never
-  writes. The dialog opens on top of New worktree, which keeps what is typed in it; that is why it
-  has its own `isolate_subscription`.
+  writes. The dialog ("Run worktrees side by side") opens on top of Edit workspace or New worktree,
+  which keep what is typed in them; that is why it has its own `isolate_subscription`.
 - **Databases** (`core::database`) go through the command line programs of the server, or through
   `docker exec`. Passwords are given in the environment, never as an argument. Only what is recorded
   in `databases` is ever dropped.

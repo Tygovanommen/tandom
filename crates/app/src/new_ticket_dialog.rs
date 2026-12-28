@@ -21,7 +21,7 @@ pub enum NewTicketEvent {
     /// The setup commands of its new worktrees are for the shell to run in their terminals.
     /// The text is that of its Jira issue, for the agent's input.
     Created(Ticket, Vec<SetupRun>, Option<String>),
-    /// "Ports and databases…" was clicked: open that dialog on top of this one.
+    /// "Run worktrees side by side…" was clicked: open that dialog on top of this one.
     Isolate,
     /// The login for Jira does not work any more: open its settings instead of this dialog.
     JiraSettings,
@@ -448,7 +448,7 @@ impl NewTicketDialog {
         .detach();
     }
 
-    /// "Ports and databases" was saved: what the worktree gets is read again.
+    /// "Run worktrees side by side" was saved: what the worktree gets is read again.
     pub fn isolation_changed(&mut self, cx: &mut Context<Self>) {
         self.own_for = Default::default();
         self.read_own(cx);
@@ -686,7 +686,7 @@ impl Render for NewTicketDialog {
                             .children(self.own.iter().map(|line| div().child(line.clone()))),
                     )
                     .child(
-                        ui::small_button("new-ticket-isolate", "Ports and databases…")
+                        ui::small_button("new-ticket-isolate", "Run worktrees side by side…")
                             .text_size(theme::font_small())
                             .unusable(busy)
                             .when(busy, |b| b.opacity(0.45))

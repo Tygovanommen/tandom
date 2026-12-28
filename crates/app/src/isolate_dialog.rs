@@ -1,5 +1,5 @@
-//! Ports and databases: what new worktrees of a workspace get instead of what main has, so that they
-//! can run at the same time. Opens with a proposal made from the repos' files; nothing is used until
+//! Run worktrees side by side: the ports and databases new worktrees of a workspace get instead of
+//! main's, so that they can run at the same time. Opened from Edit workspace and New worktree. Opens with a proposal made from the repos' files; nothing is used until
 //! it is saved. See `tandom_core::isolate`.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};

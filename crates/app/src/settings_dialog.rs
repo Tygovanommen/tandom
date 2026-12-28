@@ -237,6 +237,9 @@ impl Page {
                 "Setup command",
                 "Branch name",
                 "Copied files",
+                "Ports",
+                "Databases",
+                "Side by side",
                 "Issue tracker",
                 "Links for Herd and Valet",
                 "symlinks",
@@ -1561,7 +1564,7 @@ impl SettingsDialog {
             ui::button(id, label, ui::ButtonKind::Secondary, false).on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::EditWorkspace)))
         };
         if open.folder {
-            let about = hint("Their branch name, copied files and setup command.", theme::muted());
+            let about = hint("Their branch name, copied files, setup command, ports and database.", theme::muted());
             return vec![self.colour_row(open.colour, cx), line("New worktrees", about, edit("settings-edit-workspace", "Edit workspace…", cx))];
         }
         let repos = if open.repos.is_empty() { "None yet.".to_string() } else { open.repos.join(", ") };

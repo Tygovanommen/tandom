@@ -6,7 +6,8 @@
 //! repos it has are listed read-only and can be marked for removal (their clone is moved out of
 //! the workspace, never deleted), and new ones are added as above. It also has what a new worktree
 //! gets: the name of its branch, and per repo the files copied from main and the setup command
-//! that runs in it (`composer install`). A plain folder that is a git checkout gets only that: it
+//! that runs in it (`composer install`), and a button to the ports and databases they get
+//! (`isolate_dialog.rs`). A plain folder that is a git checkout gets only that: it
 //! has no repos to add or remove.
 
 use std::path::PathBuf;
@@ -28,6 +29,8 @@ pub enum NewWorkspaceEvent {
     /// Edit workspace changed the workspace on disk (possibly with notes and warnings, which the
     /// dialog keeps showing).
     Edited,
+    /// "Change…" of "Run worktrees side by side" was clicked: open that dialog on top of this one.
+    Isolate,
 }
 
 // one per dialog: its size does not matter
@@ -48,6 +51,8 @@ enum Mode {
         /// The branch of new worktrees (`branchPattern`), and what it was; `None` until read.
         branch: Entity<InputState>,
         branch_was: Option<String>,
+        /// Which ports and databases new worktrees get, in a line; `None` until read.
+        isolation: Option<SharedString>,
     },
 }
 
@@ -174,7 +179,7 @@ impl NewWorkspaceDialog {
                 })
             })
             .collect();
-        let mut this = Self::with_mode(Mode::Edit { ws, existing, issue, issue_was, branch, branch_was: None }, window, cx);
+        let mut this = Self::with_mode(Mode::Edit { ws, existing, issue, issue_was, branch, branch_was: None, isolation: None }, window, cx);
         this._subscriptions.push(issue_changed);
         this._subscriptions.extend(fields_changed);
         this.name.update(cx, |input, cx| input.set_value(ws_name, window, cx));
@@ -221,7 +226,27 @@ impl NewWorkspaceDialog {
             .ok();
         })
         .detach();
+        this.read_isolation(cx);
         this
+    }
+
+    /// Reads which ports and databases new worktrees get: when it opens, and after they were changed.
+    pub fn read_isolation(&mut self, cx: &mut Context<Self>) {
+        let Some((ws, _)) = self.editing() else {
+            return;
+        };
+        let ws = ws.clone();
+        cx.spawn(async move |this, cx| {
+            let summary = cx.background_spawn(async move { api::plans(&ws).summary() }).await;
+            this.update(cx, |this, cx| {
+                if let Mode::Edit { isolation, .. } = &mut this.mode {
+                    *isolation = Some(summary.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn with_mode(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -680,6 +705,14 @@ impl NewWorkspaceDialog {
         }
     }
 
+    /// The line under "Run worktrees side by side"; `None` for a new workspace.
+    fn isolation_line(&self) -> Option<SharedString> {
+        match &self.mode {
+            Mode::Edit { isolation, .. } => Some(isolation.clone().unwrap_or_else(|| "Reading…".into())),
+            Mode::Create { .. } => None,
+        }
+    }
+
     /// Editing a plain folder: only what its new worktrees get can change.
     fn folder(&self) -> bool {
         self.editing().is_some_and(|(ws, _)| ws.folder)
@@ -998,6 +1031,29 @@ impl Render for NewWorkspaceDialog {
                                 .text_size(theme::font_small())
                                 .text_color(theme::muted())
                                 .child("{ticket} becomes the worktree's name. Worktrees you have keep their branch."),
+                        ),
+                )
+            })
+            .when_some(self.isolation_line(), |col, line| {
+                col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(ui::field_label("Run worktrees side by side"))
+                                .child(div().id("edit-ws-isolation").text_size(theme::font_small()).text_color(theme::muted()).child(line)),
+                        )
+                        .child(
+                            ui::button("edit-ws-isolate", "Change…", ui::ButtonKind::Secondary, busy)
+                                .aria_label("Change the ports and databases of new worktrees")
+                                .when(!busy, |b| b.on_click(cx.listener(|_, _, _, cx| cx.emit(NewWorkspaceEvent::Isolate)))),
                         ),
                 )
             })

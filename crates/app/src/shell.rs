@@ -306,7 +306,7 @@ pub struct Shell {
     state_unsaved: bool,
     ui_save: Option<Task<()>>,
     dialog_subscription: Option<Subscription>,
-    /// Of "Ports and databases", which can be open on top of New worktree.
+    /// Of "Run worktrees side by side", which opens on top of Edit workspace or New worktree.
     isolate_subscription: Option<Subscription>,
     /// A ticket just created and the setup commands to run in its terminal once the reload that
     /// finds it has opened it.
@@ -1722,21 +1722,15 @@ impl Shell {
         self.awake.set(on);
     }
 
-    /// Ports and databases (workspace menu, a badge's right-click menu, New worktree): what new
-    /// worktrees get for themselves. `back`: New worktree opens again once it is saved.
-    pub(super) fn open_isolate(&mut self, ws_ix: usize, below: Option<WeakEntity<NewTicketDialog>>, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.rail_hover = None;
-        let Some(ws) = self.workspaces.get(ws_ix).filter(|ws| ws.has_tickets()).cloned() else {
-            return;
-        };
-        let title = format!("Ports and databases of {}", ws.name);
+    /// Run worktrees side by side: the ports and databases new worktrees of `ws` get for themselves.
+    /// Opens on top of the dialog it was asked from (Edit workspace, New worktree), which keeps what
+    /// is typed in it; `saved` tells that dialog to read again.
+    fn open_isolate(&mut self, ws: Workspace, saved: impl Fn(&mut App) + 'static, window: &mut Window, cx: &mut Context<Self>) {
+        let title = format!("Run worktrees of {} side by side", ws.name);
         let dialog = cx.new(|cx| crate::isolate_dialog::IsolateDialog::new(ws, window, cx));
         self.isolate_subscription = Some(cx.subscribe(&dialog, move |_, _, event: &crate::isolate_dialog::IsolateEvent, cx| {
             let crate::isolate_dialog::IsolateEvent::Saved = event;
-            if let Some(below) = &below {
-                below.update(cx, |dialog, cx| dialog.isolation_changed(cx)).ok();
-            }
+            saved(cx);
         }));
         window.open_dialog(cx, move |d, _, _| {
             crate::ui::dialog(d)
@@ -2641,9 +2635,9 @@ impl Shell {
             let (ticket, setup, prompt) = match event {
                 NewTicketEvent::Created(ticket, setup, prompt) => (ticket, setup, prompt),
                 NewTicketEvent::Isolate => {
-                    // on top of this one, which keeps what is typed in it
-                    if let Some((ws_ix, _)) = this.active_workspace() {
-                        this.open_isolate(ws_ix, Some(dialog.downgrade()), window, cx);
+                    if let Some(ws) = this.active_workspace().map(|(_, ws)| ws.clone()) {
+                        let below = dialog.downgrade();
+                        this.open_isolate(ws, move |cx| drop(below.update(cx, |dialog, cx| dialog.isolation_changed(cx))), window, cx);
                     }
                     return;
                 }
@@ -2752,11 +2746,14 @@ impl Shell {
             return;
         }
         let title = format!("Edit workspace {}", ws.name);
-        let dialog = cx.new(|cx| NewWorkspaceDialog::edit(ws, window, cx));
-        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &NewWorkspaceEvent, window, cx| {
-            if let NewWorkspaceEvent::Edited = event {
-                this.reload_workspaces(None, window, cx);
+        let dialog = cx.new(|cx| NewWorkspaceDialog::edit(ws.clone(), window, cx));
+        self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, move |this, dialog, event: &NewWorkspaceEvent, window, cx| match event {
+            NewWorkspaceEvent::Edited => this.reload_workspaces(None, window, cx),
+            NewWorkspaceEvent::Isolate => {
+                let below = dialog.downgrade();
+                this.open_isolate(ws.clone(), move |cx| drop(below.update(cx, |dialog, cx| dialog.read_isolation(cx))), window, cx);
             }
+            NewWorkspaceEvent::Created(_) => {}
         }));
         let content = dialog.clone();
         window.open_dialog(cx, move |d, _, cx| {

@@ -93,10 +93,11 @@ disk a workspace is made of plain folders:
 Choose *New worktree*, name it after your ticket, and start working.
 
 A worktree starts with the ports and the database of `main`. To run worktrees next to each other,
-click *Ports and databases…* in that dialog. Tandom reads your repos and proposes which settings in
-`.env` to change. Nothing changes until you save, and `main` itself is never changed. Per repo you
-choose the database: share the one of `main`, a new empty one, or a copy. This works with MySQL,
-MariaDB, PostgreSQL and SQLite on your own computer, also when they run in Docker.
+click *Run worktrees side by side…* in that dialog, or *Change…* in *Edit workspace*. Tandom reads
+your repos and proposes which settings in `.env` to change. Nothing changes until you save, and
+`main` itself is never changed. Per repo you choose the database: share the one of `main`, a new
+empty one, or a copy. This works with MySQL, MariaDB, PostgreSQL and SQLite on your own computer,
+also when they run in Docker.
 
 ## Good to know
 

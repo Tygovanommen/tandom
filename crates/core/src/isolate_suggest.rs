@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 use serde_json::Value;
 
-use crate::config::DatabaseConfig;
+use crate::config::{DatabaseConfig, DatabaseMode};
 use crate::database::{self, Connection, Engine};
 use crate::dotenv::Env;
 use crate::isolate::{self, check_database_name, PORTS_PER_REPO};
@@ -56,6 +56,43 @@ pub struct Plans {
     pub repos: Vec<RepoPlan>,
     /// The workspace has this saved already; otherwise all of it is a proposal.
     pub saved: bool,
+}
+
+impl Plans {
+    /// One line on what new worktrees get now. What is only proposed does not count.
+    pub fn summary(&self) -> String {
+        let settings = || self.repos.iter().flat_map(|repo| &repo.settings);
+        let databases: Vec<Option<DatabaseMode>> =
+            self.repos.iter().filter_map(|repo| Some(repo.database.as_ref()?.saved.as_ref().map(|saved| saved.mode))).collect();
+        let on: Vec<&Setting> = settings().filter(|setting| self.saved && setting.on).collect();
+        let own = match on.as_slice() {
+            [] => None,
+            on if on.iter().any(|setting| setting.value.contains("{port")) => Some("Own ports"),
+            _ => Some("Own settings"),
+        };
+        let database = match databases.as_slice() {
+            [] => None,
+            [first, rest @ ..] if rest.iter().all(|mode| mode == first) => first.map(|mode| match mode {
+                DatabaseMode::New => "a new, empty database",
+                DatabaseMode::Copy => "a copy of main's database",
+            }),
+            _ => Some("a database of their own for some repos"),
+        };
+        match (own, database) {
+            (Some(own), Some(database)) => format!("{own} and {database}."),
+            (Some(own), None) if databases.is_empty() => format!("{own}."),
+            (Some(own), None) => format!("{own}, and main's database."),
+            (None, Some(database)) if settings().next().is_none() => format!("{}{}.", database[..1].to_uppercase(), &database[1..]),
+            (None, Some(database)) => format!("Main's ports, and {database}."),
+            (None, None) => match (settings().next().is_some(), !databases.is_empty()) {
+                (true, true) => "New worktrees share main's ports and database.",
+                (true, false) => "New worktrees share main's ports.",
+                (false, true) => "New worktrees share main's database.",
+                (false, false) => "No ports or databases found.",
+            }
+            .into(),
+        }
+    }
 }
 
 /// What starts the server of a repo.
@@ -411,6 +448,35 @@ mod tests {
                 crate::isolate::check_setting(&setting.key, &setting.value, &["backend".into(), "frontend".into()]).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn the_summary_says_what_is_saved_and_not_what_is_proposed() {
+        let setting = |value: &str, on| Setting { key: "APP_URL".into(), value: value.into(), main: None, on };
+        let plan = |settings: Vec<Setting>, database: Option<Option<DatabaseMode>>| RepoPlan {
+            settings,
+            database: database.map(|mode| DatabasePlan {
+                server: "SQLite".into(),
+                main: "acme".into(),
+                file: true,
+                name: String::new(),
+                saved: mode.map(|mode| DatabaseConfig { mode, name: None }),
+            }),
+            ..Default::default()
+        };
+        let says = |saved, repos| Plans { repos, saved }.summary();
+        let port = |on| vec![setting("http://localhost:{port}", on)];
+        let (new, copy) = (Some(Some(DatabaseMode::New)), Some(Some(DatabaseMode::Copy)));
+        assert_eq!(says(false, vec![plan(vec![], None)]), "No ports or databases found.");
+        assert_eq!(says(false, vec![plan(port(true), Some(None))]), "New worktrees share main's ports and database.");
+        assert_eq!(says(false, vec![plan(port(true), None)]), "New worktrees share main's ports.");
+        assert_eq!(says(false, vec![plan(vec![], Some(None))]), "New worktrees share main's database.");
+        assert_eq!(says(true, vec![plan(port(true), copy)]), "Own ports and a copy of main's database.");
+        assert_eq!(says(true, vec![plan(port(true), Some(None))]), "Own ports, and main's database.");
+        assert_eq!(says(true, vec![plan(port(false), new)]), "Main's ports, and a new, empty database.");
+        assert_eq!(says(true, vec![plan(vec![], new)]), "A new, empty database.");
+        assert_eq!(says(true, vec![plan(vec![setting("https://{host}.test", true)], None)]), "Own settings.");
+        assert_eq!(says(true, vec![plan(port(true), new), plan(vec![], Some(None))]), "Own ports and a database of their own for some repos.");
     }
 
     #[test]

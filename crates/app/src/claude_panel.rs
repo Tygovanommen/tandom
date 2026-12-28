@@ -49,6 +49,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::base::SelectableText;
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::{
     h_flex,
     input::{self, InputEvent, Textarea, TextareaState},
@@ -1100,6 +1101,8 @@ impl ClaudePanel {
                 .title(heading)
                 .description(description.clone())
                 .ok_text(ok)
+                // it stops work: the focus is on Cancel, so that a stray Return or Space does not
+                .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     view.update(cx, |this, cx| end.run(this, key, window, cx)).ok();

@@ -833,6 +833,8 @@ impl FilesPanel {
         let rows = self.rows.clone();
         let changes = self.changes.clone();
         let selection = self.selection.clone();
+        // What dragging a selected row takes along.
+        let selected_paths = self.selection.top_level(&self.rows);
         let focused = self.tree_focus.contains_focused(window, cx);
         // The row the keyboard is on.
         let lead = self.selection.lead().filter(|_| focused).map(|path| path.to_path_buf());
@@ -922,7 +924,12 @@ impl FilesPanel {
                             },
                             _ => "",
                         });
-                        let line = line
+                        let dragged = if selected_paths.contains(&row.path) {
+                            selected_paths.clone()
+                        } else {
+                            vec![row.path.clone()]
+                        };
+                        let line = drag_files(line, dragged)
                             .child(chevron)
                             .children(icon)
                             .on_click({
@@ -1269,6 +1276,22 @@ impl FilesPanel {
                 .children(copy_relative)
                 .child(paste_row)
                 .child(ui::menu_separator())
+                // One row only: it selects the file or folder in a window of its parent folder.
+                .when(!many, |menu| {
+                    let path = path.clone();
+                    let label = match std::env::consts::OS {
+                        "macos" => "Open in Finder",
+                        "windows" => "Open in Explorer",
+                        _ => "Open in File Manager",
+                    };
+                    menu.child(ui::menu_item(
+                        "tree-reveal",
+                        label,
+                        String::new(),
+                        cx,
+                        Box::new(move |_, _, cx| cx.reveal_path(&path)),
+                    ))
+                })
                 .child(add_to_claude)
                 .when(!many && path.is_file(), |menu| {
                     let path = path.clone();
@@ -1284,6 +1307,30 @@ impl FilesPanel {
                 .when_some(delete, |menu, delete| menu.child(ui::menu_separator()).child(delete)),
         )
     }
+}
+
+/// Lets `row` be dragged as these files and folders: to another app, a page in the browser tab,
+/// or the Claude panel, which takes them as it takes files from Finder.
+fn drag_files<E: StatefulInteractiveElement>(row: E, paths: Vec<PathBuf>) -> E {
+    row.on_drag(ExternalPaths(paths.into()), |paths, _, window, cx| {
+        // GPUI hands a drag to the system once the pointer is outside the window. A page in the
+        // browser tab is a native view inside it, which only sees system drags, so tell GPUI the
+        // pointer left right away. Deferred: the drag starts after this callback.
+        window.defer(cx, |window, cx| {
+            let outside = MouseMoveEvent {
+                position: point(px(-1.), px(-1.)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: window.modifiers(),
+            };
+            window.dispatch_event(PlatformInput::MouseMove(outside), cx);
+        });
+        // Draws nothing: the system shows the files' icons at the pointer.
+        cx.new(|_| paths.clone())
+    })
+    .external_drag_payload(|paths: &ExternalPaths, _, _| {
+        let entries = paths.paths().iter().map(|path| (path.clone(), path.is_dir()));
+        Some(ExternalDragPayload::Files(FileDragPaths::new(entries)))
+    })
 }
 
 /// "\"a.php\"", "the folder \"app\" and everything in it", or "\"a.php\", \"b.php\" and 3 more
@@ -1357,5 +1404,41 @@ mod tests {
         assert_eq!(step(5, SearchStep::Next), Some(3), "wraps; `errors` only has an r inside");
         assert_eq!(step(3, SearchStep::Previous), Some(5));
         assert_eq!(speed_search_match(&ROWS, "rors", Some(2), SearchStep::Next), Some(2), "the only match");
+    }
+}
+
+/// Needs GPUI's test windows: `cargo test -p tandom --features driver dragging_rows`.
+#[cfg(all(test, feature = "driver"))]
+mod dragging_rows {
+    use std::path::PathBuf;
+
+    use gpui_kit::{
+        Context, InteractiveElement as _, IntoElement, Modifiers, MouseButton, ParentElement as _, Render, Styled as _, TestAppContext,
+        VisualTestContext, Window, div, point, px,
+    };
+
+    use super::drag_files;
+
+    struct Rows(Vec<PathBuf>);
+
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(drag_files(div().id("row").size_full(), self.0.clone()))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn go_to_the_system_while_still_inside_the_window(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Rows(vec![std::env::temp_dir()]));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(point(px(11.), px(10.)), MouseButton::Left, Modifiers::default());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()), "a click that moves a little is no drag");
+        cx.simulate_mouse_move(point(px(20.), px(20.)), MouseButton::Left, Modifiers::default());
+        // GPUI hands a drag over when it sees the pointer outside the window.
+        let (dragging, at) = cx.update(|window, cx| (cx.has_active_drag(), window.mouse_position()));
+        assert!(dragging);
+        assert_eq!(at, point(px(-1.), px(-1.)));
     }
 }

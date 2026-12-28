@@ -353,13 +353,18 @@ impl Selection {
 
     /// The selected paths in the order of the rows, without those inside another selected
     /// folder (deleting the folder takes them along) and without repo roots: what Delete and
-    /// the like act on.
+    /// the like act on. One pass, as the tree asks for it on every draw: the rows inside a
+    /// folder come right after it.
     pub fn top_level(&self, rows: &[Row]) -> Vec<PathBuf> {
-        rows.iter()
-            .filter(|r| !matches!(r.kind, RowKind::Root(_)) && self.contains(&r.path))
-            .map(|r| r.path.clone())
-            .filter(|p| !self.paths.iter().any(|other| other != p && p.starts_with(other) && !is_root(rows, other)))
-            .collect()
+        let selected: HashSet<&Path> = self.paths.iter().map(PathBuf::as_path).collect();
+        let mut top: Vec<PathBuf> = Vec::new();
+        for row in rows {
+            let inside = top.last().is_some_and(|folder| row.path.starts_with(folder));
+            if !inside && !matches!(row.kind, RowKind::Root(_)) && selected.contains(row.path.as_path()) {
+                top.push(row.path.clone());
+            }
+        }
+        top
     }
 
     /// The row to select once the selected rows are deleted: the first one below them that is
@@ -371,10 +376,6 @@ impl Selection {
         let first = rows.iter().position(|r| gone.contains(&r.path))?;
         rows[last + 1..].iter().find(kept).or_else(|| rows[..first].iter().rev().find(kept)).map(|r| r.path.clone())
     }
-}
-
-fn is_root(rows: &[Row], path: &Path) -> bool {
-    rows.iter().any(|r| r.path == path && matches!(r.kind, RowKind::Root(_)))
 }
 
 /// How a file's name is coloured.

@@ -2309,12 +2309,8 @@ impl Render for EditorPane {
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
-                                .px(px(20.))
                                 .pt(px(24.))
-                                .flex()
-                                .justify_center()
-                                // a column narrow enough to read, in the middle of the tab
-                                .child(div().h_full().w_full().max_w(px(620.)).child(markdown_preview::preview(doc, &tab.path, actions.clone())));
+                                .child(markdown_preview::preview(doc, &tab.path, actions.clone()));
                             div()
                                 .flex_1()
                                 .min_h_0()

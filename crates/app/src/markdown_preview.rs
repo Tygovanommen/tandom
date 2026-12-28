@@ -21,6 +21,10 @@ use crate::{assets, theme, ui};
 /// How long typing must pause before the preview is parsed again.
 pub const PREVIEW_DELAY: Duration = Duration::from_millis(150);
 
+/// The widest the text gets, narrow enough to read, and the least room on either side of it.
+const COLUMN_WIDTH: f32 = 620.;
+const COLUMN_MARGIN: f32 = 20.;
+
 /// How long a code block's Copy button reads "Copied" after a click.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
@@ -226,7 +230,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
     // Room above the code for the language, Copy and Run, which otherwise cover the end of the
     // first line in a narrow preview.
     let style = TextViewStyle { code_block: StyleRefinement::default().pt(px(34.)).bg(theme::input_bg()).border_1().border_color(theme::border()).rounded(px(7.)), ..TextViewStyle::default() };
-    TextView::new(&doc.state)
+    let view = TextView::new(&doc.state)
         .style(style)
         .scrollable(true)
         .selectable(true)
@@ -369,7 +373,14 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                 ImageSource::from(image_base.join(percent_decode(&path)))
             }
         })
-        .size_full()
+        .size_full();
+    // The view fills the tab and centers its text with padding, not a narrower box around it: the
+    // library draws the scrollbar on the view's own edge, which is then the edge of the tab.
+    container_query(move |size, _, _| {
+        let side = ((size.width - px(COLUMN_WIDTH)) / 2.).max(px(COLUMN_MARGIN));
+        view.px(side)
+    })
+    .size_full()
 }
 
 /// `%20`-style escapes in a relative link.
@@ -390,4 +401,98 @@ fn percent_decode(text: &str) -> String {
         ix += 1;
     }
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// GIFs play, here and in an image tab. Needs GPUI's test windows: `cargo test -p tandom --features driver gifs_play`.
+#[cfg(all(test, feature = "driver"))]
+mod gifs_play {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use gpui_kit::{
+        AnyWindowHandle, Context, ImgResourceLoader, IntoElement, ParentElement as _, Render, Resource, Styled as _, TestAppContext,
+        VisualTestContext, Window, div,
+    };
+
+    use super::{MarkdownDoc, MdMode, preview};
+    use crate::image_view::ImageView;
+    use crate::theme;
+
+    /// Two frames of one pixel, 20 ms each.
+    const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\
+        \x21\xf9\x04\x00\x02\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\
+        \x21\xf9\x04\x00\x02\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00\x3b";
+
+    struct Preview {
+        doc: MarkdownDoc,
+        file: PathBuf,
+    }
+
+    impl Render for Preview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (actions, _) = async_channel::unbounded();
+            div().size_full().child(preview(&self.doc, &self.file, actions))
+        }
+    }
+
+    fn gif(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tandom-gif-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dot.gif");
+        std::fs::write(&path, GIF).unwrap();
+        path
+    }
+
+    /// Lets the window draw the frames it asks for itself; whether the second one was painted.
+    fn plays(window: AnyWindowHandle, gif: &Path, cx: &mut TestAppContext) -> bool {
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.update(|window, _| window.activate_window());
+        let resource = Resource::from(gif.to_path_buf());
+        for _ in 0..40 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+            let second = cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                match cx.fetch_asset::<ImgResourceLoader>(&resource) {
+                    Some(Ok(image)) => {
+                        assert_eq!(image.frame_count(), 2);
+                        window.has_image_frame_atlas_entry(image.id, 1)
+                    }
+                    _ => false,
+                }
+            });
+            if second {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[gpui_kit::test]
+    fn in_an_image_tab(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::apply(cx);
+        });
+        let path = gif("tab");
+        let window = cx.add_window(|window, cx| ImageView::new(path.clone(), window, cx));
+        assert!(plays(window.into(), &path, cx));
+    }
+
+    #[gpui_kit::test]
+    fn in_a_markdown_preview(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::apply(cx);
+        });
+        for (name, text) in [("alone", "![dot](dot.gif)"), ("inline", "text ![dot](dot.gif) more"), ("html", "<p align=\"center\"><img src=\"dot.gif\" width=\"40\"></p>")] {
+            let path = gif(name);
+            let window = cx.add_window(|_, cx| {
+                let mut doc = MarkdownDoc::new(MdMode::Preview, cx);
+                doc.set_text(text, cx);
+                Preview { doc, file: path.with_file_name("README.md") }
+            });
+            assert!(plays(window.into(), &path, cx), "{name}");
+        }
+    }
 }

@@ -31,6 +31,8 @@ const MIN_ZOOM: f32 = 0.02;
 const MAX_ZOOM: f32 = 32.0;
 /// The room kept around a fitted picture.
 const PADDING: f32 = 16.;
+/// The picture's element id. An `img` without one keeps no state, so a GIF stays on its first frame.
+const PICTURE_ID: &str = "image-picture";
 
 pub struct ImageView {
     path: PathBuf,
@@ -408,6 +410,7 @@ impl Render for ImageView {
                 let left = f32::from(area.size.width) / 2. - center.x * zoom;
                 let top = f32::from(area.size.height) / 2. - center.y * zoom;
                 img(self.path.clone())
+                    .id(PICTURE_ID)
                     .absolute()
                     .left(raw_px(left))
                     .top(raw_px(top))
@@ -423,7 +426,7 @@ impl Render for ImageView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(img(self.path.clone()).size_full().object_fit(ObjectFit::ScaleDown).with_fallback(fallback))
+                .child(img(self.path.clone()).id(PICTURE_ID).size_full().object_fit(ObjectFit::ScaleDown).with_fallback(fallback))
                 .into_any_element(),
         };
         let can_pan = self.can_pan();

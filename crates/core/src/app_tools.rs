@@ -161,6 +161,11 @@ browser_screenshot, browser_console and browser_network read its in-app browser 
 terminal tab printed (a dev server, say), and workspace_list lists the projects (workspaces) and their worktrees. When the \
 user names a file or folder without its path, look in the file explorer first (files_list: what they see there); search \
 only when it is not there.";
+/// For every session. A search through the whole home folder also reads ~/Music and ~/Pictures, and
+/// macOS then asks the user whether Tandom, which started the agent, may do that.
+const SEARCH_INSTRUCTIONS: &str = " Do not search all of / or ~ (find, grep -r): it is slow, and macOS then asks the user to give \
+Tandom access to their music, photos and other private folders. Search the project, or the specific folder you need, \
+such as ~/.cargo.";
 /// The same about [`COMMAND_TOOLS`], for an agent that has them.
 const COMMAND_INSTRUCTIONS: &str = " Start a dev server, a watcher or another long-running command the user should see with \
 terminal_run instead of in the background of your own shell: it runs in a terminal tab, outlives your turn, and \
@@ -484,9 +489,9 @@ pub fn handle_message(message: &Value, dir: &Path, access: Access, call: &dyn Fn
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": SERVER_NAME, "title": "Tandom", "version": crate::update::CURRENT },
                 "instructions": match access {
-                    Access::All => format!("{INSTRUCTIONS}{COMMAND_INSTRUCTIONS}"),
-                    Access::NoCommands => INSTRUCTIONS.to_string(),
-                    Access::Look => LOOK_INSTRUCTIONS.to_string(),
+                    Access::All => format!("{INSTRUCTIONS}{SEARCH_INSTRUCTIONS}{COMMAND_INSTRUCTIONS}"),
+                    Access::NoCommands => format!("{INSTRUCTIONS}{SEARCH_INSTRUCTIONS}"),
+                    Access::Look => format!("{LOOK_INSTRUCTIONS}{SEARCH_INSTRUCTIONS}"),
                 },
             })
         }
@@ -1084,6 +1089,15 @@ mod tests {
             assert_eq!(answer.get("error").is_none(), reads, "{name}");
             assert!(!reads || AUTO_ALLOWED.contains(&name), "{name}");
             assert!(reads || !LOOK_INSTRUCTIONS.contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_agent_is_told_not_to_search_the_whole_home_folder() {
+        for access in [Access::All, Access::NoCommands, Access::Look] {
+            let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+            let answer = handle_message(&hello, Path::new("/w"), access, &|_| ToolReply::text("ran")).unwrap();
+            assert!(answer["result"]["instructions"].as_str().unwrap().contains(SEARCH_INSTRUCTIONS));
         }
     }
 

@@ -38,6 +38,15 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <dict>
     <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
   </dict>
+  <!-- Tandom uses none of these itself. macOS asks in its name for what the agents and terminal
+       commands it started do, such as a search through the whole home folder. -->
+  <key>NSAppleMusicUsageDescription</key>
+  <string>An agent or command running in Tandom asked for this. Tandom itself does not need it.</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>An agent or command running in Tandom asked for this. Tandom itself does not need it.</string>
+  <!-- Not "does not need it": a page in the in-app browser can be on another device. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>An agent, command or web page in Tandom wants to reach a device on your network. Servers on this Mac (localhost) work without this.</string>
 </dict>
 </plist>
 PLIST

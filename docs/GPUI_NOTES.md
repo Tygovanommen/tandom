@@ -61,6 +61,14 @@ ERB are shown as HTML, SCSS and Less as CSS. Pitfalls:
   builds the highlighter of every language.
 - The grammars are big: together they took the release binary from 39 to 79 MB (SQL 13, Kotlin 6, C# 5).
 
+Mermaid diagrams: `crates/core/src/mermaid.rs` makes the SVG (the `merman` crate), `crates/app/src/mermaid.rs`
+draws it as a block of the Markdown view (`markdown_block_parser` and `markdown_block_renderer`). Pitfalls:
+
+- GPUI's SVG renderer does not see the fonts given to `add_fonts`. It only loads those of the system and two
+  files at fixed asset paths; `SVG_FONTS` in `assets.rs` puts Inter there.
+- `SvgRequest::with_environment` replaces the theme, so `with_native_theme` comes after it.
+- `merman` needs its `parity-svg` feature: without it, it refuses many usual diagrams.
+
 ## Rust toolchain
 
 Use a current stable Rust (`rustup update`). gpui 0.3.0 uses std APIs that older toolchains do not

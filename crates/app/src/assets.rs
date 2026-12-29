@@ -98,6 +98,13 @@ const FILE_ICONS: &[(&str, &[u8])] = embed!(
     ]
 );
 
+/// The fonts for text in SVGs (`mermaid.rs`). GPUI's SVG renderer does not see the fonts of the
+/// interface; besides those of the system it loads two files by these paths, so they give Inter.
+const SVG_FONTS: &[(&str, &[u8])] = &[
+    ("fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf", include_bytes!("../assets/fonts/Inter-Regular.otf")),
+    ("fonts/lilex/Lilex-Regular.ttf", include_bytes!("../assets/fonts/Inter-SemiBold.otf")),
+];
+
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -112,6 +119,7 @@ impl AssetSource for AppAssets {
             .chain(COMPOSER_ICONS)
             .chain(FILE_ICONS)
             .chain(EXTENSION_ICONS)
+            .chain(SVG_FONTS)
             .find(|(p, _)| *p == path)
         {
             return Ok(Some(Cow::Borrowed(bytes)));

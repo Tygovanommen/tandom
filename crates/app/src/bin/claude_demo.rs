@@ -39,6 +39,9 @@ mod claude_panel;
 #[path = "../image_view.rs"]
 #[allow(dead_code)]
 mod image_view;
+#[path = "../mermaid.rs"]
+#[allow(dead_code)]
+mod mermaid;
 #[path = "../file_icons.rs"]
 #[allow(dead_code)]
 mod file_icons;

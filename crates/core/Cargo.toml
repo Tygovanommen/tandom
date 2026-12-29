@@ -20,6 +20,8 @@ similar = "2"
 imagesize = "0.15"
 ignore = "0.4"
 ring = "0.17"
+# Mermaid diagrams to SVG (`mermaid.rs`). `parity-svg` is for the diagrams its compact output can not do.
+merman = { version = "0.14.0", features = ["parity-svg"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

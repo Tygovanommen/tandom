@@ -86,8 +86,11 @@ pub fn init(dir: &Path) {
         let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
         let backtrace = std::backtrace::Backtrace::force_capture();
         write(Level::Error, &format!("panic in thread '{thread}' at {place}: {message}"));
-        let report = crash_report(&message, &place, &thread, &format!("{backtrace:#}"));
-        let _ = fs::write(self::dir().join(CRASH_FILE), hide_secrets(&report));
+        // the app goes on after a diagram that could not be drawn
+        if thread != crate::mermaid::THREAD {
+            let report = crash_report(&message, &place, &thread, &format!("{backtrace:#}"));
+            let _ = fs::write(self::dir().join(CRASH_FILE), hide_secrets(&report));
+        }
         earlier(info);
     }));
 }

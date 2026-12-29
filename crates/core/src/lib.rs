@@ -54,6 +54,7 @@ mod proc;
 pub mod state;
 pub mod sound;
 pub mod markdown;
+pub mod mermaid;
 pub mod scripts;
 pub mod terminal;
 pub mod todos;

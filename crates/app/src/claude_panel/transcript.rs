@@ -2,6 +2,7 @@
 //! [`tool_group_header`]).
 
 use crate::access::{self, Explained as _};
+use crate::mermaid::with_diagrams;
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -128,7 +129,7 @@ pub(super) fn render_item(
                     let block = Some(menu_block.clone());
                     menu_panel.update(cx, |this, cx| this.open_chat_menu(event.position, block, None, window, cx)).ok();
                 })
-                .child(TextView::new(block).style(ui::block_style()).selectable(true).stream_fade(!motion::reduced(cx)).code_block_actions(
+                .child(with_diagrams(TextView::new(block), item_id("-diagram")).style(ui::block_style()).selectable(true).stream_fade(!motion::reduced(cx)).code_block_actions(
                     // the language and Copy, in the top right of each code block
                     move |code, window, cx| {
                         let start = code.span.map_or(0, |span| span.start);

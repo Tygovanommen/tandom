@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{self, ImageInfo};
@@ -326,6 +327,23 @@ impl ImageView {
                     .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
             )
     }
+}
+
+/// Shows a picture in a dialog over the window. Escape, the close button or a click beside it
+/// closes it.
+pub fn open_dialog(path: PathBuf, name: SharedString, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| ImageView::new(path, window, cx));
+    view.read(cx).focus_handle().focus(window, cx);
+    let viewport = window.viewport_size();
+    let width = (viewport.width * 0.8).min(px(1200.)).max(px(320.));
+    let height = (viewport.height * 0.72).max(px(240.));
+    window.open_dialog(cx, move |dialog, _, _| {
+        ui::dialog(dialog)
+            .title(name.clone())
+            .w(width)
+            .overlay_closable(true)
+            .child(div().id("image-preview").test_support().h(height).min_h_0().child(view.clone()))
+    });
 }
 
 impl Focusable for ImageView {

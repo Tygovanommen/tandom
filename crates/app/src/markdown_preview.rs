@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::markdown::{self, FencedBlock};
 
+use crate::mermaid::with_diagrams;
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
@@ -217,7 +218,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
     let link_base = base.clone();
     let image_base = base;
     let style = ui::block_style();
-    let view = TextView::new(&doc.state)
+    let view = with_diagrams(TextView::new(&doc.state), file.to_string_lossy().into_owned())
         .style(style)
         .scrollable(true)
         .selectable(true)

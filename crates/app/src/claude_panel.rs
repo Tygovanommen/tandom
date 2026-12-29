@@ -74,7 +74,7 @@ use tandom_core::{dev_server, weblinks};
 
 use crate::theme::px;
 use crate::claude_contract::{AgentTask, Capture, ClaudePanelEvent, PanelContext};
-use crate::image_view::ImageView;
+use crate::image_view;
 use crate::{assets, file_icons, theme, ui};
 use complete::CompletionKey;
 use history::HistoryList;
@@ -1237,18 +1237,7 @@ impl ClaudePanel {
 
     /// [`Self::show_image`] with another title (a pasted picture's name, not its temporary file's).
     fn show_image_named(&mut self, path: PathBuf, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| ImageView::new(path.clone(), window, cx));
-        view.read(cx).focus_handle().focus(window, cx);
-        let viewport = window.viewport_size();
-        let width = (viewport.width * 0.8).min(px(1200.)).max(px(320.));
-        let height = (viewport.height * 0.72).max(px(240.));
-        window.open_dialog(cx, move |dialog, _, _| {
-            ui::dialog(dialog)
-                .title(name.clone())
-                .w(width)
-                .overlay_closable(true)
-                .child(div().id("claude-image-preview").test_support().h(height).min_h_0().child(view.clone()))
-        });
+        image_view::open_dialog(path, name, window, cx);
     }
 
     /// A click on an attachment (in the input or in a sent prompt): a picture shows in the

@@ -46,6 +46,7 @@ branches popup, a log and a three-way merge are built in. *Checks* runs the test
 the page in the browser tab, and can add the results to your pull requests. Cmd+click a name to go to its
 definition, or press ⌥F7 for its usages. Drag files onto a folder in the file tree to move them, or drag them in
 from Finder to copy them. Pictures, PDFs and videos (mp4, m4v, mov, webm) open in a tab.
+Mermaid diagrams are drawn in answers, Markdown previews and pull requests; click one to see it large.
 
 **Ship.** Open the pull requests for all repos in one go, on GitHub, GitLab or Bitbucket. Follow
 checks, answer comments and merge without leaving the window. *Finish* then removes the worktree.

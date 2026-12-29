@@ -44,6 +44,7 @@ mod keys_page;
 mod languages;
 mod markdown_preview;
 mod merge_view;
+mod mermaid;
 mod new_ticket_dialog;
 mod new_workspace_dialog;
 mod notifications;

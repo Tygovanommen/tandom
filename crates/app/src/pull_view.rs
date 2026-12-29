@@ -29,6 +29,7 @@ use tandom_core::api::{
 use crate::access::Explained as _;
 use crate::claude_contract::Capture;
 use crate::file_tree::RepoRoot;
+use crate::mermaid::with_diagrams;
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
@@ -551,7 +552,7 @@ impl PullView {
         div()
             .w_full()
             .min_w_0()
-            .child(TextView::new(&state).selectable(true).on_link_click(move |url, _, window, cx| {
+            .child(with_diagrams(TextView::new(&state), id.to_string()).selectable(true).on_link_click(move |url, _, window, cx| {
                 if url.starts_with("http://") || url.starts_with("https://") {
                     let url = url.to_string();
                     view.update(cx, |_, cx| cx.emit(PullViewEvent::OpenUrl(url))).ok();

@@ -125,6 +125,11 @@ pub fn is_image(path: &Path) -> bool {
     crate::files::is_image(path)
 }
 
+/// True when `path` is a video the editor plays (by its extension).
+pub fn is_video(path: &Path) -> bool {
+    crate::files::is_video(path)
+}
+
 /// The bytes of `path` (relative to `repo`) in `version`, for a picture: no text checks.
 /// `Ok(None)` when it does not exist there. Files over `max_bytes` are an error.
 pub fn git_file_bytes(repo: &Path, path: &str, version: &Version, max_bytes: u64) -> Result<Option<Vec<u8>>, GitError> {
@@ -262,6 +267,17 @@ pub fn create_dir(dir: &Path, name: &str) -> Result<PathBuf, String> {
 /// "name copy.ext". Returns the new paths.
 pub fn paste_into(dir: &Path, sources: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     crate::files::paste_into(dir, sources).inspect(|made| made.iter().for_each(|path| crate::own_writes::pasted(path)))
+}
+
+/// Moves files and folders into `dir`; a taken name stops all of it, nothing is replaced. Returns
+/// what was moved (from, to) and what went wrong.
+pub fn move_into(dir: &Path, sources: &[PathBuf]) -> (Vec<(PathBuf, PathBuf)>, Option<String>) {
+    let (moves, error) = crate::files::move_into(dir, sources);
+    for (from, to) in &moves {
+        crate::own_writes::deleted(from);
+        crate::own_writes::pasted(to);
+    }
+    (moves, error)
 }
 
 /// Deletes a file or folder for good. A link is removed, never what it points to.

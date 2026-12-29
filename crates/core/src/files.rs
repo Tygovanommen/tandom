@@ -20,6 +20,9 @@ pub const MAX_TEXT_BYTES: u64 = 5 * 1024 * 1024;
 /// File extensions (lower case) shown as a picture instead of as text.
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "svg"];
 
+/// File extensions (lower case) played as a video instead of read as text: what WebKit can play.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm"];
+
 /// Files larger than this (both sides together) are not shown side by side as pictures.
 pub const MAX_IMAGE_DIFF_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -85,9 +88,18 @@ pub fn read_text(path: &Path) -> Result<String, String> {
 
 /// True when the extension of `path` is one of [`IMAGE_EXTENSIONS`] (any case).
 pub fn is_image(path: &Path) -> bool {
+    has_extension(path, IMAGE_EXTENSIONS)
+}
+
+/// True when the extension of `path` is one of [`VIDEO_EXTENSIONS`] (any case).
+pub fn is_video(path: &Path) -> bool {
+    has_extension(path, VIDEO_EXTENSIONS)
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| IMAGE_EXTENSIONS.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+        .is_some_and(|ext| extensions.iter().any(|known| ext.eq_ignore_ascii_case(known)))
 }
 
 /// Size on disk and pixel dimensions of an image. Dimensions are read from the header only;
@@ -271,6 +283,50 @@ pub fn paste_into(dir: &Path, sources: &[PathBuf]) -> Result<Vec<PathBuf>, Strin
     Ok(made)
 }
 
+/// Moves files and folders into `dir`, each under its own name. One that is in `dir` already
+/// stays. When a name is taken nothing is moved, and nothing is ever replaced. Returns what was
+/// moved (from, to), which can be a part of it when there is an error too.
+pub fn move_into(dir: &Path, sources: &[PathBuf]) -> (Vec<(PathBuf, PathBuf)>, Option<String>) {
+    let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for src in sources.iter().filter(|src| src.parent() != Some(dir)) {
+        let Some(name) = src.file_name().filter(|_| crate::copy::exists_no_follow(src)) else {
+            return (Vec::new(), Some(format!("{} no longer exists.", src.display())));
+        };
+        let shown = name.to_string_lossy();
+        if dir.starts_with(src) {
+            return (Vec::new(), Some(format!("{shown} can not be moved into itself.")));
+        }
+        let target = dir.join(name);
+        if crate::copy::exists_no_follow(&target) || moves.iter().any(|(_, to)| *to == target) {
+            return (Vec::new(), Some(format!("Nothing was moved: {} already has a \"{shown}\".", dir.display())));
+        }
+        moves.push((src.clone(), target));
+    }
+    for (at, (src, target)) in moves.iter().enumerate() {
+        if let Err(message) = move_one(src, target) {
+            moves.truncate(at);
+            return (moves, Some(message));
+        }
+    }
+    (moves, None)
+}
+
+fn move_one(src: &Path, target: &Path) -> Result<(), String> {
+    let failed = |why: String| format!("Could not move {} to {}: {why}", src.display(), target.display());
+    // A rename replaces a file that is there: look again right before it.
+    if crate::copy::exists_no_follow(target) {
+        return Err(failed("something is there already".into()));
+    }
+    match std::fs::rename(src, target) {
+        // Another disk: copy, then delete.
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => match crate::copy::copy(src, target)? {
+            Some(_) => crate::copy::delete_recursively(src),
+            None => Err(failed("it could not be copied".into())),
+        },
+        done => done.map_err(|e| failed(e.to_string())),
+    }
+}
+
 /// Every language `language_for` can give, except "text". The app has a highlighter for each
 /// (`crates/app/src/languages.rs`).
 pub const LANGUAGES: &[&str] = &[
@@ -403,6 +459,39 @@ mod tests {
     }
 
     #[test]
+    fn move_takes_files_and_folders_along_and_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::create_dir_all(base.join("src/inner")).unwrap();
+        fs::create_dir_all(base.join("to")).unwrap();
+        fs::write(base.join("src/inner/a.txt"), "a").unwrap();
+        fs::write(base.join("b.txt"), "b").unwrap();
+        let to = base.join("to");
+
+        let (moves, error) = move_into(&to, &[base.join("b.txt"), base.join("src")]);
+        assert_eq!((moves.len(), error), (2, None));
+        assert_eq!(moves[1], (base.join("src"), to.join("src")));
+        assert_eq!(fs::read_to_string(to.join("src/inner/a.txt")).unwrap(), "a");
+        assert!(!base.join("b.txt").exists() && !base.join("src").exists());
+
+        // already there: stays
+        assert_eq!(move_into(&to, &[to.join("b.txt")]), (vec![], None));
+        // into itself
+        assert!(move_into(&to.join("src/inner"), &[to.join("src")]).1.unwrap().contains("into itself"));
+
+        // a taken name: nothing moves, not even the file that could
+        fs::write(base.join("b.txt"), "other").unwrap();
+        fs::write(base.join("free.txt"), "").unwrap();
+        let (moves, error) = move_into(&to, &[base.join("free.txt"), base.join("b.txt")]);
+        assert!(moves.is_empty() && error.unwrap().contains("already has"));
+        assert!(base.join("free.txt").exists());
+        assert_eq!(fs::read_to_string(to.join("b.txt")).unwrap(), "b");
+        // two of the same name
+        fs::write(to.join("src/free.txt"), "").unwrap();
+        assert!(move_into(&to, &[base.join("free.txt"), to.join("src/free.txt")]).1.is_some());
+    }
+
+    #[test]
     fn list_dir_sorts_and_hides() {
         let dir = tempfile::tempdir().unwrap();
         for d in ["src", ".git", "node_modules", "vendor", ".idea", "Zed"] {
@@ -456,6 +545,12 @@ mod tests {
         assert!(read_text(&f).unwrap_err().contains("too large"));
         big.set_len(MAX_TEXT_BYTES).unwrap(); // at the limit it is read (and is all NUL bytes)
         assert!(read_text(&f).unwrap_err().contains("binary"));
+    }
+
+    #[test]
+    fn videos_are_known_by_extension() {
+        assert!(is_video(Path::new("a/demo.mp4")) && is_video(Path::new("demo.MOV")) && is_video(Path::new("x.webm")));
+        assert!(!is_video(Path::new("mp4")) && !is_video(Path::new("a.mkv")) && !is_video(Path::new("a.gif")));
     }
 
     #[test]

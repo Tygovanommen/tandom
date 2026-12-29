@@ -389,9 +389,11 @@ pub struct SettingsDialog {
     /// first shown, as it runs the hosts' CLIs.
     git_accounts: [Option<Account>; 3],
     git_asked: bool,
-    /// The account button that was pressed, by its id, with the host (as in `FORGES`) it is of;
-    /// until that host is asked again who is signed in.
-    git_busy: Option<(usize, SharedString)>,
+    /// The asking that runs now; a newer one takes its place.
+    git_loading: Option<Task<()>>,
+    /// The account button that was pressed, by its id; until the hosts are asked again who is
+    /// signed in.
+    git_busy: Option<SharedString>,
     git_error: Option<SharedString>,
     /// Why the folder for the user's own sounds could not be made.
     sounds_error: Option<SharedString>,
@@ -592,6 +594,7 @@ impl SettingsDialog {
             new_skill_name,
             git_accounts: [None, None, None],
             git_asked: false,
+            git_loading: None,
             git_busy: None,
             git_error: None,
             sounds_error: None,
@@ -1375,48 +1378,23 @@ impl SettingsDialog {
         let accent = theme::active_accent(cx).color();
         let card = |title, rows| card(title, &self.query, accent, rows);
         let size = self.settings.font_size();
-        let step = |id: &'static str, label: &'static str, delta: f32, enabled: bool, cx: &mut Context<Self>| {
-            ui::fade_row(id, theme::raised())
-                .aria_label(if label == "+" { "Bigger" } else { "Smaller" })
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(28.))
-                .rounded(theme::radius_row())
-                .cursor_pointer()
-                .text_color(theme::text_soft())
-                .child(ui::glyph(if label == "+" { assets::ICON_PLUS } else { assets::ICON_MINUS }, px(12.), theme::text_soft()))
-                .when(!enabled, |b| b.opacity(0.4).unusable(true))
-                .when(enabled, |b| {
-                    b.on_click(cx.listener(move |this, _, _, cx| {
-                        let next = (this.settings.font_size() + delta).clamp(UiSettings::MIN_FONT_SIZE, UiSettings::MAX_FONT_SIZE);
-                        this.change(|s| s.editor_font_size = next, cx);
-                    }))
-                })
+        let step = |id: &'static str, up: bool, enabled: bool, cx: &mut Context<Self>| {
+            let delta = if up { 1. } else { -1. };
+            ui::step_button(id, up, enabled).when(enabled, |b| {
+                b.on_click(cx.listener(move |this, _, _, cx| {
+                    let next = (this.settings.font_size() + delta).clamp(UiSettings::MIN_FONT_SIZE, UiSettings::MAX_FONT_SIZE);
+                    this.change(|s| s.editor_font_size = next, cx);
+                }))
+            })
         };
-        let stepper = div()
-            .flex()
-            .items_center()
-            .rounded(theme::radius())
-            .border_1()
-            .border_color(theme::border_input())
-            .bg(theme::input_bg())
-            .child(step("settings-font-minus", "−", -1., size > UiSettings::MIN_FONT_SIZE, cx))
-            .child(div().id("settings-font-size").test_support().w(px(52.)).text_center().child(format!("{size:.0} px")))
-            .child(step("settings-font-plus", "+", 1., size < UiSettings::MAX_FONT_SIZE, cx));
+        let stepper = ui::stepper(
+            step("settings-font-minus", false, size > UiSettings::MIN_FONT_SIZE, cx),
+            div().id("settings-font-size").test_support().w(px(52.)).text_center().child(format!("{size:.0} px")),
+            step("settings-font-plus", true, size < UiSettings::MAX_FONT_SIZE, cx),
+        );
         let zoom = self.settings.zoom();
-        let zoom_step = |id: &'static str, label: &'static str, up: bool, enabled: bool, cx: &mut Context<Self>| {
-            ui::fade_row(id, theme::raised())
-                .aria_label(if label == "+" { "Bigger" } else { "Smaller" })
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(28.))
-                .rounded(theme::radius_row())
-                .cursor_pointer()
-                .text_color(theme::text_soft())
-                .child(ui::glyph(if label == "+" { assets::ICON_PLUS } else { assets::ICON_MINUS }, px(12.), theme::text_soft()))
-                .when(!enabled, |b| b.opacity(0.4).unusable(true))
+        let zoom_step = |id: &'static str, up: bool, enabled: bool, cx: &mut Context<Self>| {
+            ui::step_button(id, up, enabled)
                 .when(enabled, |b| b.on_click(cx.listener(move |this, _, _, cx| this.change(|s| s.ui_zoom = s.zoom_step(up), cx))))
         };
         let zoom_stepper = div()
@@ -1431,18 +1409,11 @@ impl SettingsDialog {
                         .on_click(cx.listener(|this, _, _, cx| this.change(|s| s.ui_zoom = UiSettings::DEFAULT_ZOOM, cx))),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .rounded(theme::radius())
-                    .border_1()
-                    .border_color(theme::border_input())
-                    .bg(theme::input_bg())
-                    .child(zoom_step("settings-zoom-minus", "−", false, zoom > UiSettings::MIN_ZOOM, cx))
-                    .child(div().id("settings-zoom").test_support().w(px(52.)).text_center().child(format!("{zoom:.0}%")))
-                    .child(zoom_step("settings-zoom-plus", "+", true, zoom < UiSettings::MAX_ZOOM, cx)),
-            );
+            .child(ui::stepper(
+                zoom_step("settings-zoom-minus", false, zoom > UiSettings::MIN_ZOOM, cx),
+                div().id("settings-zoom").test_support().w(px(52.)).text_center().child(format!("{zoom:.0}%")),
+                zoom_step("settings-zoom-plus", true, zoom < UiSettings::MAX_ZOOM, cx),
+            ));
         let mut behaviour = vec![self.ui_switch(
             "settings-default-agentic-mode",
             self.settings.default_agentic_mode,
@@ -1623,23 +1594,23 @@ impl SettingsDialog {
 
     // ----- git accounts -------------------------------------------------------------------------
 
-    /// Asks each host's CLI (git for Bitbucket) who is signed in.
+    /// Asks each host's CLI (git for Bitbucket) who is signed in. The answers are shown together:
+    /// one by one, each would move the rows below it.
     fn load_git_accounts(&mut self, cx: &mut Context<Self>) {
         self.git_asked = true;
-        for (at, forge) in FORGES.into_iter().enumerate() {
-            cx.spawn(async move |this, cx| {
-                let account = cx.background_spawn(async move { api::forge_account(forge, "") }).await;
-                this.update(cx, |this, cx| {
-                    this.git_accounts[at] = Some(account);
-                    if this.git_busy.as_ref().is_some_and(|(of, _)| *of == at) {
-                        this.git_busy = None;
-                    }
-                    cx.notify();
-                })
-                .ok();
+        let asked = FORGES.map(|forge| cx.background_spawn(async move { api::forge_account(forge, "") }));
+        self.git_loading = Some(cx.spawn(async move |this, cx| {
+            let mut accounts = [None, None, None];
+            for (account, asked) in accounts.iter_mut().zip(asked) {
+                *account = Some(asked.await);
+            }
+            this.update(cx, |this, cx| {
+                this.git_accounts = accounts;
+                this.git_busy = None;
+                cx.notify();
             })
-            .detach();
-        }
+            .ok();
+        }));
     }
 
     fn git_accounts_changed(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
@@ -1651,8 +1622,10 @@ impl SettingsDialog {
 
     /// Runs a change of the accounts off the UI thread, then looks who is signed in now. `button`
     /// shows it is busy until then.
-    fn change_git_account(&mut self, forge: Forge, button: SharedString, change: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
-        self.git_busy = FORGES.iter().position(|of| *of == forge).map(|at| (at, button));
+    fn change_git_account(&mut self, button: SharedString, change: impl FnOnce() -> Result<(), String> + Send + 'static, cx: &mut Context<Self>) {
+        self.git_busy = Some(button);
+        // what it would find is from before the change
+        self.git_loading = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { change() }).await;
@@ -1665,7 +1638,7 @@ impl SettingsDialog {
     fn account_row(&self, forge: Forge, ix: usize, user: &str, about: &'static str, in_use: bool, cx: &mut Context<Self>) -> AnyElement {
         let (switch_to, leave) = (user.to_string(), user.to_string());
         let busy = self.git_busy.is_some();
-        let running = |button: &SharedString| self.git_busy.as_ref().is_some_and(|(_, pressed)| pressed == button);
+        let running = |button: &SharedString| self.git_busy.as_ref() == Some(button);
         let name = if user.is_empty() { "Signed in".to_string() } else { user.to_string() };
         let id = |what: &str| SharedString::from(format!("settings-git-{what}-{}-{ix}", forge.label().to_ascii_lowercase()));
         let badge = if forge == Forge::GitHub && !user.is_empty() {
@@ -1711,7 +1684,7 @@ impl SettingsDialog {
                     ui::button(button.clone(), "Use", ui::ButtonKind::Secondary, busy).when(!busy, |b| {
                         b.on_click(cx.listener(move |this, _, _, cx| {
                             let user = switch_to.clone();
-                            this.change_git_account(forge, button.clone(), move || api::forge_switch_account(forge, "", &user), cx)
+                            this.change_git_account(button.clone(), move || api::forge_switch_account(forge, "", &user), cx)
                         }))
                     })
                 })
@@ -1724,7 +1697,7 @@ impl SettingsDialog {
                     ui::ghost_button(button.clone(), "Sign out").when(busy, |b| b.opacity(0.45).unusable(true)).when(!busy, |b| {
                         b.on_click(cx.listener(move |this, _, _, cx| {
                             let user = leave.clone();
-                            this.change_git_account(forge, button.clone(), move || api::forge_sign_out(forge, "", &user), cx)
+                            this.change_git_account(button.clone(), move || api::forge_sign_out(forge, "", &user), cx)
                         }))
                     })
                 }
@@ -1809,10 +1782,13 @@ impl SettingsDialog {
         }
         cards.push(card("Other hosts", &self.query, accent, others_rows));
         cards.extend(add_account.map(|button| div().flex().child(button)));
-        cards.push(hint(
-            "These are the accounts of gh, glab and git on this computer: signing in, out or switching here does the same in your terminal. For GitHub Enterprise or a self-hosted GitLab, enter the host under Clone repository.",
-            theme::muted(),
-        ));
+        // comes with the accounts, whose rows would push it down
+        if self.git_accounts.iter().any(Option::is_some) {
+            cards.push(hint(
+                "These are the accounts of gh, glab and git on this computer: signing in, out or switching here does the same in your terminal. For GitHub Enterprise or a self-hosted GitLab, enter the host under Clone repository.",
+                theme::muted(),
+            ));
+        }
         cards
     }
 

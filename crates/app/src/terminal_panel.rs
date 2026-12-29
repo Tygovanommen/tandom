@@ -7,8 +7,6 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -341,7 +339,7 @@ impl TerminalPanel {
         Ok((label, text))
     }
 
-    /// "Add to Claude" in the header's menu: the selection of the shown tab, else its latest output.
+    /// The header's "Add to Claude" button: the selection of the shown tab, else its latest output.
     fn add_to_claude(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
@@ -478,16 +476,11 @@ impl TerminalPanel {
             )
             .child(div().flex_1())
             .when(!self.tabs.is_empty(), |header| {
-                let view = cx.entity();
                 header.child(
-                    ui::MenuTrigger(ui::tool_button("terminal-more", assets::ICON_MORE).opens_popover().explain("More"))
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
-                            menu.item(
-                                PopupMenuItem::new("Add the selection or latest output to Claude")
-                                    .icon(Icon::empty().path(assets::ICON_ADD_TO_CLAUDE))
-                                    .on_click(window.listener_for(&view, |this: &mut TerminalPanel, _, _, cx| this.add_to_claude(cx))),
-                            )
-                        }),
+                    ui::tool_button("terminal-add-to-claude", assets::ICON_ADD_TO_CLAUDE)
+                        .aria_label("Add to Claude")
+                        .explain("Add the selection or latest output to Claude")
+                        .on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))),
                 )
             })
             .child(ui::tool_button("terminal-hide", assets::ICON_MINUS).aria_label("Hide the terminal").on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPanelEvent::Hide))))

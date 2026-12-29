@@ -529,9 +529,9 @@ pub fn list_height(most: Pixels, rest: Pixels, window: &Window) -> Pixels {
     (window.viewport_size().height - rest).max(px(84.)).min(most)
 }
 
-/// The small heading at the top of a menu.
+/// The small heading at the top of a menu, on one line: a name too long for the menu is cut off.
 pub fn menu_title(text: impl Into<SharedString>) -> Div {
-    div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(theme::font_tiny()).font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child(text.into())
+    div().flex_none().truncate().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(theme::font_tiny()).font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child(text.into())
 }
 
 /// The line between groups of menu rows.
@@ -569,6 +569,15 @@ pub fn menu_row_disabled(id: impl Into<ElementId>) -> Fade {
 /// The muted text at the right end of a menu row (a count, a shortcut).
 pub fn menu_hint(text: impl Into<SharedString>) -> Div {
     div().flex_none().text_size(theme::font_small()).font_weight(FontWeight::NORMAL).text_color(theme::muted()).child(text.into())
+}
+
+/// What is in a row of a right-click menu: `label`, and `hint` at its right end (none when empty).
+/// The label stays whole; a hint too long for the menu (a file name) is cut off.
+fn menu_item_text(row: Fade, label: SharedString, hint: SharedString) -> Fade {
+    if hint.is_empty() {
+        return row.child(div().flex_1().min_w_0().truncate().child(label));
+    }
+    row.child(div().flex_none().child(label)).child(menu_hint(hint).flex_1().min_w_0().truncate().text_right())
 }
 
 /// The colours a workspace can have, a ring around the one that is `current`; a click gives `pick`
@@ -641,10 +650,7 @@ pub fn menu_item<V: MenuOwner>(
     action: MenuAction<V>,
 ) -> Fade {
     let (label, hint) = (label.into(), hint.into());
-    menu_row(id, false)
-        .aria_label(label.clone())
-        .child(div().flex_1().child(label))
-        .when(!hint.is_empty(), |row| row.child(menu_hint(hint)))
+    menu_item_text(menu_row(id, false).aria_label(label.clone()), label, hint)
         .on_click(cx.listener(move |this, _, window, cx| {
             this.close_menu();
             action(this, window, cx);
@@ -670,7 +676,7 @@ pub fn link_menu_rows<V: MenuOwner>(id: &'static str, url: &str, cx: &mut Contex
 /// when empty).
 pub fn menu_item_disabled(id: impl Into<ElementId>, label: impl Into<SharedString>, why: impl Into<SharedString>) -> Fade {
     let (label, why) = (label.into(), why.into());
-    menu_row_disabled(id).aria_label(label.clone()).aria_description(why.clone()).child(div().flex_1().child(label)).when(!why.is_empty(), |row| row.child(menu_hint(why)))
+    menu_item_text(menu_row_disabled(id).aria_label(label.clone()).aria_description(why.clone()), label, why)
 }
 
 /// The surface of a right-click menu, `width` wide; a click outside it closes the menu.
@@ -952,6 +958,36 @@ pub fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .cursor_pointer()
         .active(|s| s.opacity(0.82))
         .child(label.into())
+}
+
+/// The minus or the plus (`up`) of a [`stepper`]. It must not get an `on_click` when not `enabled`.
+pub fn step_button(id: impl Into<ElementId>, up: bool, enabled: bool) -> Fade {
+    fade_row(id, theme::raised())
+        .aria_label(if up { "Bigger" } else { "Smaller" })
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(theme::radius_row())
+        .cursor_pointer()
+        .child(glyph(if up { assets::ICON_PLUS } else { assets::ICON_MINUS }, px(12.), theme::text_soft()))
+        .when(!enabled, |b| b.opacity(0.4).unusable(true))
+}
+
+/// A size between a minus and a plus, in one box.
+pub fn stepper(minus: Fade, value: impl IntoElement, plus: Fade) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded(theme::radius())
+        .border_1()
+        .border_color(theme::border_input())
+        .bg(theme::input_bg())
+        .child(minus)
+        .child(value)
+        .child(plus)
 }
 
 /// A [`small_button`] whose job is running: dimmed, with a spinner. It must not get an `on_click`.

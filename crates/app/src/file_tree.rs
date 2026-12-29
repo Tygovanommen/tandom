@@ -226,6 +226,21 @@ impl TreeModel {
         }
     }
 
+    /// Opens the folder `dir` and those above it.
+    pub fn reveal_dir(&mut self, dir: &Path) {
+        if self.roots.iter().any(|root| dir.starts_with(&root.dir)) {
+            self.expanded.insert(dir.to_path_buf());
+            self.reveal(dir);
+        }
+    }
+
+    /// Folders that were moved stay open where they are now.
+    pub fn moved(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        self.expanded = self.expanded.drain().map(|dir| moved_path(&dir, moves).unwrap_or(dir)).collect();
+        self.children.retain(|dir, _| moved_path(dir, moves).is_none());
+        self.stamps.retain(|dir, _| moved_path(dir, moves).is_none());
+    }
+
     /// Whether the folder's contents differ from what it had.
     pub fn set_children(&mut self, dir: PathBuf, nodes: Vec<Node>, stamp: Option<DirStamp>) -> bool {
         match stamp {
@@ -273,6 +288,59 @@ impl TreeModel {
         dirs.sort();
         dirs
     }
+}
+
+/// The row that shows `path`: its own, or the one of the joined folders it is part of ("a" in
+/// "a / b").
+pub fn row_of(rows: &[Row], path: &Path) -> Option<usize> {
+    rows.iter().position(|row| row.path == path).or_else(|| {
+        rows.iter().enumerate().position(|(ix, row)| {
+            // joined: nothing between the folder it is listed under and the row itself has a row
+            let parent = rows[..ix].iter().rev().find(|above| above.depth < row.depth);
+            row.kind == RowKind::Dir && row.path.starts_with(path) && parent.is_some_and(|parent| path.starts_with(&parent.path))
+        })
+    })
+}
+
+/// The rows as text for an agent (`files_list`), one path per line taken from `base`, at most
+/// `max` of them.
+pub fn describe_rows(rows: &[Row], base: &Path, changes: &Changes, selection: &Selection, active: Option<&Path>, max: usize) -> String {
+    let mut lines: Vec<String> = rows
+        .iter()
+        .take(max)
+        .map(|row| {
+            let path = match row.path.strip_prefix(base) {
+                Ok(rest) if rest.as_os_str().is_empty() => ".".to_string(),
+                Ok(rest) => rest.display().to_string(),
+                Err(_) => row.path.display().to_string(),
+            };
+            let mut notes = Vec::new();
+            if row.kind != RowKind::File && !row.expanded {
+                notes.push("closed");
+            }
+            match changes.of(&row.path) {
+                Some(Change::Added) => notes.push("new"),
+                Some(Change::Modified) => notes.push("modified"),
+                None => {}
+            }
+            if row.ignored {
+                notes.push("ignored by git");
+            }
+            if selection.contains(&row.path) {
+                notes.push("selected");
+            }
+            if active == Some(row.path.as_path()) {
+                notes.push("open in the editor");
+            }
+            let slash = if row.kind == RowKind::File { "" } else { "/" };
+            let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
+            format!("{path}{slash}{notes}")
+        })
+        .collect();
+    if rows.len() > max {
+        lines.push(format!("… and {} more. Give path to list one folder.", rows.len() - max));
+    }
+    lines.join("\n")
 }
 
 /// The selected rows of the tree, by path, so a selection outlives a reload. As in PhpStorm: a
@@ -378,6 +446,35 @@ impl Selection {
     }
 }
 
+/// Where `path` is after `moves` (from, to), when it or a folder above it was moved.
+pub fn moved_path(path: &Path, moves: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    moves.iter().find_map(|(from, to)| {
+        let rest = path.strip_prefix(from).ok()?;
+        // joining nothing would add a slash
+        Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) })
+    })
+}
+
+/// What dropping files on a folder of the tree does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drop {
+    /// They are in the tree already.
+    Move,
+    /// They come from elsewhere (Finder, another workspace).
+    Copy,
+}
+
+/// What dropping `paths` on `dir` does; `None` when they can not go there: a folder into itself,
+/// a repo root, or files that are all in `dir` already.
+pub fn drop_on(roots: &[RepoRoot], dir: &Path, paths: &[PathBuf]) -> Option<Drop> {
+    let holds_root = |path: &PathBuf| roots.iter().any(|root| root.dir.starts_with(path));
+    if paths.iter().any(|path| dir.starts_with(path) || holds_root(path)) || paths.iter().all(|path| path.parent() == Some(dir)) {
+        return None;
+    }
+    let inside = paths.iter().all(|path| roots.iter().any(|root| path.starts_with(&root.dir)));
+    Some(if inside { Drop::Move } else { Drop::Copy })
+}
+
 /// How a file's name is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -424,7 +521,7 @@ impl Changes {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_dir, reload_dir, Change, Changes, DirStamp, Node, RepoRoot, RowKind, Selection, TreeModel};
+    use super::{describe_rows, drop_on, load_dir, row_of, Row, moved_path, reload_dir, Drop, Change, Changes, DirStamp, Node, RepoRoot, RowKind, Selection, TreeModel};
     use std::fs;
     use std::path::{Path, PathBuf};
     use tandom_core::api::{FileChange, RepoStatus};
@@ -464,6 +561,35 @@ mod tests {
         assert_eq!(labels(&tree), ["backend", "frontend", "  nuxt.config.ts"]);
         // A closed root hides its open folders from refreshes.
         assert_eq!(tree.loaded(), [PathBuf::from("/t/frontend")]);
+    }
+
+    #[test]
+    fn dropping_moves_inside_the_tree_and_copies_from_outside() {
+        let tree = model();
+        let on = |dir: &str, paths: &[&str]| drop_on(tree.roots(), Path::new(dir), &paths.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(on("/t/backend/app", &["/t/backend/a.php"]), Some(Drop::Move));
+        assert_eq!(on("/t/frontend", &["/t/backend/a.php"]), Some(Drop::Move), "to another repo");
+        assert_eq!(on("/t/backend/app", &["/Users/me/logo.png"]), Some(Drop::Copy));
+        assert_eq!(on("/t/backend", &["/t/backend/a.php"]), None, "is there already");
+        assert_eq!(on("/t/backend", &["/t/backend/a.php", "/t/backend/app/b.php"]), Some(Drop::Move));
+        assert_eq!(on("/t/backend/app/Http", &["/t/backend/app"]), None, "into itself");
+        assert_eq!(on("/t/backend/app", &["/t/backend/app"]), None);
+        assert_eq!(on("/t/backend/app", &["/t/frontend"]), None, "a repo stays where it is");
+        assert_eq!(on("/t/backend/app", &["/t"]), None);
+    }
+
+    #[test]
+    fn a_moved_folder_stays_open() {
+        let mut tree = model();
+        tree.toggle(Path::new("/t/backend/app"));
+        tree.set_children("/t/backend/app".into(), vec![], None);
+        let moves = [(PathBuf::from("/t/backend/app"), PathBuf::from("/t/frontend/app"))];
+        tree.moved(&moves);
+        assert_eq!(tree.expanded_dirs(), [PathBuf::from("/t/frontend/app")]);
+        tree.set_children("/t/frontend".into(), vec![node("/t/frontend/app", "app", true)], None);
+        assert_eq!(tree.missing(), [PathBuf::from("/t/frontend/app")]);
+        assert_eq!(moved_path(Path::new("/t/backend/app/a/b.php"), &moves), Some("/t/frontend/app/a/b.php".into()));
+        assert_eq!(moved_path(Path::new("/t/backend/apple"), &moves), None);
     }
 
     #[test]
@@ -516,6 +642,39 @@ mod tests {
         assert!(tree.expanded_dirs().contains(&PathBuf::from("/t/backend/app/Http")));
         tree.reveal(Path::new("/elsewhere/x.php"));
         assert_eq!(tree.expanded_dirs().len(), 2);
+    }
+
+    #[test]
+    fn an_agent_reads_the_rows_and_finds_joined_folders() {
+        let row = |path: &str, depth: usize, kind: RowKind, expanded: bool| Row {
+            path: PathBuf::from(path),
+            label: String::new(),
+            depth,
+            kind,
+            expanded,
+            ignored: path.ends_with("dist"),
+        };
+        let rows = [
+            row("/w", 0, RowKind::Root(0), true),
+            row("/w/a/b", 1, RowKind::Dir, true),
+            row("/w/a/b/c", 2, RowKind::Dir, false),
+            row("/w/dist", 1, RowKind::Dir, false),
+            row("/w/x.mp4", 1, RowKind::File, false),
+        ];
+        assert_eq!(row_of(&rows, Path::new("/w/x.mp4")), Some(4));
+        assert_eq!(row_of(&rows, Path::new("/w/a")), Some(1), "joined into a / b");
+        assert_eq!(row_of(&rows, Path::new("/w/gone")), None);
+        assert_eq!(row_of(&rows, Path::new("/")), None);
+
+        let mut selection = Selection::default();
+        selection.select(Path::new("/w/x.mp4"));
+        let changes = Changes { added_dirs: vec!["/w/x.mp4".into()], ..Default::default() };
+        let text = |max| describe_rows(&rows, Path::new("/w"), &changes, &selection, Some(Path::new("/w/x.mp4")), max);
+        assert_eq!(
+            text(9),
+            "./\na/b/\na/b/c/ (closed)\ndist/ (closed, ignored by git)\nx.mp4 (new, selected, open in the editor)"
+        );
+        assert_eq!(text(1), "./\n… and 4 more. Give path to list one folder.");
     }
 
     #[test]

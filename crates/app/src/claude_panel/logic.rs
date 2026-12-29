@@ -356,6 +356,8 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
         "mcp__tandom__terminal_run" => (ToolKind::Other, "Run in terminal"),
         "mcp__tandom__terminal_input" => (ToolKind::Other, "Type in terminal"),
         "mcp__tandom__terminal_stop" => (ToolKind::Other, "Stop terminal"),
+        "mcp__tandom__files_list" => (ToolKind::Other, "Look in files"),
+        "mcp__tandom__files_reveal" => (ToolKind::Other, "Show in files"),
         "mcp__tandom__editor_open" => (ToolKind::Other, "Show file"),
         "mcp__tandom__diff_open" => (ToolKind::Other, "Show changes"),
         "mcp__tandom__workspace_list" => (ToolKind::Other, "List workspaces"),

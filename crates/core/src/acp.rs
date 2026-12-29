@@ -875,12 +875,15 @@ enum Decision {
 
 /// What `mode` says about a call: the one place where that is decided, for every agent.
 fn decide(mode: &str, call: &Call, name: &str, cwd: &Path, roots: &[PathBuf]) -> Decision {
-    // reading a page of Tandom's own browser, as Claude may too
-    let own = name.strip_prefix("mcp__tandom__").is_some_and(|tool| crate::app_tools::AUTO_ALLOWED.contains(&tool));
+    // Tandom's own tools, as for Claude (see `app_tools.rs`)
+    let own = |tools: &[&str]| name.strip_prefix("mcp__tandom__").is_some_and(|tool| tools.contains(&tool));
     let reads = matches!(call.kind.as_str(), "read" | "search" | "fetch" | "think");
     match mode {
         FULL_ACCESS_MODE => Decision::Allow,
-        _ if own => Decision::Allow,
+        _ if own(crate::app_tools::READ_ONLY) => Decision::Allow,
+        EDITS_MODE if own(crate::app_tools::AUTO_ALLOWED) => Decision::Allow,
+        // whatever kind of call the agent says it is
+        PLAN_MODE if name.starts_with("mcp__tandom__") => Decision::Reject,
         PLAN_MODE if reads => Decision::Ask,
         PLAN_MODE => Decision::Reject,
         EDITS_MODE if call.kind == "edit" => {
@@ -949,6 +952,8 @@ struct Shared {
     add_dirs: Vec<PathBuf>,
     instructions: Option<String>,
     mcp_servers: Vec<McpServerConfig>,
+    /// The session plans: Tandom's own tools only look then, also when the agent does not ask.
+    look_only: Arc<AtomicBool>,
     on_event: Callback,
     state: Mutex<State>,
     /// Held while events go out, so calls never overlap. Lock order: `emit` before `state`.
@@ -989,6 +994,8 @@ impl Session {
             return Err(options.provider.not_found());
         }
         let resume = options.resume.clone().filter(|id| !id.trim().is_empty());
+        let mode = mode_arg(options.permission_mode.as_deref());
+        let look_only = Arc::new(AtomicBool::new(mode == PLAN_MODE));
         let shared = Arc::new(Shared {
             agent,
             program: options.program.clone(),
@@ -996,13 +1003,15 @@ impl Session {
             cwd: std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
             add_dirs: options.add_dirs.clone(),
             instructions: options.system_prompt_addition.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(String::from),
-            mcp_servers: options.mcp_servers.clone(),
+            // the process stays when another mode is chosen
+            mcp_servers: crate::app_tools::switched(&options.mcp_servers, &look_only),
+            look_only,
             on_event: Arc::new(on_event),
             state: Mutex::new(State {
                 launch: Launch {
                     model: clean_model(options.model.as_deref()),
                     effort: clean_model(options.effort.as_deref()),
-                    mode: mode_arg(options.permission_mode.as_deref()),
+                    mode,
                 },
                 connection: None,
                 session: resume.clone(),
@@ -1110,7 +1119,9 @@ impl Session {
     }
 
     pub fn set_permission_mode(&self, mode: Option<String>) {
-        lock(&self.shared.state).launch.mode = mode_arg(mode.as_deref());
+        let mode = mode_arg(mode.as_deref());
+        lock(&self.shared.state).launch.mode = mode;
+        self.shared.look_only.store(mode == PLAN_MODE, Ordering::SeqCst);
     }
 
     pub fn permission_mode(&self) -> String {
@@ -1710,11 +1721,14 @@ mod tests {
             assert_eq!(decide(EDITS_MODE, &call("edit", path), "Edit"), Decision::Ask, "{path}");
         }
         assert_eq!(decide(EDITS_MODE, &Call { kind: "edit".into(), ..Call::default() }, "Edit"), Decision::Ask);
-        // Tandom's own tools: looking runs, typing in a terminal asks
+        // Tandom's own tools: looking always runs, the rest is up to the mode
         let other = Call { kind: "other".into(), ..Call::default() };
-        assert_eq!(decide(ASK_MODE, &other, "mcp__tandom__browser_click"), Decision::Allow);
-        assert_eq!(decide(ASK_MODE, &other, "mcp__tandom__terminal_run"), Decision::Ask);
-        assert_eq!(decide(PLAN_MODE, &other, "mcp__tandom__terminal_run"), Decision::Reject);
+        let own = |tool: &str| [ASK_MODE, EDITS_MODE, PLAN_MODE, FULL_ACCESS_MODE].map(|mode| decide(mode, &other, &format!("mcp__tandom__{tool}")));
+        assert_eq!(own("files_list"), [Decision::Allow; 4]);
+        assert_eq!(own("browser_click"), [Decision::Ask, Decision::Allow, Decision::Reject, Decision::Allow]);
+        let fetch = Call { kind: "fetch".into(), ..Call::default() };
+        assert_eq!(decide(PLAN_MODE, &fetch, "mcp__tandom__browser_navigate"), Decision::Reject);
+        assert_eq!(own("terminal_run"), [Decision::Ask, Decision::Ask, Decision::Reject, Decision::Allow]);
     }
 
     #[test]

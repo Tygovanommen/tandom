@@ -1,10 +1,10 @@
 //! What the window remembers per ticket besides `AppState`: the open tabs (files, web pages,
-//! pictures and PDFs), the active one and the open folders of the tree. Kept in its own small file next to the app state
+//! pictures, PDFs and videos), the active one and the open folders of the tree. Kept in its own small file next to the app state
 //! (`<config dir>/tandom/ui-state.txt`) because `AppState` has no place for it.
 //!
 //! The format is one record per line, `kind<TAB>value`, where a `ticket` line starts a ticket
 //! and the lines after it belong to it: `file`, `active` and `dir` with a path, `page` with an
-//! address, `view` with the path of a picture or PDF. A `front` line after a `page` or `view`
+//! address, `view` with the path of a picture, PDF or video. A `front` line after a `page` or `view`
 //! says that tab is the active one. Values that contain a tab or a line break are left out. Reading and writing go through `tandom_core::api` (blocking: call
 //! from the background executor).
 
@@ -18,7 +18,7 @@ use tandom_core::api::{self, AppState};
 pub enum SavedView {
     /// A browser tab, by its address.
     Page(String),
-    /// A picture or a PDF.
+    /// A picture, a PDF or a video.
     File(PathBuf),
 }
 

@@ -787,7 +787,7 @@ pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
         "mcp__tandom__workspace_open" | "mcp__tandom__workspace_close" => "workspace",
         "mcp__tandom__worktree_open" | "mcp__tandom__worktree_finish" => "worktree",
         "mcp__tandom__worktree_create" => "name",
-        "mcp__tandom__editor_open" | "mcp__tandom__diff_open" => "path",
+        "mcp__tandom__editor_open" | "mcp__tandom__diff_open" | "mcp__tandom__files_list" | "mcp__tandom__files_reveal" => "path",
         _ => return String::new(),
     };
     let text = str_field(input, key).unwrap_or_default();
@@ -1002,10 +1002,10 @@ pub fn build_args_with(
         args.push("--disallowedTools".into());
         args.push(crate::app_tools::disallowed_tools_arg().into());
     }
-    // Tandom's own tools: reading the page, clicking and typing run without asking
+    // Tandom's own tools: which of them run without asking in this mode
     if mcp_servers.iter().any(|s| s.enabled && s.name == crate::app_tools::SERVER_NAME) {
         args.push("--allowedTools".into());
-        args.push(crate::app_tools::allowed_tools_arg().into());
+        args.push(crate::app_tools::allowed_tools_arg(own_tools_allowed(permission_mode_arg(permission_mode))).into());
     }
     for dir in add_dirs {
         args.push("--add-dir".into());
@@ -1014,12 +1014,24 @@ pub fn build_args_with(
     args
 }
 
+/// Tandom's own tools that run without asking in `mode` (see `app_tools.rs`).
+fn own_tools_allowed(mode: &str) -> &'static [&'static str] {
+    match mode {
+        "acceptEdits" | FULL_ACCESS_MODE => crate::app_tools::AUTO_ALLOWED,
+        _ => crate::app_tools::READ_ONLY,
+    }
+}
+
+/// What a session in `mode` may do with Tandom's own tools at all; the rest it asks for.
+fn own_tools_access(mode: &str) -> crate::app_tools::Access {
+    if mode == "plan" { crate::app_tools::Access::Look } else { crate::app_tools::Access::All }
+}
+
 /// The MCP servers of a session as a file for `--mcp-config`, which only the user can read; it is
 /// removed when the session ends. Not passed as an argument: their environment holds API keys,
 /// and every user of the computer can see the arguments of a running program (`ps`).
 struct McpConfigFile {
     path: PathBuf,
-    json: String,
 }
 
 impl McpConfigFile {
@@ -1030,17 +1042,19 @@ impl McpConfigFile {
         };
         let name = crate::app_tools::random_token().ok_or("No randomness for the name of the MCP configuration")?;
         let path = std::env::temp_dir().join(format!("tandom-mcp-{name}.json"));
-        let file = McpConfigFile { path, json };
-        file.ensure()?;
+        let file = McpConfigFile { path };
+        file.ensure(&json)?;
         Ok(Some(file))
     }
 
-    /// Writes the file when it is not there: macOS clears the temp folder of files that were not
-    /// used for some days, and a session can start a new process after that.
-    fn ensure(&self) -> Result<(), String> {
-        if self.path.exists() {
+    /// Writes the file when it does not hold `json`: another permission mode was chosen, or it is
+    /// gone (macOS clears the temp folder of files that were not used for some days, and a session
+    /// can start a new process after that).
+    fn ensure(&self, json: &str) -> Result<(), String> {
+        if std::fs::read_to_string(&self.path).is_ok_and(|now| now == json) {
             return Ok(());
         }
+        let _ = std::fs::remove_file(&self.path);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1050,7 +1064,7 @@ impl McpConfigFile {
         }
         options
             .open(&self.path)
-            .and_then(|mut out| out.write_all(self.json.as_bytes()))
+            .and_then(|mut out| out.write_all(json.as_bytes()))
             .map_err(|e| format!("Could not write the MCP configuration {}: {e}", self.path.display()))
     }
 }
@@ -1743,7 +1757,9 @@ fn is_turn_output(event: &ClaudeEvent) -> bool {
 fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) -> Result<(), String> {
     let config = &shared.config;
     if let Some(file) = &shared.mcp_config {
-        file.ensure()?;
+        let mode = permission_mode_arg(state.launch.permission_mode.as_deref());
+        let servers = crate::app_tools::limited(&shared.mcp_servers, own_tools_access(mode));
+        file.ensure(&mcp_config_json(&servers).unwrap_or_default())?;
     }
     let mut command = crate::env::command(&config.program);
     command
@@ -2694,7 +2710,9 @@ mod tests {
         let path = file.path.clone();
         // the system cleared the temp folder
         std::fs::remove_file(&path).unwrap();
-        file.ensure().unwrap();
+        file.ensure("{}").unwrap();
+        // and another permission mode was chosen
+        file.ensure(&mcp_config_json(std::slice::from_ref(&server)).unwrap()).unwrap();
         let args = strings(&build_args_with(&Launch::default(), None, &[], None, std::slice::from_ref(&server), Some(&path)));
         assert_eq!(args[11..], ["--mcp-config".to_string(), path.display().to_string()], "nothing of the servers is in the arguments");
         let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -2711,6 +2729,25 @@ mod tests {
         // a disabled server is left out entirely, and the flag disappears with it
         let disabled = McpServerConfig { enabled: false, ..server };
         assert!(McpConfigFile::write(&[disabled]).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_mode_counts_for_tandoms_own_tools() {
+        use crate::app_tools::{Access, SERVER_NAME};
+        let own = McpServerConfig { name: SERVER_NAME.into(), enabled: true, ..Default::default() };
+        let allowed = |mode: &str| {
+            let launch = Launch { permission_mode: Some(mode.into()), ..Launch::default() };
+            let args = strings(&build_args_with(&launch, None, &[], None, std::slice::from_ref(&own), None));
+            let at = args.iter().position(|arg| arg == "--allowedTools").unwrap();
+            args[at + 1].split(',').map(String::from).collect::<Vec<_>>()
+        };
+        for mode in PERMISSION_MODES {
+            let has = |tool: &str| allowed(mode).contains(&format!("mcp__tandom__{tool}"));
+            assert!(has("files_list") && has("browser_snapshot") && !has("terminal_run"), "{mode}");
+            let acts = ["acceptEdits", FULL_ACCESS_MODE].contains(mode);
+            assert_eq!([has("browser_click"), has("editor_open"), has("worktree_open")], [acts; 3], "{mode}");
+            assert_eq!(own_tools_access(mode) == Access::Look, *mode == "plan", "{mode}");
+        }
     }
 
     #[test]

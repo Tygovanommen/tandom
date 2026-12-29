@@ -23,7 +23,7 @@ use gpui_kit::*;
 use tandom_core::api;
 
 use crate::theme::px;
-use crate::file_tree::RepoRoot;
+use crate::file_tree::{moved_path, RepoRoot};
 #[cfg(target_os = "macos")]
 use crate::browser_panel::{BrowserEvent, BrowserPanel, FocusAddress};
 use crate::image_view::ImageView;
@@ -203,6 +203,13 @@ struct OpenFile {
     _subscriptions: [Subscription; 3],
 }
 
+impl OpenFile {
+    /// Nothing is lost when the tab goes with its file, and the file was there when it was opened.
+    fn closes_when_deleted(&self) -> bool {
+        !self.loading && !self.saving && !self.modified && (self.error.is_none() || self.stamp.is_some())
+    }
+}
+
 pub struct EditorPane {
     repos: Vec<RepoRoot>,
     /// Some repo is a git repo (a plain folder may not be): the empty editor offers Commit.
@@ -230,6 +237,9 @@ pub struct EditorPane {
     /// Numbers the browser tabs, so each gets its own key.
     #[cfg(target_os = "macos")]
     next_browser: u32,
+    /// The workspace folder and the worktree, for the history of the browser tabs.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    place: Option<(PathBuf, PathBuf)>,
     /// The browser tabs an agent opened, by number: the only ones it may close.
     #[cfg(target_os = "macos")]
     agent_browsers: Vec<u32>,
@@ -255,6 +265,9 @@ struct TextMenu {
 /// saved when the editor loses the keyboard (a click in the terminal or the Claude panel),
 /// when the window is left, when their tab closes, and before git works with the files.
 const AUTOSAVE_IDLE: Duration = Duration::from_secs(15);
+
+/// A file that is gone is looked for again after this long, before its tab closes.
+const DELETED_RECHECK: Duration = Duration::from_millis(500);
 
 /// Who asked for a save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +324,7 @@ impl EditorPane {
             closed: Vec::new(),
             #[cfg(target_os = "macos")]
             next_browser: 0,
+            place: None,
             #[cfg(target_os = "macos")]
             agent_browsers: Vec::new(),
             md_modes: HashMap::new(),
@@ -319,6 +333,12 @@ impl EditorPane {
             autosave: None,
             lookup: None,
         }
+    }
+
+    /// Whose browser tabs these are: they note and offer the pages of the workspace at `root`.
+    pub fn in_worktree(mut self, root: &Path, worktree: &Path) -> Self {
+        self.place = Some((root.to_path_buf(), worktree.to_path_buf()));
+        self
     }
 
     /// The ticket's repos changed (Edit workspace): tabs opened from now on are placed in these.
@@ -370,7 +390,7 @@ impl EditorPane {
         self.tabs.get(ix).map(|tab| tab.path.clone())
     }
 
-    /// The tabs after the files that come back at the next start (web pages, pictures and PDFs;
+    /// The tabs after the files that come back at the next start (web pages, pictures, PDFs and videos;
     /// not diffs and the like, which are of the moment), and which of them is shown.
     pub fn views_to_keep(&self, cx: &App) -> (Vec<SavedView>, Option<usize>) {
         let (mut views, mut shown) = (Vec::new(), None);
@@ -388,7 +408,7 @@ impl EditorPane {
 
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] // the browser panel is macOS only
     fn view_to_keep(tab: &ViewTab, cx: &App) -> Option<SavedView> {
-        if let Some(path) = tab.key.strip_prefix("image:").or_else(|| tab.key.strip_prefix("pdf:")) {
+        if let Some(path) = file_of_view(&tab.key) {
             return Some(SavedView::File(path.into()));
         }
         #[cfg(target_os = "macos")]
@@ -400,9 +420,9 @@ impl EditorPane {
     }
 
     /// Opens the tabs of the last run. The keyboard focus stays where it is. Pages load when
-    /// their tab is first shown; pictures and PDFs that are gone are skipped.
+    /// their tab is first shown; files that are gone are skipped.
     pub fn restore(&mut self, saved: &TicketUi, window: &mut Window, cx: &mut Context<Self>) {
-        for file in &saved.files {
+        for file in saved.files.iter().filter(|file| file.exists()) {
             self.open(file.clone(), None, false, window, cx);
         }
         let mut front = self.active.and_then(|tab| self.tab_id(tab));
@@ -458,6 +478,133 @@ impl EditorPane {
         (String::new(), path.to_string_lossy().into_owned())
     }
 
+    fn attach_symbols(&self, editor: &Entity<EditorState>, path: PathBuf, cx: &mut Context<Self>) {
+        let pane = cx.weak_entity();
+        symbols::attach(editor, path, self.roots(), move |symbol, leads, _, cx| {
+            pane.update(cx, |this, cx| this.follow(symbol, leads, cx)).ok();
+        }, cx);
+    }
+
+    /// Files or folders were moved (from, to): their tabs show, and save to, the new place. Unsaved
+    /// text stays as it is.
+    pub fn files_moved(&mut self, moves: &[(PathBuf, PathBuf)], window: &mut Window, cx: &mut Context<Self>) {
+        let front = self.active.and_then(|tab| self.tab_id(tab));
+        for ix in 0..self.tabs.len() {
+            let Some(path) = moved_path(&self.tabs[ix].path, moves) else { continue };
+            let (repo, rel) = self.place(&path);
+            self.attach_symbols(&self.tabs[ix].editor.clone(), path.clone(), cx);
+            let tab = &mut self.tabs[ix];
+            // Which package manager runs the scripts goes by the folder.
+            tab.scripts = ManifestScripts::of(&path);
+            if let Some(scripts) = tab.scripts.as_mut() {
+                scripts.set_text(tab.editor.read(cx).value().as_ref());
+            }
+            (tab.path, tab.repo, tab.rel) = (path, repo.into(), rel);
+        }
+        for path in &mut self.closed {
+            if let Some(to) = moved_path(path, moves) {
+                *path = to;
+            }
+        }
+        self.md_modes = self.md_modes.drain().map(|(path, mode)| (moved_path(&path, moves).unwrap_or(path), mode)).collect();
+        // Pictures, PDFs and videos are read from their path: open them again.
+        let shown = |key: &str| file_of_view(key).and_then(|path| moved_path(path, moves));
+        let again: Vec<(SharedString, PathBuf)> = self.views.iter().filter_map(|v| Some((v.key.clone(), shown(&v.key)?))).collect();
+        if !again.is_empty() {
+            self.views.retain(|v| !again.iter().any(|(key, _)| *key == v.key));
+            self.active = None;
+        }
+        let mut front_view = None;
+        for (key, path) in again {
+            self.open(path, None, false, window, cx);
+            if front == Some(TabId::View(key)) {
+                front_view = self.active;
+            }
+        }
+        let front = front.map(|id| match id {
+            TabId::File(path) => TabId::File(moved_path(&path, moves).unwrap_or(path)),
+            view => view,
+        });
+        if let Some(tab) = front_view.or_else(|| front.and_then(|id| self.find_tab(&id))) {
+            self.activate_tab(tab, false, window, cx);
+        }
+        cx.emit(EditorEvent::Changed);
+        cx.notify();
+    }
+
+    /// Files or folders were deleted in the file tree: their tabs close. Unsaved text can be found
+    /// again in the local history.
+    pub fn files_deleted(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let deleted = |path: &Path| paths.iter().any(|gone| path.starts_with(gone));
+        let mut ids = Vec::new();
+        for tab in self.tabs.iter().filter(|t| deleted(&t.path)) {
+            if tab.modified {
+                let (path, mine) = (tab.path.clone(), tab.editor.read(cx).value().to_string());
+                cx.background_spawn(async move { api::history_record(&path, None, &mine, api::HistoryOrigin::Dropped) }).detach();
+            }
+            ids.push(TabId::File(tab.path.clone()));
+        }
+        ids.extend(self.views.iter().filter(|v| file_of_view(&v.key).is_some_and(deleted)).map(|v| TabId::View(v.key.clone())));
+        self.remove_gone_tabs(&ids, window, cx);
+    }
+
+    /// Closes the tabs whose file another program deleted (Claude, git, Finder). A tab with unsaved
+    /// text stays: that text is nowhere else. So does a file that could not be found when it was
+    /// opened: its tab says so.
+    fn close_deleted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.tabs.iter().filter(|t| t.closes_when_deleted()).map(|t| (TabId::File(t.path.clone()), t.path.clone()));
+        let views = self.views.iter().filter_map(|v| Some((TabId::View(v.key.clone()), file_of_view(&v.key)?.to_path_buf())));
+        let shown: Vec<(TabId, PathBuf)> = files.chain(views).collect();
+        if shown.is_empty() {
+            return;
+        }
+        let roots = self.roots();
+        cx.spawn_in(window, async move |this, cx| {
+            let gone = move |tabs: Vec<(TabId, PathBuf)>| {
+                tabs.into_iter().filter(|(_, path)| is_deleted(path, &roots)).collect::<Vec<_>>()
+            };
+            let look = gone.clone();
+            let first = cx.background_spawn(async move { look(shown) }).await;
+            if first.is_empty() {
+                return;
+            }
+            // Some programs save by removing the file and writing it again: look twice.
+            cx.background_executor().timer(DELETED_RECHECK).await;
+            let gone = cx.background_spawn(async move { gone(first) }).await;
+            this.update_in(cx, |this, window, cx| {
+                let ids: Vec<TabId> = gone
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    // Typed in or saved meanwhile.
+                    .filter(|id| match this.find_tab(id) {
+                        Some(Tab::File(ix)) => this.tabs[ix].closes_when_deleted(),
+                        tab => tab.is_some(),
+                    })
+                    .collect();
+                this.remove_gone_tabs(&ids, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Drops tabs of deleted files. The keyboard goes to the next tab only when it was in one of
+    /// them: the user may be typing in the terminal or to Claude.
+    fn remove_gone_tabs(&mut self, ids: &[TabId], window: &mut Window, cx: &mut Context<Self>) {
+        let focused = ids.iter().filter_map(|id| self.find_tab(id)).any(|tab| match tab {
+            Tab::File(ix) => {
+                let tab = &self.tabs[ix];
+                tab.editor.read(cx).focus_handle(cx).contains_focused(window, cx)
+                    || tab.markdown.as_ref().is_some_and(|doc| doc.state.read(cx).focus_handle().contains_focused(window, cx))
+            }
+            Tab::View(ix) => self.views[ix].focus.as_ref().is_some_and(|focus| focus.contains_focused(window, cx)),
+        });
+        self.drop_tabs(ids, None, cx);
+        if focused {
+            self.focus_active(window, cx);
+        }
+    }
+
     /// Shows `path` in a tab (opening it when needed) and, with `at`, puts the cursor on that
     /// 1-based line and column. `focus` moves keyboard focus into the editor.
     pub fn open(&mut self, path: PathBuf, at: Option<(usize, usize)>, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -485,6 +632,13 @@ impl EditorPane {
             return;
         }
 
+        // A video is played, in WebKit's own player.
+        #[cfg(target_os = "macos")]
+        if api::is_video(&path) {
+            self.open_video(path, focus, window, cx);
+            return;
+        }
+
         // A picture is shown, not edited.
         if api::is_image(&path) {
             self.open_image(path, focus, window, cx);
@@ -496,10 +650,7 @@ impl EditorPane {
             EditorState::new(window, cx).language(language).line_number(true).soft_wrap(false).indent_guides(true)
         });
         editor.update(cx, |editor, _| editor.set_scrollbar_renderer(Some(ui::editor_scrollbars())));
-        let pane = cx.weak_entity();
-        symbols::attach(&editor, path.clone(), self.roots(), move |symbol, leads, _, cx| {
-            pane.update(cx, |this, cx| this.follow(symbol, leads, cx)).ok();
-        }, cx);
+        self.attach_symbols(&editor, path.clone(), cx);
         let subscription = cx.subscribe_in(&editor, window, |this, editor, event: &InputEvent, window, cx| {
             if !matches!(event, InputEvent::Change) {
                 return;
@@ -575,8 +726,10 @@ impl EditorPane {
         let ix = self.tabs.len() - 1;
         self.activate(ix, focus, window, cx);
 
+        // Found again by its editor: the file can be moved meanwhile.
+        let editor = self.tabs[ix].editor.entity_id();
         cx.spawn_in(window, async move |this, cx| {
-            let read_path = path.clone();
+            let read_path = path;
             let (result, stamp) = cx.background_spawn(async move {
                 // Before reading: a write in between is seen by the next refresh.
                 let stamp = FileStamp::of(&read_path);
@@ -584,7 +737,7 @@ impl EditorPane {
             })
             .await;
             this.update_in(cx, |this, window, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) else {
+                let Some(tab) = this.tabs.iter_mut().find(|t| t.editor.entity_id() == editor) else {
                     return;
                 };
                 match result {
@@ -602,7 +755,10 @@ impl EditorPane {
                             Self::jump_to(&tab.editor, jump, window, cx);
                         }
                     }
-                    Err(message) => tab.error = Some(message.into()),
+                    Err(message) => {
+                        tab.error = Some(message.into());
+                        tab.stamp = stamp;
+                    }
                 }
                 tab.loading = false;
                 tab.modified = false;
@@ -732,22 +888,26 @@ impl EditorPane {
         let path = tab.path.clone();
         let text = tab.editor.read(cx).value().to_string();
         let expected = tab.on_disk.clone();
+        // Found again by its editor: the file can be moved meanwhile.
+        let editor = tab.editor.entity_id();
         cx.spawn_in(window, async move |this, cx| {
-            let write_path = path.clone();
             let written = text.clone();
             // Ok(false): the file was changed on disk and nothing was written.
             let result = cx
-                .background_spawn(async move { api::save_text(&write_path, &expected, &text, by == SaveBy::Overwrite) })
+                .background_spawn(async move { api::save_text(&path, &expected, &text, by == SaveBy::Overwrite) })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                let Some(ix) = this.tabs.iter().position(|t| t.path == path) else {
+                let Some(ix) = this.tabs.iter().position(|t| t.editor.entity_id() == editor) else {
                     return;
                 };
                 this.tabs[ix].saving = false;
                 let close = std::mem::take(&mut this.tabs[ix].close_when_saved);
                 match result {
                     Ok(false) if by == SaveBy::Auto => this.reload_from_disk(window, cx),
-                    Ok(false) => this.ask_overwrite(&path, close, window, cx),
+                    Ok(false) => {
+                        let path = this.tabs[ix].path.clone();
+                        this.ask_overwrite(&path, close, window, cx)
+                    }
                     Ok(true) => {
                         // Typed while the file was being written: that is not on disk yet.
                         let still_modified = this.tabs[ix].editor.read(cx).value().as_ref() != written.as_str();
@@ -1068,6 +1228,14 @@ impl EditorPane {
     /// Drops the given tabs without asking. The active tab stays when it is not among them;
     /// otherwise `prefer` takes over, else the nearest remaining tab to the left.
     fn remove_tabs(&mut self, ids: &[TabId], prefer: Option<TabId>, window: &mut Window, cx: &mut Context<Self>) {
+        if !ids.is_empty() {
+            self.drop_tabs(ids, prefer, cx);
+            self.focus_active(window, cx);
+        }
+    }
+
+    /// [`Self::remove_tabs`] that leaves the keyboard focus alone.
+    fn drop_tabs(&mut self, ids: &[TabId], prefer: Option<TabId>, cx: &mut Context<Self>) {
         if ids.is_empty() {
             return;
         }
@@ -1090,7 +1258,6 @@ impl EditorPane {
         self.views.retain(|v| !ids.contains(&TabId::View(v.key.clone())));
         let neighbour = remaining.iter().rev().find(|(pos, _)| *pos < active_pos).or(remaining.first()).map(|(_, id)| id.clone());
         self.active = [active_id, prefer, neighbour].into_iter().flatten().find_map(|id| self.find_tab(&id));
-        self.focus_active(window, cx);
         cx.emit(EditorEvent::Changed);
         cx.notify();
     }
@@ -1220,7 +1387,7 @@ impl EditorPane {
         self.next_browser
     }
 
-    /// The browser tabs (not the PDFs), in tab order: the tab's number (the agent's tools name
+    /// The browser tabs (not the PDFs and videos), in tab order: the tab's number (the agent's tools name
     /// tabs by it), its panel, and whether it is the tab shown.
     #[cfg(target_os = "macos")]
     pub fn browser_tabs(&self) -> Vec<(u32, Entity<BrowserPanel>, bool)> {
@@ -1276,6 +1443,9 @@ impl EditorPane {
     /// What a browser tab asks of the pane: new tabs, Add to Claude, closing.
     #[cfg(target_os = "macos")]
     fn watch_browser(&mut self, browser: &Entity<BrowserPanel>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((root, worktree)) = self.place.clone() {
+            browser.update(cx, |browser, _| browser.keep_history(root, worktree));
+        }
         // The address is remembered for the next start.
         let mut kept = browser.read(cx).url_to_keep(cx);
         cx.observe(browser, move |_, browser, cx| {
@@ -1314,13 +1484,32 @@ impl EditorPane {
     /// Shows `path` in a browser tab keyed by the path, so opening it again shows that tab.
     #[cfg(target_os = "macos")]
     fn open_pdf(&mut self, path: PathBuf, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let key = format!("pdf:{}", path.display());
+        self.open_in_webkit("pdf", path, BrowserPanel::open_file, take_focus, window, cx);
+    }
+
+    /// Plays `path` in a browser tab keyed by the path, as [`Self::open_pdf`] does for a PDF.
+    #[cfg(target_os = "macos")]
+    fn open_video(&mut self, path: PathBuf, take_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_in_webkit("video", path, BrowserPanel::open_video, take_focus, window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_in_webkit(
+        &mut self,
+        kind: &str,
+        path: PathBuf,
+        load: fn(&mut BrowserPanel, &Path, &mut Window, &mut Context<BrowserPanel>),
+        take_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("{kind}:{}", path.display());
         if self.views.iter().any(|v| v.key.as_ref() == key) {
             self.activate_view(&key, window, cx);
             return;
         }
         let browser = cx.new(|cx| BrowserPanel::new(window, cx));
-        browser.update(cx, |browser, cx| browser.open_file(&path, window, cx));
+        browser.update(cx, |browser, cx| load(browser, &path, window, cx));
         self.watch_browser(&browser, window, cx);
         let focus = browser.read(cx).focus_handle(cx);
         let name: SharedString = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into();
@@ -1354,7 +1543,9 @@ impl EditorPane {
     /// program did). A tab without unsaved edits shows the new text; a tab with unsaved edits
     /// keeps its text and gets a bar that asks what to do (see [`DiskChange`]).
     /// Only files whose modification time or length changed since they were read are read.
+    /// Tabs of files that are gone close ([`Self::close_deleted`]).
     pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_deleted(window, cx);
         let clean: Vec<(PathBuf, Option<FileStamp>, usize)> = self
             .tabs
             .iter()
@@ -2399,5 +2590,159 @@ impl Render for EditorPane {
             .children(menu)
             .children(text_menu)
             .children(link_menu)
+    }
+}
+
+/// The file a view tab shows, by the tab's key: a picture, a PDF or a video. `None` for the others.
+fn file_of_view(key: &str) -> Option<&Path> {
+    ["image:", "pdf:", "video:"].iter().find_map(|kind| key.strip_prefix(kind)).map(Path::new)
+}
+
+/// Whether `path` was deleted. Not when the whole repo it is in is gone (a disk that was
+/// disconnected, a worktree that is being removed): that says nothing about the file.
+fn is_deleted(path: &Path, roots: &[PathBuf]) -> bool {
+    matches!(path.try_exists(), Ok(false)) && roots.iter().filter(|root| path.starts_with(root)).all(|root| root.exists())
+}
+
+#[cfg(test)]
+mod view_files {
+    use super::file_of_view;
+    use std::path::Path;
+
+    #[test]
+    fn pictures_pdfs_and_videos_have_a_file() {
+        for key in ["image:/w/a.x", "pdf:/w/a.x", "video:/w/a.x"] {
+            assert_eq!(file_of_view(key), Some(Path::new("/w/a.x")), "{key}");
+        }
+        assert_eq!(file_of_view("diff:/w/a.x"), None);
+    }
+}
+
+/// Needs GPUI's test windows: `cargo test -p tandom --features driver moved_files`.
+#[cfg(all(test, feature = "driver"))]
+mod moved_files {
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    use super::{EditorPane, RepoRoot};
+    use tandom_core::api;
+
+    #[gpui_kit::test]
+    fn keep_their_tab_and_its_unsaved_text(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::component::init);
+        let dir = std::env::temp_dir().join(format!("tandom-moved-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::create_dir_all(dir.join("to")).unwrap();
+        let (from, to) = (dir.join("app/a.txt"), dir.join("to/app/a.txt"));
+        std::fs::write(&from, "on disk").unwrap();
+        let root = RepoRoot { name: "repo".into(), dir: dir.clone() };
+        let window = cx.add_window(|_, _| EditorPane::new(vec![root]));
+        let pane = window.root(cx).unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        pane.update_in(cx, |pane, window, cx| pane.open(from.clone(), None, true, window, cx));
+        cx.run_until_parked();
+        pane.update_in(cx, |pane, window, cx| {
+            assert_eq!(pane.tabs[0].on_disk, "on disk");
+            pane.tabs[0].editor.update(cx, |editor, cx| editor.set_value("typed", window, cx));
+            pane.tabs[0].modified = true;
+        });
+
+        // The folder it is in moves.
+        let (moves, error) = api::move_into(&dir.join("to"), &[dir.join("app")]);
+        assert_eq!(error, None);
+        pane.update_in(cx, |pane, window, cx| {
+            pane.files_moved(&moves, window, cx);
+            assert_eq!(pane.active_file(), Some(to.clone()));
+            assert_eq!(pane.tabs[0].rel, "to/app/a.txt");
+            assert!(pane.has_modified());
+            pane.save_all_now(cx);
+            assert!(!pane.has_modified());
+        });
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "typed");
+        assert!(!from.exists(), "not written to where it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Needs GPUI's test windows: `cargo test -p tandom --features driver deleted_files`.
+#[cfg(all(test, feature = "driver"))]
+mod deleted_files {
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::{EditorPane, RepoRoot, DELETED_RECHECK};
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tandom-deleted-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        for file in ["a.txt", "b.txt", "app/c.txt", "app/d.png"] {
+            std::fs::write(dir.join(file), "on disk").unwrap();
+        }
+        dir
+    }
+
+    fn open<'a>(dir: &Path, files: &[&str], cx: &'a mut TestAppContext) -> (Entity<EditorPane>, VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::component::init);
+        let root = RepoRoot { name: "repo".into(), dir: dir.to_path_buf() };
+        let window = cx.add_window(|_, _| EditorPane::new(vec![root]));
+        let pane = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        for file in files {
+            pane.update_in(&mut cx, |pane, window, cx| pane.open(dir.join(file), None, true, window, cx));
+            cx.run_until_parked();
+        }
+        (pane, cx)
+    }
+
+    fn poll(pane: &Entity<EditorPane>, cx: &mut VisualTestContext) {
+        pane.update_in(cx, |pane, window, cx| pane.reload_from_disk(window, cx));
+        cx.run_until_parked();
+    }
+
+    fn recheck(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(DELETED_RECHECK * 2);
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn by_another_program_close_their_tab_unless_it_has_unsaved_text(cx: &mut TestAppContext) {
+        let dir = folder("outside");
+        let (pane, mut cx) = open(&dir, &["a.txt", "b.txt", "app/c.txt", "app/d.png", "never-there.txt"], cx);
+        let cx = &mut cx;
+        pane.update(cx, |pane, _| pane.tabs[1].modified = true);
+        for file in ["a.txt", "b.txt", "app/c.txt", "app/d.png"] {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        poll(&pane, cx);
+        // Written again right away, as some programs save.
+        std::fs::write(dir.join("app/c.txt"), "again").unwrap();
+        recheck(cx);
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.open_paths(), [dir.join("b.txt"), dir.join("app/c.txt"), dir.join("never-there.txt")]);
+            assert!(pane.views.is_empty());
+        });
+
+        // The whole repo is gone: that says nothing about its files.
+        std::fs::remove_dir_all(&dir).unwrap();
+        poll(&pane, cx);
+        recheck(cx);
+        assert_eq!(pane.read_with(cx, |pane, _| pane.tabs.len()), 3);
+    }
+
+    #[gpui_kit::test]
+    fn in_the_tree_close_their_tabs_at_once(cx: &mut TestAppContext) {
+        let dir = folder("tree");
+        let (pane, mut cx) = open(&dir, &["a.txt", "app/c.txt", "app/d.png"], cx);
+        let cx = &mut cx;
+        pane.update_in(cx, |pane, window, cx| pane.files_deleted(&[dir.join("app")], window, cx));
+        pane.read_with(cx, |pane, _| {
+            assert_eq!(pane.active_file(), Some(dir.join("a.txt")));
+            assert!(pane.tabs.len() == 1 && pane.views.is_empty());
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

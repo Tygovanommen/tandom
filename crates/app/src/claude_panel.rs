@@ -490,6 +490,11 @@ impl ClaudePanel {
         self.sessions.iter().any(|session| session.running)
     }
 
+    /// Like [`Self::is_running`], and also a turn the CLI began on its own, after a background task.
+    pub fn in_turn(&self) -> bool {
+        self.sessions.iter().any(|session| session.running || session.agents.in_turn())
+    }
+
     /// An agent works in one of the sessions and would stand still if the Mac went to sleep.
     pub fn needs_awake(&self) -> bool {
         let now = now_unix();

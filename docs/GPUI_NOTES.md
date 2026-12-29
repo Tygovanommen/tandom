@@ -1340,6 +1340,10 @@ GPUI has no window zoom (its scale factor override is test-only), so the app doe
   page and holds back all mouse and key events until a click, Return or Escape. A layer over the page
   takes the mouse, so disabled buttons and frames can be pointed at too. Styles are set from script,
   because a page's Content-Security-Policy may forbid a `<style>`.
+- **Browser history** (`core::browser_history`, `page_history.rs`): pages are noted per workspace from
+  the poll of `BrowserPanel`, not from `didFinishNavigation`, which does not come when a site goes to
+  its next page by script. The poll skips a webview that is not painted, so under the driver nothing is
+  noted. Pages on a worktree's own port belong to that worktree and are forgotten with it.
 - **Agents and logins** (`browser_guard.js`, `BrowserPanel::holds_a_login`): the browser tools refuse a
   page while a password is filled in that no agent typed. The script runs in each frame in its own
   `WKContentWorld`, out of reach of the page; a frame reports itself, since WebKit only runs script in

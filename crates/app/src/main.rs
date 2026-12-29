@@ -47,6 +47,7 @@ mod merge_view;
 mod new_ticket_dialog;
 mod new_workspace_dialog;
 mod notifications;
+mod page_history;
 mod pull_dialog;
 mod pull_dialogs;
 mod pull_view;

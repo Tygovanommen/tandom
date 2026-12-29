@@ -55,6 +55,8 @@ async fn run(shell: WeakEntity<Shell>, call: ToolCall, cx: &mut AsyncWindowConte
             Ok(reply) => reply,
             Err(error) => ToolReply::error(error),
         },
+        "files_list" => files_list(&shell, args, &call.dir, cx).await.unwrap_or_else(ToolReply::error),
+        "files_reveal" => files_reveal(&shell, args, &call.dir, cx).await.unwrap_or_else(ToolReply::error),
         "editor_open" => editor_open(&shell, args, &call.dir, cx).unwrap_or_else(ToolReply::error),
         "diff_open" => diff_open(&shell, args, &call.dir, cx).await.unwrap_or_else(ToolReply::error),
         name if name.starts_with("workspace_") || name.starts_with("worktree_") => {
@@ -301,6 +303,61 @@ fn file_arg(worktree: &Path, args: &Value) -> Result<PathBuf, String> {
         Ok(real) if !real.starts_with(&real_root) => Err(outside()),
         _ => Ok(path),
     }
+}
+
+/// Rows `files_list` gives at most.
+const FILES_MAX: usize = 500;
+/// How long the file explorer may take to read its folders, and how often it is looked at.
+const FILES_WAIT: Duration = Duration::from_secs(5);
+const FILES_POLL: Duration = Duration::from_millis(50);
+
+async fn files_list(shell: &WeakEntity<Shell>, args: &Value, worktree: &Path, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+    let files = shell
+        .read_with(cx, |shell, _| shell.files_for_agent(worktree))
+        .map_err(|_| "Tandom's window is closed.")?
+        .ok_or("This worktree is not open in Tandom.")?;
+    if args.get("path").and_then(Value::as_str).is_some_and(|path| !path.trim().is_empty()) {
+        let dir = file_arg(worktree, args)?;
+        if !dir.is_dir() {
+            return Err(format!("There is no folder {}.", dir.display()));
+        }
+        let read = dir.clone();
+        let nodes = cx.background_executor().spawn(async move { crate::file_tree::load_dir(&read) }).await;
+        if nodes.is_empty() {
+            return Ok(ToolReply::text(format!("{} is empty.", dir.display())));
+        }
+        let text = files.read_with(cx, |files, _| files.describe_nodes(nodes, worktree, FILES_MAX));
+        return Ok(ToolReply::text(format!("In {} (paths from {}):\n\n{text}", dir.display(), worktree.display())));
+    }
+    // read now: a file that was just made may not have its row yet
+    files.update(cx, |files, cx| files.refresh(cx));
+    let begun = Instant::now();
+    while files.read_with(cx, |files, _| files.is_loading()) && begun.elapsed() < FILES_WAIT {
+        cx.background_executor().timer(FILES_POLL).await;
+    }
+    let text = files.read_with(cx, |files, _| files.describe(worktree, FILES_MAX));
+    Ok(ToolReply::text(format!("The file explorer (paths from {}):\n\n{text}", worktree.display())))
+}
+
+async fn files_reveal(shell: &WeakEntity<Shell>, args: &Value, worktree: &Path, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+    let path = file_arg(worktree, args)?;
+    if !path.exists() {
+        return Err(format!("There is no file or folder {}.", path.display()));
+    }
+    let is_dir = path.is_dir();
+    let (files, note) = shell
+        .update(cx, |shell, cx| Some((shell.files_for_agent(worktree)?, shell.reveal_for_agent(worktree, &path, is_dir, cx)?)))
+        .map_err(|_| "Tandom's window is closed.")?
+        .ok_or("This worktree is not open in Tandom.")?;
+    let begun = Instant::now();
+    while !files.read_with(cx, |files, _| files.revealed()) {
+        if begun.elapsed() >= FILES_WAIT {
+            files.update(cx, |files, _| files.stop_revealing());
+            return Err(format!("The file explorer does not show {}.", path.display()));
+        }
+        cx.background_executor().timer(FILES_POLL).await;
+    }
+    Ok(ToolReply::text(format!("Selected {} in the file explorer.{note}", path.display())))
 }
 
 fn editor_open(shell: &WeakEntity<Shell>, args: &Value, worktree: &Path, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {

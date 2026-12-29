@@ -44,6 +44,12 @@ pub const PORTS_PER_REPO: u16 = 10;
 /// Above what servers use by default, below what systems hand out themselves (Linux from 32768).
 const FIRST_PORT: u16 = 20_000;
 const BLOCKS: u16 = 1_000;
+
+/// Whether `port` is one that worktrees get.
+pub fn is_worktree_port(port: u16) -> bool {
+    (FIRST_PORT..FIRST_PORT + BLOCKS * PORTS_PER_REPO).contains(&port)
+}
+
 /// Longer worktree names are cut, so the name of a database stays within what servers take.
 const NAME_MAX: usize = 32;
 /// Read by most tools in this order: the last one wins.

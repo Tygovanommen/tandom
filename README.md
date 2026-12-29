@@ -38,12 +38,14 @@ runs the agent CLI you already have, with your own login: [Claude Code](https://
 [Codex](https://github.com/openai/codex), [GitHub Copilot](https://github.com/features/copilot/cli/),
 [Kimi Code](https://github.com/MoonshotAI/kimi-code), [Antigravity](https://antigravity.google/docs/cli), or
 DeepSeek in Claude Code with an API key. The terminal opens a tab in each repo, and a browser tab lets you,
-and Claude, see the result. Point at an element on the page to ask about exactly that. *Undo* on a turn puts its files back, in every repo at once.
+and Claude, see the result. Point at an element on the page to ask about exactly that. A new
+browser tab lists the pages you opened in the project before, so its site and CMS are one click away. *Undo* on a turn puts its files back, in every repo at once.
 
 **Review.** Go through the changes side by side, leave out what does not belong, and commit. A
 branches popup, a log and a three-way merge are built in. *Checks* runs the tests of each repo, looks at
 the page in the browser tab, and can add the results to your pull requests. Cmd+click a name to go to its
-definition, or press ⌥F7 for its usages.
+definition, or press ⌥F7 for its usages. Drag files onto a folder in the file tree to move them, or drag them in
+from Finder to copy them. Pictures, PDFs and videos (mp4, m4v, mov, webm) open in a tab.
 
 **Ship.** Open the pull requests for all repos in one go, on GitHub, GitLab or Bitbucket. Follow
 checks, answer comments and merge without leaving the window. *Finish* then removes the worktree.
@@ -66,7 +68,8 @@ Applications. The app is not notarized by Apple, so macOS blocks the first start
 xattr -dr com.apple.quarantine /Applications/Tandom.app
 ```
 
-After that Tandom tells you when there is an update and installs it for you. Every update is
+After that Tandom tells you when there is an update. *Update* downloads it, installs it and restarts
+Tandom; it asks first while an agent or a command still runs. Every update is
 checked against the signing key built into the app.
 
 ### 2. Add a workspace
@@ -104,6 +107,8 @@ also when they run in Docker.
 - **Claude edits files without asking by default.** Change that in Settings, or per session with the
   shield button under the input. *Full access* also runs every command without asking. In the `main`
   tab, Claude works in your real clones.
+- **The permission mode also counts for Tandom's own tools.** A session that only plans can look at your
+  browser tabs, terminals and file tree, but can not click, type, open files or run anything there.
 - **Undo covers files, not everything.** Commits, a database and files that git ignores stay as they
   are. A turn can be undone for a week, also after a restart of Tandom, and also when quitting or
   closing the session cut it off. Files that changed after that are left out. Files you edited in Tandom

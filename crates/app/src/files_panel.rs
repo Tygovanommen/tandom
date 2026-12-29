@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::notification::Notification;
 use crate::access::{self, Explained as _};
@@ -31,6 +32,10 @@ pub enum FilesEvent {
     Open { path: PathBuf, at: Option<(usize, usize)>, focus: bool },
     /// A folder was opened or closed (for remembering the tree between runs).
     TreeChanged,
+    /// Files or folders were moved in the tree (from, to): open tabs go along.
+    Moved(Vec<(PathBuf, PathBuf)>),
+    /// Files or folders were deleted in the tree: their tabs close.
+    Deleted(Vec<PathBuf>),
     /// From the Commit view: show the diff of a changed file.
     OpenDiff { repo: RepoRoot, file: FileChange },
     /// From the Commit view: commit (and push) the ticked files.
@@ -110,6 +115,16 @@ struct TreeMenu {
     git: Option<(RepoRoot, Vec<FileChange>)>,
 }
 
+/// The folder that takes the dragged files when they are let go now.
+struct DropTarget {
+    dir: PathBuf,
+    /// Opens the folder when the pointer stays on it.
+    _open: Option<Task<()>>,
+}
+
+/// How long dragged files are held over a closed folder before it opens.
+const DROP_OPENS: Duration = Duration::from_millis(600);
+
 /// Which view the panel shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LeftView {
@@ -126,6 +141,10 @@ pub struct FilesPanel {
     statuses: Vec<Option<RepoStatus>>,
     changes: Rc<Changes>,
     active_file: Option<PathBuf>,
+    /// An agent shows this file or folder; its row may still have to be read.
+    revealing: Option<PathBuf>,
+    /// The row an agent showed last: kept in view, instead of the active file, while selected.
+    revealed: Option<PathBuf>,
     /// The selected rows; Backspace, Copy and the menu act on them.
     selection: Selection,
     /// Held by the tree while it takes the keyboard.
@@ -138,6 +157,8 @@ pub struct FilesPanel {
     disclosure: Disclosure<Row>,
     /// A folder that was opened before its contents were read: it slides open once they are.
     opening: Option<PathBuf>,
+    /// Files are dragged over the tree.
+    drop_target: Option<DropTarget>,
     /// The open right-click menu of the tree.
     menu: Option<TreeMenu>,
     /// The New File / New Directory dialog's events.
@@ -190,12 +211,15 @@ impl FilesPanel {
             statuses,
             changes: Rc::new(Changes::default()),
             active_file: None,
+            revealing: None,
+            revealed: None,
             selection: Selection::default(),
             tree_focus,
             speed_search: None,
             tree_scroll: UniformListScrollHandle::new(),
             disclosure: Disclosure::default(),
             opening: None,
+            drop_target: None,
             menu: None,
             dialog_subscription: None,
             _subscriptions: subscriptions,
@@ -279,10 +303,14 @@ impl FilesPanel {
                     return;
                 }
                 this.rebuild_rows();
+                this.select_revealed();
                 if let Some(dir) = opened {
                     this.disclose(&dir, &before);
                 }
-                this.scroll_to_active();
+                // Not under files that are dragged over the tree: the folder would slip away.
+                if this.drop_target.is_none() {
+                    this.scroll_to_active();
+                }
                 // Folders that became visible and are open (restored state, reveal) come next.
                 this.load_missing(cx);
                 cx.notify();
@@ -362,8 +390,80 @@ impl FilesPanel {
         cx.notify();
     }
 
+    /// An agent shows the user `path`: the tree opens down to it and selects it. Its row may
+    /// come only after the folders are read ([`Self::revealed`]).
+    pub fn reveal_for_agent(&mut self, path: &Path, is_dir: bool, cx: &mut Context<Self>) {
+        self.view = LeftView::Project;
+        self.speed_search = None;
+        if is_dir {
+            self.tree.reveal_dir(path);
+        } else {
+            self.tree.reveal(path);
+        }
+        self.revealing = Some(path.to_path_buf());
+        self.revealed = None;
+        self.rebuild_rows();
+        self.select_revealed();
+        self.scroll_to_active();
+        self.load_missing(cx);
+        // a file that was just made is not in the rows yet
+        self.refresh(cx);
+        cx.emit(FilesEvent::TreeChanged);
+        cx.notify();
+    }
+
+    /// Whether the row of the last [`Self::reveal_for_agent`] was found.
+    pub fn revealed(&self) -> bool {
+        self.revealing.is_none()
+    }
+
+    /// Gives up on a row that did not come, so it is not selected at some later moment.
+    pub fn stop_revealing(&mut self) {
+        self.revealing = None;
+    }
+
+    fn select_revealed(&mut self) {
+        let Some(path) = &self.revealing else {
+            return;
+        };
+        if let Some(ix) = file_tree::row_of(&self.rows, path) {
+            let row = self.rows[ix].path.clone();
+            self.selection.select(&row);
+            self.revealed = Some(row);
+            self.revealing = None;
+        }
+    }
+
+    /// Folders of the tree are being read.
+    pub fn is_loading(&self) -> bool {
+        !self.loading.is_empty()
+    }
+
+    /// The tree as the user sees it, for an agent; paths are taken from `base`.
+    pub fn describe(&self, base: &Path, max: usize) -> String {
+        file_tree::describe_rows(&self.rows, base, &self.changes, &self.selection, self.active_file.as_deref(), max)
+    }
+
+    /// The entries of one folder (`file_tree::load_dir`) the same way.
+    pub fn describe_nodes(&self, nodes: Vec<file_tree::Node>, base: &Path, max: usize) -> String {
+        let open = self.tree.expanded_dirs();
+        let rows: Vec<Row> = nodes
+            .into_iter()
+            .map(|node| Row {
+                expanded: node.is_dir && open.contains(&node.path),
+                path: node.path,
+                label: node.label,
+                depth: 0,
+                kind: if node.is_dir { RowKind::Dir } else { RowKind::File },
+                ignored: node.ignored,
+            })
+            .collect();
+        file_tree::describe_rows(&rows, base, &self.changes, &self.selection, self.active_file.as_deref(), max)
+    }
+
     fn scroll_to_active(&self) {
-        let Some(file) = &self.active_file else {
+        let revealed = self.revealed.as_ref().filter(|path| self.selection.lead() == Some(path.as_path()));
+        let Some(file) = revealed.or(self.active_file.as_ref()) else {
             return;
         };
         if let Some(ix) = self.rows.iter().position(|row| row.path == *file) {
@@ -684,6 +784,98 @@ impl FilesPanel {
         .detach();
     }
 
+    // ----- dropping files on a folder ------------------------------------------------------
+
+    /// Files are dragged somewhere in the window; `bounds` is the tree. The row under the
+    /// pointer gives the folder they go in, below the rows it is the only root there is.
+    fn drag_over(&mut self, paths: &[PathBuf], at: Point<Pixels>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if !bounds.contains(&at) {
+            return self.end_drag_over(cx);
+        }
+        let list = self.tree_scroll.0.borrow().base_handle.clone();
+        let (edge, step) = (theme::tree_row_height(), theme::tree_row_height() / 2.);
+        // Near the top or bottom the tree scrolls; the system keeps reporting a still pointer.
+        let mut offset = list.offset();
+        if at.y < bounds.top() + edge {
+            offset.y = (offset.y + step).min(px(0.));
+        } else if at.y > bounds.bottom() - edge {
+            offset.y = (offset.y - step).max(-list.max_offset().y).min(px(0.));
+        }
+        if offset != list.offset() {
+            list.set_offset(offset);
+            cx.notify();
+        }
+        let row = self.rows.get(((at.y - bounds.top() - offset.y) / theme::tree_row_height()) as usize);
+        let dir = match (row, self.tree.roots()) {
+            (Some(row), _) => Some(Self::folder_for(&row.path, row.kind)),
+            (None, [root]) => Some(root.dir.clone()),
+            _ => None,
+        };
+        let Some(dir) = dir.filter(|dir| file_tree::drop_on(self.tree.roots(), dir, paths).is_some()) else {
+            return self.end_drag_over(cx);
+        };
+        if self.drop_target.as_ref().is_some_and(|target| target.dir == dir) {
+            return;
+        }
+        let closed = row.is_some_and(|row| row.kind != RowKind::File && !row.expanded);
+        let open = closed.then(|| {
+            let dir = dir.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(DROP_OPENS).await;
+                this.update(cx, |this, cx| {
+                    if this.rows.iter().any(|row| row.path == dir && !row.expanded) {
+                        this.toggle_dir(&dir, cx);
+                    }
+                })
+                .ok();
+            })
+        });
+        self.drop_target = Some(DropTarget { dir, _open: open });
+        cx.notify();
+    }
+
+    fn end_drag_over(&mut self, cx: &mut Context<Self>) {
+        if self.drop_target.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The dragged files were let go over the tree: files of the tree move, others are copied.
+    fn drop_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(DropTarget { dir, .. }) = self.drop_target.take() else {
+            return;
+        };
+        cx.notify();
+        match file_tree::drop_on(self.tree.roots(), &dir, &paths) {
+            Some(file_tree::Drop::Move) => self.move_files(dir, paths, window, cx),
+            Some(file_tree::Drop::Copy) => self.paste(dir, paths, window, cx),
+            None => {}
+        }
+    }
+
+    fn move_files(&mut self, dir: PathBuf, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let (moves, error) = cx.background_spawn(async move { api::move_into(&dir, &paths) }).await;
+            this.update_in(cx, |this, window, cx| {
+                if let Some((_, first)) = moves.first() {
+                    // First: a tab with unsaved text must not be saved to where the file was.
+                    cx.emit(FilesEvent::Moved(moves.clone()));
+                    this.tree.moved(&moves);
+                    this.selection.select(first);
+                    for (_, to) in &moves[1..] {
+                        this.selection.toggle(to);
+                    }
+                    this.show_new(Some(first), cx);
+                }
+                if let Some(message) = error {
+                    window.push_notification(Notification::error(message).closes_after(LONG), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Asks, then moves `paths` to the Trash.
     fn request_delete(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let what = describe(&paths);
@@ -730,12 +922,22 @@ impl FilesPanel {
             self.tree_focus.focus(window, cx);
         }
         cx.spawn_in(window, async move |this, cx| {
-            let errors = cx
+            let (deleted, errors) = cx
                 .background_spawn(async move {
-                    paths.iter().filter_map(|path| file_menu::move_to_trash(path).err()).collect::<Vec<_>>()
+                    let (mut deleted, mut errors) = (Vec::new(), Vec::new());
+                    for path in paths {
+                        match file_menu::move_to_trash(&path) {
+                            Ok(()) => deleted.push(path),
+                            Err(message) => errors.push(message),
+                        }
+                    }
+                    (deleted, errors)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
+                if !deleted.is_empty() {
+                    cx.emit(FilesEvent::Deleted(deleted));
+                }
                 this.show_new(None, cx);
                 for message in errors {
                     window.push_notification(Notification::error(message).closes_after(LONG), cx);
@@ -850,6 +1052,9 @@ impl FilesPanel {
         let mono = cx.theme().mono_font_family.clone();
         let view = cx.entity();
         let disclosure = self.disclosure.frame(window, cx);
+        // The folder dragged files go in is tinted, with all that is in it.
+        let drop_dir = self.drop_target.as_ref().filter(|_| cx.has_active_drag()).map(|target| target.dir.clone());
+        let drop_tint = theme::active_accent(cx).color().opacity(0.18);
 
         div()
             .id("file-tree-box")
@@ -861,6 +1066,12 @@ impl FilesPanel {
             .aria_label("Files")
             .when(focused && lead.is_none() && access::keyboard(window), access::ring)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_tree_key(event, window, cx)))
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                let paths = event.drag(cx).paths().to_vec();
+                this.drag_over(&paths, event.event.position, event.bounds, window, cx);
+            }))
+            .on_file_drop_exit(cx.listener(|this, _, _, cx| this.end_drag_over(cx)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.drop_files(paths.paths().to_vec(), window, cx)))
             .child(
                 uniform_list("file-tree", rows.len(), move |range, _window, _cx| {
                     // Draws a row; `ix` is its number, which ids and clicks use.
@@ -1037,7 +1248,14 @@ impl FilesPanel {
                         };
                         // The list gives each row its full width; the 6 px at the sides
                         // are padding of this wrapper, not margin of the row.
-                        div().w_full().h(theme::tree_row_height()).px(px(6.)).child(line).into_any_element()
+                        let takes_drop = drop_dir.as_ref().is_some_and(|dir| row.path.starts_with(dir));
+                        div()
+                            .w_full()
+                            .h(theme::tree_row_height())
+                            .px(px(6.))
+                            .when(takes_drop, |wrapper| wrapper.bg(drop_tint))
+                            .child(line)
+                            .into_any_element()
                     };
                     range
                         .map(|ix| match &disclosure {
@@ -1440,5 +1658,97 @@ mod dragging_rows {
         let (dragging, at) = cx.update(|window, cx| (cx.has_active_drag(), window.mouse_position()));
         assert!(dragging);
         assert_eq!(at, point(px(-1.), px(-1.)));
+    }
+}
+
+/// Needs GPUI's test windows: `cargo test -p tandom --features driver dropping_files`.
+#[cfg(all(test, feature = "driver"))]
+mod dropping_files {
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::{point, px, Entity, ExternalPaths, FileDropEvent, InputEvent as _, TestAppContext, VisualTestContext};
+
+    use super::FilesPanel;
+    use crate::file_tree::RepoRoot;
+    use crate::theme;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tandom-drop-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app")).unwrap();
+        std::fs::write(dir.join("app/x.php"), "").unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        dir
+    }
+
+    /// Drags `path` in from the system and lets it go on the row of `on`.
+    fn drop_on(panel: &Entity<FilesPanel>, path: PathBuf, on: &Path, cx: &mut VisualTestContext) {
+        let at = panel.update(cx, |panel, _| {
+            let list = panel.tree_scroll.0.borrow().base_handle.bounds();
+            let ix = panel.rows.iter().position(|row| row.path == on).expect("a row");
+            point(px(60.), list.top() + theme::tree_row_height() * (ix as f32 + 0.5))
+        });
+        let mut send = |event: FileDropEvent| {
+            cx.update(|window, cx| window.dispatch_event(event.to_platform_input(), cx));
+            cx.run_until_parked();
+        };
+        send(FileDropEvent::Entered { position: at, paths: ExternalPaths([path].into_iter().collect()) });
+        send(FileDropEvent::Pending { position: at });
+        send(FileDropEvent::Submit { position: at });
+        send(FileDropEvent::Exited);
+    }
+
+    #[gpui_kit::test]
+    fn an_agent_reveals_a_file_in_a_closed_folder_and_a_new_one(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::component::init);
+        let dir = folder("reveal");
+        let root = RepoRoot { name: "repo".into(), dir: dir.clone() };
+        let window = cx.add_window(|window, cx| FilesPanel::new(vec![root], Vec::new(), window, cx));
+        let panel = window.root(cx).unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        assert_eq!(panel.read_with(cx, |panel, _| panel.describe(&dir, 99)), "./\napp/ (closed)\na.txt");
+
+        std::fs::write(dir.join("new.mp4"), "").unwrap();
+        for file in ["app/x.php", "new.mp4"] {
+            panel.update(cx, |panel, cx| panel.reveal_for_agent(&dir.join(file), false, cx));
+            cx.run_until_parked();
+            panel.read_with(cx, |panel, _| {
+                assert!(panel.revealed(), "{file}");
+                assert_eq!(panel.selected_paths(), [dir.join(file)]);
+            });
+        }
+        panel.update(cx, |panel, cx| panel.reveal_for_agent(&dir.join("gone"), false, cx));
+        cx.run_until_parked();
+        assert!(!panel.read_with(cx, |panel, _| panel.revealed()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui_kit::test]
+    fn moves_a_file_of_the_tree_and_copies_one_from_outside(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::component::init);
+        let (dir, outside) = (folder("in"), folder("out"));
+        let root = RepoRoot { name: "repo".into(), dir: dir.clone() };
+        let window = cx.add_window(|window, cx| FilesPanel::new(vec![root], Vec::new(), window, cx));
+        let panel = window.root(cx).unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        drop_on(&panel, dir.join("a.txt"), &dir.join("app"), cx);
+        assert!(dir.join("app/a.txt").exists() && !dir.join("a.txt").exists(), "moved");
+        panel.update(cx, |panel, _| {
+            assert!(panel.rows.iter().any(|row| row.path == dir.join("app/a.txt")), "its row is shown");
+            assert!(panel.selection.contains(&dir.join("app/a.txt")));
+            assert!(panel.drop_target.is_none());
+        });
+
+        // On a file: next to it. The name is taken there, so the copy gets another.
+        drop_on(&panel, outside.join("a.txt"), &dir.join("app/x.php"), cx);
+        assert!(dir.join("app/a copy.txt").exists() && outside.join("a.txt").exists(), "copied");
+        for dir in [dir, outside] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

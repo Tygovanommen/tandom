@@ -4,11 +4,14 @@
 //!
 //! They do what the rail and the dialogs do, with two differences. Nobody may be looking, so what
 //! would lose something is refused instead of asked about, and the user can still do it in Tandom.
-//! And an agent can not close or finish the worktree it runs in: that would stop itself.
+//! And an agent can not finish the worktree it runs in: that would stop itself. Closing its own
+//! workspace does stop it, so that waits until its turn has ended ([`close_after_turn`]).
 
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use serde_json::Value;
 use tandom_core::api::{self, ProblemKind, RepoChoice, SetupRun, Ticket, Workspace};
@@ -18,6 +21,7 @@ use tandom_core::{config, model};
 
 use super::Shell;
 use crate::app_tools::{owns, pick_view};
+use crate::toast::{Countdown as _, LONG};
 
 /// Creating and finishing go on after this; the agent is told so before its call times out
 /// (`tandom_core::app_tools::CALL_TIMEOUT`).
@@ -25,6 +29,9 @@ const JOB_WAIT: Duration = Duration::from_secs(100);
 /// How long the app may take to find what was just made or opened on disk.
 const SHOWN_WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(100);
+/// An agent that closes its own workspace is given this long after its turn: a turn that follows at
+/// once (a queued message) counts as the same work.
+const TURN_OVER: Duration = Duration::from_secs(1);
 
 const CLOSED: &str = "Tandom's window is closed.";
 
@@ -172,11 +179,25 @@ impl Shell {
             };
             let name = &ticket.name;
             view.editor.update(cx, |editor, cx| editor.save_all_now(cx));
-            lines.extend(view.claude.read(cx).busy_sessions().into_iter().map(|(agent, title)| format!("{name}: {agent} is working in \"{title}\"")));
+            lines.extend(view.claude.read(cx).busy_sessions().into_iter().map(|(agent, title)| working_line(name, agent, &title)));
             lines.extend(view.terminal.read(cx).busy_tabs(cx).into_iter().map(|tab| format!("{name}: a command runs in the terminal tab \"{tab}\"")));
             lines.extend(view.editor.read(cx).unsaved(cx).into_iter().map(|(path, _)| format!("{name}: {} is not saved", path.display())));
             if !view.claude.read(cx).drafts(cx).is_empty() {
                 lines.push(format!("{name}: the agent's input has text that was not sent"));
+            }
+        }
+        lines
+    }
+
+    /// [`Self::in_the_way`] of closing a workspace. An agent in `own`, the worktree of the one that
+    /// asks, is that agent itself and may be stopped; a second one there may not.
+    fn in_the_way_of_close(&self, tickets: &[Ticket], own: Option<&Path>, cx: &mut Context<Self>) -> Vec<String> {
+        let mut lines = self.in_the_way(tickets, cx);
+        let own = tickets.iter().find(|ticket| Some(ticket.dir.as_path()) == own);
+        if let Some((ticket, view)) = own.and_then(|ticket| Some((ticket, self.views.get(&ticket.dir)?))) {
+            if let [(agent, title)] = view.claude.read(cx).busy_sessions().as_slice() {
+                let itself = working_line(&ticket.name, agent, title);
+                lines.retain(|line| *line != itself);
             }
         }
         lines
@@ -215,6 +236,10 @@ impl Shell {
         cx.notify();
         tabs
     }
+}
+
+fn working_line(worktree: &str, agent: &str, title: &str) -> String {
+    format!("{worktree}: {agent} is working in \"{title}\"")
 }
 
 /// Waits until `is` holds of the shell; false when it took too long.
@@ -280,21 +305,69 @@ fn workspace_close(shell: &WeakEntity<Shell>, args: &Value, dir: &Path, cx: &mut
         .update_in(cx, |shell, window, cx| {
             let ix = shell.workspace_named(given)?;
             let ws = shell.workspaces[ix].clone();
-            if shell.worktree_of_agent(dir).is_some_and(|(own, _)| own == ix) {
-                return Err(format!("You run in {}: closing it would stop you. The user can close it on the rail.", ws.name));
-            }
             if !shell.state.rail.contains(&ws.root) && !ws.tickets.iter().any(|ticket| shell.views.contains_key(&ticket.dir)) {
                 return Ok(ToolReply::text(format!("{} is not open.", ws.name)));
             }
-            let lines = shell.in_the_way(&ws.tickets, cx);
+            let own = shell.worktree_of_agent(dir).filter(|(own, _)| *own == ix).map(|(_, ticket)| ticket.dir.clone());
+            let lines = shell.in_the_way_of_close(&ws.tickets, own.as_deref(), cx);
             if !lines.is_empty() {
                 return Err(format!("Not closed, because this would be stopped or lost:\n{}\nThe user can close it on the rail.", lines.join("\n")));
+            }
+            if let Some(own) = own {
+                close_after_turn(ws.root.clone(), own, window, cx);
+                return Ok(ToolReply::text(format!(
+                    "{} closes as soon as your turn ends, and that stops you and what you left running in the background. Finish your answer now and start nothing new. Nothing on disk changes, and this conversation is there again when the user opens the workspace.",
+                    ws.name
+                )));
             }
             shell.close_workspace(ix, window, cx);
             let text = format!("Closed {}. Nothing on disk changed; workspace_open with {} opens it again.", ws.name, ws.root.display());
             Ok(ToolReply::text(text))
         })
         .map_err(|_| CLOSED)?
+}
+
+/// Closes the workspace at `root` once the agent that asked for it, in its worktree `own`, is done
+/// with its turn: its answer still arrives. Stays open, and tells the user why, when they typed a
+/// message there meanwhile or something else came up that closing would stop or lose.
+fn close_after_turn(root: PathBuf, own: PathBuf, window: &mut Window, cx: &mut Context<Shell>) {
+    cx.spawn_in(window, async move |shell, cx| {
+        let mut over: Option<Instant> = None;
+        loop {
+            cx.background_executor().timer(POLL).await;
+            // `None`: closed by hand meanwhile
+            let state = shell.read_with(cx, |shell, cx| {
+                let claude = shell.views.get(&own)?.claude.read(cx);
+                Some((claude.in_turn(), !claude.drafts(cx).is_empty()))
+            });
+            match state {
+                // the user goes on here: it stays open, as the check below finds
+                Ok(Some((_, true))) => break,
+                Ok(Some((true, _))) => over = None,
+                Ok(Some((false, _))) if over.get_or_insert_with(Instant::now).elapsed() >= TURN_OVER => break,
+                Ok(Some((false, _))) => {}
+                Ok(None) | Err(_) => return,
+            }
+        }
+        shell
+            .update_in(cx, |shell, window, cx| {
+                let Some(ix) = shell.workspaces.iter().position(|ws| ws.root == root) else {
+                    return;
+                };
+                let tickets = shell.workspaces[ix].tickets.clone();
+                let lines = shell.in_the_way_of_close(&tickets, Some(&own), cx);
+                if lines.is_empty() {
+                    shell.close_workspace(ix, window, cx);
+                } else {
+                    tandom_core::log::warn(&format!("{} stays open: {}", root.display(), lines.join("; ")));
+                    let note = Notification::info(format!("Closing it would stop or lose this:\n{}", lines.join("\n")))
+                        .title(format!("{} stays open", shell.workspaces[ix].name));
+                    window.push_notification(note.closes_after(LONG), cx);
+                }
+            })
+            .ok();
+    })
+    .detach();
 }
 
 fn worktree_open(shell: &WeakEntity<Shell>, args: &Value, dir: &Path, cx: &mut AsyncWindowContext) -> Reply {

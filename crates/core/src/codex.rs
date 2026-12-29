@@ -61,6 +61,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::agent::{Attachment, ClaudeEvent, ClaudeOptions, PastSession, Provider, TranscriptItem};
+use crate::app_tools::Access;
 use crate::state::McpServerConfig;
 use crate::agent::clean_model;
 use crate::claude::{tool_detail, tool_result_text, IMAGE_MEDIA_TYPES, MAX_IMAGE_BYTES, OUTPUT_CHARS};
@@ -98,6 +99,16 @@ const TRANSCRIPT_BYTES: u64 = 30 * 1024 * 1024;
 pub fn sandbox_arg(mode: Option<&str>) -> &'static str {
     let mode = mode.map(str::trim).unwrap_or_default();
     SANDBOX_MODES.iter().copied().find(|known| *known == mode).unwrap_or(DEFAULT_SANDBOX)
+}
+
+/// What a session in `sandbox` may do with Tandom's own tools. Nobody can approve a call here, and
+/// a command in Tandom's terminals is outside the sandbox.
+fn own_tools_access(sandbox: &str) -> Access {
+    match sandbox {
+        FULL_ACCESS_MODE => Access::All,
+        "read-only" => Access::Look,
+        _ => Access::NoCommands,
+    }
 }
 
 /// `effort` when it is one of [`EFFORTS`] (blanks and case ignored), else `None`: the CLI's own.
@@ -437,13 +448,7 @@ pub fn build_args(launch: &Launch, resume: Option<&str>, add_dirs: &[PathBuf], i
     for arg in ["--json", "--skip-git-repo-check", "-c", "approval_policy=\"never\"", "-s", sandbox] {
         args.push(arg.into());
     }
-    if sandbox == FULL_ACCESS_MODE {
-        args.extend(mcp_server_overrides(mcp_servers));
-    } else {
-        // Nobody can approve a call here, and a command in Tandom's terminals is outside the sandbox.
-        let limited: Vec<McpServerConfig> = mcp_servers.iter().map(crate::app_tools::without_commands).collect();
-        args.extend(mcp_server_overrides(&limited));
-    }
+    args.extend(mcp_server_overrides(&crate::app_tools::limited(mcp_servers, own_tools_access(sandbox))));
     if let Some(model) = clean_model(launch.model.as_deref()) {
         args.push("-m".into());
         args.push(model.into());
@@ -1391,6 +1396,7 @@ mod tests {
         let args = build_args(&read_only, None, &[PathBuf::from("/x")], &[], &[]);
         assert!(!args.iter().any(|a| a == "--add-dir"));
         assert_eq!(sandbox_arg(Some(" danger-full-access ")), FULL_ACCESS_MODE);
+        assert_eq!(["read-only", "workspace-write", FULL_ACCESS_MODE].map(own_tools_access), [Access::Look, Access::NoCommands, Access::All]);
     }
 
     #[test]

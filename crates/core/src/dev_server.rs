@@ -99,6 +99,11 @@ pub fn same_server(a: &str, b: &str) -> bool {
     }
 }
 
+/// The port of an address on this machine.
+pub fn local_port(url: &str) -> Option<u16> {
+    origin(url).filter(|(host, _)| host == "localhost").map(|(_, port)| port)
+}
+
 /// Whether something accepts connections at the host and port of `url`. An address that only
 /// looks like an announcement (a source file or README with `Local: http://localhost:5173`
 /// printed by Claude) has nothing behind it, and a tab for it would stay empty. Blocks for up to

@@ -450,6 +450,7 @@ impl Shell {
         cx.on_app_quit(|this, cx| {
             this.save_drafts(cx);
             this.save_tabs(cx);
+            crate::page_history::save_now(cx);
             for view in this.views.values() {
                 view.claude.update(cx, |claude, _| _ = claude.cut_all_off());
             }
@@ -623,7 +624,7 @@ impl Shell {
     /// Reads the saved state and finds the workspaces, then shows the ticket that was active.
     fn load(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
-            let (first_start, state, ui_state, drafts, projects_dir, workspaces) = cx
+            let (first_start, state, ui_state, drafts, history, projects_dir, workspaces) = cx
                 .background_spawn(async move {
                     let first_start = !AppState::file().exists();
                     let state = AppState::load();
@@ -634,13 +635,14 @@ impl Shell {
                         .map(PathBuf::from)
                         .unwrap_or_else(|| state.projects_dir.clone());
                     let workspaces = find_workspaces(&projects_dir, &state.folders);
-                    (first_start, state, ui_state::load(), drafts::load(), projects_dir, workspaces)
+                    (first_start, state, ui_state::load(), drafts::load(), tandom_core::browser_history::load(), projects_dir, workspaces)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.state = state;
                 this.ui_state = ui_state;
                 this.drafts = drafts;
+                crate::page_history::start(history, cx);
                 this.projects_dir = projects_dir;
                 this.workspaces = workspaces;
                 this.loaded = true;
@@ -800,7 +802,7 @@ impl Shell {
         let dir = ticket.dir.clone();
 
         let files = cx.new(|cx| FilesPanel::new(roots.clone(), saved.dirs.clone(), window, cx));
-        let editor = cx.new(|_| EditorPane::new(roots.clone()));
+        let editor = cx.new(|_| EditorPane::new(roots.clone()).in_worktree(ws_root, &dir));
         let claude = cx.new(|cx| {
             ClaudePanel::new(
                 PanelContext {
@@ -1121,6 +1123,10 @@ impl Shell {
         self.views.remove(dir);
         self.ui_state.remove(dir);
         self.drafts.remove(&AppState::key(dir));
+        crate::page_history::change(cx, |pages| {
+            pages.forget_worktree(dir);
+            true
+        });
         self.last_ticket.retain(|_, last| last != dir);
         self.unread.remove(dir);
         let active_dir = self.active.clone();
@@ -1291,6 +1297,16 @@ impl Shell {
                 }
             }
             FilesEvent::TreeChanged => self.remember_ui(dir, cx),
+            FilesEvent::Moved(moves) => {
+                if let Some(view) = self.views.get(dir) {
+                    view.editor.update(cx, |editor, cx| editor.files_moved(moves, window, cx));
+                }
+            }
+            FilesEvent::Deleted(paths) => {
+                if let Some(view) = self.views.get(dir) {
+                    view.editor.update(cx, |editor, cx| editor.files_deleted(paths, window, cx));
+                }
+            }
             // The Commit view (`shell/vcs.rs`).
             FilesEvent::OpenDiff { repo, file } => self.open_change(repo.clone(), file.clone(), window, cx),
             FilesEvent::Commit(request) => self.commit_from_panel(request.clone(), window, cx),
@@ -1517,6 +1533,31 @@ impl Shell {
             " The user has another worktree on screen now; it is there when they come back to this one."
         } else if self.state.agentic_mode {
             " The user is in agentic mode, which has no editor; they see it when they leave that mode."
+        } else {
+            ""
+        })
+    }
+
+    /// The file explorer of the open worktree that `dir` is in, for the agents' own tools.
+    pub(crate) fn files_for_agent(&self, dir: &Path) -> Option<Entity<FilesPanel>> {
+        crate::app_tools::pick_view(self.views.iter(), dir).map(|view| view.files.clone())
+    }
+
+    /// An agent shows the user `path` in the file explorer (`files_reveal`), which opens when it
+    /// was hidden. Says what the user may have to do to see it.
+    pub(crate) fn reveal_for_agent(&mut self, dir: &Path, path: &Path, is_dir: bool, cx: &mut Context<Self>) -> Option<&'static str> {
+        let files = self.files_for_agent(dir)?;
+        files.update(cx, |files, cx| files.reveal_for_agent(path, is_dir, cx));
+        let shown = self.active.as_deref().is_some_and(|active| crate::app_tools::owns(active, dir));
+        if shown && self.state.files_collapsed {
+            self.state.files_collapsed = false;
+            self.save_state(cx);
+        }
+        cx.notify();
+        Some(if !shown {
+            " The user has another worktree on screen now; it is there when they come back to this one."
+        } else if self.state.agentic_mode {
+            " The user is in agentic mode, which has no file explorer; they see it when they leave that mode."
         } else {
             ""
         })
@@ -2225,6 +2266,7 @@ impl Shell {
             // closing the window drops the shell before the app quits
             self.save_drafts(cx);
             self.save_tabs(cx);
+            crate::page_history::save_now(cx);
             return true;
         }
         // Cmd+Q again while it asks

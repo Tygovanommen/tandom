@@ -27,20 +27,26 @@
 //!
 //! # Permissions
 //!
-//! Claude asks before an MCP tool runs unless a rule allows it. [`AUTO_ALLOWED`] (reading the
-//! page, clicking, typing, reading the terminals, showing a file) is passed as `--allowedTools`: asking for every click
-//! would make the tools useless. `browser_evaluate` (any script in the page) and the
-//! [`COMMAND_TOOLS`] (they run, answer and stop commands in the user's shell) are left to the session's
-//! permission mode, and so are the [`WORKSPACE_TOOLS`].
+//! The session's permission mode counts for these tools as for the agent's own:
 //!
-//! Codex can not ask: it runs every tool it is given, and a command in one of our terminals is
-//! outside its sandbox. So a sandboxed Codex gets a server without the command and workspace tools
-//! ([`without_commands`]): its bridge holds another token, and the app knows by the token what a
-//! connection may do.
+//! - Plan only (Codex: Read only): the [`READ_ONLY`] tools, nothing else ([`Access::Look`]).
+//! - Manual, Ask first, Auto: the [`READ_ONLY`] tools run; the rest is asked, or decided by Claude Code.
+//! - Accept edits: [`AUTO_ALLOWED`] runs (also clicking, typing, showing a file: asking for every
+//!   click would make the tools useless). `browser_evaluate` (any script in the page), the
+//!   [`COMMAND_TOOLS`] and the [`WORKSPACE_TOOLS`] are asked.
+//! - Full access: everything runs.
+//!
+//! What runs without asking is told to the agent ([`allowed_tools_arg`]) or answered for it
+//! (`acp.rs`). What a session may not do at all is held here, whatever the agent does: a bridge
+//! shows a token, and the app knows by it which [`Access`] the connection has ([`limited`]). Codex
+//! can not ask and runs every tool it is given, and a command in one of our terminals is outside
+//! its sandbox: sandboxed it gets [`Access::NoCommands`]. An agent whose process outlives a change
+//! of mode gets a token with a switch ([`switched`]).
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -60,7 +66,45 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// them, else the newest.
 const PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-/// Tools that run without asking: they read, or do what a user does with the mouse and keys.
+/// Tools that only look: they change nothing, on the user's screen neither. All a session that
+/// plans has, and what runs without asking in every mode.
+pub const READ_ONLY: &[&str] = &[
+    "browser_tabs",
+    "browser_snapshot",
+    "browser_screenshot",
+    "browser_console",
+    "browser_network",
+    "browser_wait_for",
+    "terminal_tabs",
+    "terminal_read",
+    "files_list",
+    "workspace_list",
+];
+
+/// What a session may do with the tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// The [`READ_ONLY`] tools.
+    Look,
+    /// Without the [`COMMAND_TOOLS`] and [`WORKSPACE_TOOLS`].
+    NoCommands,
+    All,
+}
+
+impl Access {
+    fn allows(self, tool: &str) -> bool {
+        match self {
+            Access::Look => READ_ONLY.contains(&tool),
+            Access::NoCommands => !COMMAND_TOOLS.contains(&tool) && !WORKSPACE_TOOLS.contains(&tool),
+            Access::All => true,
+        }
+    }
+}
+
+/// The answer to a tool a planning session may not use.
+const LOOK_ONLY: &str = "This session only plans: its permission mode lets you look with Tandom's tools, not change or control anything. Put it in your plan.";
+
+/// Tools that run without asking when edits do: they read, or do what a user does with the mouse and keys.
 pub const AUTO_ALLOWED: &[&str] = &[
     "browser_tabs",
     "browser_open",
@@ -79,6 +123,8 @@ pub const AUTO_ALLOWED: &[&str] = &[
     "browser_wait_for",
     "terminal_tabs",
     "terminal_read",
+    "files_list",
+    "files_reveal",
     "editor_open",
     "diff_open",
     "workspace_list",
@@ -102,10 +148,19 @@ the user to look: open the page (browser_open), read it (browser_snapshot gives 
 elements to click or type into), act on it, and look at browser_console for errors and failed requests and at browser_network for what the \
 page's requests sent and got. A \
 screenshot (browser_screenshot) shows how it looks. A dev server the user started runs in a terminal tab: \
-terminal_read shows what it printed. When the user asks where something is or wants to see it, editor_open shows \
+terminal_read shows what it printed. When the user names a file or folder without its path, look in the file \
+explorer first (files_list: what they see there); search only when it is not there. files_reveal selects it in the \
+explorer for them. When the user asks where something is or wants to see it, editor_open shows \
 them a file at a line and diff_open its changes; do not open what they did not ask to see. In Tandom a project is a \
 workspace, and each ticket in it a worktree: workspace_list lists them all, and worktree_open puts one on the user's \
 screen when they ask for it.";
+/// Instead of [`INSTRUCTIONS`], for a session that only plans.
+const LOOK_INSTRUCTIONS: &str = "Tandom is the app the user runs you in. This session only plans, so these tools let you look at \
+what the user has open in the worktree you work in, and change or control nothing: browser_tabs, browser_snapshot, \
+browser_screenshot, browser_console and browser_network read its in-app browser tabs, terminal_read shows what a \
+terminal tab printed (a dev server, say), and workspace_list lists the projects (workspaces) and their worktrees. When the \
+user names a file or folder without its path, look in the file explorer first (files_list: what they see there); search \
+only when it is not there.";
 /// The same about [`COMMAND_TOOLS`], for an agent that has them.
 const COMMAND_INSTRUCTIONS: &str = " Start a dev server, a watcher or another long-running command the user should see with \
 terminal_run instead of in the background of your own shell: it runs in a terminal tab, outlives your turn, and \
@@ -167,15 +222,45 @@ struct Serving {
     tokens: Tokens,
 }
 
-/// A bridge must show one of these; which one says whether it has the [`COMMAND_TOOLS`] and
-/// [`WORKSPACE_TOOLS`].
+/// A bridge must show one of these; which one says what [`Access`] it has.
 #[derive(Clone)]
 struct Tokens {
     all: String,
     without_commands: String,
+    look: String,
+}
+
+impl Tokens {
+    fn of(&self, access: Access) -> &str {
+        match access {
+            Access::All => &self.all,
+            Access::NoCommands => &self.without_commands,
+            Access::Look => &self.look,
+        }
+    }
 }
 
 static SERVING: OnceLock<Serving> = OnceLock::new();
+
+/// The tokens of [`switched`], each with its session's switch; gone when the session is.
+static SWITCHES: Mutex<Vec<(String, Weak<AtomicBool>)>> = Mutex::new(Vec::new());
+
+/// What a connection may do.
+struct Grant {
+    access: Access,
+    /// While on, only [`Access::Look`], whatever `access` says.
+    look_only: Option<Arc<AtomicBool>>,
+}
+
+impl Grant {
+    /// `call`, unless the switch forbids it.
+    fn run(&self, call: ToolCall, run: impl Fn(ToolCall) -> ToolReply) -> ToolReply {
+        if self.look_only.as_ref().is_some_and(|on| on.load(Ordering::SeqCst)) && !Access::Look.allows(&call.name) {
+            return ToolReply::error(LOOK_ONLY);
+        }
+        run(call)
+    }
+}
 
 /// Starts listening for bridges; `on_call` gets every tool call (on a connection's thread: hand
 /// it to the UI and return). Only the first call does anything. Unix only.
@@ -198,7 +283,7 @@ pub fn serve(on_call: impl Fn(ToolCall, Replier) + Send + Sync + 'static) -> Res
             let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
         }
         let token = || random_token().ok_or("No randomness for the tool socket's token");
-        let tokens = Tokens { all: token()?, without_commands: token()? };
+        let tokens = Tokens { all: token()?, without_commands: token()?, look: token()? };
         let on_call: OnCall = Arc::new(on_call);
         let expected = tokens.clone();
         std::thread::Builder::new()
@@ -230,7 +315,7 @@ pub fn stop_serving() {
 
 /// The MCP server to add to a session that runs in `dir`: this program as the bridge. `None`
 /// when the app does not serve (yet), or its own program can not be found. It has every tool; see
-/// [`without_commands`].
+/// [`limited`].
 pub fn server_config(dir: &Path) -> Option<McpServerConfig> {
     let serving = SERVING.get()?;
     let program = std::env::current_exe().ok()?;
@@ -247,25 +332,43 @@ pub fn server_config(dir: &Path) -> Option<McpServerConfig> {
     })
 }
 
-/// `server` for an agent that runs in a sandbox and can not ask: when it is Tandom's own, without
-/// the [`COMMAND_TOOLS`] and [`WORKSPACE_TOOLS`]. Any other server is left as it is.
-pub fn without_commands(server: &McpServerConfig) -> McpServerConfig {
-    let mut server = server.clone();
+/// `servers` for a session with `access`: Tandom's own gives no more than that. Any other server
+/// is left as it is.
+pub fn limited(servers: &[McpServerConfig], access: Access) -> Vec<McpServerConfig> {
+    let mut servers = servers.to_vec();
     if let Some(serving) = SERVING.get() {
-        limit_token(&mut server, &serving.tokens);
+        servers.iter_mut().for_each(|server| swap_token(server, &serving.tokens, serving.tokens.of(access)));
     }
-    server
+    servers
 }
 
-fn limit_token(server: &mut McpServerConfig, tokens: &Tokens) {
+/// `servers` for an agent whose process stays when the user chooses another permission mode: it is
+/// shown every tool, and while `look_only` is on, Tandom's own refuses all but [`READ_ONLY`].
+pub fn switched(servers: &[McpServerConfig], look_only: &Arc<AtomicBool>) -> Vec<McpServerConfig> {
+    let Some(serving) = SERVING.get() else {
+        return servers.to_vec();
+    };
+    let Some(token) = random_token() else {
+        return limited(servers, Access::Look);
+    };
+    let mut switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+    switches.retain(|(_, switch)| switch.strong_count() > 0);
+    switches.push((token.clone(), Arc::downgrade(look_only)));
+    let mut servers = servers.to_vec();
+    servers.iter_mut().for_each(|server| swap_token(server, &serving.tokens, &token));
+    servers
+}
+
+/// Gives `server` another token when it is Tandom's own.
+fn swap_token(server: &mut McpServerConfig, tokens: &Tokens, to: &str) {
     if let Some(token) = server.env.get_mut(TOKEN_VAR).filter(|token| **token == tokens.all) {
-        *token = tokens.without_commands.clone();
+        *token = to.to_string();
     }
 }
 
-/// The `--allowedTools` value for [`AUTO_ALLOWED`]: `mcp__tandom__browser_tabs,...`.
-pub fn allowed_tools_arg() -> String {
-    AUTO_ALLOWED.iter().map(|tool| format!("mcp__{SERVER_NAME}__{tool}")).collect::<Vec<_>>().join(",")
+/// The `--allowedTools` value for `tools`: `mcp__tandom__browser_tabs,...`.
+pub fn allowed_tools_arg(tools: &[&str]) -> String {
+    tools.iter().map(|tool| format!("mcp__{SERVER_NAME}__{tool}")).collect::<Vec<_>>().join(",")
 }
 
 /// The `--disallowedTools` value: the files in which the in-app browser keeps password managers'
@@ -298,9 +401,10 @@ fn connection(stream: std::os::unix::net::UnixStream, tokens: &Tokens, on_call: 
     let Some(Ok(hello)) = lines.next() else {
         return;
     };
-    let Some((dir, commands)) = check_hello(&hello, tokens) else {
+    let Some((dir, grant)) = check_hello(&hello, tokens) else {
         return;
     };
+    let grant = Arc::new(grant);
     for line in lines {
         let Ok(line) = line else {
             break;
@@ -311,30 +415,35 @@ fn connection(stream: std::os::unix::net::UnixStream, tokens: &Tokens, on_call: 
         };
         if message.get("method").and_then(Value::as_str) == Some("tools/call") {
             // A call may take a while (a page loading): others are answered meanwhile.
-            let (writer, dir, on_call) = (writer.clone(), dir.clone(), on_call.clone());
+            let (writer, dir, on_call, grant) = (writer.clone(), dir.clone(), on_call.clone(), grant.clone());
             let _ = std::thread::Builder::new().name("app-tools-call".into()).spawn(move || {
-                if let Some(answer) = handle_message(&message, &dir, commands, &|call| ask_app(&on_call, call)) {
+                if let Some(answer) = handle_message(&message, &dir, grant.access, &|call| grant.run(call, |call| ask_app(&on_call, call))) {
                     write_message(&writer, &answer);
                 }
             });
-        } else if let Some(answer) = handle_message(&message, &dir, commands, &|_| ToolReply::error("unreachable")) {
+        } else if let Some(answer) = handle_message(&message, &dir, grant.access, &|_| ToolReply::error("unreachable")) {
             write_message(&writer, &answer);
         }
     }
 }
 
 /// The folder of a bridge's hello line `{"token": ..., "dir": ...}`, when its token is right, and
-/// whether that token gives the [`COMMAND_TOOLS`].
-fn check_hello(line: &str, tokens: &Tokens) -> Option<(PathBuf, bool)> {
+/// what that token gives.
+fn check_hello(line: &str, tokens: &Tokens) -> Option<(PathBuf, Grant)> {
     let hello: Value = serde_json::from_str(line).ok()?;
     let given = hello.get("token")?.as_str()?;
     // the same time whatever the token: compare every byte
     let is = |token: &str| given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
-    let (all, limited) = (is(&tokens.all), is(&tokens.without_commands));
-    if !all && !limited {
-        return None;
-    }
-    Some((PathBuf::from(hello.get("dir")?.as_str()?), all))
+    let fixed = [Access::All, Access::NoCommands, Access::Look].into_iter().find(|access| is(tokens.of(*access)));
+    let grant = match fixed {
+        Some(access) => Grant { access, look_only: None },
+        None => {
+            let switches = SWITCHES.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, switch) = switches.iter().find(|(token, _)| is(token))?;
+            Grant { access: Access::All, look_only: Some(switch.upgrade()?) }
+        }
+    };
+    Some((PathBuf::from(hello.get("dir")?.as_str()?), grant))
 }
 
 #[cfg(unix)]
@@ -358,8 +467,8 @@ fn ask_app(on_call: &OnCall, call: ToolCall) -> ToolReply {
 }
 
 /// The answer to one JSON-RPC message of the agent; `None` for a notification. `call` runs a
-/// tool call. `commands`: this agent has the [`COMMAND_TOOLS`].
-pub fn handle_message(message: &Value, dir: &Path, commands: bool, call: &dyn Fn(ToolCall) -> ToolReply) -> Option<Value> {
+/// tool call. `access`: which tools this agent has.
+pub fn handle_message(message: &Value, dir: &Path, access: Access, call: &dyn Fn(ToolCall) -> ToolReply) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
     // notifications (`notifications/initialized`, `notifications/cancelled`) and answers to
@@ -374,14 +483,18 @@ pub fn handle_message(message: &Value, dir: &Path, commands: bool, call: &dyn Fn
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": SERVER_NAME, "title": "Tandom", "version": crate::update::CURRENT },
-                "instructions": if commands { format!("{INSTRUCTIONS}{COMMAND_INSTRUCTIONS}") } else { INSTRUCTIONS.to_string() },
+                "instructions": match access {
+                    Access::All => format!("{INSTRUCTIONS}{COMMAND_INSTRUCTIONS}"),
+                    Access::NoCommands => INSTRUCTIONS.to_string(),
+                    Access::Look => LOOK_INSTRUCTIONS.to_string(),
+                },
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools_for(commands) }),
+        "tools/list" => json!({ "tools": tools_for(access) }),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-            if !tools_for(commands).iter().any(|tool| tool["name"] == name.as_str()) {
+            if !tools_for(access).iter().any(|tool| tool["name"] == name.as_str()) {
                 return Some(error_answer(id, -32602, &format!("Unknown tool: {name}")));
             }
             let args = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
@@ -430,10 +543,10 @@ fn target_properties(required: bool) -> (Value, Option<&'static str>) {
 
 const TAB: &str = "The browser tab's number from browser_tabs. Default: the tab shown, else the last one opened.";
 
-/// The tools an agent has: all of them, or without the [`COMMAND_TOOLS`] and [`WORKSPACE_TOOLS`].
-fn tools_for(commands: bool) -> Vec<Value> {
+/// The tools an agent with `access` has.
+fn tools_for(access: Access) -> Vec<Value> {
     let mut tools = tool_definitions();
-    tools.retain(|tool| commands || !tool["name"].as_str().is_some_and(|name| COMMAND_TOOLS.contains(&name) || WORKSPACE_TOOLS.contains(&name)));
+    tools.retain(|tool| tool["name"].as_str().is_some_and(|name| access.allows(name)));
     tools
 }
 
@@ -710,6 +823,27 @@ pub fn tool_definitions() -> Vec<Value> {
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
         }),
         json!({
+            "name": "files_list",
+            "title": "Look in the file explorer",
+            "description": "What the user sees in Tandom's file explorer: the files and folders of this worktree with the folders they have open, what is selected, what is open in the editor, and what is new, modified or ignored by git. Look here first when the user names a file or folder without its path; it is often at the top level. With path: what is in that one folder, also when it is closed in the explorer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string", "description": "A folder, relative to the worktree folder or absolute. Default: the explorer as the user sees it." } },
+            },
+            "annotations": read_only,
+        }),
+        json!({
+            "name": "files_reveal",
+            "title": "Show in the file explorer",
+            "description": "Shows the user a file or folder in Tandom's file explorer: opens the folders above it, selects it and scrolls to it. A folder is opened too. For when they ask where it is. editor_open shows what is in a file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string", "description": "The file or folder, relative to the worktree folder or absolute." } },
+                "required": ["path"],
+            },
+            "annotations": acts,
+        }),
+        json!({
             "name": "editor_open",
             "title": "Show a file",
             "description": "Shows the user a file of this worktree in Tandom's editor, at a line. For when they ask where something is or want to see it. It does not give you the text: read files with your own tools.",
@@ -755,7 +889,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "workspace_close",
             "title": "Close a workspace",
-            "description": "Closes a workspace (project) in Tandom, with the tabs, terminals and agents of all its worktrees. Nothing on disk changes, and workspace_open brings it back. Refused for the workspace you are in, and while an agent or command runs there or something is not saved or sent. Only when the user asks for it.",
+            "description": "Closes a workspace (project) in Tandom, with the tabs, terminals and agents of all its worktrees. Nothing on disk changes, and workspace_open brings it back. Also works for the workspace you are in: it then closes when your turn ends, which stops you. Refused while another agent or a command in a terminal tab runs there, or something is not saved or sent. Only when the user asks for it.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "workspace": { "type": "string", "description": "Its name or folder from workspace_list." } },
@@ -876,7 +1010,7 @@ mod tests {
     use super::*;
 
     fn ask(message: Value) -> Option<Value> {
-        handle_message(&message, Path::new("/w/LOGIN-42"), true, &|call| {
+        handle_message(&message, Path::new("/w/LOGIN-42"), Access::All, &|call| {
             ToolReply::text(format!("{} in {} with {}", call.name, call.dir.display(), call.args))
         })
     }
@@ -920,7 +1054,7 @@ mod tests {
     /// An agent that can not ask neither sees the command and workspace tools nor can call them.
     #[test]
     fn a_limited_agent_has_no_command_tools() {
-        let ask = |message: Value| handle_message(&message, Path::new("/w"), false, &|_| ToolReply::text("ran")).unwrap();
+        let ask = |message: Value| handle_message(&message, Path::new("/w"), Access::NoCommands, &|_| ToolReply::text("ran")).unwrap();
         let answer = ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
         let names: Vec<&str> = answer["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(names.contains(&"terminal_read"));
@@ -935,18 +1069,52 @@ mod tests {
         assert!(!answer["result"]["instructions"].as_str().unwrap().contains("worktree_create"));
     }
 
+    /// A session that plans sees the tools that only look, and can call no other.
+    #[test]
+    fn a_planning_agent_only_looks() {
+        let ask = |message: Value| handle_message(&message, Path::new("/w"), Access::Look, &|_| ToolReply::text("ran")).unwrap();
+        let answer = ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        let names: Vec<&str> = answer["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(names.len(), READ_ONLY.len());
+        for tool in tool_definitions() {
+            let name = tool["name"].as_str().unwrap();
+            let reads = tool["annotations"]["readOnlyHint"] == true;
+            assert_eq!((READ_ONLY.contains(&name), names.contains(&name)), (reads, reads), "{name}");
+            let answer = ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": name } }));
+            assert_eq!(answer.get("error").is_none(), reads, "{name}");
+            assert!(!reads || AUTO_ALLOWED.contains(&name), "{name}");
+            assert!(reads || !LOOK_INSTRUCTIONS.contains(name), "{name}");
+        }
+    }
+
+    /// The switch of a running session counts for its next call.
+    #[test]
+    fn a_switched_token_follows_the_mode() {
+        let look_only = Arc::new(AtomicBool::new(true));
+        SWITCHES.lock().unwrap().push(("switch-1".into(), Arc::downgrade(&look_only)));
+        let hello = r#"{"token":"switch-1","dir":"/w"}"#;
+        let (_, grant) = check_hello(hello, &tokens()).unwrap();
+        let call = |name: &str| grant.run(ToolCall { dir: "/w".into(), name: name.into(), args: json!({}) }, |_| ToolReply::text("ran")).is_error;
+        assert!(call("browser_click") && call("terminal_run") && call("files_reveal"));
+        assert!(!call("files_list"));
+        look_only.store(false, Ordering::SeqCst);
+        assert!(!call("browser_click") && !call("terminal_run"));
+        drop((grant, look_only));
+        assert!(check_hello(hello, &tokens()).is_none(), "the session is gone");
+    }
+
     fn tokens() -> Tokens {
-        Tokens { all: "abc".into(), without_commands: "xyz".into() }
+        Tokens { all: "abc".into(), without_commands: "xyz".into(), look: "eye".into() }
     }
 
     #[test]
     fn limiting_a_server_swaps_only_our_token() {
         let mut server = McpServerConfig { name: SERVER_NAME.into(), ..Default::default() };
         server.env.insert(TOKEN_VAR.into(), "abc".into());
-        limit_token(&mut server, &tokens());
+        swap_token(&mut server, &tokens(), "xyz");
         assert_eq!(server.env[TOKEN_VAR], "xyz");
         server.env.insert(TOKEN_VAR.into(), "theirs".into());
-        limit_token(&mut server, &tokens());
+        swap_token(&mut server, &tokens(), "xyz");
         assert_eq!(server.env[TOKEN_VAR], "theirs");
     }
 
@@ -972,9 +1140,10 @@ mod tests {
 
     #[test]
     fn hello_needs_the_token() {
-        let check = |line: &str| check_hello(line, &tokens());
-        assert_eq!(check(r#"{"token":"abc","dir":"/w/x"}"#), Some((PathBuf::from("/w/x"), true)));
-        assert_eq!(check(r#"{"token":"xyz","dir":"/w/x"}"#), Some((PathBuf::from("/w/x"), false)));
+        let check = |line: &str| check_hello(line, &tokens()).map(|(dir, grant)| (dir, grant.access));
+        assert_eq!(check(r#"{"token":"abc","dir":"/w/x"}"#), Some((PathBuf::from("/w/x"), Access::All)));
+        assert_eq!(check(r#"{"token":"xyz","dir":"/w/x"}"#), Some((PathBuf::from("/w/x"), Access::NoCommands)));
+        assert_eq!(check(r#"{"token":"eye","dir":"/w/x"}"#), Some((PathBuf::from("/w/x"), Access::Look)));
         assert_eq!(check(r#"{"token":"abd","dir":"/w/x"}"#), None);
         assert_eq!(check(r#"{"token":"ab","dir":"/w/x"}"#), None);
         assert_eq!(check(r#"{"dir":"/w/x"}"#), None);
@@ -983,7 +1152,7 @@ mod tests {
 
     #[test]
     fn allowed_tools_are_named_for_claude() {
-        assert!(allowed_tools_arg().starts_with("mcp__tandom__browser_tabs,mcp__tandom__browser_open,"));
+        assert!(allowed_tools_arg(AUTO_ALLOWED).starts_with("mcp__tandom__browser_tabs,mcp__tandom__browser_open,"));
         let denied = disallowed_tools_arg();
         for rule in ["Read(~/Library/WebKit/io.github.tygovanommen.tandom/**)", "Read(~/Library/HTTPStorages/io.github.tygovanommen.tandom.binarycookies)"] {
             assert!(denied.split(',').any(|denied| denied == rule), "{rule}");

@@ -269,6 +269,11 @@ impl Agents {
         self.running().next().is_some() || self.background > 0 || self.open_turns > 0 || self.report_owed
     }
 
+    /// One of the CLI's turns is under way.
+    pub fn in_turn(&self) -> bool {
+        self.open_turns > 0
+    }
+
     /// Only a report is owed and nothing else runs: if no turn begins after a short wait, the
     /// CLI reported it inside a turn of its own and the session is done.
     pub fn only_report_owed(&self) -> bool {

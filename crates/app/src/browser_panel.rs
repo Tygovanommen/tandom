@@ -56,12 +56,14 @@ use objc2_web_kit::{
     WKWebsiteDataTypeOfflineWebApplicationCache, WKWebExtensionContext, WKWebExtensionTab, WKWebExtensionWindow,
 };
 
+use tandom_core::browser_history;
 use tandom_core::checks::PageCheck;
 
 use crate::access::Explained as _;
 use crate::claude_contract::Capture;
 use crate::theme::px;
 use tandom_core::extensions::Extension;
+use crate::page_history::{self, PageHistory};
 use crate::{assets, extensions, theme, ui};
 
 actions!(
@@ -86,6 +88,9 @@ const HIDDEN_POLL: Duration = Duration::from_secs(1);
 const NOTICE: Duration = Duration::from_secs(3);
 /// Standard browser zoom steps (Safari's and Chrome's), as a fraction of 100%.
 const ZOOM_STEPS: &[f64] = &[0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0];
+/// Pages of the history a tab without a page offers.
+const OFFERED_PAGES: usize = 10;
+
 /// Download rows shown at once (most recent first); older ones just fall off.
 const MAX_DOWNLOADS: usize = 5;
 /// Secondary text: hover status, download filenames, notices.
@@ -119,6 +124,21 @@ const HOVER_SCRIPT: &str = r#"
             window.webkit.messageHandlers.HOVER_HANDLER.postMessage(null);
         }
     });
+})();
+"#;
+
+/// WebKit starts a video file as soon as it is opened, whatever the configuration says about
+/// autoplay. This stops it before its first frame, so a tab that opens or comes back is silent.
+const PAUSED_VIDEO_SCRIPT: &str = r#"
+(function () {
+    var watch = new MutationObserver(function () {
+        var video = document.querySelector('video');
+        if (!video) return;
+        watch.disconnect();
+        video.removeAttribute('autoplay');
+        video.pause();
+    });
+    watch.observe(document, { childList: true, subtree: true });
 })();
 "#;
 
@@ -538,6 +558,10 @@ pub struct BrowserPanel {
     /// The host the icon belongs to: going to another site drops it at once.
     favicon_host: Option<String>,
     _favicon_fetch: Option<Task<()>>,
+    /// The workspace folder and the worktree whose history the tab notes and offers.
+    place: Option<(PathBuf, PathBuf)>,
+    /// The address and title last noted in the history.
+    noted: Option<(String, String)>,
     native: NativeView,
     address: Entity<InputState>,
     /// The webview is mounted (shown in place of the empty state) once a URL has been requested.
@@ -561,6 +585,9 @@ pub struct BrowserPanel {
     hovered_link: Option<String>,
     /// `WKWebView.pageZoom`; shown in the toolbar when not 100%, and in the "More" menu.
     zoom: f64,
+    /// Whether the toolbar shows it. Kept as it is while the "More" menu is open, so that the
+    /// toolbar does not move under the menu while its zoom is clicked.
+    zoom_in_toolbar: bool,
     /// The page is this many CSS pixels wide instead of the whole tab (the agent's
     /// `browser_resize`); shown in the toolbar, where a click ends it.
     page_width: Option<u32>,
@@ -687,10 +714,18 @@ impl BrowserPanel {
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Open a URL, e.g. localhost:3000"));
         let find_query = cx.new(|cx| InputState::new(window, cx).placeholder("Find on page"));
         let mut subscriptions = vec![cx.subscribe_in(&address, window, |this, _, event: &InputEvent, _window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                this.navigate(cx);
+            match event {
+                InputEvent::PressEnter { .. } => this.navigate(cx),
+                // what is typed filters the pages offered
+                InputEvent::Change if !this.loaded => cx.notify(),
+                _ => {}
             }
         })];
+        subscriptions.push(cx.observe_global::<PageHistory>(|this, cx| {
+            if !this.loaded {
+                cx.notify();
+            }
+        }));
         subscriptions.push(cx.subscribe_in(&find_query, window, |this, _, event: &InputEvent, _window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.find(false, cx);
@@ -758,6 +793,8 @@ impl BrowserPanel {
             favicon_url: None,
             favicon_host: None,
             _favicon_fetch: None,
+            place: None,
+            noted: None,
             native,
             address,
             loaded: false,
@@ -771,6 +808,7 @@ impl BrowserPanel {
             error: None,
             hovered_link: None,
             zoom: 1.0,
+            zoom_in_toolbar: false,
             page_width: None,
             room: Rc::default(),
             downloads: Vec::new(),
@@ -800,6 +838,28 @@ impl BrowserPanel {
         self.host = NSURL::URLWithString(&NSString::from_str(&url)).and_then(|url| url.host()).map(|host| host.to_string());
         self.waiting = Some(url);
         cx.notify();
+    }
+
+    /// From here on the pages are noted for the workspace at `root`.
+    pub fn keep_history(&mut self, root: PathBuf, worktree: PathBuf) {
+        self.place = Some((root, worktree));
+    }
+
+    /// Notes the page shown in the history once it is in. Not only when WebKit has loaded one: many
+    /// sites, and most of a CMS, go to the next page by script.
+    fn note_page(&mut self, url: Option<&str>, cx: &mut Context<Self>) {
+        let (Some(url), Some((root, worktree))) = (url, &self.place) else {
+            return;
+        };
+        if self.is_loading || self.error.is_some() || !cx.has_global::<PageHistory>() {
+            return;
+        }
+        let title = self.page_title.clone().unwrap_or_default();
+        if self.noted.as_ref().is_some_and(|(known, name)| known == url && *name == title) {
+            return;
+        }
+        page_history::visit(root, worktree, url, &title, cx);
+        self.noted = Some((url.to_string(), title));
     }
 
     /// Loads the page of a restored tab, when that did not happen yet; whether it does now.
@@ -952,6 +1012,23 @@ impl BrowserPanel {
             return;
         };
         self.open_url(&url.to_string(), window, cx);
+    }
+
+    /// Shows a local video in WebKit's own player, paused.
+    pub fn open_video(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let mtm = MainThreadMarker::from(&*self.webview);
+        // SAFETY: on the main thread, with freshly built objects; the configuration's controller is
+        // this tab's own.
+        unsafe {
+            let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(PAUSED_VIDEO_SCRIPT),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                true,
+            );
+            self.webview.configuration().userContentController().addUserScript(&script);
+        }
+        self.open_file(path, window, cx);
     }
 
     fn navigate(&mut self, cx: &mut Context<Self>) {
@@ -1217,6 +1294,7 @@ impl BrowserPanel {
         // No URL yet: the first page is still on its way, or failed before it showed (nothing
         // listening there). The address asked for stays in the bar, so it can be read and retried.
         let text = url.and_then(|url| url.absoluteString()).map(|s| s.to_string()).filter(|s| !s.is_empty());
+        self.note_page(text.as_deref(), cx);
         if let Some(text) = text.filter(|_| !self.address.read(cx).focus_handle(cx).is_focused(window)) {
             if self.address.read(cx).value().as_ref() != text {
                 self.address.update(cx, |input, cx| input.set_value(text, window, cx));
@@ -1632,6 +1710,102 @@ impl BrowserPanel {
     }
 }
 
+impl BrowserPanel {
+    /// Pages of the workspace to open again: address and title.
+    fn offered(&self, query: &str, max: usize, cx: &App) -> Vec<(String, String)> {
+        let (Some((root, worktree)), Some(history)) = (&self.place, cx.try_global::<PageHistory>()) else {
+            return Vec::new();
+        };
+        history.pages.offer(root, worktree, query, max).into_iter().map(|page| (page.url.clone(), page.title.clone())).collect()
+    }
+
+    fn clear_history(&mut self, cx: &mut Context<Self>) {
+        if let Some((root, _)) = &self.place {
+            page_history::change(cx, |pages| {
+                pages.clear(root);
+                true
+            });
+            cx.notify();
+        }
+    }
+
+    /// What a tab without a page shows: the pages opened in this workspace, filtered by what is
+    /// typed in the address bar.
+    fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.address.read(cx).value().trim().to_string();
+        let pages = self.offered(&query, OFFERED_PAGES, cx);
+        let none = pages.is_empty();
+        let rows = pages.into_iter().enumerate().map(|(ix, (url, title))| {
+            let short = SharedString::from(browser_history::short_address(&url).to_string());
+            let name = if title.is_empty() { short.clone() } else { title.into() };
+            let group = SharedString::from(format!("browser-page-{ix}"));
+            let gone = url.clone();
+            ui::clickable(ui::eid("browser-page", ix))
+                .aria_label(format!("{name}, {short}"))
+                .group(group.clone())
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(32.))
+                .px(px(10.))
+                .rounded(theme::radius())
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::raised()))
+                .child(ui::glyph(assets::ICON_GLOBE, theme::icon_size(), theme::muted()))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(div().max_w(relative(0.5)).min_w_0().truncate().text_size(small_size()).text_color(theme::muted()).child(short))
+                .child(
+                    ui::clickable(ui::eid("browser-page-remove", ix))
+                        .aria_label("Remove from history")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.))
+                        .rounded(px(4.))
+                        .invisible()
+                        .group_hover(group, |s| s.visible())
+                        .hover(|s| s.bg(theme::border_input()))
+                        .explain("Remove from history")
+                        .child(ui::glyph(assets::ICON_CLOSE, px(12.), theme::muted()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some((root, _)) = &this.place {
+                                page_history::change(cx, |pages| {
+                                    pages.remove(root, &gone);
+                                    true
+                                });
+                            }
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_url(&url, window, cx);
+                    // out of the address bar, which would keep this address while the page moves on
+                    window.focus(&this.focus, cx);
+                }))
+        });
+        div()
+            .id("browser-history")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(640.))
+                    .mx_auto()
+                    .px(px(16.))
+                    .py(px(24.))
+                    .gap(px(2.))
+                    .child(div().px(px(10.)).pb(px(6.)).text_size(small_size()).text_color(theme::muted()).child("Opened in this workspace"))
+                    .children(rows)
+                    .when(none, |list| {
+                        list.child(div().px(px(10.)).text_color(theme::muted()).child("No page here matches. Press Return to open the address."))
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
 /// Whether a tab with this address can be opened again in another run.
 fn can_keep(url: &str) -> bool {
     match tandom_core::dev_server::split_scheme(url) {
@@ -2013,11 +2187,63 @@ fn quarantine(path: &Path) {
     }
 }
 
+/// The zoom of the page in the menu: a row like the others, with a minus and a plus at its end. A
+/// click on the percentage between them goes back to 100%. The menu stays open and nothing in it
+/// moves. The row itself can not be chosen, only what is in it, so it counts as disabled.
+fn zoom_item(view: Entity<BrowserPanel>) -> PopupMenuItem {
+    PopupMenuItem::element(move |window, cx| {
+        // read here and not when the menu opens, so that it follows the clicks
+        let zoom = view.read(cx).zoom;
+        let can_zoom_in = zoom < ZOOM_STEPS[ZOOM_STEPS.len() - 1] - 1e-9;
+        let can_zoom_out = zoom > ZOOM_STEPS[0] + 1e-9;
+        let zoomed = (zoom - 1.).abs() > 1e-9;
+        // lower than a row of the menu, so that this one is as high as the others
+        let button = |id: &'static str, name: &'static str, enabled: bool, run: fn(&mut BrowserPanel, &mut Context<BrowserPanel>)| {
+            ui::fade_row(id, theme::selected_raised())
+                .aria_label(name)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(22.))
+                .rounded(theme::radius_row())
+                .unusable(!enabled)
+                .when(enabled, |b| {
+                    b.cursor_pointer().on_click(window.listener_for(&view, move |this: &mut BrowserPanel, _: &ClickEvent, _, cx| run(this, cx)))
+                })
+        };
+        let sign = |icon, enabled: bool| ui::glyph(icon, px(12.), theme::text_soft()).when(!enabled, |icon| icon.opacity(0.4));
+        h_flex()
+            .flex_1()
+            .text_color(theme::text())
+            .child(div().flex_1().child("Zoom"))
+            .child(
+                h_flex()
+                    .flex_none()
+                    // the plus itself, not the room around it, ends where the shortcuts end
+                    .mr(px(-5.))
+                    .child(button("browser-menu-zoom-out", "Zoom out", can_zoom_out, BrowserPanel::zoom_out).child(sign(assets::ICON_MINUS, can_zoom_out)))
+                    .child(
+                        button("browser-menu-zoom-reset", "Reset zoom to 100%", zoomed, BrowserPanel::zoom_reset)
+                            .w(px(46.))
+                            .text_color(if zoomed { theme::text() } else { theme::muted() })
+                            .when(zoomed, |b| b.explain("Reset zoom to 100%"))
+                            .child(format!("{:.0}%", zoom * 100.)),
+                    )
+                    .child(button("browser-menu-zoom-in", "Zoom in", can_zoom_in, BrowserPanel::zoom_in).child(sign(assets::ICON_PLUS, can_zoom_in))),
+            )
+    })
+    .icon(Icon::empty().path(assets::ICON_ZOOM_IN).text_color(theme::text()))
+    .accessibility_label("Zoom")
+    .disabled(true)
+}
+
 /// Domains/codes WebKit reports that are not real failures: the user clicked away before a page
 /// finished loading (`NSURLErrorCancelled`), or the navigation was handed off to a download
-/// (WebKit cancels the "page load" and reports it this way).
+/// (WebKit cancels the "page load" and reports it this way: 102), or a video or audio file went to
+/// WebKit's own player (204, also when it plays).
 fn is_benign_navigation_error(domain: &str, code: isize) -> bool {
-    (domain == "NSURLErrorDomain" && code == -999) || (domain == "WebKitErrorDomain" && code == 102)
+    (domain == "NSURLErrorDomain" && code == -999) || (domain == "WebKitErrorDomain" && matches!(code, 102 | 204))
 }
 
 /// The alert for a page's `alert`, `confirm` or `prompt`: the site that asks as the title (a
@@ -2479,8 +2705,9 @@ impl Render for BrowserPanel {
         };
 
         let zoom_pct = (self.zoom * 100.).round() as i32;
-        let can_zoom_in = self.zoom < ZOOM_STEPS[ZOOM_STEPS.len() - 1] - 1e-9;
-        let can_zoom_out = self.zoom > ZOOM_STEPS[0] + 1e-9;
+        if !self.menu_open {
+            self.zoom_in_toolbar = zoom_pct != 100;
+        }
 
         let view = cx.entity();
         let weak_view = view.downgrade();
@@ -2488,6 +2715,7 @@ impl Render for BrowserPanel {
         let clearing_cache = self.clearing_cache;
         let can_find = self.can_find;
         let has_page = self.url(cx).is_some();
+        let has_history = !self.offered("", 1, cx).is_empty();
         let can_capture = self.can_pick();
         let pointing = self.picking.is_some();
         let more_button = nav("browser-more", assets::ICON_MORE, true)
@@ -2511,7 +2739,6 @@ impl Render for BrowserPanel {
                         })
                         .disabled(!has_page),
                     )
-                    .item(item("Reload", Some(assets::ICON_REFRESH), |this, _, cx| this.reload(cx)).action(Box::new(Reload)).disabled(!has_page))
                     // a screenshot, the console and the failed requests
                     .item(item("Add this page to Claude", Some(assets::ICON_ADD_TO_CLAUDE), |this, _, cx| this.add_to_claude(cx)).disabled(!can_capture))
                     .item(
@@ -2521,13 +2748,11 @@ impl Render for BrowserPanel {
                             .disabled(!can_capture),
                     )
                     .separator()
-                    .label(format!("Zoom ({zoom_pct}%)"))
-                    .item(item("Zoom in", Some(assets::ICON_ZOOM_IN), |this, _, cx| this.zoom_in(cx)).action(Box::new(ZoomIn)).disabled(!can_zoom_in))
-                    .item(item("Zoom out", Some(assets::ICON_ZOOM_OUT), |this, _, cx| this.zoom_out(cx)).action(Box::new(ZoomOut)).disabled(!can_zoom_out))
-                    .item(item("Actual size", None, |this, _, cx| this.zoom_reset(cx)).action(Box::new(ZoomReset)).disabled(zoom_pct == 100))
+                    .item(zoom_item(view.clone()))
                     .separator()
                     .item(item("Find on page", Some(assets::ICON_SEARCH), |this, window, cx| this.open_find(&FindOnPage, window, cx)).action(Box::new(FindOnPage)).disabled(!can_find))
                     .item(item("Clear cache", Some(assets::ICON_TRASH), |this, _, cx| this.clear_cache(cx)).disabled(clearing_cache))
+                    .item(item("Clear history of this workspace", None, |this, _, cx| this.clear_history(cx)).disabled(!has_history))
                     .separator()
                     .item(item("Developer tools", None, |this, window, cx| this.show_inspector(&ShowDevTools, window, cx)).action(Box::new(ShowDevTools)).disabled(!has_page))
             })
@@ -2632,15 +2857,18 @@ impl Render for BrowserPanel {
                         }))
                     })
             }))
-            .when(zoom_pct != 100, |bar| {
+            .when(self.zoom_in_toolbar, |bar| {
                 // only shown off 100%, like Safari and Chrome; a click goes back to 100%
                 bar.child(
                     ui::clickable("browser-zoom-reset")
                         .flex_none()
                         .h(px(24.))
+                        // as wide for 90% as for 110%
+                        .min_w(px(46.))
                         .px(px(6.))
                         .flex()
                         .items_center()
+                        .justify_center()
                         .rounded(theme::radius())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::raised()))
@@ -2697,6 +2925,8 @@ impl Render for BrowserPanel {
                 .child(canvas(move |bounds, _, _| room.set(bounds.size.width), |_, _, _, _| {}).absolute().size_full())
                 .child(page.child(self.native.clone()))
                 .into_any_element()
+        } else if has_history {
+            self.render_history(cx)
         } else {
             div()
                 .size_full()

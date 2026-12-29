@@ -2,12 +2,12 @@
 //! clone or a folder with a clone that is already on disk (moved into the workspace). Names
 //! are filled in from the URL or folder until the user types their own.
 //!
-//! The same screen edits a workspace (workspace menu > Edit workspace…): its name is fixed, the
-//! repos it has are listed read-only and can be marked for removal (their clone is moved out of
-//! the workspace, never deleted), and new ones are added as above. It also has what a new worktree
-//! gets: the name of its branch, and per repo the files copied from main and the setup command
-//! that runs in it (`composer install`), and a button to the ports and databases they get
-//! (`isolate_dialog.rs`). A plain folder that is a git checkout gets only that: it
+//! The same screen edits a workspace (workspace menu > Edit workspace…): its name is fixed (it is
+//! in the title), the repos it has are listed read-only and can be marked for removal (their clone
+//! is moved out of the workspace, never deleted), and new ones are added as above. Under "Worktree
+//! settings", folded until it is clicked, is all that a new worktree gets: the name of its branch, per repo the files copied
+//! from main and the setup command that runs in it (`composer install`), and a button to the ports
+//! and databases they get (`isolate_dialog.rs`), and the issue tracker. A plain folder that is a git checkout gets only that: it
 //! has no repos to add or remove.
 
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ use tandom_core::config::DEFAULT_BRANCH_PATTERN;
 
 use crate::access;
 use crate::theme::px;
-use crate::{assets, theme, ui};
+use crate::{assets, collapse, theme, ui};
 
 pub enum NewWorkspaceEvent {
     /// The workspace exists on disk now (possibly with warnings, which the dialog keeps showing).
@@ -29,7 +29,7 @@ pub enum NewWorkspaceEvent {
     /// Edit workspace changed the workspace on disk (possibly with notes and warnings, which the
     /// dialog keeps showing).
     Edited,
-    /// "Change…" of "Run worktrees side by side" was clicked: open that dialog on top of this one.
+    /// "Change…" of "Ports and databases" was clicked: open that dialog on top of this one.
     Isolate,
 }
 
@@ -106,6 +106,8 @@ pub struct NewWorkspaceDialog {
     mode: Mode,
     name: Entity<InputState>,
     name_touched: bool,
+    /// "Worktree settings" is unfolded.
+    settings_open: bool,
     rows: Vec<RepoRow>,
     next_row: u64,
     phase: Phase,
@@ -141,7 +143,7 @@ impl NewWorkspaceDialog {
                     })
                     .map(|t| t.name.clone())
                     .collect();
-                let setup = cx.new(|cx| InputState::new(window, cx).placeholder("npm ci"));
+                let setup = cx.new(|cx| InputState::new(window, cx).placeholder("For example npm ci"));
                 let copy = cx.new(|cx| InputState::new(window, cx).placeholder("Nothing"));
                 ExistingRow {
                     name: repo.name.clone(),
@@ -265,6 +267,7 @@ impl NewWorkspaceDialog {
             mode,
             name,
             name_touched: false,
+            settings_open: false,
             rows: Vec::new(),
             next_row: 0,
             phase: Phase::Editing,
@@ -705,12 +708,72 @@ impl NewWorkspaceDialog {
         }
     }
 
-    /// The line under "Run worktrees side by side"; `None` for a new workspace.
+    /// The line of "Ports and databases"; `None` for a new workspace.
     fn isolation_line(&self) -> Option<SharedString> {
         match &self.mode {
             Mode::Edit { isolation, .. } => Some(isolation.clone().unwrap_or_else(|| "Reading…".into())),
             Mode::Create { .. } => None,
         }
+    }
+
+    /// The "Worktree settings" box: what new worktrees get, and the issue tracker. Empty for a new workspace.
+    fn worktree_rows(&self, busy: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let (Some((_, existing)), Some(branch), Some(isolation)) = (self.editing(), self.branch_input(), self.isolation_line()) else {
+            return Vec::new();
+        };
+        let group = || div().flex().flex_col().gap(px(10.)).px(px(12.)).py(px(10.));
+        let mono = cx.theme().mono_font_family.clone();
+        let input = |input: &Entity<InputState>, id: ElementId, label: String| {
+            Input::new(input)
+                .text_size(theme::font_size())
+                .bg(theme::input_bg())
+                .font_family(mono.clone())
+                .id(id)
+                .aria_label(label)
+                .disabled(busy)
+        };
+        let mut rows = vec![group()
+            .child(setting("Branch", input(&branch, "edit-ws-branch".into(), "Branch of new worktrees".into())))
+            .into_any_element()];
+        let several = existing.len() > 1;
+        for (ix, row) in existing.iter().enumerate().filter(|(_, row)| !row.removing) {
+            let named = |label: &str| if several { format!("{label}, {}", row.name) } else { label.to_string() };
+            rows.push(
+                group()
+                    .when(several, |col| col.child(div().truncate().font_weight(FontWeight::MEDIUM).child(row.name.clone())))
+                    .child(setting(
+                        "Copy from main",
+                        input(&row.copy, ui::eid("edit-ws-copy", ix), named("Copy from main")),
+                    ))
+                    .child(setting(
+                        "Setup command",
+                        input(&row.setup, ui::eid("edit-ws-setup", ix), named("Setup command")),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            group()
+                .child(setting(
+                    "Ports and databases",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .min_h(px(32.))
+                        .child(div().id("edit-ws-isolation").flex_1().min_w_0().text_color(theme::muted()).child(isolation))
+                        .child(
+                            ui::button("edit-ws-isolate", "Change…", ui::ButtonKind::Secondary, busy)
+                                .aria_label("Change the ports and databases of new worktrees")
+                                .when(!busy, |b| b.on_click(cx.listener(|_, _, _, cx| cx.emit(NewWorkspaceEvent::Isolate)))),
+                        ),
+                ))
+                .into_any_element(),
+        );
+        if let Some(issue) = self.issue_input() {
+            rows.push(group().child(setting("Issue tracker", input(&issue, "edit-ws-issue".into(), "Issue tracker".into()))).into_any_element());
+        }
+        rows
     }
 
     /// Editing a plain folder: only what its new worktrees get can change.
@@ -732,9 +795,7 @@ impl NewWorkspaceDialog {
             .iter()
             .enumerate()
             .map(|(ix, row)| {
-                let note = if ws.folder {
-                    ("New worktrees go in ~/.tandom/worktrees".to_string(), theme::muted())
-                } else if row.removing {
+                let note = if row.removing {
                     let mut text = "Moves out of the workspace (not deleted)".to_string();
                     if !row.worktrees.is_empty() {
                         let what = if ws.single_repo { "finishes worktree" } else { "removes its worktree in" };
@@ -754,7 +815,7 @@ impl NewWorkspaceDialog {
                     (assets::ICON_CLOSE, "edit-ws-remove")
                 };
                 // where a clone is says nothing new; what is about to happen to it does
-                let note = (ws.folder || row.removing || converting).then_some(note);
+                let note = (row.removing || converting).then_some(note);
                 div()
                     .flex()
                     .flex_col()
@@ -770,13 +831,16 @@ impl NewWorkspaceDialog {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(10.))
                                     .flex_1()
                                     .min_w_0()
                                     .when(row.removing, |d| d.opacity(0.5))
-                                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(row.name.clone()))
+                                    .child(div().flex_none().max_w(px(260.)).truncate().font_weight(FontWeight::MEDIUM).child(row.name.clone()))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .truncate()
                                             .text_size(theme::font_small())
                                             .text_color(theme::muted())
@@ -790,35 +854,6 @@ impl NewWorkspaceDialog {
                             }),
                     )
                     .children(note.map(|(text, colour)| Self::note(text, colour)))
-                    .when(!row.removing, |col| {
-                        let field = |label: &'static str, id: ElementId, input: &Entity<InputState>| {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(4.))
-                                .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(label))
-                                .child(
-                                    Input::new(input)
-                                        .aria_label(label)
-                                        .text_size(theme::font_size())
-                                        .bg(theme::input_bg())
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .id(id)
-                                        .disabled(busy),
-                                )
-                        };
-                        col.child(
-                            div()
-                                .flex()
-                                .gap(px(10.))
-                                .pl(px(24.))
-                                .pt(px(4.))
-                                .child(field("Copied to new worktrees", ui::eid("edit-ws-copy", ix), &row.copy))
-                                .child(field("Runs in new worktrees", ui::eid("edit-ws-setup", ix), &row.setup)),
-                        )
-                    })
                     // the whole text: this is the one warning before these files are gone
                     .children(row.losses.iter().flatten().filter(|_| row.removing).map(|loss| {
                         div().pl(px(24.)).text_size(theme::font_tiny()).text_color(theme::red_text()).child(loss.clone())
@@ -826,6 +861,15 @@ impl NewWorkspaceDialog {
             })
             .collect()
     }
+}
+
+/// A row of the "Worktree settings" box: what it sets on the left, the field for it on the right.
+fn setting(label: &'static str, content: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .gap(px(12.))
+        .child(div().flex().flex_none().items_center().w(px(140.)).h(px(32.)).child(label))
+        .child(div().flex_1().min_w_0().child(content))
 }
 
 /// The files and folders of a copy field, which has commas between them.
@@ -908,22 +952,17 @@ impl Render for NewWorkspaceDialog {
         let converting = self.converting(cx);
         let where_to = match &self.mode {
             Mode::Create { projects_dir, .. } => {
-                format!("Goes in {}", ui::short_path(&projects_dir.join(if name.is_empty() { "…" } else { name.as_str() })))
+                Some(format!("Goes in {}", ui::short_path(&projects_dir.join(if name.is_empty() { "…" } else { name.as_str() }))))
             }
-            Mode::Edit { ws, .. } => format!("In {}", ui::short_path(&ws.root)),
+            Mode::Edit { .. } => None,
         };
         // only a new workspace puts a lone repo in main/ itself
         let single = !editing && filled.len() == 1;
         let removable = self.rows.len() > 1 || editing;
-        let hint = match self.editing() {
-            None => "One repo goes in main/ itself. With more, each gets its own folder in main/.".to_string(),
-            Some((ws, existing)) if ws.single_repo && !existing.iter().any(|r| r.removing) => {
-                let key = existing.first().map(|r| r.name.as_str()).unwrap_or("<repo>");
-                format!("This workspace has its one repo in main/ itself. Adding a repo moves it to main/{key}.")
-            }
-            Some(_) => "Each repo has its own folder in main/. A removed repo's clone is moved out of the workspace, not deleted.".to_string(),
-        };
+        // when editing, the rows themselves say what is about to move
+        let hint = (!editing).then_some("One repo goes in main/ itself. With more, each gets its own folder in main/.");
         let existing_rows = self.existing_rows(busy, converting, cx);
+        let worktree_rows = self.worktree_rows(busy, cx);
         let folder = self.folder();
 
         let repo_rows = self.rows.iter().enumerate().map(|(ix, row)| {
@@ -992,82 +1031,63 @@ impl Render for NewWorkspaceDialog {
 
         let rows: Vec<AnyElement> = existing_rows.into_iter().map(IntoElement::into_any_element).chain(repo_rows).collect();
         ui::dialog_body()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(ui::field_label("Name"))
-                    .child(Input::new(&self.name).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ws-name").aria_label("Name").disabled(busy || editing))
-                    .child(div().id("new-ws-where").truncate().text_size(theme::font_small()).text_color(theme::muted()).child(where_to)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(ui::field_label(if folder { "Project" } else { "Repos" }))
-                    .when(!rows.is_empty(), |col| col.child(ui::rows_box(rows)))
-                    .when(!folder, |col| {
-                        col.child(
+            // the name of a workspace that exists is in the title and can not change
+            .when(!editing, |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(ui::field_label("Name"))
+                        .child(Input::new(&self.name).text_size(theme::font_size()).bg(theme::input_bg()).id("new-ws-name").aria_label("Name").disabled(busy))
+                        .children(where_to.map(|text| div().id("new-ws-where").truncate().text_size(theme::font_small()).text_color(theme::muted()).child(text))),
+                )
+            })
+            .when(!folder, |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(ui::field_label("Repos"))
+                        .when(!rows.is_empty(), |col| col.child(ui::rows_box(rows)))
+                        .child(
                             div().flex().child(
                                 ui::button("new-ws-add-repo", "Add repo", ui::ButtonKind::Secondary, busy)
                                     .when(!busy, |b| b.on_click(cx.listener(|this, _, window, cx| this.add_row(window, cx)))),
                             ),
                         )
-                    })
-                    .when(!folder, |col| col.child(div().text_size(theme::font_small()).text_color(theme::muted()).child(hint))),
-            )
-            .when_some(self.branch_input(), |col, branch| {
+                        .children(hint.map(|hint| div().text_size(theme::font_small()).text_color(theme::muted()).child(hint))),
+                )
+            })
+            .when(!worktree_rows.is_empty(), |col| {
+                // a plain folder has nothing else to edit: nothing to fold away
+                let open = folder || self.settings_open;
                 col.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.))
-                        .child(ui::field_label("Branch of new worktrees"))
-                        .child(Input::new(&branch).bg(theme::input_bg()).id("edit-ws-branch").aria_label("Branch").disabled(busy))
-                        .child(
-                            div()
-                                .text_size(theme::font_small())
-                                .text_color(theme::muted())
-                                .child("{ticket} becomes the worktree's name. Worktrees you have keep their branch."),
-                        ),
-                )
-            })
-            .when_some(self.isolation_line(), |col, line| {
-                col.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(ui::field_label("Run worktrees side by side"))
-                                .child(div().id("edit-ws-isolation").text_size(theme::font_small()).text_color(theme::muted()).child(line)),
-                        )
-                        .child(
-                            ui::button("edit-ws-isolate", "Change…", ui::ButtonKind::Secondary, busy)
-                                .aria_label("Change the ports and databases of new worktrees")
-                                .when(!busy, |b| b.on_click(cx.listener(|_, _, _, cx| cx.emit(NewWorkspaceEvent::Isolate)))),
-                        ),
-                )
-            })
-            .when_some(self.issue_input(), |col, issue| {
-                col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(ui::field_label("Issue tracker"))
-                        .child(Input::new(&issue).bg(theme::input_bg()).id("edit-ws-issue").aria_label("Issue").disabled(busy))
-                        .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(
-                            "Optional. {ticket} becomes the key a worktree's name starts with (LOGIN-42); its menu and its pull requests then link to the ticket.",
-                        )),
+                        .gap(px(8.))
+                        .when(!folder, |col| {
+                            col.child(
+                                div().flex().child(
+                                    ui::clickable("edit-ws-settings")
+                                        .aria_label("Worktree settings")
+                                        .aria_expanded(open)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .cursor_pointer()
+                                        .child(collapse::chevron("edit-ws-settings-chevron", open, theme::muted()))
+                                        .child(ui::field_label("Worktree settings"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings_open = !this.settings_open;
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        })
+                        .when(open, |col| col.child(ui::rows_box(worktree_rows))),
                 )
             })
             .child(match (&self.phase, &problem) {

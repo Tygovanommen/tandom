@@ -272,7 +272,7 @@ check "LOGIN-42 has its editor tabs again" grep -q "file.$fe/pages/login.vue" "$
 
 # ---- notifications: card, rail dot, hover card, Show, native ----------------------------------
 printf 'finished\t%s\tFix failing tests\tok\n' "$projects/kassa/PAY-7" > "$WS_DEBUG_INJECT"
-d 'wait 6500' 'key ctrl-alt-shift-f9' 'wait 900' "shot $shots/r2-notification.png"
+d 'wait 12500' 'key ctrl-alt-shift-f9' 'wait 900' "shot $shots/r2-notification.png"
 check "an injected TurnFinished for another ticket shows a notification card" has id:card-0
 check "and a dot on that workspace's rail badge" has id:rail-dot-0
 d 'move id:rail-workspace-0' 'wait 1200' "shot $shots/r2-rail-hover.png"

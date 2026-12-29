@@ -72,6 +72,9 @@ const CLI_CHECK_AFTER: Duration = Duration::from_secs(45);
 const CLI_CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// Coming back to the window sooner than this after the last time does not read everything again.
 const ACTIVATION_REFRESH: Duration = Duration::from_secs(2);
+
+/// The id, with the agent's name, of the notification that its CLI has an update.
+struct CliUpdateNote;
 /// How long after a change the tab and folder state is written.
 const UI_SAVE_DELAY: Duration = Duration::from_millis(600);
 /// The least height of the bottom panel when it shows a Git Log.
@@ -372,6 +375,8 @@ pub struct Shell {
     /// The newest version of each agent's CLI the user was told about, so the check every few
     /// hours does not say the same thing again.
     cli_offered: HashMap<api::Provider, String>,
+    /// The notification card the mouse is over: its time stands still.
+    hovered_card: Option<u64>,
     /// macOS: a press on the empty part of the title bar that may become a window drag.
     title_drag: bool,
     /// Agentic mode: a file of Claude's Changes card was opened, so the editor shows next to the
@@ -419,6 +424,7 @@ impl Shell {
                     cx.set_reduce_motion(this.state.ui.reduce_motion || crate::access::less_motion());
                     // Back in Tandom: the desktop notification has done its job.
                     crate::notifications::close(cx);
+                    crate::updater::window_activated(cx);
                 }
                 let recent = this.activation_refresh.is_some_and(|at| at.elapsed() < ACTIVATION_REFRESH);
                 if window.is_window_active() && this.loaded && !recent {
@@ -543,6 +549,7 @@ impl Shell {
             git_running: None,
             settings_dialog: None,
             cli_offered: HashMap::new(),
+            hovered_card: None,
             title_drag: false,
             agentic_review: false,
             vcs: vcs::VcsState::default(),
@@ -599,6 +606,8 @@ impl Shell {
                         }
                     };
                     if !api::cli_update_available(&version, &latest) {
+                        // updated outside Tandom while its notification was still there
+                        this.update_in(cx, |_, window, cx| window.remove_notification1::<CliUpdateNote>(provider.name(), cx)).ok();
                         continue;
                     }
                     this.update_in(cx, |this, window, cx| {
@@ -616,7 +625,7 @@ impl Shell {
         .detach();
     }
 
-    /// "Claude Code 2.1.353 is available", with Update when the way to update this copy is known
+    /// "Claude Code 2.1.353 is available", until the user answers or closes it, with Update when the way to update this copy is known
     /// (the same button the Settings dialog shows, running the same command in a terminal tab).
     fn offer_cli_update(
         &mut self,
@@ -650,7 +659,7 @@ impl Shell {
             // installed in a way Tandom has no command for: say so, do not pretend to fix it
             _ => Notification::info(format!("You have {version}. Update it the way you installed it.")),
         };
-        window.push_notification(note.title(title).closes_after(LONG), cx);
+        window.push_notification(note.title(title).id1::<CliUpdateNote>(provider.name()).stays(), cx);
     }
 
     /// Reads the saved state and finds the workspaces, then shows the ticket that was active.
@@ -1940,6 +1949,7 @@ impl Shell {
     /// sessions that still run the old program start the new one with their next prompt.
     fn update_cli(&mut self, provider: api::Provider, command: String, version: String, window: &mut Window, cx: &mut Context<Self>) {
         let name = provider.cli_name();
+        window.remove_notification1::<CliUpdateNote>(provider.name(), cx);
         self.run_cli_command(format!("Update {name}"), command, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             for _ in 0..CLI_UPDATE_CHECKS {
@@ -3365,7 +3375,7 @@ impl Render for Shell {
                 Menu::RailContext { rail, at } => shell.children(self.render_rail_menu(rail, at, cx)),
                 _ => shell,
             })
-            .children(self.render_cards(cx))
+            .children(self.render_cards(window, cx))
             .when(access::screen_reader(window), |shell| shell.child(access::announce("shell-said", self.said.clone())))
     }
 }

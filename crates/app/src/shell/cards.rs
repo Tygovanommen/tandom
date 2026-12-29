@@ -2,10 +2,12 @@
 //! while the user was looking elsewhere (Claude finished in another ticket, a push ended, git
 //! refused something). A card is at most a title and two lines; clicking it goes to what it is
 //! about (the Claude session, else the ticket). An error can carry one action button. Plain
-//! cards hide after a few seconds; errors stay until closed.
+//! cards hide after a few seconds, which do not count while the mouse is over the card or the window
+//! is in the background; errors stay until closed. The window's notifications (`toast.rs`) come in
+//! the same corner: the cards are below them.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,12 +18,15 @@ use super::Shell;
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
 use crate::theme::{self, WorkspaceAccent};
+use crate::toast::{shown_until, LONG, SHORT};
 use crate::{assets, ui};
 
-/// How long a card that is not an error stays.
-pub(super) const CARD_TIME: Duration = Duration::from_secs(6);
-/// More cards than this push the oldest one out.
+/// How often a card looks whether its time is over.
+const CARD_TICK: Duration = Duration::from_millis(250);
+/// More cards than this push out the oldest that would hide by itself.
 const MAX_CARDS: usize = 3;
+/// More cards than this push out the oldest, also when it waits for the user.
+const MAX_STAYING: usize = 6;
 /// Longer texts (git output) are cut. The card shows two lines; the rest is in its tooltip.
 const MAX_BODY: usize = 600;
 /// A body longer than this may not fit in the card's two lines, so it gets a tooltip.
@@ -54,6 +59,18 @@ pub(super) enum CardAction {
     Finish,
 }
 
+impl CardAction {
+    /// The label of its button; `None` when only clicking the card does it.
+    fn button(&self) -> Option<&'static str> {
+        match self {
+            CardAction::Conflicts => Some("Resolve…"),
+            CardAction::OpenUrl(_) | CardAction::Pull(..) => Some("Open"),
+            CardAction::Finish => Some("Finish…"),
+            CardAction::Session(_) | CardAction::Commit => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Card {
     pub id: u64,
@@ -68,6 +85,15 @@ pub(super) struct Card {
     /// The text may take two lines (git's answer, the reason Claude is stuck); otherwise it is
     /// one line with an ellipsis.
     pub wrap: bool,
+    /// Stays until closed (an error, Claude needs the user).
+    pub sticky: bool,
+}
+
+/// Which card goes now that the last one was added, by whether each is sticky.
+fn pushed_out(sticky: &[bool]) -> Option<usize> {
+    let older = &sticky[..sticky.len().saturating_sub(1)];
+    let passing = (sticky.len() > MAX_CARDS).then(|| older.iter().position(|sticky| !sticky)).flatten();
+    passing.or((sticky.len() > MAX_STAYING).then_some(0))
 }
 
 /// Cuts a long text (git can be chatty) at a character boundary.
@@ -82,7 +108,8 @@ pub(super) fn clip(text: &str, max: usize) -> String {
 }
 
 impl Shell {
-    /// Shows a card. Errors stay until closed; everything else hides after [`CARD_TIME`].
+    /// Shows a card. Errors stay until closed; everything else hides after
+    /// [`SHORT`], or [`LONG`] with a button.
     /// `about` is the ticket folder the card is about: it gives the badge and where a click goes.
     pub(super) fn push_card(
         &mut self,
@@ -129,15 +156,40 @@ impl Shell {
         let wrap = sticky || !matches!(action, Some(CardAction::Session(_)));
         let badge = about.and_then(|dir| self.badge_for(dir));
         let dir = about.map(Path::to_path_buf);
-        self.cards.push(Card { id, dir, badge, title, body: clip(body, MAX_BODY).into(), tone, action, wrap });
-        if self.cards.len() > MAX_CARDS {
-            let extra = self.cards.len() - MAX_CARDS;
-            self.cards.drain(..extra);
+        let button = action.as_ref().is_some_and(|action| action.button().is_some());
+        self.cards.push(Card { id, dir, badge, title, body: clip(body, MAX_BODY).into(), tone, action, wrap, sticky });
+        let sticky_cards: Vec<bool> = self.cards.iter().map(|card| card.sticky).collect();
+        if let Some(ix) = pushed_out(&sticky_cards) {
+            self.cards.remove(ix);
         }
         if !sticky {
             // One timer per card, nothing is redrawn while it waits.
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(CARD_TIME).await;
+                let mut left = if button { LONG } else { SHORT };
+                let mut last = Instant::now();
+                while !left.is_zero() {
+                    cx.background_executor().timer(CARD_TICK).await;
+                    let took = last.elapsed();
+                    last = Instant::now();
+                    let Ok((there, hovered)) =
+                        this.read_with(cx, |this, _| (this.cards.iter().any(|card| card.id == id), this.hovered_card == Some(id)))
+                    else {
+                        return;
+                    };
+                    if !there {
+                        return;
+                    }
+                    // the card is not told when the mouse leaves the window from it
+                    let paused = cx.update(|cx| {
+                        let window = cx.try_global::<crate::MainShell>().map(|main| main.1);
+                        window.and_then(|window| {
+                            window.update(cx, |_, window, _| !window.is_window_active() || (hovered && window.is_window_hovered())).ok()
+                        })
+                    });
+                    if paused != Some(true) {
+                        left = left.saturating_sub(took);
+                    }
+                }
                 this.update(cx, |this, cx| this.dismiss_card(id, cx)).ok();
             })
             .detach();
@@ -209,18 +261,13 @@ impl Shell {
         }
     }
 
-    pub(super) fn render_cards(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn render_cards(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.cards.is_empty() {
             return None;
         }
         let cards = self.cards.iter().enumerate().map(|(ix, card)| {
             let id = card.id;
-            let button = match &card.action {
-                Some(CardAction::Conflicts) => Some("Resolve…"),
-                Some(CardAction::OpenUrl(_) | CardAction::Pull(..)) => Some("Open"),
-                Some(CardAction::Finish) => Some("Finish…"),
-                _ => None,
-            };
+            let button = card.action.as_ref().and_then(CardAction::button);
             let tooltip = (card.wrap && card.body.chars().count() > LONG_BODY).then(|| card.body.clone());
             let surface = ui::popup()
                 .id(ui::eid("card", ix))
@@ -236,6 +283,13 @@ impl Shell {
                 .cursor_pointer()
                 .when(card.tone == Tone::Error, |s| s.border_color(theme::red().opacity(0.7)))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_card(id, window, cx)))
+                .on_hover(cx.listener(move |this, over: &bool, _, _| {
+                    if *over {
+                        this.hovered_card = Some(id);
+                    } else if this.hovered_card == Some(id) {
+                        this.hovered_card = None;
+                    }
+                }))
                 .when_some(tooltip, |s, text| s.explain(text.clone()))
                 .when_some(card.badge.clone(), |s, (name, accent)| s.child(small_badge(&name, accent)))
                 .child(
@@ -287,8 +341,9 @@ impl Shell {
             // not fade in again.
             ui::pop_in(ElementId::NamedInteger("card-pop".into(), id), div().child(surface))
         });
+        let top = shown_until(window).unwrap_or_default().max(theme::title_bar_height()) + px(8.);
         Some(
-            deferred(div().absolute().top(theme::title_bar_height() + px(8.)).right(px(14.)).flex().flex_col().gap(px(8.)).children(cards))
+            deferred(div().absolute().top(top).right(px(14.)).flex().flex_col().gap(px(8.)).children(cards))
                 .with_priority(2),
         )
     }
@@ -296,7 +351,18 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::clip;
+    use super::{clip, pushed_out};
+
+    #[test]
+    fn cards_that_wait_for_the_user_are_pushed_out_last() {
+        assert_eq!(pushed_out(&[false, false, false]), None);
+        assert_eq!(pushed_out(&[false, false, false, false]), Some(0));
+        assert_eq!(pushed_out(&[true, false, true, false]), Some(1));
+        // never the new one itself
+        assert_eq!(pushed_out(&[true, true, true, false]), None);
+        assert_eq!(pushed_out(&[true; 6]), None);
+        assert_eq!(pushed_out(&[true; 7]), Some(0));
+    }
 
     #[test]
     fn clip_cuts_on_characters() {

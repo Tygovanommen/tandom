@@ -2387,7 +2387,7 @@ impl SettingsDialog {
                         "settings-check-updates",
                         self.settings.check_updates,
                         "Check automatically",
-                        "On launch and every few hours.",
+                        "On launch, then every hour for Tandom and every few hours for the agents.",
                         |s| s.check_updates = !s.check_updates,
                         cx,
                     ),

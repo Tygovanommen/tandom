@@ -204,6 +204,32 @@ fn find_workspaces(projects_dir: &Path, folders: &[PathBuf]) -> Vec<Workspace> {
     workspaces
 }
 
+/// The readings of the workspaces that are under way. They run at the same time and can end in
+/// any order: closing the folder picker activates the window, which reads them without the folder
+/// just chosen, next to the reading that has it. Only the one started last counts, and it shows
+/// the ticket an earlier one was asked to.
+#[derive(Default)]
+struct Reloads {
+    latest: u64,
+    then: Option<PathBuf>,
+}
+
+impl Reloads {
+    /// Starts a reading that shows `then` when given; returns its number.
+    fn start(&mut self, then: Option<PathBuf>) -> u64 {
+        self.latest += 1;
+        if then.is_some() {
+            self.then = then;
+        }
+        self.latest
+    }
+
+    /// Reading `number` ended: the ticket to show, or `None` when a later one was started.
+    fn finish(&mut self, number: u64) -> Option<Option<PathBuf>> {
+        (number == self.latest).then(|| self.then.take())
+    }
+}
+
 /// "Quitting stops:" with the first lines of [`Shell::running_work`], and what is kept.
 pub fn stops_text(doing: &str, running: &[String]) -> String {
     const SHOWN: usize = 6;
@@ -314,6 +340,8 @@ pub struct Shell {
     /// A ticket just created and the setup commands to run in its terminal once the reload that
     /// finds it has opened it.
     pending_setup: Option<(PathBuf, Vec<SetupRun>)>,
+    /// Which reading of the workspaces counts; see [`Reloads`].
+    reloads: Reloads,
     /// A pull request to show once its worktree (folder, repo, number) is there.
     pending_pull: Option<(PathBuf, String, u64)>,
     /// Ticket folders in which Claude finished (or needs the user) and that were not shown since.
@@ -497,6 +525,7 @@ impl Shell {
             dialog_subscription: None,
             isolate_subscription: None,
             pending_setup: None,
+            reloads: Reloads::default(),
             pending_pull: None,
             unread: HashSet::new(),
             sessions_folded: HashSet::new(),
@@ -1032,9 +1061,13 @@ impl Shell {
     fn reload_workspaces(&mut self, then: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let projects_dir = self.projects_dir.clone();
         let folders = self.state.folders.clone();
+        let number = self.reloads.start(then);
         cx.spawn_in(window, async move |this, cx| {
             let workspaces = cx.background_spawn(async move { find_workspaces(&projects_dir, &folders) }).await;
             this.update_in(cx, |this, window, cx| {
+                let Some(then) = this.reloads.finish(number) else {
+                    return;
+                };
                 // Where the user is, in case the ticket on screen turns out to be gone.
                 let was_in = this.active_workspace().map(|(_, ws)| ws.root.clone());
                 this.workspaces = workspaces;
@@ -1078,7 +1111,7 @@ impl Shell {
 
     /// Runs the setup commands of a ticket just created, each in a terminal tab of its repo, once
     /// the ticket has a view. Until then they wait: a reload that started before the ticket
-    /// existed can end first, and the one New worktree started finds it.
+    /// existed can end before New worktree starts the one that finds it.
     fn run_pending_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.pending_setup.as_ref().is_some_and(|(dir, _)| self.views.contains_key(dir)) {
             return;
@@ -3334,5 +3367,34 @@ impl Render for Shell {
             })
             .children(self.render_cards(cx))
             .when(access::screen_reader(window), |shell| shell.child(access::announce("shell-said", self.said.clone())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reloads;
+    use std::path::PathBuf;
+
+    #[test]
+    fn an_older_reload_that_ends_last_does_not_count() {
+        let folder = PathBuf::from("/elsewhere/notes");
+        let mut reloads = Reloads::default();
+        let activated = reloads.start(None);
+        let opened = reloads.start(Some(folder.clone()));
+        assert_eq!(reloads.finish(opened), Some(Some(folder)));
+        assert_eq!(reloads.finish(activated), None);
+    }
+
+    #[test]
+    fn a_later_reload_shows_the_folder_an_earlier_one_was_for() {
+        let folder = PathBuf::from("/elsewhere/notes");
+        let mut reloads = Reloads::default();
+        let opened = reloads.start(Some(folder.clone()));
+        let activated = reloads.start(None);
+        assert_eq!(reloads.finish(opened), None);
+        assert_eq!(reloads.finish(activated), Some(Some(folder)));
+        // only once: the next reload leaves the user where they are
+        let next = reloads.start(None);
+        assert_eq!(reloads.finish(next), Some(None));
     }
 }

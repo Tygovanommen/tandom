@@ -1428,7 +1428,7 @@ fn without_instructions(text: &str) -> &str {
 }
 
 /// Seconds since 1970 of a time as the agents write it (`2026-12-24T20:04:25.276Z`).
-fn unix_time(text: &str) -> Option<u64> {
+pub(crate) fn unix_time(text: &str) -> Option<u64> {
     let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     // days since 1970, with the year starting in March

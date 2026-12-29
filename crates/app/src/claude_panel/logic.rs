@@ -851,15 +851,93 @@ pub fn level(fraction: f64) -> Level {
     }
 }
 
+/// How worrying a used fraction of a usage limit is: orange from 75%, red from 90%, going by the
+/// percentage that is shown.
+pub fn limit_level(used: f64) -> Level {
+    match (used * 100.).round() {
+        percent if percent >= 90. => Level::Critical,
+        percent if percent >= 75. => Level::Warning,
+        _ => Level::Normal,
+    }
+}
+
+/// From which percentage of a usage limit the user is warned that it is almost reached.
+const LIMIT_WARNING: f64 = 95.;
+/// Below this percentage a limit has started over, whatever its reset time said.
+const LIMIT_STARTED_OVER: f64 = 50.;
+
+/// The limits in `windows` to warn about now: 95% used or more, but not all of it (the
+/// conversation itself says that a limit was hit). `warned` has the limits that were warned about, by
+/// [`RateWindow::kind`], with when they start over (0 when unknown); each is warned about once
+/// until then. Goes by the percentage that is shown.
+pub fn limits_to_warn(windows: &[RateWindow], warned: &mut std::collections::BTreeMap<String, u64>, now_unix: u64) -> Vec<RateWindow> {
+    let mut warn = Vec::new();
+    for window in windows {
+        let Some(percent) = window.utilization.map(|used| (used * 100.).round()) else {
+            continue;
+        };
+        // what was heard before the limit started over says nothing about now
+        if window.resets_at.is_some_and(|at| at <= now_unix) {
+            continue;
+        }
+        if warned.get(&window.kind).is_some_and(|&at| percent < LIMIT_STARTED_OVER || (at > 0 && at <= now_unix)) {
+            warned.remove(&window.kind);
+        }
+        if percent < LIMIT_WARNING || warned.contains_key(&window.kind) {
+            continue;
+        }
+        warned.insert(window.kind.clone(), window.resets_at.unwrap_or(0));
+        if percent < 100. {
+            warn.push(window.clone());
+        }
+    }
+    warn
+}
+
+/// The title and text of the warning about `limits` ([`limits_to_warn`]) of the agent `name`;
+/// `None` without any.
+pub fn limit_warning(name: &str, limits: &[RateWindow], now_unix: u64) -> Option<(String, String)> {
+    let at = |limit: &RateWindow| format!("{} at {}", limit_label(&limit.kind), percent(limit.utilization.unwrap_or_default()));
+    let resets = |limit: &RateWindow| limit.resets_at.map(|at| resets_in(now_unix, at));
+    match limits {
+        [] => None,
+        [limit] => Some((format!("{name}: {}", at(limit)), capitalized(&resets(limit).unwrap_or_else(|| "almost reached".to_string())))),
+        _ => {
+            let lines: Vec<String> = limits
+                .iter()
+                .map(|limit| match resets(limit) {
+                    Some(resets) => format!("{}, {resets}", at(limit)),
+                    None => at(limit),
+                })
+                .collect();
+            Some((format!("{name}: limits almost reached"), lines.join(" · ")))
+        }
+    }
+}
+
+const LIMIT_NAMES: [(&str, &str); 3] = [("five_hour", "5-hour limit"), ("seven_day", "Weekly limit"), ("month", "Monthly limit")];
+
 /// The name of a usage limit as the CLI names it (`five_hour`, `seven_day`, `seven_day_opus`).
 pub fn limit_label(kind: &str) -> String {
-    match kind {
-        "five_hour" => "5-hour limit".to_string(),
-        "seven_day" => "Weekly limit".to_string(),
-        other => match other.strip_prefix("seven_day_") {
-            Some(model) => format!("Weekly limit ({})", capitalized(model)),
-            None => capitalized(&other.replace('_', " ")),
-        },
+    for (known, label) in LIMIT_NAMES {
+        match kind.strip_prefix(known) {
+            Some("") => return label.to_string(),
+            Some(rest) if rest.starts_with('_') => return format!("{label} ({})", capitalized(&rest[1..])),
+            _ => {}
+        }
+    }
+    capitalized(&kind.replace('_', " "))
+}
+
+/// The circle a usage limit is in: 0 the outer one, for hours; 1 the inner one, for a week or a
+/// month. `None` for what is not a window of time.
+pub fn limit_ring(kind: &str) -> Option<usize> {
+    if kind.starts_with("five_hour") || kind.ends_with("-hour limit") {
+        Some(0)
+    } else if kind.starts_with("seven_day") || kind.starts_with("month") || kind.ends_with("-day limit") {
+        Some(1)
+    } else {
+        None
     }
 }
 
@@ -1111,7 +1189,7 @@ mod tests {
         sound_for_turn, tab_strip_scroll_fix, full_title, title_from_prompt, tool_line, turn_seconds, ToolKind, clock, tokens_line,
         prompt_is_long, prompt_preview, PROMPT_PREVIEW_CHARS, PROMPT_PREVIEW_LINES,
     };
-    use super::{coming_label, compact_tokens, context_window, fraction, level, limit_hit, limit_label, percent, percent_left, resets_in, resets_line, Level, RateWindow};
+    use super::{coming_label, compact_tokens, context_window, fraction, level, limit_hit, limit_label, limit_level, limit_ring, limit_warning, limits_to_warn, percent, percent_left, resets_in, resets_line, Level, RateWindow};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, short_changes_title, line_totals, repo_list, Change, ToolLine};
     use super::{completion_trigger, matching_agents, matching_commands, PanelCommand, mention_path, mention_text, CompletionKind, Trigger};
     use tandom_core::api::{AgentEntry, SlashCommand};
@@ -1295,6 +1373,57 @@ mod tests {
         assert_eq!(limit_label("seven_day"), "Weekly limit");
         assert_eq!(limit_label("seven_day_opus"), "Weekly limit (Opus)");
         assert_eq!(limit_label("overage"), "Overage");
+        assert_eq!(limit_label("month_premium requests"), "Monthly limit (Premium requests)");
+        assert_eq!(limit_label("five_hour_Claude and GPT"), "5-hour limit (Claude and GPT)");
+        assert_eq!(limit_label("2-day limit"), "2-day limit");
+        assert_eq!(["five_hour_Gemini", "3-hour limit", "seven_day_opus", "month", "2-day limit"].map(limit_ring), [Some(0), Some(0), Some(1), Some(1), Some(1)]);
+        assert_eq!(limit_ring("overage"), None);
+    }
+
+    #[test]
+    fn warns_once_when_a_limit_is_almost_reached() {
+        let window = |kind: &str, used, resets_at| RateWindow { kind: kind.into(), utilization: Some(used), resets_at, status: None };
+        let mut warned = std::collections::BTreeMap::new();
+        let mut warn = |windows: &[RateWindow], now| limits_to_warn(windows, &mut warned, now).len();
+        assert_eq!(warn(&[window("five_hour", 0.944, Some(500))], 100), 0);
+        assert_eq!(warn(&[window("five_hour", 0.95, Some(500))], 100), 1);
+        // once, also when the reset time moves a little
+        assert_eq!(warn(&[window("five_hour", 0.97, Some(503))], 110), 0);
+        // old news after the reset, then the next window
+        assert_eq!(warn(&[window("five_hour", 0.97, Some(500))], 500), 0);
+        assert_eq!(warn(&[window("five_hour", 0.96, Some(900))], 510), 1);
+        // started over early
+        assert_eq!(warn(&[window("five_hour", 0.1, Some(950))], 520), 0);
+        assert_eq!(warn(&[window("five_hour", 0.95, Some(950))], 530), 1);
+        // straight to the limit: the conversation says so, and no warning after it
+        assert_eq!(warn(&[window("seven_day", 1., Some(900))], 540), 0);
+        assert_eq!(warn(&[window("seven_day", 0.99, Some(900))], 550), 0);
+        // no reset time: again once it was well below
+        assert_eq!(warn(&[window("month", 0.95, None)], 560), 1);
+        assert_eq!(warn(&[window("month", 0.96, None)], 570), 0);
+        assert_eq!(warn(&[window("month", 0.2, None)], 580), 0);
+        assert_eq!(warn(&[window("month", 0.95, None)], 590), 1);
+    }
+
+    #[test]
+    fn limit_warning_text() {
+        let window = |kind: &str, used, resets_at| RateWindow { kind: kind.into(), utilization: Some(used), resets_at, status: None };
+        let hours = window("five_hour", 0.95, Some(2_400));
+        let week = window("seven_day", 0.96, None);
+        assert_eq!(limit_warning("Claude", &[], 0), None);
+        assert_eq!(limit_warning("Claude", std::slice::from_ref(&hours), 0), Some(("Claude: 5-hour limit at 95%".into(), "Resets in 40 min".into())));
+        assert_eq!(limit_warning("Claude", std::slice::from_ref(&week), 0), Some(("Claude: Weekly limit at 96%".into(), "Almost reached".into())));
+        assert_eq!(
+            limit_warning("Claude", &[hours, week], 0),
+            Some(("Claude: limits almost reached".into(), "5-hour limit at 95%, resets in 40 min · Weekly limit at 96%".into()))
+        );
+    }
+
+    #[test]
+    fn limit_colours() {
+        assert_eq!([0., 0.5, 0.744].map(limit_level), [Level::Normal; 3]);
+        assert_eq!([0.75, 0.8, 0.894].map(limit_level), [Level::Warning; 3]);
+        assert_eq!([0.9, 1., 1.4].map(limit_level), [Level::Critical; 3]);
     }
 
     #[test]

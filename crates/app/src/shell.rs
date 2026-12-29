@@ -374,7 +374,10 @@ impl Shell {
             // The terminal's height is remembered when the user drags it.
             cx.subscribe(&rows, |this, rows, _: &ResizablePanelEvent, cx| this.terminal_resized(&rows, cx)),
             // The circles of the usage limits in the title bar.
-            crate::claude_panel::observe_usage(cx, |_, cx| cx.notify()),
+            crate::claude_panel::observe_usage(window, cx, |this, window, cx| {
+                this.warn_about_limits(window, cx);
+                cx.notify();
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     // Autosave on leaving the app, as PhpStorm does.

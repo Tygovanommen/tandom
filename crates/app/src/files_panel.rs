@@ -15,7 +15,7 @@ use gpui_kit::*;
 use tandom_core::api::{self, FileChange, RepoStatus};
 
 use crate::theme::px;
-use crate::collapse::{self, Disclosure};
+use crate::collapse::{self, Disclosure, PanelHover};
 use crate::commit_panel::{CommitPanel, CommitPanelEvent, CommitRequest};
 use crate::file_menu::{self, NameDialog, NameEvent, NewKind};
 use crate::git_log::LogTarget;
@@ -984,8 +984,9 @@ impl FilesPanel {
         }
     }
 
-    /// "Files | Commit n" at the top of the panel, with the collapse button on the right.
-    fn render_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// "Files | Commit n" at the top of the panel, with the hide button on the right while the
+    /// pointer is over the panel.
+    fn render_switch(&self, hover: &PanelHover, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.commit.read(cx).changed_count();
         let tab = |id: &'static str, label: &'static str, view: LeftView, cx: &mut Context<Self>| {
             let active = self.view == view;
@@ -1004,6 +1005,10 @@ impl FilesPanel {
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.set_view(view, window, cx)))
         };
+        let hide = ui::tool_button("files-hide", assets::ICON_PANEL_LEFT_CLOSE)
+            .aria_label("Hide the files panel")
+            .explain("Hide")
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(FilesEvent::Hide)));
         div()
             .flex()
             .flex_none()
@@ -1021,12 +1026,7 @@ impl FilesPanel {
                 )
             })))
             .child(div().flex_1())
-            .child(
-                ui::tool_button("files-hide", assets::ICON_PANEL_LEFT)
-                    .aria_label("Hide the files panel")
-                    .explain("Hide")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(FilesEvent::Hide))),
-            )
+            .child(hover.reveal(hide, window, cx))
     }
 
     // ----- rendering -----------------------------------------------------------------------
@@ -1578,12 +1578,13 @@ fn relative(path: &Path, root: &Path) -> Option<String> {
 
 impl Render for FilesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = div()
-            .id("files-panel")
+        let hover = PanelHover::new("files-panel-hover", window, cx);
+        let panel = hover
+            .track(div().id("files-panel"))
             .size_full()
             .flex()
             .flex_col()
-            .child(self.render_switch(cx));
+            .child(self.render_switch(&hover, window, cx));
         if self.view == LeftView::Commit {
             return panel.child(div().flex_1().min_h_0().child(self.commit.clone()));
         }

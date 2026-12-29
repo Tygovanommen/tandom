@@ -1505,8 +1505,8 @@ pub fn file_diff_renamed(repo: &Path, left_path: &str, path: &str, left: &Versio
 /// the user confirmed with the file names shown.
 ///
 /// - a modified or deleted file is restored from HEAD, in the index and on disk;
-/// - a file that is not in HEAD (untracked, or added) is unstaged and deleted from disk; an
-///   untracked folder (`dir/`) is deleted with what is in it (links are removed, never followed);
+/// - a file that is not in HEAD (untracked, or added) is unstaged and deleted from disk, with the
+///   folders that leaves empty; an untracked folder that is listed as one (`dir/`) is deleted with what is in it (links are removed, never followed);
 /// - a staged rename gets its old name back and loses the new one.
 ///
 /// Guards: every path must be relative and inside the repository, and still be listed as
@@ -1567,7 +1567,14 @@ pub fn rollback(repo: &Path, paths: &[String]) -> GitDone {
                 return Err(failure(&result, "restore --staged", repo));
             }
         }
-        crate::copy::delete_recursively(&repo.join(plain)).map_err(|message| GitError::new(GitErrorKind::Other, message))
+        crate::copy::delete_recursively(&repo.join(plain)).map_err(|message| GitError::new(GitErrorKind::Other, message))?;
+        // The folders that are empty now go too, as git has none; one with something in it stays.
+        for folder in Path::new(plain).ancestors().skip(1).filter(|folder| !folder.as_os_str().is_empty()) {
+            if std::fs::remove_dir(repo.join(folder)).is_err() {
+                break;
+            }
+        }
+        Ok(())
     };
     for change in &changes {
         let path = change.path.as_str();
@@ -2291,7 +2298,7 @@ mod tests {
         fs::write(work.join("newdir/sub/x.txt"), "x\n").unwrap();
         fs::write(work.join("keep.txt"), "keep\n").unwrap(); // untracked, not rolled back
 
-        let paths: Vec<String> = ["a.txt", "b.txt", "added.txt", "newdir/"].iter().map(|p| p.to_string()).collect();
+        let paths: Vec<String> = ["a.txt", "b.txt", "added.txt", "newdir/sub/x.txt"].iter().map(|p| p.to_string()).collect();
         assert_eq!(rollback(&work, &paths).unwrap(), "Rolled back 4 files.");
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "a\n");
         assert_eq!(fs::read_to_string(work.join("b.txt")).unwrap(), "b\n");
@@ -2333,13 +2340,15 @@ mod tests {
         fs::create_dir_all(work.join("linkdir")).unwrap();
         std::os::unix::fs::symlink(&outside, work.join("linkdir/to-outside")).unwrap();
         // a clone somewhere in an untracked folder is not thrown away with it
-        std::fs::create_dir_all(work.join("nested/deep/clone/.git")).unwrap();
+        crate::test_support::init_repo(&work.join("nested/deep/clone"), "main");
         std::fs::write(work.join("nested/a.txt"), "a").unwrap();
-        let error = rollback(&work, &["nested/".to_string()]).unwrap_err();
+        std::fs::write(work.join("nested/deep/clone/c.txt"), "c").unwrap();
+        crate::test_support::commit_all(&work.join("nested/deep/clone"), "c");
+        let error = rollback(&work, &["nested/a.txt".to_string(), "nested/deep/clone/".to_string()]).unwrap_err();
         assert!(error.message.contains("a git repository of its own"), "{}", error.message);
         assert!(work.join("nested/a.txt").exists());
         std::fs::remove_dir_all(work.join("nested")).unwrap();
-        rollback(&work, &["linkdir/".to_string()]).unwrap();
+        rollback(&work, &["linkdir/to-outside".to_string()]).unwrap();
         assert!(!work.join("linkdir").exists());
         assert_eq!(fs::read_to_string(outside.join("precious.txt")).unwrap(), "keep me\n");
     }

@@ -45,7 +45,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::base::SelectableText;
@@ -65,6 +65,7 @@ use tandom_core::api::{
     SessionInfo, TranscriptItem,
 };
 use tandom_core::checkpoint::{self, Snapshot};
+use tandom_core::limits::{self, LimitSource};
 use tandom_core::{turn_end, turns};
 use tandom_core::claude::task_output;
 use tandom_core::drafts::{DraftAttachment, DraftPrompt, SessionDraft};
@@ -113,30 +114,110 @@ pub struct Beside {
     pub branches: Vec<(SharedString, SharedString)>,
 }
 
-/// What every Claude panel knows about the account and the models, whichever session told it:
-/// the latest usage limits and the context window of each model. A global, so that a panel
+/// The usage limits of an agent's account.
+#[derive(Default, Clone)]
+pub struct Limits {
+    /// The latest of each limit, shortest window first.
+    pub windows: Vec<RateWindow>,
+    /// When `windows` was last heard of, in Unix seconds.
+    pub heard_at: Option<u64>,
+    /// Why the agent could not tell them when it was last asked.
+    pub error: Option<String>,
+    /// It is being asked now.
+    pub asking: bool,
+    /// When it was last asked, in Unix seconds; 0 to ask again.
+    asked_at: u64,
+}
+
+impl Limits {
+    fn sort(&mut self) {
+        let rank = |kind: &str| match kind {
+            "five_hour" => 0,
+            "seven_day" => 1,
+            _ => 2,
+        };
+        self.windows.sort_by_key(|w| rank(&w.kind));
+    }
+}
+
+/// What every Claude panel knows about the accounts and the models, whichever session told it:
+/// the latest usage limits of each agent and the context window of each model. A global, so that a panel
 /// opened later (or another ticket's) shows them before its own first turn.
 #[derive(Default)]
 struct ClaudeUsage {
-    /// The latest of each limit, shortest window first.
-    limits: Vec<RateWindow>,
-    /// When `limits` was last heard of, in Unix seconds.
-    limits_at: u64,
+    limits: BTreeMap<Provider, Limits>,
     /// Full model id to how many tokens fit in its context.
     windows: Vec<(String, u64)>,
 }
 
 impl Global for ClaudeUsage {}
 
-/// The latest usage limits of the Claude account, shortest window first, and when they were heard
-/// of; `None` until a session reported them. Codex does not report any.
-pub fn usage_limits(cx: &App) -> Option<(Vec<RateWindow>, u64)> {
-    cx.try_global::<ClaudeUsage>().filter(|usage| !usage.limits.is_empty()).map(|usage| (usage.limits.clone(), usage.limits_at))
+/// The latest usage limits of `provider`'s account; empty until they are known.
+pub fn usage_limits(provider: Provider, cx: &App) -> Limits {
+    cx.try_global::<ClaudeUsage>().and_then(|usage| usage.limits.get(&provider)).cloned().unwrap_or_default()
 }
 
-/// Calls `changed` when a session reported new limits.
-pub fn observe_usage<T: 'static>(cx: &mut Context<T>, mut changed: impl FnMut(&mut T, &mut Context<T>) + 'static) -> Subscription {
-    cx.observe_global::<ClaudeUsage>(move |this, cx| changed(this, cx))
+/// How old the limits of an agent that has to be asked for them may get while it is on screen, in
+/// seconds. After each of its turns it is asked anyway.
+const LIMITS_AGE: u64 = 5 * 60;
+
+/// Whether `provider` has to be asked for its limits ([`ask_limits`]).
+pub fn limits_due(provider: Provider, cx: &App) -> bool {
+    if limits::source(provider) != LimitSource::Asked {
+        return false;
+    }
+    let known = cx.try_global::<ClaudeUsage>().and_then(|usage| usage.limits.get(&provider));
+    known.is_none_or(|known| !known.asking && now_unix().saturating_sub(known.asked_at) >= LIMITS_AGE)
+}
+
+/// Asks `provider` for its limits when that is due. What was known stays when it does not answer.
+pub fn ask_limits(provider: Provider, cx: &mut App) {
+    if !limits_due(provider, cx) {
+        return;
+    }
+    let known = cx.default_global::<ClaudeUsage>().limits.entry(provider).or_default();
+    known.asking = true;
+    known.asked_at = now_unix();
+    let answer = cx.background_spawn(async move { limits::read(provider) });
+    cx.spawn(async move |cx| {
+        let answer = answer.await;
+        cx.update(|cx| {
+            let known = cx.default_global::<ClaudeUsage>().limits.entry(provider).or_default();
+            known.asking = false;
+            match answer {
+                Ok(windows) => {
+                    known.windows = windows;
+                    known.heard_at = Some(now_unix());
+                    known.error = None;
+                    known.sort();
+                }
+                Err(e) => known.error = Some(e),
+            }
+            // A turn ended while it was being asked: what it answered may be from before that.
+            if known.asked_at == 0 {
+                ask_limits(provider, cx);
+            }
+        })
+    })
+    .detach();
+}
+
+/// `provider` used some of its limits: it is asked again, also when its session is not on screen,
+/// for the warning that a limit is almost reached.
+fn limits_changed(provider: Provider, cx: &mut App) {
+    if limits::source(provider) == LimitSource::Asked {
+        cx.default_global::<ClaudeUsage>().limits.entry(provider).or_default().asked_at = 0;
+        ask_limits(provider, cx);
+    }
+}
+
+/// Calls `changed` when new limits of an agent are known.
+pub fn observe_usage<T: 'static>(
+    window: &Window,
+    cx: &mut Context<T>,
+    changed: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
+) -> Subscription {
+    cx.observe_global_in::<ClaudeUsage>(window, changed)
 }
 
 /// One session in the shell's list of them.
@@ -189,8 +270,6 @@ pub struct ClaudePanel {
     history_open: bool,
     /// The search field and the keyboard selection of the history popover.
     history_list: HistoryList,
-    /// Whether the pointer is over the panel: the hide button fades in while it is.
-    hovered: bool,
     /// The model popover, which also holds the effort.
     model_open: bool,
     /// The older models are unfolded in that menu.
@@ -282,7 +361,6 @@ impl ClaudePanel {
             history_loading: false,
             history_open: false,
             history_list: HistoryList::new(window, cx),
-            hovered: false,
             model_open: false,
             older_models: false,
             provider_open: false,
@@ -640,6 +718,11 @@ impl ClaudePanel {
         let window = logic::context_window(context.model.as_deref(), &cx.try_global::<ClaudeUsage>()?.windows);
         let fraction = logic::fraction(context.tokens, window)?;
         Some((fraction, render::context_line(context, window, Some(fraction))))
+    }
+
+    /// The agent of the session whose tab is shown.
+    pub fn active_provider(&self) -> Option<Provider> {
+        self.sessions.get(self.active).map(|session| session.info.provider)
     }
 
     /// The key of the session whose tab is shown.

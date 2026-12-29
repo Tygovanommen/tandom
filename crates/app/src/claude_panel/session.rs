@@ -702,8 +702,8 @@ impl ClaudePanel {
                 if logic::login_needed(&message) {
                     session.attention = Some(logic::login_reason(session.info.provider));
                 }
-                let known = cx.try_global::<ClaudeUsage>().map(|usage| usage.limits.as_slice()).unwrap_or_default();
-                limit_hit = logic::limit_hit(&message, known, now_unix());
+                let known = usage_limits(session.info.provider, cx).windows;
+                limit_hit = logic::limit_hit(&message, &known, now_unix());
                 // A Claude Code too old for the model refuses it only once the turn is under
                 // way. Remember what it asked for, so the picker greys that model out from now
                 // on instead of letting it be chosen into the same error again.
@@ -728,6 +728,7 @@ impl ClaudePanel {
                 }
             }
             ClaudeEvent::Done { ok, denied_tools, .. } => {
+                limits_changed(session.info.provider, cx);
                 session.streaming = None;
                 session.agents.turn_ended(ok);
                 session.agents.turn_done();
@@ -795,21 +796,16 @@ impl ClaudePanel {
             }
             ClaudeEvent::OpenUrl(url) => opened.push(url),
             ClaudeEvent::RateLimits(windows) => {
-                let usage = cx.default_global::<ClaudeUsage>();
+                let known = cx.default_global::<ClaudeUsage>().limits.entry(session.info.provider).or_default();
                 // a later event may name fewer windows: keep the others
                 for window in windows {
-                    match usage.limits.iter_mut().find(|known| known.kind == window.kind) {
-                        Some(known) => *known = window,
-                        None => usage.limits.push(window),
+                    match known.windows.iter_mut().find(|other| other.kind == window.kind) {
+                        Some(other) => *other = window,
+                        None => known.windows.push(window),
                     }
                 }
-                let rank = |kind: &str| match kind {
-                    "five_hour" => 0,
-                    "seven_day" => 1,
-                    _ => 2,
-                };
-                usage.limits.sort_by_key(|w| rank(&w.kind));
-                usage.limits_at = now_unix();
+                known.sort();
+                known.heard_at = Some(now_unix());
             }
         }
         if let Some(url) = server {

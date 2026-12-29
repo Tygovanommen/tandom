@@ -25,7 +25,7 @@ use crate::{assets, ui};
 /// What a notification is about: where a click on it goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// The ticket folder.
+    /// The ticket folder; empty for [`Place::Window`].
     pub dir: PathBuf,
     pub place: Place,
 }
@@ -37,6 +37,8 @@ pub enum Place {
     Session(u64),
     /// The Commit view, whose message Claude wrote.
     Commit,
+    /// Just Tandom's window: it is about no ticket (a usage limit is almost reached).
+    Window,
 }
 
 /// What a notification shows.

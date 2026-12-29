@@ -331,6 +331,7 @@ fn main() {
                     with_shell(cx, move |shell, window, cx| match target.place {
                         notifications::Place::Session(session) => shell.show_claude_session(&target.dir, session, window, cx),
                         notifications::Place::Commit => shell.show_ticket_commit(&target.dir, window, cx),
+                        notifications::Place::Window => window.activate_window(),
                     });
                 });
             }

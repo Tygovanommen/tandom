@@ -96,6 +96,11 @@ pub struct AppState {
     /// keeps it in range.
     #[serde(deserialize_with = "lenient")]
     pub terminal_height: f32,
+    /// The usage limits the user was warned about as almost reached: per agent, the limit's
+    /// [`RateWindow::kind`](crate::agent::RateWindow::kind) and when it starts over (Unix
+    /// seconds, 0 when unknown), so that a restart does not warn again.
+    #[serde(deserialize_with = "lenient")]
+    pub limits_warned: BTreeMap<Provider, BTreeMap<String, u64>>,
 }
 
 /// App settings, stored in [`AppState`]. Fields missing from the file get their default.
@@ -412,6 +417,7 @@ impl Default for AppState {
             agentic_mode: false,
             terminal_open: false,
             terminal_height: AppState::DEFAULT_TERMINAL_HEIGHT,
+            limits_warned: BTreeMap::new(),
         }
     }
 }
@@ -832,6 +838,7 @@ mod tests {
         };
         state.rail = vec!["/p/chat".into(), "/p/acme".into()];
         state.folders = vec!["/elsewhere/notes".into()];
+        state.limits_warned = [(Provider::Codex, [("five_hour".to_string(), 1_797_542_400)].into())].into();
         save_to(&state, &file).unwrap();
         assert_eq!(load_from(&file), state);
         let text = std::fs::read_to_string(&file).unwrap();

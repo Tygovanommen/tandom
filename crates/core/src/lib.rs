@@ -36,6 +36,7 @@ pub mod files;
 mod fsutil;
 pub mod log;
 pub mod history;
+pub mod limits;
 pub mod links;
 pub mod local_history;
 pub mod dev_server;

@@ -39,21 +39,46 @@ pub fn openness(id: impl Into<ElementId>, open: bool, window: &mut Window, cx: &
 /// How long a control shown on hover (a panel's hide button) takes to fade in or out.
 pub const REVEAL: Duration = Duration::from_millis(140);
 
-/// The opacity of a control that shows only while the pointer is over its panel, as PhpStorm's
-/// tool window buttons: it fades to 1 while `hovered` and back to 0 after. Pair it with
-/// [`revealed`] so the control keeps its place (nothing moves) and cannot be clicked unseen.
-/// `id` must be unique in the window.
-pub fn reveal(id: impl Into<ElementId>, hovered: bool, window: &mut Window, cx: &mut App) -> f32 {
-    let target = if hovered { 1f32 } else { 0. };
-    if cx.reduce_motion() {
-        return target;
-    }
-    transition(id.into(), target, Transition::new(REVEAL).ease(ease_out_cubic), window, cx)
+/// Shows a panel's hide button only while the pointer is over that panel, with a short fade.
+/// The button keeps its place when hidden, so nothing moves, and cannot be clicked unseen.
+///
+/// The hover lives in the window's element state, not in the panel: it goes when the panel is
+/// hidden, so a panel closed with its own button does not come back with the button showing.
+pub struct PanelHover {
+    id: &'static str,
+    hovered: Entity<bool>,
 }
 
-/// `element` at the opacity [`reveal`] gave; fully faded it is hidden (it keeps its space).
-pub fn revealed<E: Styled>(element: E, opacity: f32) -> E {
-    if opacity <= 0. { element.invisible() } else { element.opacity(opacity) }
+impl PanelHover {
+    /// Call it while rendering the panel; `id` must be unique in the panel.
+    pub fn new(id: &'static str, window: &mut Window, cx: &mut App) -> Self {
+        PanelHover { id, hovered: window.use_keyed_state(id, cx, |_, _| false) }
+    }
+
+    /// `panel` (its outermost element), watched for the pointer.
+    pub fn track<E: StatefulInteractiveElement>(&self, panel: E) -> E {
+        let state = self.hovered.clone();
+        panel.on_hover(move |hovered, _, cx| {
+            state.update(cx, |state, cx| {
+                if *state != *hovered {
+                    *state = *hovered;
+                    cx.notify();
+                }
+            })
+        })
+    }
+
+    /// `button` as visible as it is in this frame.
+    pub fn reveal<E: Styled>(&self, button: E, window: &mut Window, cx: &mut App) -> E {
+        let target = if *self.hovered.read(cx) { 1f32 } else { 0. };
+        let opacity = if cx.reduce_motion() {
+            target
+        } else {
+            let id = ElementId::from((self.id, 1usize));
+            transition(id, target, Transition::new(REVEAL).ease(ease_out_cubic), window, cx)
+        };
+        if opacity <= 0. { button.invisible() } else { button.opacity(opacity) }
+    }
 }
 
 /// A disclosure chevron that turns from pointing right (closed) to pointing down (open).
@@ -320,5 +345,66 @@ impl PanelSlide {
         )
         .absolute()
         .size_full()
+    }
+}
+
+/// Needs GPUI's test windows: `cargo test -p tandom --features driver panel_hover`.
+#[cfg(all(test, feature = "driver"))]
+mod panel_hover {
+    use gpui_kit::{
+        div, point, px, Context, InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Pixels, Point, Render, Styled as _,
+        TestAppContext, VisualTestContext, Window,
+    };
+
+    use super::PanelHover;
+
+    /// A window with a panel in its left 100 pixels.
+    struct Host {
+        open: bool,
+        hovered: bool,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.hovered = false;
+            let panel = self.open.then(|| {
+                let hover = PanelHover::new("panel-hover", window, cx);
+                self.hovered = *hover.hovered.read(cx);
+                let button = hover.reveal(div(), window, cx);
+                // A child over all of it, as the lists and the terminal in the real panels.
+                hover.track(div().id("panel")).w(px(100.)).h_full().child(div().id("list").size_full()).child(button)
+            });
+            div().size_full().children(panel)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn follows_the_pointer_and_is_forgotten_with_the_panel(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::component::init);
+        let window = cx.add_window(|_, _| Host { open: true, hovered: false });
+        let host = window.root(cx).unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let (inside, outside): (Point<Pixels>, Point<Pixels>) = (point(px(50.), px(50.)), point(px(150.), px(50.)));
+        let go = |to, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(to, None, Modifiers::default());
+            cx.run_until_parked();
+            host.read_with(cx, |host, _| host.hovered)
+        };
+        let set_open = |open, cx: &mut VisualTestContext| {
+            host.update(cx, |host, cx| {
+                host.open = open;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        assert!(!go(outside, cx));
+        assert!(go(inside, cx));
+        assert!(!go(outside, cx));
+
+        assert!(go(inside, cx));
+        set_open(false, cx);
+        go(outside, cx);
+        set_open(true, cx);
+        assert!(!host.read_with(cx, |host, _| host.hovered), "reopened with the pointer elsewhere");
     }
 }

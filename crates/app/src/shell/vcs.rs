@@ -701,9 +701,9 @@ impl Shell {
     /// The local changes of a changed file (Commit view, Show changes).
     pub(super) fn open_change(&mut self, repo: RepoRoot, file: FileChange, window: &mut Window, cx: &mut Context<Self>) {
         if file.path.ends_with('/') {
-            // A new folder: its files are listed separately once git sees them one by one.
+            // Only a clone in the checkout, or a folder with too many new files to list them.
             let about = self.active.clone();
-            let text = format!("{} is a new folder; open its files from the Files view.", file.path);
+            let text = format!("{} is listed as one folder: it has very many new files or is a git repository of its own. Open its files from the Files view.", file.path);
             self.push_card(about.as_deref(), "Diff", &text, Tone::Info, None, cx);
             return;
         }

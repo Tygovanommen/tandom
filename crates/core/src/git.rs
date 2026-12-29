@@ -337,6 +337,9 @@ pub fn changed_lines(dir: &Path, files: &[FileChange]) -> std::collections::Hash
     lines
 }
 
+/// A new folder with more files than this is listed as one entry.
+const MAX_LISTED: usize = 1000;
+
 impl RepoStatus {
     pub fn error(msg: impl Into<String>) -> Self {
         RepoStatus { error: Some(msg.into()), ..Default::default() }
@@ -348,9 +351,46 @@ impl RepoStatus {
             return Self::error(st.message());
         }
         let mut parsed = Self::parse_z(&st.stdout);
+        parsed.list_new_folders(dir, MAX_LISTED);
         parsed.in_progress = crate::conflicts::state(dir);
         parsed.unpushed = unpushed(dir, parsed.oid.as_deref());
         parsed
+    }
+
+    /// Git gives a new folder as one entry (`dir/`): puts the files in it in its place, so each
+    /// can be seen, ticked and compared on its own. A folder with more than `limit` new files (a
+    /// `node_modules` that is not ignored) stays one entry, and so does a clone inside the checkout.
+    fn list_new_folders(&mut self, dir: &Path, limit: usize) {
+        let is_folder = |file: &FileChange| file.kind == "?" && file.path.ends_with('/');
+        let mut args = vec!["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--"];
+        let options = args.len();
+        args.extend(self.files.iter().filter(|file| is_folder(file)).map(|file| file.path.as_str()));
+        if args.len() == options {
+            return;
+        }
+        let listed = run(dir, &args);
+        if !listed.ok() {
+            return;
+        }
+        let mut inside: std::collections::HashMap<&str, Vec<&str>> = args[options..].iter().map(|folder| (*folder, Vec::new())).collect();
+        for path in listed.stdout.split('\0').filter(|path| !path.is_empty()) {
+            // the new folder is one of the folders the path is in
+            let folder = path.match_indices('/').map(|(at, _)| &path[..=at]).find(|folder| inside.contains_key(folder));
+            if let Some(paths) = folder.and_then(|folder| inside.get_mut(folder)) {
+                paths.push(path);
+            }
+        }
+        let mut files = Vec::new();
+        for file in &self.files {
+            match inside.get(file.path.as_str()).filter(|paths| is_folder(file) && !paths.is_empty() && paths.len() <= limit) {
+                Some(paths) => files.extend(
+                    paths.iter().filter(|path| !is_metadata(path)).map(|path| FileChange { path: path.to_string(), ..file.clone() }),
+                ),
+                None => files.push(file.clone()),
+            }
+        }
+        self.changed = files.len() as u32;
+        self.files = files;
     }
 
     /// Parses `git status --porcelain=v2 --branch -z` output.
@@ -567,6 +607,33 @@ mod tests {
             paths,
             vec![("src/app.php", "M", false), ("new.php", "A", true), ("renamed.php", "R", true), ("notes.txt", "?", false)]
         );
+    }
+
+    #[test]
+    fn files_in_a_new_folder_are_listed_one_by_one() {
+        use crate::test_support::{commit_all, init_repo, write};
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        init_repo(&work, "main");
+        write(&work.join(".gitignore"), "*.log\n");
+        commit_all(&work, "one");
+        for file in ["new [dir]/a b.txt", "new [dir]/sub/é.txt", "new [dir]/x.log", "new [dir]/.DS_Store", "top.txt"] {
+            write(&work.join(file), "x\n");
+        }
+        // a clone in the checkout is not looked into
+        init_repo(&work.join("tools/clone"), "main");
+        write(&work.join("tools/clone/c.txt"), "c\n");
+        commit_all(&work.join("tools/clone"), "c");
+        let paths = |status: &RepoStatus| status.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+
+        let status = RepoStatus::read(&work);
+        assert_eq!(paths(&status), ["new [dir]/a b.txt", "new [dir]/sub/é.txt", "tools/clone/", "top.txt"]);
+        assert!(status.changed == 4 && status.files.iter().all(|f| f.kind == "?" && !f.staged));
+
+        // too many files: the folder stays one entry
+        let mut status = RepoStatus::parse_z("? new [dir]/\0? top.txt\0");
+        status.list_new_folders(&work, 2);
+        assert_eq!(paths(&status), ["new [dir]/", "top.txt"]);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! popovers. The items of a conversation are drawn in `transcript.rs`.
 
 use crate::access::{self, Explained as _};
+use crate::collapse::PanelHover;
 use super::*;
 
 /// How wide the conversation and input get in agentic (wide) mode: narrower than the content
@@ -40,14 +41,8 @@ impl Render for ClaudePanel {
                 (conversation, Some(input))
             }
         };
-        v_flex()
-            .id("claude-panel")
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if this.hovered != *hovered {
-                    this.hovered = *hovered;
-                    cx.notify();
-                }
-            }))
+        PanelHover::new(HOVER, window, cx)
+            .track(v_flex().id("claude-panel"))
             .size_full()
             .min_w_0()
             // Its own background, so it must round like the island it sits in (the island's
@@ -106,12 +101,14 @@ pub(super) fn popover_surface(name: &'static str, opened: u64, content: impl Int
     motion::enter_popover(surface, (name, opened as usize), popover_rise(), cx)
 }
 
+/// The panel's [`PanelHover`].
+const HOVER: &str = "claude-panel-hover";
+
 impl ClaudePanel {
     /// Hides the panel. As in PhpStorm, the button only shows while the pointer is over the
     /// panel; it keeps its place when hidden, so nothing moves when it appears. Agentic (wide)
     /// mode has none: there is nothing to show in the conversation's place.
     fn render_hide(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reveal = crate::collapse::reveal("claude-hide-reveal", self.hovered, window, cx);
         let hide_button = ghost("claude-hide", theme::tab_height(), false)
             .w(theme::tab_height())
             .px_0()
@@ -120,7 +117,7 @@ impl ClaudePanel {
             .aria_label("Hide the conversation")
             .explain("Hide")
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ClaudePanelEvent::Hide)));
-        crate::collapse::revealed(hide_button, reveal)
+        PanelHover::new(HOVER, window, cx).reveal(hide_button, window, cx)
     }
 
     /// "New session in this tab", at the right end of the tabs or the title.
@@ -1609,7 +1606,10 @@ pub(super) fn context_line(context: &ContextFill, window: Option<u64>, fraction:
 /// A thin bar filled to `fraction`: grey, amber when it gets full, red when it is nearly full.
 /// Not in the accent colour, which may itself be amber.
 pub(crate) fn meter(fraction: f64, width: impl Into<Length>) -> Div {
-    let fill = level_color(fraction, theme::text_soft());
+    bar(fraction, width, level_color(fraction, theme::text_soft()))
+}
+
+fn bar(fraction: f64, width: impl Into<Length>, fill: Hsla) -> Div {
     div()
         .w(width.into())
         .h(px(4.))
@@ -1641,14 +1641,23 @@ pub(super) fn status_of(session: &Session) -> ui::Status {
     }
 }
 
-/// The two circles of the usage limits: the 5 hours around the week. The week's circle shows the
-/// fullest one, as a model can have a weekly limit of its own.
+/// `normal`, or orange / red once a usage limit is nearly used up.
+fn limit_color(used: f64, normal: Hsla) -> Hsla {
+    match logic::limit_level(used) {
+        logic::Level::Normal => normal,
+        logic::Level::Warning => theme::limit_orange(),
+        logic::Level::Critical => theme::limit_red(),
+    }
+}
+
+/// The two circles of the usage limits: the 5 hours around the week (or month). A circle shows
+/// the fullest one, as a model can have a limit of its own.
 pub(crate) fn limit_rings(limits: &[RateWindow], size: Pixels) -> ui::Rings {
-    let part = |prefix: &str| {
-        let used = limits.iter().filter(|w| w.kind.starts_with(prefix)).filter_map(|w| w.utilization).reduce(f64::max).unwrap_or(0.);
-        (used, level_color(used, theme::text()))
+    let part = |ring: usize| {
+        let used = limits.iter().filter(|w| logic::limit_ring(&w.kind) == Some(ring)).filter_map(|w| w.utilization).reduce(f64::max).unwrap_or(0.);
+        (used, limit_color(used, theme::text()))
     };
-    ui::rings("limit-rings", [part("five_hour"), part("seven_day")], size)
+    ui::rings("limit-rings", [part(0), part(1)], size)
 }
 
 /// The usage limits, one under the other: which circle it is, how much is used and left, and
@@ -1658,11 +1667,7 @@ pub(crate) fn limit_rows(limits: &[RateWindow]) -> Vec<Div> {
     let row = |(ix, window): (usize, &RateWindow)| {
         let used = window.utilization;
         let (on, off) = ((1., theme::text()), (0., theme::muted()));
-        let circle = match window.kind.as_str() {
-            "five_hour" => Some([on, off]),
-            kind if kind.starts_with("seven_day") => Some([off, on]),
-            _ => None,
-        };
+        let circle = logic::limit_ring(&window.kind).map(|ring| if ring == 0 { [on, off] } else { [off, on] });
         let left = match window.status.as_deref() {
             Some("rejected") => Some("Limit reached".to_string()),
             _ => used.map(|u| format!("{} left", logic::percent_left(u))),
@@ -1677,11 +1682,11 @@ pub(crate) fn limit_rows(limits: &[RateWindow]) -> Vec<Div> {
                     .children(circle.map(|parts| ui::rings(ui::eid("limit-mark", ix), parts, px(14.))))
                     .child(div().flex_1().min_w_0().truncate().child(logic::limit_label(&window.kind)))
                     .children(used.map(|u| {
-                        let color = level_color(u, theme::text());
+                        let color = limit_color(u, theme::text());
                         div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(color).child(format!("{} used", logic::percent(u)))
                     })),
             )
-            .children(used.map(|u| meter(u, relative(1.))))
+            .children(used.map(|u| bar(u, relative(1.), limit_color(u, theme::text_soft()))))
             .child(
                 h_flex()
                     .justify_between()

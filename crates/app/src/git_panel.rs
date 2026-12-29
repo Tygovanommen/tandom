@@ -6,6 +6,8 @@
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::access::Explained as _;
+use crate::collapse::PanelHover;
 use crate::theme::px;
 use crate::git_log::GitLogView;
 use crate::{assets, theme, ui};
@@ -81,7 +83,11 @@ impl GitPanel {
         cx.notify();
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, hover: &PanelHover, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hide = ui::tool_button("git-panel-hide", assets::ICON_MINUS)
+            .aria_label("Hide the Git log")
+            .explain("Hide")
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(GitPanelEvent::Hide)));
         let accent = theme::active_accent(cx).color();
         let tabs = self.logs.iter().enumerate().map(|(ix, tab)| {
             let active = ix == self.active;
@@ -151,15 +157,13 @@ impl GitPanel {
             .child(div().id("git-log-tabs").h_full().flex().items_center().gap(px(2.)).min_w_0().overflow_x_scroll().track_scroll(&self.tab_scroll).children(tabs))
             .child(div().flex_1())
             .children(self.logs.get(self.active).map(|tab| tab.view.update(cx, |log, cx| log.render_refresh(cx).into_any_element())))
-            .child(
-                ui::tool_button("git-panel-hide", assets::ICON_MINUS).aria_label("Hide the Git log")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(GitPanelEvent::Hide))),
-            )
+            .child(hover.reveal(hide, window, cx))
     }
 }
 
 impl Render for GitPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover = PanelHover::new("git-panel-hover", window, cx);
         let body = match self.logs.get(self.active) {
             Some(tab) => div().flex_1().min_h_0().child(tab.view.clone()).into_any_element(),
             None => div()
@@ -171,6 +175,6 @@ impl Render for GitPanel {
                 .child("No Git Log open. Right-click a file or folder in the tree for its Git History.")
                 .into_any_element(),
         };
-        div().size_full().flex().flex_col().child(self.render_header(cx)).child(body)
+        hover.track(div().id("git-panel")).size_full().flex().flex_col().child(self.render_header(&hover, window, cx)).child(body)
     }
 }

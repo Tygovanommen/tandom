@@ -44,6 +44,10 @@ pub const AMBER_TEXT: u32 = 0xf0b95a;
 pub const ON_ACCENT: u32 = 0x1a1305;
 pub const RED_TEXT: u32 = 0xf08a80;
 pub const RED: u32 = 0xd9695f;
+/// A usage limit that is nearly used up, and one that is (almost) gone. Further apart than the
+/// amber and red of texts: in the small circles of the title bar they have to differ at a glance.
+pub const LIMIT_ORANGE: u32 = 0xf28c38;
+pub const LIMIT_RED: u32 = 0xf2554a;
 pub const WHITE: u32 = 0xffffff;
 pub const SCROLL_THUMB: u32 = 0x43454a;
 pub const SCROLL_THUMB_HOVER: u32 = 0x55585e;
@@ -235,6 +239,12 @@ pub fn amber_text() -> Hsla {
 }
 pub fn red_text() -> Hsla {
     hsla(RED_TEXT)
+}
+pub fn limit_orange() -> Hsla {
+    hsla(LIMIT_ORANGE)
+}
+pub fn limit_red() -> Hsla {
+    hsla(LIMIT_RED)
 }
 pub fn white() -> Hsla {
     hsla(WHITE)

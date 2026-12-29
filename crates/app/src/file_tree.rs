@@ -486,7 +486,7 @@ pub enum Change {
 #[derive(Debug, Default)]
 pub struct Changes {
     files: HashMap<PathBuf, Change>,
-    /// Untracked folders: git reports them as one entry, everything inside is new.
+    /// Untracked folders that are listed as one entry: everything inside is new.
     added_dirs: Vec<PathBuf>,
 }
 

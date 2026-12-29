@@ -311,7 +311,8 @@ pub enum ClaudeEvent {
     /// its `Done`.
     ContextWindow { model: String, tokens: u64 },
     /// The account's usage limits as the CLI last heard them from the API (its
-    /// `rate_limit_event`). Only sent when it names at least one window.
+    /// `rate_limit_event`). Only sent when it names at least one window, and only by Claude Code;
+    /// the other agents are asked, see [`crate::limits`].
     RateLimits(Vec<RateWindow>),
     /// A subagent started (an `Agent`/`Task` call; the CLI's `system`/`task_started` line with
     /// `task_type` `local_agent`). `task_id` names it in the events that follow. `description`
@@ -368,7 +369,8 @@ pub enum AgentOutcome {
 /// One usage limit of the account, e.g. the five-hour or the weekly one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RateWindow {
-    /// The CLI's name: `five_hour`, `seven_day`, or another one (e.g. `seven_day_opus`).
+    /// The CLI's name: `five_hour`, `seven_day`, or another one (e.g. `seven_day_opus`). The same
+    /// names, and `month`, for the other agents (see [`crate::limits`]).
     pub kind: String,
     /// How much of it is used, 0.0 to 1.0; `None` when not reported.
     pub utilization: Option<f64>,

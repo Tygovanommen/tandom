@@ -166,7 +166,7 @@ pub const ICON_CLASS: &str = "icons/box.svg";
 pub const ICON_MORE: &str = "icons/more.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";
 // Bundled with gpui-kit's default Lucide set, not embedded here: served by the fallback in `load`.
-pub const ICON_PANEL_LEFT: &str = "icons/panel-left.svg";
+pub const ICON_PANEL_LEFT_CLOSE: &str = "icons/panel-left-close.svg";
 pub const ICON_PANEL_RIGHT_OPEN: &str = "icons/panel-right-open.svg";
 pub const ICON_PANEL_RIGHT_CLOSE: &str = "icons/panel-right-close.svg";
 #[cfg(target_os = "macos")] // only the browser panel uses it

@@ -27,7 +27,6 @@
 //! - **Merge conflicts**: [`git_in_progress`] ([`InProgress`], [`ConflictFile`]),
 //!   [`git_conflict_versions`], [`git_accept_side`], [`git_resolve_file`],
 //!   [`git_finish_operation`], [`git_abort_operation`]; the merge window's [`Merge`].
-//! - **Notifications**: [`notify_native`].
 //! - **Claude and Codex**: [`ClaudeSession`] (`start`, `send`, `stop`, `set_model`, `model`,
 //!   `set_effort`, `effort`, `set_permission_mode`, `permission_mode`, `session_id`) runs the
 //!   CLI of the [`Provider`] in [`ClaudeOptions::provider`]; [`ClaudeOptions`],
@@ -801,16 +800,6 @@ pub fn generate_commit_message(
     system_prompt: &str,
 ) -> Result<String, String> {
     crate::commit_message::generate(repos, amend, connection, provider, system_prompt)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Notifications
-// ---------------------------------------------------------------------------------------------
-
-/// Shows a notification of the operating system (macOS `osascript`, Linux
-/// `notify-send`) without waiting for it. Never fails: without a notifier nothing is shown.
-pub fn notify_native(title: &str, body: &str) {
-    crate::notify::send(title, body)
 }
 
 // ---------------------------------------------------------------------------------------------

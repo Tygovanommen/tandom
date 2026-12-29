@@ -110,7 +110,8 @@ pub struct UiSettings {
     pub ui_zoom: f32,
     /// Show a card inside the window when Claude finishes or needs the user.
     pub notify_in_app: bool,
-    /// Show a notification of the operating system when the window is not active.
+    /// Show Tandom's own desktop notification (a small window at the top right of the screen)
+    /// when the window is not active. Not one of the operating system, whatever the name says.
     pub notify_native: bool,
     /// Skip the fade and slide animations.
     pub reduce_motion: bool,

@@ -98,7 +98,7 @@ pub enum ClaudePanelEvent {
     /// Claude finished a turn that used tools: files and git state may have changed, refresh them.
     FilesTouched,
     /// A turn ended (answer complete, error, or stopped by the user). The shell uses it for the
-    /// sound, the notification card, the dot on the workspace badge and the native notification.
+    /// sound, the notification card, the dot on the workspace badge and the desktop notification.
     /// `session` is the key of the session (see [`ClaudePanel::active_session_key`]); `seconds`
     /// is how long the turn took; `stopped` is true when the user pressed Stop. `attention` says
     /// why Claude cannot continue without the user (a tool was denied for lack of permission, or
@@ -120,7 +120,7 @@ pub enum ClaudePanelEvent {
     },
     /// A tool call is waiting, mid-turn, for the user to allow or deny it (the card above the
     /// input asks). The shell notifies as it does for a turn that needs the user — the sticky
-    /// card and the native notification — so it is noticed when the session is not in view.
+    /// card and the desktop notification — so it is noticed when the session is not in view.
     /// `session` is the session's key; `summary` is the one-line action ("Run npm install",
     /// "Edit src/foo.rs"); `provider` names the agent in the texts.
     NeedsPermission {

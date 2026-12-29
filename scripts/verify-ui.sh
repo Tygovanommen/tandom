@@ -12,10 +12,8 @@ home="$work/home"
 shots="$PWD/target/ui-shots"
 sock=/tmp/ws.sock
 failed=0
-# Round 2: the app reads Claude panel events to inject from this file (Ctrl+Alt+Shift+F9), and a
-# stand-in notify-send on the PATH records what a native notification would have shown.
+# Round 2: the app reads Claude panel events to inject from this file (Ctrl+Alt+Shift+F9).
 export WS_DEBUG_INJECT="$work/inject.txt"
-export PATH="$work/bin:$PATH"
 # The Claude panel talks to the stand-in CLI (for the background tasks dropdown).
 export WS_CLAUDE_CLI="$PWD/scripts/fake-claude.sh" FAKE_CLAUDE_LOG="$work/fake-claude" FAKE_CLAUDE_AGENT_SECONDS=30
 
@@ -50,11 +48,10 @@ main_fingerprint() {
 }
 
 stop
-rm -rf "$work"; mkdir -p "$work/bin" "$home" "$shots"
+rm -rf "$work"; mkdir -p "$home" "$shots"
 scripts/make-fixture.sh "$projects" >/dev/null 2>&1
 # The app commits as the user: git needs an identity in the temp HOME.
 printf '[user]\n\tname = Verify User\n\temail = verify@example.com\n' > "$home/.gitconfig"
-printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s"\n' "$work/notify.log" > "$work/bin/notify-send"; chmod +x "$work/bin/notify-send"
 state="$home/.config/tandom/state.json"
 ui="$home/.config/tandom/ui-state.txt"
 t="$projects/acme/LOGIN-42"
@@ -289,7 +286,7 @@ check "a turn the user stopped gives no card and no dot" bash -c "$(declare -f h
 printf 'finished\t%s\tLogin "endpoint"\tok\n' "$t" > "$WS_DEBUG_INJECT"
 unfocus
 d 'key ctrl-alt-shift-f9' 'wait 1500'
-check "with the window not active a native notification is sent (stand-in notify-send)" grep -q 'Claude finished acme · LOGIN-42 · Login "endpoint"' "$work/notify.log"
+check "with the window not active there is no card in it" bash -c "$(declare -f has); sock=$sock; ! has id:card-0"
 focus
 printf 'attention\t%s\tLogin endpoint\tBash needs permission\n' "$t" > "$WS_DEBUG_INJECT"
 d 'wait 1500' 'key ctrl-alt-shift-f9' 'wait 7000' "shot $shots/r2-needs-attention.png"

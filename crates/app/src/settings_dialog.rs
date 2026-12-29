@@ -8,7 +8,7 @@
 //! (`keys_page.rs`), Workspaces (the projects folder, and the
 //! open workspace's repos with a button to the Edit workspace dialog), Git accounts (signing in to
 //! GitHub, GitLab and Bitbucket),
-//! Notifications (cards, system notifications, sounds), Extensions (`extensions_page.rs`: a catalog of add-ons for the browser tabs, and Jira, which has a subpage
+//! Notifications (cards, desktop notifications, sounds), Extensions (`extensions_page.rs`: a catalog of add-ons for the browser tabs, and Jira, which has a subpage
 //! once it is installed: `jira_page.rs`), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: its CLI's version with an Update
 //! button, sign-in and what a new session starts with; dev servers) with its subpages below it, shown and hidden with the chevron in its row: Instructions (sent along with
@@ -262,7 +262,7 @@ impl Page {
             Page::Extensions => &["Browser", "Marketplace", "Add-ons", "plugins"],
             Page::Notifications => &[
                 "Cards in the window",
-                "System notifications",
+                "Desktop notifications",
                 "Sounds",
                 "Choose a sound",
                 "Your own sounds",
@@ -1833,7 +1833,7 @@ impl SettingsDialog {
                     self.ui_switch(
                         "settings-notify-native",
                         self.settings.notify_native,
-                        "System notifications",
+                        "Desktop notifications",
                         "While you are in another app.",
                         |s| s.notify_native = !s.notify_native,
                         cx,

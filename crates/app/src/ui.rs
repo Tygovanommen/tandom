@@ -11,6 +11,7 @@ use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::component::plot::shape::{Arc, ArcData};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::{Selectable, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -332,6 +333,92 @@ pub fn eid(name: &str, ix: usize) -> ElementId {
 /// A single-colour glyph from `assets/icons/`.
 pub fn glyph(path: &'static str, size: Pixels, color: Hsla) -> Svg {
     svg().path(path).size(size).flex_none().text_color(color)
+}
+
+/// How long a Copy button shows that it copied after a click.
+const COPIED_FOR: Duration = Duration::from_millis(1500);
+
+/// The "Copied" feedback of one Copy button, kept with `use_keyed_state`.
+#[derive(Default)]
+pub struct CopyFeedback {
+    shown: bool,
+    /// Counts clicks, so the clear of an earlier click does not cut a later one short.
+    click: u64,
+}
+
+impl CopyFeedback {
+    /// Whether to show it now, and the number of clicks so far (to replay an animation).
+    pub fn state(&self) -> (bool, u64) {
+        (self.shown, self.click)
+    }
+
+    /// Puts `text` on the clipboard and shows the feedback for a moment.
+    pub fn copy(feedback: &Entity<Self>, text: String, cx: &mut App) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        feedback.update(cx, |state, cx| {
+            state.shown = true;
+            state.click += 1;
+            let click = state.click;
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COPIED_FOR).await;
+                let _ = this.update(cx, |state, cx| {
+                    if state.click == click {
+                        state.shown = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        });
+    }
+}
+
+/// How a code block in rendered Markdown looks, with room above the code for its language and
+/// buttons, which otherwise cover the end of the first line where it is narrow.
+pub fn block_style() -> TextViewStyle {
+    TextViewStyle {
+        code_block: StyleRefinement::default().pt(px(34.)).bg(theme::input_bg()).border_1().border_color(theme::border()).rounded(px(7.)),
+        ..TextViewStyle::default()
+    }
+}
+
+/// A button in the top right corner of a code block.
+pub fn block_button(id: ElementId) -> Press {
+    clickable(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .h(px(22.))
+        .px(px(6.))
+        .rounded(theme::radius_row())
+        .cursor_pointer()
+        .text_size(theme::font_tiny())
+        .text_color(theme::text_soft())
+        .hover(|s| s.bg(theme::border_input()).text_color(theme::text()))
+}
+
+/// The Copy button of a code block. `key` keeps its "Copied" feedback: unique in the window.
+pub fn copy_block_button(id: ElementId, key: String, code: String, window: &mut Window, cx: &mut App) -> Press {
+    let feedback = window.use_keyed_state(SharedString::from(key), cx, |_, _| CopyFeedback::default());
+    let (copied, clicks) = feedback.read(cx).state();
+    let button = block_button(id).aria_label("Copy this block").on_click(move |_, _, cx| CopyFeedback::copy(&feedback, code.clone(), cx));
+    if copied {
+        button.child(pop_in(
+            // A new id per click replays the animation on a repeat click.
+            eid("md-copied", clicks as usize),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_color(theme::green_text())
+                .child(glyph(assets::ICON_CHECK, px(12.), theme::green_text()))
+                .child("Copied"),
+        ))
+    } else {
+        button.child(glyph(assets::ICON_COPY, px(12.), theme::muted()))
+    }
 }
 
 /// What a session, a check or a pull request is doing. Each has a shape of its own, so that it

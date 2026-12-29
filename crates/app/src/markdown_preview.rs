@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::base::text::CodeBlock;
-use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::markdown::{self, FencedBlock};
@@ -24,17 +24,6 @@ pub const PREVIEW_DELAY: Duration = Duration::from_millis(150);
 /// The widest the text gets, narrow enough to read, and the least room on either side of it.
 const COLUMN_WIDTH: f32 = 620.;
 const COLUMN_MARGIN: f32 = 20.;
-
-/// How long a code block's Copy button reads "Copied" after a click.
-const COPIED_FOR: Duration = Duration::from_millis(1500);
-
-/// The "Copied" feedback of one code block's Copy button.
-#[derive(Default)]
-struct CopyFeedback {
-    shown: bool,
-    /// Counts clicks, so the clear of an earlier click does not cut a later one short.
-    click: u64,
-}
 
 /// How a Markdown tab is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,9 +216,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
     let copy_scope = file.to_string_lossy().into_owned();
     let link_base = base.clone();
     let image_base = base;
-    // Room above the code for the language, Copy and Run, which otherwise cover the end of the
-    // first line in a narrow preview.
-    let style = TextViewStyle { code_block: StyleRefinement::default().pt(px(34.)).bg(theme::input_bg()).border_1().border_color(theme::border()).rounded(px(7.)), ..TextViewStyle::default() };
+    let style = ui::block_style();
     let view = TextView::new(&doc.state)
         .style(style)
         .scrollable(true)
@@ -242,21 +229,6 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
             let code = block.code().to_string();
             let hidden = markdown::is_runnable(&lang) && markdown::has_hidden_characters(&code);
             let runnable = markdown::is_runnable(&lang) && !hidden;
-            let copy_code = code.clone();
-            let action_button = |id: ElementId| {
-                ui::clickable(id)
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.))
-                    .h(px(22.))
-                    .px(px(6.))
-                    .rounded(theme::radius_row())
-                    .cursor_pointer()
-                    .text_size(theme::font_tiny())
-                    .text_color(theme::text_soft())
-                    .hover(|s| s.bg(theme::border_input()).text_color(theme::text()))
-            };
             div()
                 .flex()
                 .items_center()
@@ -269,42 +241,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                         (Some((ix, _)), _) => format!("md-copied:{copy_scope}:{ix}"),
                         (None, span) => format!("md-copied:{copy_scope}:@{}", span.map(|s| s.start).unwrap_or(0)),
                     };
-                    let feedback = window.use_keyed_state(SharedString::from(key), cx, |_, _| CopyFeedback::default());
-                    let (copied, clicks) = (feedback.read(cx).shown, feedback.read(cx).click);
-                    let button = action_button(ui::eid("md-copy", ix)).aria_label("Copy this block").on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
-                        feedback.update(cx, |state, cx| {
-                            state.shown = true;
-                            state.click += 1;
-                            let click = state.click;
-                            cx.notify();
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(COPIED_FOR).await;
-                                let _ = this.update(cx, |state, cx| {
-                                    if state.click == click {
-                                        state.shown = false;
-                                        cx.notify();
-                                    }
-                                });
-                            })
-                            .detach();
-                        });
-                    });
-                    if copied {
-                        button.child(ui::pop_in(
-                            // A new id per click replays the animation on a repeat click.
-                            ui::eid("md-copied", clicks as usize),
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_color(theme::green_text())
-                                .child(ui::glyph(assets::ICON_CHECK, px(12.), theme::green_text()))
-                                .child("Copied"),
-                        ))
-                    } else {
-                        button.child(ui::glyph(assets::ICON_COPY, px(12.), theme::muted()))
-                    }
+                    ui::copy_block_button(ui::eid("md-copy", ix), key, code.clone(), window, cx)
                 })
                 // A shell block that holds characters the preview does not show: no Run button.
                 .when(hidden, |row| {
@@ -316,7 +253,7 @@ pub fn preview(doc: &MarkdownDoc, file: &Path, actions: async_channel::Sender<Pr
                     let title = run_title(&file, heading.as_deref());
                     let commands = markdown::commands(&lang, &code);
                     row.child(
-                        action_button(ui::eid("md-run", ix))
+                        ui::block_button(ui::eid("md-run", ix))
                             .px(px(10.))
                             .bg(theme::border_input())
                             .font_weight(FontWeight::MEDIUM)

@@ -38,9 +38,27 @@ pub(super) fn render_item(
                         panel.update(cx, |this, cx| this.toggle_user(key, ix, cx)).ok();
                     })
             });
-            v_flex()
+            // Copies the whole prompt, also when it is folded; shows while the mouse is on the row.
+            let copy = (!text.is_empty()).then(|| {
+                let feedback = window.use_keyed_state(item_id("-copied"), cx, |_, _| ui::CopyFeedback::default());
+                let (copied, _) = feedback.read(cx).state();
+                let text = text.to_string();
+                let (icon, colour) = if copied { (assets::ICON_CHECK, theme::green_text()) } else { (assets::ICON_COPY, theme::text_soft()) };
+                ui::press(item_id("-copy"), h_flex())
+                    .flex_none()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|button| button.bg(theme::hover()))
+                    .when(!copied, |button| button.invisible().group_hover("claude-prompt", |button| button.visible()))
+                    .explain(if copied { "Copied" } else { "Copy prompt" })
+                    .child(ui::glyph(icon, px(13.), colour))
+                    .on_click(move |_, _, cx| ui::CopyFeedback::copy(&feedback, text.clone(), cx))
+            });
+            let bubble = v_flex()
             .max_w(relative(0.84))
-            .self_end()
+            .min_w_0()
             .px(px(12.))
             .py(px(8.))
             .gap_1()
@@ -82,13 +100,22 @@ pub(super) fn render_item(
                                 })
                         })),
                 )
-            })
-            .into_any_element()
+            });
+            h_flex()
+                .group("claude-prompt")
+                .w_full()
+                .justify_end()
+                .items_end()
+                .gap(px(4.))
+                .children(copy)
+                .child(bubble)
+                .into_any_element()
         }
         Item::Assistant(block) => {
             let panel = panel.clone();
             let (menu_panel, menu_block) = (panel.clone(), block.clone());
             let link_block = block.clone();
+            let copied_key = item_id("-block-copied");
             // The menu of an answer opens when the right button comes up, not when it goes down
             // as elsewhere: a link learns it was right-clicked then (and the menu, once open,
             // would cover it).
@@ -101,7 +128,23 @@ pub(super) fn render_item(
                     let block = Some(menu_block.clone());
                     menu_panel.update(cx, |this, cx| this.open_chat_menu(event.position, block, None, window, cx)).ok();
                 })
-                .child(TextView::new(block).selectable(true).stream_fade(!motion::reduced(cx)).on_link_click(
+                .child(TextView::new(block).style(ui::block_style()).selectable(true).stream_fade(!motion::reduced(cx)).code_block_actions(
+                    // the language and Copy, in the top right of each code block
+                    move |code, window, cx| {
+                        let start = code.span.map_or(0, |span| span.start);
+                        let lang = code.lang().filter(|lang| !lang.is_empty());
+                        h_flex()
+                            .gap(px(2.))
+                            .children(lang.map(|lang| div().px(px(4.)).text_size(theme::font_tiny()).text_color(theme::muted()).child(lang)))
+                            .child(ui::copy_block_button(
+                                ui::eid("claude-block-copy", start),
+                                format!("{copied_key}:{start}"),
+                                code.code().to_string(),
+                                window,
+                                cx,
+                            ))
+                    },
+                ).on_link_click(
                     move |url, event, window, cx| {
                         // a right-click: the menu, with the link's rows when it is a web address
                         if let ClickEvent::Mouse(click) = event {

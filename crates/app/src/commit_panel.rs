@@ -1,11 +1,12 @@
 //! The Commit tool window (PhpStorm's, in the left panel): the changed files of every repo of
-//! the ticket, grouped per repo, each with a check box; a commit message; "Amend"; and Commit /
+//! the ticket, per repo in their folders, each with a check box; a commit message; "Amend"; and Commit /
 //! Commit and Push. Double click or Enter on a file opens its diff, Space ticks it. As in
 //! PhpStorm, changed tracked files start ticked and new (unversioned) files do not.
 //!
 //! Right-clicking a file opens its menu: Show Diff, Open in Editor, Rollback…, Delete…, Show Git
-//! History, Add to .gitignore (new files), Add to Claude and the copy-path entries. A repo
-//! heading's menu rolls back all of its files or opens its Git Log.
+//! History, Add to .gitignore (new files), Add to Claude and the copy-path entries. A folder's
+//! menu does the same for the changed files in it. A repo heading's menu rolls back all of its
+//! files or opens its Git Log.
 //!
 //! The panel only collects what to do: committing, pushing and rolling back are done by the
 //! shell (`shell/vcs.rs`), which runs one git action at a time and reports in cards.
@@ -13,7 +14,7 @@
 //! The sparkles button next to "Amend" has Claude write the message from the ticked changes
 //! (`api::generate_commit_message`), as PhpStorm's AI Assistant does.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -79,11 +80,71 @@ struct RowMenu {
     at: Point<Pixels>,
 }
 
-/// A row of the list: a repo heading or one of its files.
+/// A row of the list: a repo heading, a folder with changed files in it, or a changed file.
 #[derive(Debug, Clone, PartialEq)]
 enum Row {
     Repo(usize),
-    File(usize, FileChange),
+    Dir(usize, Folder),
+    /// The last number is how deep it is in the tree (1: in the repo's root).
+    File(usize, FileChange, usize),
+}
+
+/// A folder of the list. Folders that each hold only the next one share a row, as in the file tree.
+#[derive(Debug, Clone, PartialEq)]
+struct Folder {
+    /// The deepest folder of the row, from the repo's root, without a slash at the end.
+    path: String,
+    /// "name", or "a / b" for joined folders.
+    label: String,
+    depth: usize,
+}
+
+impl Folder {
+    fn holds(&self, file: &FileChange) -> bool {
+        in_folder(&self.path, &file.path)
+    }
+}
+
+fn in_folder(folder: &str, path: &str) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Adds the rows of `files`, which all are in the folder whose path is the first `at` bytes of
+/// theirs (its slash included): folders first, then files, both by name.
+fn push_tree(repo: usize, files: &[&FileChange], at: usize, depth: usize, collapsed: &HashSet<RowKey>, rows: &mut Vec<Row>) {
+    // A nested repo is listed as "folder/": it has no files to show, so it is a leaf.
+    fn plain(file: &FileChange) -> &str {
+        file.path.trim_end_matches('/')
+    }
+    let mut folders: BTreeMap<(String, &str), Vec<&FileChange>> = BTreeMap::new();
+    let mut leaves: Vec<&FileChange> = Vec::new();
+    for &file in files {
+        match plain(file)[at..].split_once('/') {
+            Some((name, _)) => folders.entry((name.to_lowercase(), name)).or_default().push(file),
+            None => leaves.push(file),
+        }
+    }
+    for ((_, name), inside) in folders {
+        let first = plain(inside[0]);
+        let mut end = at + name.len();
+        let mut label = name.to_string();
+        while let Some((next, _)) = first[end + 1..].split_once('/') {
+            let longer = end + 1 + next.len();
+            if !inside.iter().all(|file| in_folder(&first[..longer], plain(file))) {
+                break;
+            }
+            label = format!("{label} / {next}");
+            end = longer;
+        }
+        let row = Row::Dir(repo, Folder { path: first[..end].to_string(), label, depth });
+        let open = !collapsed.contains(&row.key());
+        rows.push(row);
+        if open {
+            push_tree(repo, &inside, end + 1, depth + 1, collapsed, rows);
+        }
+    }
+    leaves.sort_by_cached_key(|file| (plain(file).to_lowercase(), file.path.clone()));
+    rows.extend(leaves.into_iter().map(|file| Row::File(repo, file.clone(), depth)));
 }
 
 impl Row {
@@ -91,7 +152,16 @@ impl Row {
     fn key(&self) -> RowKey {
         match self {
             Row::Repo(repo) => RowKey::Repo(*repo),
-            Row::File(repo, file) => RowKey::File(*repo, file.path.clone()),
+            Row::Dir(repo, folder) => RowKey::Dir(*repo, folder.path.clone()),
+            Row::File(repo, file, _) => RowKey::File(*repo, file.path.clone()),
+        }
+    }
+
+    fn depth(&self) -> usize {
+        match self {
+            Row::Repo(_) => 0,
+            Row::Dir(_, folder) => folder.depth,
+            Row::File(_, _, depth) => *depth,
         }
     }
 }
@@ -100,6 +170,7 @@ impl Row {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum RowKey {
     Repo(usize),
+    Dir(usize, String),
     File(usize, String),
 }
 
@@ -154,7 +225,7 @@ impl Selection {
         self.lead = Some(key);
     }
 
-    /// Forgets what is no longer a row (committed, rolled back, collapsed into its repo).
+    /// Forgets what is no longer a row (committed, rolled back, folded away).
     fn retain(&mut self, rows: &[Row]) {
         let shown: HashSet<RowKey> = rows.iter().map(Row::key).collect();
         Rc::make_mut(&mut self.keys).retain(|k| shown.contains(k));
@@ -175,8 +246,9 @@ pub struct CommitPanel {
     ticked: Rc<HashSet<(usize, String)>>,
     /// Files seen before: a file that shows up for the first time gets the default tick once.
     seen: HashSet<(usize, String)>,
-    collapsed: HashSet<usize>,
-    /// A repo's files sliding open or shut.
+    /// The closed repos and folders.
+    collapsed: HashSet<RowKey>,
+    /// The rows of a repo or folder sliding open or shut.
     disclosure: Disclosure<Row>,
     selection: Selection,
     message: Entity<TextareaState>,
@@ -288,6 +360,11 @@ impl CommitPanel {
         // Committed or rolled back: forget them, so they start fresh when they change again.
         Rc::make_mut(&mut self.ticked).retain(|key| present.contains(key));
         self.seen.retain(|key| present.contains(key));
+        // A folder without changes is forgotten too, so new changes in it are not hidden.
+        self.collapsed.retain(|key| match key {
+            RowKey::Dir(repo, dir) => present.iter().any(|(r, path)| r == repo && in_folder(dir, path)),
+            _ => true,
+        });
         self.rebuild_rows();
         // Keep selected the rows that are still there.
         self.selection.retain(&self.rows);
@@ -326,8 +403,9 @@ impl CommitPanel {
         for (repo, status) in self.statuses.iter().enumerate() {
             let Some(status) = status.as_ref().filter(|s| s.error.is_none() && !s.files.is_empty()) else { continue };
             rows.push(Row::Repo(repo));
-            if !self.collapsed.contains(&repo) {
-                rows.extend(status.files.iter().map(|file| Row::File(repo, file.clone())));
+            if !self.collapsed.contains(&RowKey::Repo(repo)) {
+                let files: Vec<&FileChange> = status.files.iter().collect();
+                push_tree(repo, &files, 0, 1, &self.collapsed, &mut rows);
             }
         }
         self.rows = Rc::new(rows);
@@ -338,8 +416,9 @@ impl CommitPanel {
         self.statuses.get(repo).and_then(|s| s.as_ref()).map(|s| s.files.as_slice()).unwrap_or_default()
     }
 
-    fn ticked_in(&self, repo: usize) -> usize {
-        self.files_of(repo).iter().filter(|f| self.ticked.contains(&(repo, f.path.clone()))).count()
+    /// The changed files in `folder`, also those in folders below it.
+    fn files_in(&self, repo: usize, folder: &Folder) -> Vec<FileChange> {
+        self.files_of(repo).iter().filter(|file| folder.holds(file)).cloned().collect()
     }
 
     fn toggle_file(&mut self, repo: usize, path: &str, cx: &mut Context<Self>) {
@@ -358,27 +437,40 @@ impl CommitPanel {
         cx.notify();
     }
 
-    fn toggle_repo(&mut self, repo: usize, cx: &mut Context<Self>) {
-        let paths: Vec<String> = self.files_of(repo).iter().map(|f| f.path.clone()).collect();
-        let all = self.ticked_in(repo) == paths.len();
-        for path in paths {
+    /// Ticks every file of a repo or folder row, or unticks them when all were ticked.
+    fn toggle_under(&mut self, row: &Row, cx: &mut Context<Self>) {
+        let (repo, files) = match row {
+            Row::Repo(repo) => (*repo, self.files_of(*repo).to_vec()),
+            Row::Dir(repo, folder) => (*repo, self.files_in(*repo, folder)),
+            Row::File(..) => return,
+        };
+        let keys: Vec<(usize, String)> = files.into_iter().map(|file| (repo, file.path)).collect();
+        let all = keys.iter().all(|key| self.ticked.contains(key));
+        let ticked = Rc::make_mut(&mut self.ticked);
+        for key in keys {
             if all {
-                Rc::make_mut(&mut self.ticked).remove(&(repo, path));
+                ticked.remove(&key);
             } else {
-                Rc::make_mut(&mut self.ticked).insert((repo, path));
+                ticked.insert(key);
             }
         }
         cx.notify();
     }
 
-    fn toggle_collapsed(&mut self, repo: usize, cx: &mut Context<Self>) {
-        if !self.collapsed.remove(&repo) {
-            self.collapsed.insert(repo);
+    /// Opens or closes a repo or folder.
+    fn toggle_collapsed(&mut self, key: RowKey, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(&key) {
+            self.collapsed.insert(key.clone());
         }
         let before = self.rows.clone();
+        let lead_shown = self.lead_ix().is_some();
         self.rebuild_rows();
-        if let Some(at) = self.rows.iter().position(|row| *row == Row::Repo(repo)) {
+        if let Some(at) = self.rows.iter().position(|row| row.key() == key) {
             self.disclosure.changed(at, &before, &self.rows);
+        }
+        // The keyboard's row was folded away: go on from what closed over it.
+        if lead_shown && self.lead_ix().is_none() {
+            self.selection.select(key);
         }
         cx.notify();
     }
@@ -430,12 +522,12 @@ impl CommitPanel {
 
     fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
         match self.rows.get(ix).cloned() {
-            Some(Row::File(repo, file)) => {
+            Some(Row::File(repo, file, _)) => {
                 if let Some(root) = self.repos.get(repo).cloned() {
                     cx.emit(CommitPanelEvent::OpenDiff { repo: root, file });
                 }
             }
-            Some(Row::Repo(repo)) => self.toggle_collapsed(repo, cx),
+            Some(row) => self.toggle_collapsed(row.key(), cx),
             None => {}
         }
     }
@@ -456,17 +548,24 @@ impl CommitPanel {
                 }
             }
             "space" => match lead.and_then(|ix| self.rows.get(ix).cloned()) {
-                Some(Row::File(repo, file)) => self.toggle_file(repo, &file.path, cx),
-                Some(Row::Repo(repo)) => self.toggle_repo(repo, cx),
+                Some(Row::File(repo, file, _)) => self.toggle_file(repo, &file.path, cx),
+                Some(row) => self.toggle_under(&row, cx),
                 None => return,
             },
-            "left" => match lead.and_then(|ix| self.rows.get(ix).cloned()) {
-                Some(Row::Repo(repo)) if !self.collapsed.contains(&repo) => self.toggle_collapsed(repo, cx),
-                _ => return,
-            },
-            "right" => match lead.and_then(|ix| self.rows.get(ix).cloned()) {
-                Some(Row::Repo(repo)) if self.collapsed.contains(&repo) => self.toggle_collapsed(repo, cx),
-                _ => return,
+            // Closes an open folder; from a file or a closed folder it goes to the folder above.
+            "left" => {
+                let Some((ix, row)) = lead.and_then(|ix| Some((ix, self.rows.get(ix)?.clone()))) else { return };
+                if !matches!(row, Row::File(..)) && !self.collapsed.contains(&row.key()) {
+                    self.toggle_collapsed(row.key(), cx);
+                } else if let Some(above) = self.rows[..ix].iter().rposition(|above| above.depth() < row.depth()) {
+                    self.select_row(above, false, window, cx);
+                }
+            }
+            // Opens a closed folder; from an open one it goes to the first row in it.
+            "right" => match lead.and_then(|ix| Some((ix, self.rows.get(ix)?.clone()))) {
+                None | Some((_, Row::File(..))) => return,
+                Some((_, row)) if self.collapsed.contains(&row.key()) => self.toggle_collapsed(row.key(), cx),
+                Some((ix, _)) => self.select_row((ix + 1).min(count - 1), false, window, cx),
             },
             _ => return,
         }
@@ -493,23 +592,19 @@ impl CommitPanel {
         self.rows.iter().filter(|r| self.selection.contains(&r.key())).cloned().collect()
     }
 
-    /// The files of the selection, deduped: a selected repo heading brings all of its files.
+    /// The files of the selection, deduped: a selected repo or folder brings all of its files.
     fn selected_files(&self) -> Vec<(usize, FileChange)> {
         let mut out: Vec<(usize, FileChange)> = Vec::new();
         let mut seen: HashSet<(usize, String)> = HashSet::new();
         for row in self.rows.iter().filter(|r| self.selection.contains(&r.key())) {
-            match row {
-                Row::Repo(repo) => {
-                    for file in self.files_of(*repo) {
-                        if seen.insert((*repo, file.path.clone())) {
-                            out.push((*repo, file.clone()));
-                        }
-                    }
-                }
-                Row::File(repo, file) => {
-                    if seen.insert((*repo, file.path.clone())) {
-                        out.push((*repo, file.clone()));
-                    }
+            let (repo, files) = match row {
+                Row::Repo(repo) => (*repo, self.files_of(*repo).to_vec()),
+                Row::Dir(repo, folder) => (*repo, self.files_in(*repo, folder)),
+                Row::File(repo, file, _) => (*repo, vec![file.clone()]),
+            };
+            for file in files {
+                if seen.insert((repo, file.path.clone())) {
+                    out.push((repo, file));
                 }
             }
         }
@@ -520,7 +615,8 @@ impl CommitPanel {
         let selected = self.selected_rows();
         let rows: Vec<AnyElement> = match selected.as_slice() {
             [Row::Repo(repo)] => self.repo_menu(*repo, cx),
-            [Row::File(repo, file)] => self.file_menu(*repo, file, cx),
+            [Row::Dir(repo, folder)] => self.folder_menu(*repo, folder, cx),
+            [Row::File(repo, file, _)] => self.file_menu(*repo, file, cx),
             [] => Vec::new(),
             _ => self.multi_menu(cx),
         };
@@ -553,6 +649,52 @@ impl CommitPanel {
         rows.push(ui::menu_item("commit-menu-history", "Show Git Log", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::ShowGitLog(target.clone())))).into_any_element());
         let dir = root.dir.display().to_string();
         rows.push(ui::menu_item("commit-menu-copy-path", "Copy Path", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dir.clone())))).into_any_element());
+        rows
+    }
+
+    /// The right-click menu of a folder. Rollback and delete take only the changed files in it.
+    fn folder_menu(&self, repo: usize, folder: &Folder, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let Some(root) = self.repos.get(repo).cloned() else {
+            return rows;
+        };
+        let files = self.files_in(repo, folder);
+        let full = root.dir.join(&folder.path);
+        let live: Vec<PathBuf> = files.iter().filter(|f| f.kind != "D").map(|f| root.dir.join(f.path.trim_end_matches('/'))).collect();
+        rows.push(ui::menu_title(folder.label.clone()).into_any_element());
+        rows.push(if self.busy {
+            ui::menu_item_disabled("commit-menu-rollback", "Rollback…", "committing").into_any_element()
+        } else {
+            let all = vec![(root.clone(), files.clone())];
+            ui::menu_item("commit-menu-rollback", format!("Rollback {}…", files_word(files.len())), String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Rollback(all.clone())))).into_any_element()
+        });
+        if files.iter().all(|f| f.kind == "?" || f.kind == "A") {
+            rows.push(ui::menu_item_disabled("commit-menu-history", "Show Git History", "new files").into_any_element());
+        } else {
+            let target = LogTarget { repo: root.clone(), path: Some(folder.path.clone()), is_file: false };
+            rows.push(ui::menu_item("commit-menu-history", "Show Git History", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::ShowGitLog(target.clone())))).into_any_element());
+        }
+        if files.iter().all(|f| f.kind == "?") {
+            let path = format!("{}/", folder.path);
+            rows.push(
+                ui::menu_item("commit-menu-ignore", "Add to .gitignore", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Ignore { repo: root.clone(), path: path.clone() })))
+                    .into_any_element(),
+            );
+        }
+        rows.push(ui::menu_separator().into_any_element());
+        if !live.is_empty() {
+            let full = full.clone();
+            rows.push(ui::menu_item("commit-menu-claude", "Add to Claude", String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::AddToClaude(vec![full.clone()])))).into_any_element());
+        }
+        let text = full.display().to_string();
+        rows.push(ui::menu_item("commit-menu-copy-path", "Copy Path", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))).into_any_element());
+        let relative = folder.path.clone();
+        rows.push(ui::menu_item("commit-menu-copy-relative", "Copy Relative Path", String::new(), cx, Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(relative.clone())))).into_any_element());
+        if !live.is_empty() {
+            rows.push(ui::menu_separator().into_any_element());
+            let label = if file_menu::TRASH { format!("Move {} to Trash…", files_word(live.len())) } else { format!("Delete {}…", files_word(live.len())) };
+            rows.push(ui::menu_item("commit-menu-delete", label, String::new(), cx, Box::new(move |_, _, cx| cx.emit(CommitPanelEvent::Delete(live.clone())))).text_color(theme::red_text()).into_any_element());
+        }
         rows
     }
 
@@ -887,7 +1029,8 @@ impl CommitPanel {
                                     let files = statuses.get(repo).and_then(|s| s.as_ref()).map(|s| s.files.as_slice()).unwrap_or_default();
                                     let on = files.iter().filter(|f| ticked.contains(&(repo, f.path.clone()))).count();
                                     let branch = statuses.get(repo).and_then(|s| s.as_ref()).and_then(|s| s.branch.clone()).unwrap_or_default();
-                                    let open = !collapsed.contains(&repo);
+                                    let open = !collapsed.contains(&row.key());
+                                    let (fold, under) = (row.key(), row.clone());
                                     let chevron_view = view.clone();
                                     let name = repos.get(repo).map(|r| r.name.clone()).unwrap_or_default();
                                     line.pl(px(REPO_INSET))
@@ -906,24 +1049,60 @@ impl CommitPanel {
                                                 .child(collapse::chevron(ui::eid("commit-repo-chevron", repo), open, theme::muted()))
                                                 .on_click(move |_, _, cx| {
                                                     cx.stop_propagation();
-                                                    chevron_view.update(cx, |this, cx| this.toggle_collapsed(repo, cx));
+                                                    chevron_view.update(cx, |this, cx| this.toggle_collapsed(fold.clone(), cx));
                                                 }),
                                         )
                                         .child(tick_box(ui::eid("commit-repo-tick", repo), if on == 0 { Some(false) } else if on == files.len() { Some(true) } else { None }, busy, move |cx| {
-                                            tick_view.update(cx, |this, cx| this.toggle_repo(repo, cx));
+                                            tick_view.update(cx, |this, cx| this.toggle_under(&under, cx));
                                         }))
                                         .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(repos.get(repo).map(|r| r.name.clone()).unwrap_or_default()))
                                         .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_size(theme::font_tiny()).text_color(theme::muted()).child(branch))
                                         .when(wide, |line| line.child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(files_word(files.len()))))
                                 }
-                                Row::File(repo, file) => {
+                                Row::Dir(repo, folder) => {
+                                    let repo = *repo;
+                                    let files = statuses.get(repo).and_then(|s| s.as_ref()).map(|s| s.files.as_slice()).unwrap_or_default();
+                                    let (mut count, mut on) = (0, 0);
+                                    for file in files.iter().filter(|file| folder.holds(file)) {
+                                        count += 1;
+                                        on += usize::from(ticked.contains(&(repo, file.path.clone())));
+                                    }
+                                    let open = !collapsed.contains(&row.key());
+                                    let (fold, under) = (row.key(), row.clone());
+                                    let chevron_view = view.clone();
+                                    let id = |part: &str| ElementId::Name(format!("commit-dir-{part}:{repo}:{}", folder.path).into());
+                                    line.pl(px(REPO_INSET) + theme::tree_indent() * folder.depth as f32)
+                                        .list_row(Role::TreeItem, format!("{}, {on} of {count} in the commit", folder.label), is_selected, lead == Some(ix))
+                                        .aria_level(folder.depth + 1)
+                                        .aria_expanded(open)
+                                        .child(
+                                            ui::clickable(id("fold"))
+                                                .in_list()
+                                                .aria_label(if open { "Fold" } else { "Unfold" })
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(CHEVRON))
+                                                .child(collapse::chevron(id("chevron"), open, theme::muted()))
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    chevron_view.update(cx, |this, cx| this.toggle_collapsed(fold.clone(), cx));
+                                                }),
+                                        )
+                                        .child(tick_box(id("tick"), if on == 0 { Some(false) } else if on == count { Some(true) } else { None }, busy, move |cx| {
+                                            tick_view.update(cx, |this, cx| this.toggle_under(&under, cx));
+                                        }))
+                                        .child(ui::glyph(file_icons::for_folder(false), theme::icon_size(), theme::muted()))
+                                        .child(div().min_w_0().truncate().child(folder.label.clone()))
+                                        .child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child(files_word(count)))
+                                        .explain(SharedString::from(folder.path.clone()))
+                                }
+                                Row::File(repo, file, depth) => {
                                     let repo = *repo;
                                     let (word, colour) = change_word(&file.kind);
                                     let plain = file.path.trim_end_matches('/');
-                                    let (dir, name) = match plain.rsplit_once('/') {
-                                        Some((dir, name)) => (dir.to_string(), name.to_string()),
-                                        None => (String::new(), plain.to_string()),
-                                    };
+                                    let name = plain.rsplit('/').next().unwrap_or(plain).to_string();
                                     let icon = if file.path.ends_with('/') {
                                         ui::glyph(file_icons::for_folder(false), theme::icon_size(), theme::muted()).into_any_element()
                                     } else {
@@ -934,20 +1113,19 @@ impl CommitPanel {
                                     // some of its changes are unticked in its diff
                                     let some = on && repos.get(repo).is_some_and(|r| !hunk_choices::excluded(&r.dir.join(&file.path), cx).is_empty());
                                     let path = file.path.clone();
-                                    // Ticks line up with the repo row's tick, past its chevron. The same parts as
-                                    // there, not their sum: GPUI rounds each length to whole pixels, so at 110%
+                                    // Ticks line up with those of the folders beside it, past their chevron. The same
+                                    // parts as there, not their sum: GPUI rounds each length to whole pixels, so at 110%
                                     // zoom a sum lands a pixel off.
                                     let included = if some { "partly in the commit" } else if on { "in the commit" } else { "not in the commit" };
-                                    line.pl(px(REPO_INSET))
+                                    line.pl(px(REPO_INSET) + theme::tree_indent() * *depth as f32)
                                         .list_row(Role::TreeItem, format!("{name}, {word}, {included}"), is_selected, lead == Some(ix))
-                                        .aria_level(2)
+                                        .aria_level(depth + 1)
                                         .child(div().flex_none().size(px(CHEVRON)))
                                         .child(tick_box(ui::eid("commit-tick", ix), if some { None } else { Some(on) }, busy, move |cx| {
                                             tick_view.update(cx, |this, cx| this.toggle_file(repo, &path, cx));
                                         }))
                                         .child(icon)
-                                        .child(div().flex_none().max_w(px(200.)).truncate().text_color(colour).child(name))
-                                        .child(div().flex_1().min_w_0().truncate().text_size(theme::font_tiny()).text_color(theme::muted()).child(dir))
+                                        .child(div().flex_1().min_w_0().truncate().text_color(colour).child(name))
                                         .when(some, |line| {
                                             line.child(div().flex_none().text_size(theme::font_tiny()).text_color(theme::muted()).child("partly"))
                                         })
@@ -1266,5 +1444,61 @@ impl Render for CommitPanel {
             })
             .when(!wide || total > 0, |panel| panel.child(bottom))
             .when_some(self.menu.as_ref(), |panel, menu| panel.child(self.render_menu(menu, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{in_folder, push_tree, FileChange, Row, RowKey};
+
+    fn drawn(paths: &[&str], collapsed: &[&str]) -> Vec<String> {
+        let files: Vec<FileChange> = paths.iter().map(|path| FileChange { path: path.to_string(), kind: "?".into(), staged: false }).collect();
+        let collapsed = collapsed.iter().map(|dir| RowKey::Dir(0, dir.to_string())).collect();
+        let mut rows = Vec::new();
+        push_tree(0, &files.iter().collect::<Vec<_>>(), 0, 1, &collapsed, &mut rows);
+        rows.iter()
+            .map(|row| match row {
+                Row::Repo(_) => unreachable!(),
+                Row::Dir(_, folder) => format!("{}{}/", "  ".repeat(folder.depth - 1), folder.label),
+                Row::File(_, file, depth) => format!("{}{}", "  ".repeat(depth - 1), file.path),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn files_are_listed_in_their_folders() {
+        let paths = ["README.md", "new/Zed.rs", "new/deep/er/a.rs", "new/deep/er/b.rs", "new/alpha.rs", "src/one/x.rs", "src-old/y.rs", "é/ü/z.rs", "nested/"];
+        assert_eq!(
+            drawn(&paths, &[]),
+            [
+                "new/",
+                "  deep / er/",
+                "    new/deep/er/a.rs",
+                "    new/deep/er/b.rs",
+                "  new/alpha.rs",
+                "  new/Zed.rs",
+                "src / one/",
+                "  src/one/x.rs",
+                "src-old/",
+                "  src-old/y.rs",
+                "é / ü/",
+                "  é/ü/z.rs",
+                "nested/",
+                "README.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_closed_folder_hides_what_is_in_it() {
+        assert_eq!(drawn(&["a/b/x", "a/y", "ab/z"], &["a"]), ["a/", "ab/", "  ab/z"]);
+        assert_eq!(drawn(&["a/b/x", "a/y"], &["a/b"]), ["a/", "  b/", "  a/y"]);
+    }
+
+    #[test]
+    fn a_folder_holds_only_what_is_below_it() {
+        assert!(in_folder("a", "a/b/c"));
+        assert!(!in_folder("a", "ab/c"));
+        assert!(!in_folder("a", "a"));
     }
 }

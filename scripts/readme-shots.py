@@ -138,14 +138,14 @@ def main():
         # another ticket is already being worked on
         app.do("wait 1500", "click id:ticket-switcher", "wait 300", "click id:ticket-item-2", "wait 1000", "click id:toggle-agentic-mode",
                "wait 600", "type Add a profile page", "key enter", "wait 1500",
-               "click id:ticket-switcher", "wait 300", "click id:ticket-item-1", "wait 2000", 'click label:"Ask Claude, or drop files here"', "move 720 700", "wait 800")
+               "click id:ticket-switcher", "wait 300", "click id:ticket-item-1", "wait 2000", "click label:Prompt", "move 720 700", "wait 800")
         app.film(0.8)
         app.type("Add a remember me option to the login")
         app.film(0.4)
         app.do("key enter")
         app.film(7.5)
         shutil.copy(app.frames[-1][1], demo / "agentic.png")
-        app.do("click id:commit-row-1 count=2", "move 720 890")
+        app.do("click id:commit-row-3 count=2", "move 720 890")
         app.film(3)
         shutil.copy(app.frames[-1][1], demo / "diff.png")
         app.do("click id:pull-chip")

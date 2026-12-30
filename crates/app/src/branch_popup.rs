@@ -86,9 +86,9 @@ fn list_top() -> Pixels { px(44.) }
 fn indent_step() -> Pixels { px(16.) }
 
 /// PhpStorm's blue of "Update Project" and incoming commits.
-pub const PULL_BLUE: u32 = 0x5c9df0;
+pub const PULL_BLUE: theme::Tone = theme::tone(0x5c9df0, 0x2f6fde);
 /// The star of favourite branches.
-const STAR_YELLOW: u32 = 0xf2c55c;
+const STAR_YELLOW: theme::Tone = theme::tone(0xf2c55c, 0xc98a00);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Top {
@@ -248,7 +248,7 @@ struct SubItem {
     id: &'static str,
     label: String,
     action: VcsAction,
-    icon: Option<(&'static str, u32)>,
+    icon: Option<(&'static str, theme::Tone)>,
     danger: bool,
 }
 

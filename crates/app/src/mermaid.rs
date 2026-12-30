@@ -14,6 +14,7 @@ use gpui_kit::component::scroll::ScrollableMask;
 use gpui_kit::component::text::{markdown_ast, MarkdownNode, MarkdownParseContext, TextView};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
+use tandom_core::api::ColourTheme;
 use tandom_core::mermaid::{self, Look};
 
 use crate::access::Explained as _;
@@ -31,20 +32,23 @@ const LARGE_SCALE: f32 = 2.;
 /// How many diagrams are kept drawn.
 const KEPT: usize = 24;
 
-const LOOK: Look = Look {
-    // the background of a code block
-    background: theme::INPUT_BG,
-    node: theme::RAISED,
-    group: theme::PANEL,
-    border: theme::SCROLL_THUMB_HOVER,
-    line: theme::MUTED,
-    text: theme::TEXT,
-    text_soft: theme::TEXT_SOFT,
-    accent: theme::AMBER,
-    font: "Inter",
-    mono_font: "Menlo",
-    font_size: 13.,
-};
+fn look() -> Look {
+    Look {
+        light: theme::is_light(),
+        // the background of a code block
+        background: theme::INPUT_BG.value(),
+        node: theme::RAISED.value(),
+        group: theme::PANEL.value(),
+        border: theme::SCROLL_THUMB_HOVER.value(),
+        line: theme::MUTED.value(),
+        text: theme::TEXT.value(),
+        text_soft: theme::TEXT_SOFT.value(),
+        accent: theme::AMBER.value(),
+        font: "Inter",
+        mono_font: "Menlo",
+        font_size: 13.,
+    }
+}
 
 /// A picture and how large it is on the page, in pixels at the zoom it was drawn for.
 #[derive(Clone)]
@@ -63,8 +67,9 @@ enum Drawn {
 /// One diagram, shared by every place that shows the same source.
 struct Diagram {
     drawn: Drawn,
-    /// The interface zoom it is (being) drawn for.
+    /// The interface zoom it is (being) drawn for, and in which theme.
     zoom: f32,
+    theme: ColourTheme,
     shows_source: bool,
     /// Counts up with every frame it is in, over all diagrams: the lowest was seen longest ago.
     seen: u64,
@@ -87,12 +92,13 @@ impl Diagram {
             }
         })
         .detach();
-        Diagram { drawn: Drawn::Not, zoom: 0., shows_source: false, seen: 0, draw: None }
+        Diagram { drawn: Drawn::Not, zoom: 0., theme: ColourTheme::Dark, shows_source: false, seen: 0, draw: None }
     }
 
     /// Draws it for `zoom`; the earlier picture stays until the new one is there.
     fn draw(&mut self, source: SharedString, zoom: f32, cx: &mut Context<Self>) {
         self.zoom = zoom;
+        self.theme = theme::on_screen();
         let renderer = cx.svg_renderer();
         self.draw = Some(cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { on_own_thread(move || draw(&source, zoom, renderer)) }).await;
@@ -117,7 +123,7 @@ fn on_own_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + S
 
 fn svg(source: &str, renderer: &SvgRenderer) -> Result<String, String> {
     let measuring = renderer.clone();
-    mermaid::svg(source, &LOOK, move |text, font| {
+    mermaid::svg(source, &look(), move |text, font| {
         let font = SvgTextFont { family: font.family, size: font.size, weight: font.weight, style: font.style };
         measuring.measure_text_width(text, &font).ok()
     })
@@ -133,11 +139,11 @@ fn draw(source: &str, zoom: f32, renderer: SvgRenderer) -> Result<Picture, Strin
 }
 
 /// *blocking*. Writes a large picture of the diagram for the image viewer, the same file for the
-/// same source.
+/// same source and theme.
 fn large_picture(source: &str, renderer: SvgRenderer) -> Result<PathBuf, String> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut hasher);
+    (source, theme::on_screen()).hash(&mut hasher);
     let dir = std::env::temp_dir().join("tandom-diagrams");
     let path = dir.join(format!("diagram-{:016x}.png", hasher.finish()));
     if path.is_file() {
@@ -157,7 +163,7 @@ fn large_picture(source: &str, renderer: SvgRenderer) -> Result<PathBuf, String>
     Ok(path)
 }
 
-/// The diagram of `source`, being drawn when it is new or the zoom changed.
+/// The diagram of `source`, being drawn when it is new or the zoom or theme changed.
 fn diagram(source: &SharedString, cx: &mut App) -> Entity<Diagram> {
     let zoom = theme::zoom();
     let diagrams = cx.default_global::<Diagrams>();
@@ -172,7 +178,7 @@ fn diagram(source: &SharedString, cx: &mut App) -> Entity<Diagram> {
     });
     diagram.update(cx, |this, cx| {
         this.seen = seen;
-        if this.zoom != zoom {
+        if this.zoom != zoom || this.theme != theme::on_screen() {
             this.draw(source.clone(), zoom, cx);
         }
     });

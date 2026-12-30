@@ -527,7 +527,7 @@ impl ClaudePanel {
     }
 
     /// Another colour was picked for the workspace.
-    pub fn set_accent(&mut self, accent: u32, cx: &mut Context<Self>) {
+    pub fn set_accent(&mut self, accent: crate::theme::Tone, cx: &mut Context<Self>) {
         self.ctx.accent = accent;
         cx.notify();
     }

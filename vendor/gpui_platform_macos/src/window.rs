@@ -686,6 +686,8 @@ struct MacWindowState {
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
+    /// Tandom: a letter was held since the last click, so the menu with its accents may be open.
+    accent_menu_possible: bool,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
@@ -1202,6 +1204,7 @@ impl MacWindow {
                     appearance_changed_callback: None,
                     input_handler: None,
                     last_key_equivalent: None,
+                    accent_menu_possible: false,
                     last_left_mouse_down_event: None,
                     synthetic_drag_counter: 0,
                     traffic_light_position: titlebar
@@ -3023,6 +3026,12 @@ extern "C" fn handle_key_event(
             } else if lock.last_key_equivalent.take().as_ref() == Some(&key_down_event) {
                 return Bool::NO;
             }
+            lock.accent_menu_possible |= key_down_event.is_held
+                && key_down_event
+                    .keystroke
+                    .key_char
+                    .as_ref()
+                    .is_some_and(|key_char| key_char.chars().all(char::is_alphabetic));
 
             drop(lock);
 
@@ -3236,9 +3245,19 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
 
         match &event {
             PlatformInput::MouseDown(_) => {
+                // Tandom: only an input method that is busy has to know of a click. Telling it
+                // makes macOS start it first, and wait for it: 3 seconds when it does not answer,
+                // in which the whole app stands still.
+                let accent_menu_possible = std::mem::take(&mut lock.accent_menu_possible);
                 drop(lock);
+                let input_method_busy = accent_menu_possible
+                    || with_input_handler(this, |input_handler| {
+                        input_handler.marked_text_range().is_some()
+                    })
+                    .unwrap_or(false)
+                    || unsafe { is_ime_input_source_active() };
                 let input_context: *mut AnyObject = unsafe { msg_send![this, inputContext] };
-                if !input_context.is_null() {
+                if input_method_busy && !input_context.is_null() {
                     let handled_by_input_method: Bool =
                         unsafe { msg_send![input_context, handleEvent: native_event] };
                     // Input methods keep composing through clicks they don't consume, so the next

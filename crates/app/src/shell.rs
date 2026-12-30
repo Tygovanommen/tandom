@@ -411,6 +411,12 @@ impl Shell {
                 this.warn_about_limits(window, cx);
                 cx.notify();
             }),
+            // before the settings are loaded, `main` has set the theme
+            cx.observe_window_appearance(window, |this, _, cx| {
+                if this.loaded {
+                    theme::set_colours(&this.state.ui, cx);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     // Autosave on leaving the app, as PhpStorm does.
@@ -1794,9 +1800,10 @@ impl Shell {
 
     // ----- settings ------------------------------------------------------------------------
 
-    /// Pushes the saved settings into the running app: zoom, editor font size, reduced motion,
+    /// Pushes the saved settings into the running app: theme, zoom, editor font size, reduced motion,
     /// where links open and the keyboard shortcuts.
     fn apply_ui_settings(&mut self, cx: &mut Context<Self>) {
+        theme::set_colours(&self.state.ui, cx);
         theme::set_ui_zoom(self.state.ui.zoom(), self.state.ui.font_size(), cx);
         cx.set_reduce_motion(self.state.ui.reduce_motion || crate::access::less_motion());
         crate::ui::set_links_in_app_browser(self.state.ui.links_in_app_browser, cx);

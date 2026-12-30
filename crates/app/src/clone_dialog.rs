@@ -632,7 +632,7 @@ impl CloneDialog {
             .text_size(theme::font_small())
             .font_weight(FontWeight::MEDIUM)
             .cursor_pointer()
-            .text_color(if on { theme::white() } else { theme::text_soft() })
+            .text_color(if on { theme::text_strong() } else { theme::text_soft() })
             .child(label)
     }
 

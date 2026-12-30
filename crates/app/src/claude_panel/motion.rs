@@ -90,7 +90,7 @@ where
 
 fn popover_shadow(strength: f32) -> Vec<BoxShadow> {
     vec![BoxShadow {
-        color: Hsla { h: 0., s: 0., l: 0., a: 0.4 * strength },
+        color: Hsla { h: 0., s: 0., l: 0., a: if crate::theme::is_light() { 0.16 } else { 0.4 } * strength },
         offset: point(px(0.), px(8.)),
         blur_radius: px(24.),
         spread_radius: px(0.),

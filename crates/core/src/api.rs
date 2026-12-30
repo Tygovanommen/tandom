@@ -57,7 +57,7 @@ pub use crate::files::{FileEntry, ImageInfo, HIDDEN_NAMES, IMAGE_EXTENSIONS, MAX
 pub use crate::git::{FileChange, RepoStatus};
 pub use crate::model::{RepoKind, Ticket, TicketRepo, Workspace};
 pub use crate::ops::{apply_links, check_branch_pattern, check_copy_entry, FinishResult, Isolation, Problem, ProblemKind, RepoChoice, SetupRun};
-pub use crate::state::{AppState, ClaudeConnection, ClaudeSettings, McpServerConfig, ProviderDefaults, SessionInfo, UiSettings};
+pub use crate::state::{AppState, ClaudeConnection, ClaudeSettings, ColourTheme, McpServerConfig, ProviderDefaults, SessionInfo, UiSettings};
 
 // ---------------------------------------------------------------------------------------------
 // Workspaces, tickets, repos

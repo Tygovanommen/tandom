@@ -227,6 +227,7 @@ fn main() {
         // Must come first: registers the component library (theme, inputs, dialogs, ...).
         gpui_kit::init(cx);
         theme::apply(cx);
+        theme::set_colours(&tandom_core::api::AppState::saved_ui(), cx);
         languages::register();
         vue::register();
 

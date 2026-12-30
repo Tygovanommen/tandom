@@ -1129,7 +1129,7 @@ impl RenderOnce for Toggle {
                         .left(knob_x)
                         .size(px(14.))
                         .rounded_full()
-                        .bg(if self.on { theme::panel() } else { theme::text_soft() }),
+                        .bg(if self.on || theme::is_light() { theme::panel() } else { theme::text_soft() }),
                 ),
             )
             .test_support()

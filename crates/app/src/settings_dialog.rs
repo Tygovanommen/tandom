@@ -4,7 +4,7 @@
 //! right: a title, a line about what it is for, and its settings in rounded cards, each row with
 //! its explanation on the left and its control on the right.
 //!
-//! The pages: Appearance (font size, reduced motion, where links open), Keyboard shortcuts
+//! The pages: Appearance (theme, font size, reduced motion, where links open), Keyboard shortcuts
 //! (`keys_page.rs`), Workspaces (the projects folder, and the
 //! open workspace's repos with a button to the Edit workspace dialog), Git accounts (signing in to
 //! GitHub, GitLab and Bitbucket),
@@ -24,7 +24,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{FocusableExt as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, McpServerConfig, Account, Forge, ModelChoice, Provider, Sound, UiSettings};
+use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, ColourTheme, McpServerConfig, Account, Forge, ModelChoice, Provider, Sound, UiSettings};
 
 use crate::access::{self, Explained as _};
 use crate::theme::px;
@@ -218,7 +218,7 @@ impl Page {
     /// What the search field finds the page by, besides its title: the words on it.
     fn keywords(self) -> &'static [&'static str] {
         match self {
-            Page::Appearance => &["Zoom", "Interface", "size", "bigger", "smaller", "Font size", "Editor", "Reduce motion", "animation", "Motion", "Agentic mode", "Focus", "Links", "Browser", "Default browser"],
+            Page::Appearance => &["Theme", "Dark mode", "Light mode", "Colours", "Midnight", "Black", "Aubergine", "Forest", "Mocha", "Sand", "Sage", "Zoom", "Interface", "size", "bigger", "smaller", "Font size", "Editor", "Reduce motion", "animation", "Motion", "Agentic mode", "Focus", "Links", "Browser", "Default browser"],
             Page::Keys => &["Keys", "Hotkeys", "Keymap", "Key bindings", "Keybindings"],
             Page::Workspaces => &[
                 "Projects folder",
@@ -1140,6 +1140,40 @@ fn card(title: &'static str, query: &str, accent: Hsla, rows: Vec<AnyElement>) -
         .child(ui::rows_box(rows))
 }
 
+/// A small window in the colours of `theme`; System has its two themes side by side.
+fn theme_picture(theme: ColourTheme, on: bool, accent: Hsla) -> Div {
+    let half = |theme: ColourTheme| {
+        let color = |tone: theme::Tone| theme::hsla(tone.value_in(theme));
+        let line = |tone, width: f32| div().h(px(4.)).w(relative(width)).rounded(px(2.)).bg(color(tone));
+        div().flex_1().min_w_0().h_full().flex().gap(px(4.)).p(px(6.)).bg(color(theme::GROUND)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .p(px(7.))
+                .rounded(px(4.))
+                .bg(color(theme::PANEL))
+                .child(line(theme::TEXT, 0.6))
+                .child(line(theme::MUTED, 0.85))
+                .child(div().h(px(10.)).rounded(px(2.)).bg(color(theme::SELECTED))),
+        )
+    };
+    let halves = match theme {
+        ColourTheme::System => vec![half(ColourTheme::Dark).rounded_l(px(5.)), half(ColourTheme::Light).rounded_r(px(5.))],
+        theme => vec![half(theme).rounded(px(5.))],
+    };
+    div()
+        .w(px(118.))
+        .h(px(62.))
+        .p(px(2.))
+        .rounded(px(9.))
+        .border_2()
+        .border_color(if on { accent } else { gpui_kit::transparent_black() })
+        .child(div().size_full().flex().rounded(px(6.)).border_1().border_color(theme::border_input()).children(halves))
+}
+
 impl Render for SettingsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let height = (window.viewport_size().height - px(96.)).clamp(px(320.), dialog_height());
@@ -1414,6 +1448,34 @@ impl SettingsDialog {
                 div().id("settings-zoom").test_support().w(px(52.)).text_center().child(format!("{zoom:.0}%")),
                 zoom_step("settings-zoom-plus", true, zoom < UiSettings::MAX_ZOOM, cx),
             ));
+        let tiles = ColourTheme::ALL.map(|theme| {
+            let on = self.settings.theme == theme;
+            ui::clickable(SharedString::from(format!("settings-theme-{}", theme.name().to_ascii_lowercase())))
+                .role(Role::RadioButton)
+                .aria_label(theme.name())
+                .aria_toggled(on.into())
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .child(theme_picture(theme, on, accent))
+                .child(
+                    div()
+                        .text_size(theme::font_small())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if on { theme::text() } else { theme::text_soft() })
+                        .child(theme.name()),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.change(|s| s.pick_theme(theme), cx)))
+        });
+        let themes = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(14.))
+            .child(div().flex().flex_wrap().gap_x(px(17.)).gap_y(px(12.)).children(tiles))
+            .child(hint("System follows your computer, with the dark and the light theme you picked last.", theme::muted()));
         let mut behaviour = vec![self.ui_switch(
             "settings-default-agentic-mode",
             self.settings.default_agentic_mode,
@@ -1442,6 +1504,7 @@ impl SettingsDialog {
             cx,
         ));
         vec![
+            card("Theme", vec![themes.into_any_element()]),
             card(
                 "Size",
                 vec![
@@ -2407,6 +2470,7 @@ mod tests {
     fn search_finds_pages_by_title_and_words() {
         let found = |query: &str| Page::listed(query, false);
         assert_eq!(found("font"), vec![Page::Appearance]);
+        assert_eq!(found("dark mode"), vec![Page::Appearance]);
         assert_eq!(found("keyboard"), vec![Page::Keys]);
         assert_eq!(found("developer tools"), vec![Page::Keys]);
         assert_eq!(found("bitwarden"), vec![Page::Extensions]);

@@ -3,14 +3,16 @@
 
 use std::time::Duration;
 
-use gpui_kit::{rgb, Hsla, Pixels};
-use crate::theme::px;
+use gpui_kit::Pixels;
 
-pub const CONTROL_BG: u32 = 0x393b40; // a button or hovered row on a raised surface (the value of theme::BORDER_INPUT)
-pub const CONTROL_PRESSED: u32 = 0x43454a; // the same while pressed (the value of theme::BORDER_POPOVER)
-pub const PRESSED: u32 = 0x303236; // a ghost button or row on the panel while pressed
-pub const ERROR_BG: u32 = 0x3a2224; // error row background
-pub const ERROR_BORDER: u32 = 0x6b3338; // error row border
+pub use crate::theme::hsla as hex;
+use crate::theme::{px, tone, Tone, BORDER_INPUT, BORDER_POPOVER, SELECTED};
+
+pub const CONTROL_BG: Tone = BORDER_INPUT; // a button or hovered row on a raised surface
+pub const CONTROL_PRESSED: Tone = BORDER_POPOVER; // the same while pressed
+pub const PRESSED: Tone = SELECTED; // a ghost button or row on the panel while pressed
+pub const ERROR_BG: Tone = tone(0x3a2224, 0xfdeceb); // error row background
+pub const ERROR_BORDER: Tone = tone(0x6b3338, 0xf0b9b4); // error row border
 
 pub fn control_size() -> Pixels { px(26.) } // buttons in the input box, attachment chips
 /// A row of a run of tool calls, its top border included.
@@ -35,7 +37,3 @@ pub const FOLD_TIME: Duration = Duration::from_millis(200);
 pub fn popover_rise() -> Pixels { px(6.) }
 /// How far a new message or tool row rises while it fades in.
 pub fn item_rise() -> Pixels { px(4.) }
-
-pub fn hex(value: u32) -> Hsla {
-    rgb(value).into()
-}

@@ -200,7 +200,7 @@ impl LineDecorationProvider for Colors {
 
 /// PhpStorm's colours: modified lines blue on both sides, deleted ones grey-red on the left,
 /// added ones green on the right.
-fn side_colour(kind: ChangeKind, left: bool) -> u32 {
+fn side_colour(kind: ChangeKind, left: bool) -> theme::Tone {
     match (kind, left) {
         (ChangeKind::Modified, _) => MODIFIED,
         (_, true) => DELETED,

@@ -25,6 +25,8 @@ use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{Color, CursorShape as AlacCursorShape, NamedColor, Rgb as AlacRgb};
 use alacritty_terminal::Term;
 
+use crate::proc::lock;
+
 /// Lines kept above the screen.
 pub const SCROLLBACK: usize = 10_000;
 
@@ -86,6 +88,32 @@ impl Default for Palette {
 }
 
 impl Palette {
+    /// The same for a light panel. "White" is a grey here: programs write text in it.
+    pub fn light() -> Self {
+        Palette {
+            foreground: Rgb::hex(0x1f2328),
+            background: Rgb::hex(0xffffff),
+            ansi: [
+                Rgb::hex(0x1f2328),
+                Rgb::hex(0xc0362c),
+                Rgb::hex(0x1f7a34),
+                Rgb::hex(0x8a5a00),
+                Rgb::hex(0x2563c4),
+                Rgb::hex(0x8e3bb5),
+                Rgb::hex(0x0b7285),
+                Rgb::hex(0x5b626e),
+                Rgb::hex(0x6b727e),
+                Rgb::hex(0xcc3a2f),
+                Rgb::hex(0x237f3a),
+                Rgb::hex(0x946100),
+                Rgb::hex(0x2f6bd0),
+                Rgb::hex(0x9a45c2),
+                Rgb::hex(0x127a8d),
+                Rgb::hex(0x3f4652),
+            ],
+        }
+    }
+
     /// Colour `index` of the 256-colour table.
     pub fn indexed(&self, index: u8) -> Rgb {
         match index {
@@ -262,7 +290,7 @@ struct Listener {
     /// The PTY writer, set right after the event loop is made (the terminal needs the listener
     /// first). Answers to the program's queries (cursor position, colours) go through it.
     pty: Arc<Mutex<Option<EventLoopSender>>>,
-    palette: Arc<Palette>,
+    palette: Arc<Mutex<Palette>>,
     size: Arc<Mutex<Size>>,
     /// A `Changed` was sent and the UI did not read the screen since.
     pending: Arc<AtomicBool>,
@@ -290,10 +318,13 @@ impl EventListener for Listener {
             AlacEvent::Bell => (self.on_event)(TerminalEvent::Bell),
             AlacEvent::PtyWrite(text) => self.write(text),
             AlacEvent::ColorRequest(index, format) => {
-                let rgb = match index {
-                    0..=255 => self.palette.indexed(index as u8),
-                    i if i == NamedColor::Background as usize => self.palette.background,
-                    _ => self.palette.foreground,
+                let rgb = {
+                    let palette = lock(&self.palette);
+                    match index {
+                        0..=255 => palette.indexed(index as u8),
+                        i if i == NamedColor::Background as usize => palette.background,
+                        _ => palette.foreground,
+                    }
                 };
                 self.write(format(AlacRgb { r: rgb.r, g: rgb.g, b: rgb.b }));
             }
@@ -373,7 +404,7 @@ impl OnResize for Pty {
 pub struct Terminal {
     term: Arc<FairMutex<Term<Listener>>>,
     pty: EventLoopSender,
-    palette: Arc<Palette>,
+    palette: Arc<Mutex<Palette>>,
     size: Arc<Mutex<Size>>,
     pending: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -391,7 +422,7 @@ impl Terminal {
             cell_width: 8,
             cell_height: 16,
         };
-        let palette = Arc::new(options.palette.clone());
+        let palette = Arc::new(Mutex::new(options.palette.clone()));
         let exited = Arc::new(AtomicBool::new(false));
         let on_event: EventFn = {
             let exited = exited.clone();
@@ -756,8 +787,14 @@ impl Terminal {
     /// The visible lines with their colours, the cursor and the selection.
     pub fn screen(&self) -> Screen {
         self.pending.store(false, Ordering::Release);
+        let palette = lock(&self.palette).clone();
         let term = self.term.lock();
-        build_screen(&term, &self.palette)
+        build_screen(&term, &palette)
+    }
+
+    /// Other colours from now on, also for what is on the screen already.
+    pub fn set_palette(&self, palette: Palette) {
+        *lock(&self.palette) = palette;
     }
 }
 
@@ -1300,6 +1337,9 @@ mod tests {
         let red = screen.rows[0].iter().find(|run| run.text.starts_with("red")).unwrap();
         assert_eq!(red.fg, Palette::default().ansi[1]);
         assert_eq!(red.column, 6);
+        // other colours also count for what is on the screen
+        terminal.set_palette(Palette::light());
+        assert!(terminal.screen().rows[0].iter().any(|run| run.text.starts_with("red") && run.fg == Palette::light().ansi[1]));
         let start = Instant::now();
         while !terminal.has_exited() {
             assert!(start.elapsed() < Duration::from_secs(10), "no exit");

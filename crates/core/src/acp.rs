@@ -1817,11 +1817,9 @@ done
     }
 
     fn fake(mode: &str, resume: Option<&str>) -> Fake {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("agent");
-        std::fs::write(&program, FAKE).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_program(&program, FAKE);
         let options = ClaudeOptions {
             provider: Provider::Kimi,
             program: Some(program),

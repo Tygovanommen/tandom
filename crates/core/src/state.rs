@@ -103,10 +103,63 @@ pub struct AppState {
     pub limits_warned: BTreeMap<Provider, BTreeMap<String, u64>>,
 }
 
+/// The colours of the interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ColourTheme {
+    #[default]
+    Dark,
+    Midnight,
+    Black,
+    Aubergine,
+    Forest,
+    Mocha,
+    Light,
+    Sand,
+    Sage,
+    /// Light or dark as the system is, also when that changes: [`UiSettings::theme_for`].
+    System,
+}
+
+impl ColourTheme {
+    /// In the order they are shown.
+    pub const ALL: [ColourTheme; 10] = {
+        use ColourTheme::*;
+        [Dark, Midnight, Black, Aubergine, Forest, Mocha, Light, Sand, Sage, System]
+    };
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ColourTheme::Dark => "Dark",
+            ColourTheme::Midnight => "Midnight",
+            ColourTheme::Black => "Black",
+            ColourTheme::Aubergine => "Aubergine",
+            ColourTheme::Forest => "Forest",
+            ColourTheme::Mocha => "Mocha",
+            ColourTheme::Light => "Light",
+            ColourTheme::Sand => "Sand",
+            ColourTheme::Sage => "Sage",
+            ColourTheme::System => "System",
+        }
+    }
+
+    /// Dark text on a light background.
+    pub const fn is_light(self) -> bool {
+        matches!(self, ColourTheme::Light | ColourTheme::Sand | ColourTheme::Sage)
+    }
+}
+
 /// App settings, stored in [`AppState`]. Fields missing from the file get their default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiSettings {
+    #[serde(deserialize_with = "lenient")]
+    pub theme: ColourTheme,
+    /// The dark and the light theme picked last, which [`ColourTheme::System`] switches between.
+    #[serde(deserialize_with = "lenient")]
+    pub dark_theme: ColourTheme,
+    #[serde(deserialize_with = "lenient")]
+    pub light_theme: ColourTheme,
     /// Font size of the code editor in pixels ([`UiSettings::MIN_FONT_SIZE`] to
     /// [`UiSettings::MAX_FONT_SIZE`]; use [`UiSettings::font_size`], which clamps).
     pub editor_font_size: f32,
@@ -158,6 +211,26 @@ impl UiSettings {
     /// The steps of Zoom In and Zoom Out, in percent.
     pub const ZOOM_STEPS: [f32; 10] = [80.0, 90.0, 100.0, 110.0, 125.0, 140.0, 150.0, 165.0, 180.0, 200.0];
 
+    pub fn pick_theme(&mut self, theme: ColourTheme) {
+        self.theme = theme;
+        match theme {
+            ColourTheme::System => {}
+            light if light.is_light() => self.light_theme = light,
+            dark => self.dark_theme = dark,
+        }
+    }
+
+    /// The theme to show, never [`ColourTheme::System`]. `light`: the system is.
+    pub fn theme_for(&self, light: bool) -> ColourTheme {
+        match self.theme {
+            ColourTheme::System if light => Some(self.light_theme).filter(|theme| theme.is_light()).unwrap_or(ColourTheme::Light),
+            ColourTheme::System => {
+                Some(self.dark_theme).filter(|theme| !theme.is_light() && *theme != ColourTheme::System).unwrap_or(ColourTheme::Dark)
+            }
+            theme => theme,
+        }
+    }
+
     /// The editor font size, within the allowed range whatever the file said.
     pub fn font_size(&self) -> f32 {
         if self.editor_font_size.is_finite() {
@@ -191,6 +264,9 @@ impl UiSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         UiSettings {
+            theme: ColourTheme::Dark,
+            dark_theme: ColourTheme::Dark,
+            light_theme: ColourTheme::Light,
             editor_font_size: Self::DEFAULT_FONT_SIZE,
             ui_zoom: Self::DEFAULT_ZOOM,
             notify_in_app: true,
@@ -461,6 +537,12 @@ impl AppState {
         state
     }
 
+    /// *blocking*. Only the settings of the saved state, for the theme of the first frame: the rest is
+    /// loaded in the background, and the window would be dark until then.
+    pub fn saved_ui() -> UiSettings {
+        std::fs::read_to_string(AppState::file()).map(|text| ui_in(&text)).unwrap_or_default()
+    }
+
     /// Saves the state to [`AppState::file`], creating the folder when needed. The file is
     /// replaced in one step.
     pub fn save(&self) -> Result<(), String> {
@@ -607,6 +689,11 @@ pub fn move_old_folder() {
 /// Renames `old` to `new` when `old` is a folder and `new` does not exist. Gives whether it did.
 fn move_folder(old: &Path, new: &Path) -> bool {
     old.is_dir() && !new.exists() && std::fs::rename(old, new).is_ok()
+}
+
+fn ui_in(state: &str) -> UiSettings {
+    let state: Value = serde_json::from_str(state).unwrap_or_default();
+    serde_json::from_value(state["ui"].clone()).unwrap_or_default()
 }
 
 /// Loads the state from `path`. A missing, unreadable or invalid file gives the default;
@@ -792,6 +879,22 @@ mod tests {
     }
 
     #[test]
+    fn the_system_theme_switches_between_the_ones_picked_last() {
+        let mut ui = UiSettings::default();
+        ui.pick_theme(ColourTheme::System);
+        assert_eq!([ui.theme_for(false), ui.theme_for(true)], [ColourTheme::Dark, ColourTheme::Light]);
+        for theme in [ColourTheme::Forest, ColourTheme::Sand] {
+            ui.pick_theme(theme);
+            assert_eq!([ui.theme_for(false), ui.theme_for(true)], [theme; 2]);
+        }
+        ui.pick_theme(ColourTheme::System);
+        assert_eq!([ui.theme_for(false), ui.theme_for(true)], [ColourTheme::Forest, ColourTheme::Sand]);
+        // a file someone changed by hand
+        (ui.dark_theme, ui.light_theme) = (ColourTheme::System, ColourTheme::Mocha);
+        assert_eq!([ui.theme_for(false), ui.theme_for(true)], [ColourTheme::Dark, ColourTheme::Light]);
+    }
+
+    #[test]
     fn state_from_before_settings_and_rail_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("state.json");
@@ -822,6 +925,9 @@ mod tests {
         // New fields round-trip, partly filled settings get defaults for the rest.
         let mut state = state;
         state.ui = UiSettings {
+            theme: ColourTheme::Sand,
+            dark_theme: ColourTheme::Forest,
+            light_theme: ColourTheme::Sand,
             editor_font_size: 15.0,
             ui_zoom: 125.0,
             notify_in_app: false,
@@ -843,11 +949,19 @@ mod tests {
         assert_eq!(load_from(&file), state);
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("\"uiZoom\": 125.0"), "{text}");
+        assert_eq!(ui_in(&text), state.ui);
         assert!(text.contains("\"editorFontSize\": 15.0") && text.contains("\"reduceMotion\": true"), "{text}");
         assert!(text.contains("\"rail\"") && text.contains("\"folders\""), "{text}");
         std::fs::write(&file, r#"{"openTabs": ["/x"], "ui": {"editorFontSize": 16}}"#).unwrap();
         let partial = load_from(&file);
         assert_eq!((partial.ui.editor_font_size, partial.ui.notify_in_app, partial.ui.zoom()), (16.0, true, 100.0));
+
+        // A theme this version does not know costs only the theme.
+        std::fs::write(&file, r#"{"ui": {"theme": "sepia", "editorFontSize": 16}}"#).unwrap();
+        assert_eq!((load_from(&file).ui.theme, load_from(&file).ui.editor_font_size), (ColourTheme::Dark, 16.0));
+        for odd in ["{", "{}", r#"{"ui": 3}"#] {
+            assert_eq!(ui_in(odd), UiSettings::default());
+        }
 
         // Settings or a rail of the wrong shape do not take the rest of the file down.
         std::fs::write(&file, r#"{"openTabs": ["/x"], "ui": "big", "rail": {"a": 1}, "folders": 3}"#).unwrap();

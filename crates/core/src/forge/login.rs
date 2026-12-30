@@ -278,10 +278,8 @@ mod tests {
 
     /// A stand-in for a CLI.
     fn cli(dir: &Path, script: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let file = dir.join("it's a cli");
-        std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_program(&file, &format!("#!/bin/sh\n{script}\n"));
         file
     }
 

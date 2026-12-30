@@ -197,7 +197,7 @@ fn main() {
             ..Default::default()
         })
         .collect();
-    let accent = std::env::var("WS_DEMO_ACCENT").ok().and_then(|hex| u32::from_str_radix(&hex, 16).ok()).unwrap_or(0xe2a53a);
+    let accent = std::env::var("WS_DEMO_ACCENT").ok().and_then(|hex| u32::from_str_radix(&hex, 16).ok()).map_or(theme::AMBER, theme::Tone::same);
     let attach: Vec<PathBuf> =
         std::env::var_os("WS_DEMO_ATTACH").map(|paths| std::env::split_paths(&paths).collect()).unwrap_or_default();
     let mut settings = ClaudeSettings::default();

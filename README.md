@@ -105,6 +105,8 @@ also when they run in Docker.
 
 ## Good to know
 
+- **Pick a theme.** *Settings → Appearance* has six dark themes and three light ones. *System* follows your
+  computer, with the dark and the light one you picked last.
 - **Claude edits files without asking by default.** Change that in Settings, or per session with the
   shield button under the input. *Full access* also runs every command without asking. In the `main`
   tab, Claude works in your real clones.

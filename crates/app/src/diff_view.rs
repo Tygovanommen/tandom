@@ -35,12 +35,13 @@ use crate::symbols::{Leads, Symbol};
 use crate::theme::px;
 use crate::editor_pane::FileStamp;
 use crate::file_tree::RepoRoot;
+use crate::theme::Tone;
 use crate::{assets, change_marks, hunk_choices, theme, ui};
 
-/// PhpStorm's dark diff colours, laid over the code as translucent fills.
-const ADDED: u32 = 0x3f8a4f;
-const DELETED: u32 = 0x8a5a57;
-const MODIFIED: u32 = 0x3d6fb4;
+/// PhpStorm's diff colours, laid over the code as translucent fills.
+const ADDED: Tone = theme::tone(0x3f8a4f, 0x4caf62);
+const DELETED: Tone = theme::tone(0x8a5a57, 0xd9776f);
+const MODIFIED: Tone = theme::tone(0x3d6fb4, 0x5b94e0);
 const FILL: f32 = 0.32;
 /// Lines of unchanged code kept around each change when unchanged parts are folded.
 const FOLD_CONTEXT: usize = 4;
@@ -499,13 +500,13 @@ impl DiffView {
     /// ones on both sides (unified: the old lines red, the new ones green).
     fn decorations(&self) -> Vec<DiffDecoration> {
         let path = self.file_path.clone();
-        let fill = |hex: u32| theme::hsla(hex).opacity(FILL);
+        let fill = |hex: Tone| theme::hsla(hex).opacity(FILL);
         let range = |side: DiffSide, start: usize, len: usize| DiffLineRange::new(path.clone(), side, start, start + len - 1);
         let unified = self.mode == DiffMode::Unified;
         let mut out = Vec::new();
         for (ix, change) in self.changes.iter().enumerate() {
             // the selected change a little stronger
-            let fill = |hex: u32| if Some(ix) == self.current { theme::hsla(hex).opacity(0.55) } else { fill(hex) };
+            let fill = |hex: Tone| if Some(ix) == self.current { theme::hsla(hex).opacity(0.55) } else { fill(hex) };
             let (old, new) = match change.kind {
                 ChangeKind::Added => (DELETED, ADDED),
                 ChangeKind::Deleted => (DELETED, ADDED),

@@ -222,7 +222,7 @@ impl Render for ColourPicker {
         let [h, s, v] = self.hsv;
         let colour = theme::hsla(self.colour());
         let pure = |hue: f32| theme::hsla(from_hsv([hue, 1., 1.]));
-        let (white, black) = (theme::hsla(0xffffff), theme::hsla(0));
+        let (white, black) = (theme::hsla(theme::WHITE), theme::hsla(0_u32));
         let layer = |from: Hsla, to: Hsla, angle: f32| {
             div().absolute().inset_0().rounded(px(6.)).bg(linear_gradient(angle, linear_color_stop(from, 0.), linear_color_stop(to, 1.)))
         };

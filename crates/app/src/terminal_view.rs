@@ -127,7 +127,8 @@ impl Focusable for TerminalView {
 
 /// The terminal colours, from the theme tokens.
 fn palette() -> Palette {
-    Palette { foreground: Rgb::hex(theme::TEXT), background: Rgb::hex(theme::PANEL), ..Palette::default() }
+    let base = if theme::is_light() { Palette::light() } else { Palette::default() };
+    Palette { foreground: Rgb::hex(theme::TEXT.value()), background: Rgb::hex(theme::PANEL.value()), ..base }
 }
 
 fn color(rgb: Rgb) -> Hsla {
@@ -560,6 +561,7 @@ impl TerminalView {
                 layout_slot.set(Layout { origin, cell_width, line_height, columns, lines });
                 let screen = terminal.map(|terminal| {
                     terminal.resize(columns, lines, f32::from(cell_width), f32::from(line_height));
+                    terminal.set_palette(palette());
                     terminal.screen()
                 });
                 (screen, origin, cell_width, line_height)
@@ -618,7 +620,7 @@ fn paint_screen(
         match (cursor.shape, focused) {
             (CursorShape::Block, true) => {
                 window.paint_quad(fill(bounds, cursor_color));
-                cursor_text = Some((cursor.line, cursor.column, Rgb::hex(theme::PANEL)));
+                cursor_text = Some((cursor.line, cursor.column, Rgb::hex(theme::PANEL.value())));
             }
             (CursorShape::Block, false) => window.paint_quad(outline(bounds, cursor_color, BorderStyle::Solid)),
             (CursorShape::Beam, _) => window.paint_quad(fill(Bounds::new(bounds.origin, size(px(2.), line_height)), cursor_color)),

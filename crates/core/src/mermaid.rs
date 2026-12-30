@@ -28,6 +28,8 @@ const STACK: usize = 32 * 1024 * 1024;
 /// The colours and fonts of diagrams. Colours are 0xRRGGBB.
 #[derive(Debug, Clone, Copy)]
 pub struct Look {
+    /// Dark on light: what the colours below do not name is made to fit.
+    pub light: bool,
     pub background: u32,
     pub node: u32,
     pub group: u32,
@@ -116,11 +118,12 @@ pub fn svg(source: &str, look: &Look, measure: impl Fn(&str, &TextFont) -> Optio
 
 fn theme(look: &Look) -> Result<ThemeSelection, String> {
     let hex = |color: u32| format!("#{color:06x}");
+    let (name, appearance) = if look.light { ("light", Appearance::Light) } else { ("dark", Appearance::Dark) };
     let document = json!({
         "schema_version": 2,
         "extends": "studio",
         "typography": { "sans": [look.font, "sans-serif"], "mono": [look.mono_font, "monospace"], "base_size_px": look.font_size },
-        "appearances": { "dark": {
+        "appearances": { name: {
             "seed": { "canvas": hex(look.background), "ink": hex(look.text), "accent": hex(look.accent) },
             "roles": {
                 "canvas": hex(look.background),
@@ -134,7 +137,7 @@ fn theme(look: &Look) -> Result<ThemeSelection, String> {
             },
         } },
     });
-    let theme = ThemeCompiler::new().compile_json(document.to_string().as_bytes(), Some(Appearance::Dark)).map_err(|error| error.to_string())?;
+    let theme = ThemeCompiler::new().compile_json(document.to_string().as_bytes(), Some(appearance)).map_err(|error| error.to_string())?;
     Ok(ThemeSelection::compiled(theme))
 }
 
@@ -160,6 +163,7 @@ mod tests {
     use super::*;
 
     const LOOK: Look = Look {
+        light: false,
         background: 0x17181a,
         node: 0x2b2d30,
         group: 0x1e1f22,
@@ -202,6 +206,15 @@ mod tests {
     fn has_the_colours_of_the_app() {
         let svg = draw("flowchart TD\n  A --> B").unwrap().to_lowercase();
         for color in ["#17181a", "#2b2d30", "#dfe1e5"] {
+            assert!(svg.contains(color), "{color}: {svg}");
+        }
+    }
+
+    #[test]
+    fn has_the_colours_of_the_light_theme() {
+        let look = Look { light: true, background: 0xf7f8fa, node: 0xf2f3f5, text: 0x1f2328, ..LOOK };
+        let svg = svg("flowchart TD\n  A --> B", &look, |text, font| Some(text.chars().count() as f32 * font.size * 0.55)).unwrap().to_lowercase();
+        for color in ["#f7f8fa", "#f2f3f5", "#1f2328"] {
             assert!(svg.contains(color), "{color}: {svg}");
         }
     }

@@ -23,8 +23,8 @@ can refine earlier ones. Do not guess GPUI APIs from memory: they change often. 
 | `gpui-kit-assets` | 1.2.0 | bundled Lucide icons |
 | `tree-sitter` | 0.27.3 | highlighting |
 
-`gpui_platform_apple` and `gpui_platform_macos` come from `vendor/`, with one change that keeps the app
-from standing still while macOS has no drawing buffer free. `vendor/README.md` says what to do with it
+`gpui_platform_apple` and `gpui_platform_macos` come from `vendor/`, with two changes that keep the app
+from standing still: while macOS has no drawing buffer free, and when an input method does not answer a click. `vendor/README.md` says what to do with it
 when GPUI is updated.
 
 The fallback (`gpui` + `gpui-component` by git rev) was not needed. `Cargo.lock` is committed-ready
@@ -393,16 +393,16 @@ brings draggable tabs we do not want. Dock was not tried.
 
 Two layers:
 
-1. Our tokens: `theme::BACKGROUND` etc. (hex constants) and `theme::background()` etc. (`Hsla`), plus
+1. Our tokens: `theme::BACKGROUND` etc. (a `Tone`: one hex for the dark and one for the light theme) and `theme::background()` etc. (`Hsla`), plus
    sizes as functions: `radius()`, `font_size()`, `mono_font_size()`, `bar_height()`. Use these on
    our own elements. They are functions because they follow the interface zoom (below).
-2. The library theme (a GPUI global): `theme::apply(cx)` switches it to dark and overwrites its
+2. The library theme (a GPUI global): `theme::apply(cx)` and `theme::set_colours(..)` overwrite its
    colour slots with our tokens, so buttons, inputs, tabs, tree rows, dialogs, scrollbars and the
    editor follow. Read it with `cx.theme()` (`use gpui_kit::component::ActiveTheme as _;`), e.g.
    `cx.theme().mono_font_family`.
 
 ```rust
-Theme::change(ThemeMode::Dark, None, cx);   // loads the default dark theme, replaces all colours
+Theme::change(mode, None, cx);              // loads the default dark or light theme, replaces all colours
 Theme::update(cx, |t| {                     // so overrides go in a second step
     t.radius = RADIUS;
     t.background = background();
@@ -424,7 +424,13 @@ own slots (`button_primary`, `button_secondary`, `button`, each with `_hover`, `
 `t.colors.list`. Syntax colours are in `highlight.style.syntax` (not changed by the spike: the
 default dark set is used).
 
-When the design tokens arrive, change the constants in `theme.rs`; add new slots in `apply`.
+Colours are in the constants of `theme.rs`; new slots of the library go in `paint`.
+
+A theme is a row of backgrounds and lines in `theme::surfaces`, on top of Dark or Light; add its name to
+`ColourTheme` in core, and the contrast test covers it. A colour of our own is a `theme::tone(dark, light)`, and becomes a `Hsla` (`theme::hsla(..)`) only while
+drawing. Do not keep a `Hsla` in a view: it would stay when the user picks another theme. What is
+drawn once and kept (a Mermaid picture) remembers `theme::on_screen()` and is made again when that
+changed.
 
 ### Text and fonts
 

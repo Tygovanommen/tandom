@@ -351,10 +351,8 @@ mod tests {
 
     #[cfg(unix)]
     fn fake(dir: &Path, script: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join("cli");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_program(&path, &format!("#!/bin/sh\n{script}"));
         path
     }
 

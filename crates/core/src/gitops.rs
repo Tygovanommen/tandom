@@ -1820,14 +1820,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_push_that_is_refused_is_not_told_to_pull() {
-        use std::os::unix::fs::PermissionsExt;
         let (_tmp, origin, work, _other) = fixture();
         fs::write(work.join("a.txt"), "mine\n").unwrap();
         git(&work, &["commit", "-q", "-am", "mine"]);
         let hook = |path: std::path::PathBuf, says: &str| {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, format!("#!/bin/sh\necho '{says}' >&2\nexit 1\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_program(&path, &format!("#!/bin/sh\necho '{says}' >&2\nexit 1\n"));
         };
 
         hook(origin.join("hooks/pre-receive"), "main is protected");

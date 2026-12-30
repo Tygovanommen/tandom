@@ -26,14 +26,14 @@ use tandom_core::api::{self, Merge, MergeChunk, MergeChunkKind, MergeSide, Merge
 
 use crate::access::{self, Explained as _};
 use crate::file_tree::RepoRoot;
-use crate::theme::px;
+use crate::theme::{px, Tone};
 use crate::{assets, change_marks, theme, ui};
 
-/// PhpStorm's dark merge colours.
-const ADDED: u32 = 0x3f8a4f;
-const DELETED: u32 = 0x8a5a57;
-const MODIFIED: u32 = 0x3d6fb4;
-const CONFLICT: u32 = 0xb07a20;
+/// PhpStorm's merge colours.
+const ADDED: Tone = theme::tone(0x3f8a4f, 0x4caf62);
+const DELETED: Tone = theme::tone(0x8a5a57, 0xd9776f);
+const MODIFIED: Tone = theme::tone(0x3d6fb4, 0x5b94e0);
+const CONFLICT: Tone = theme::tone(0xb07a20, 0xe0a030);
 const FILL: f32 = 0.32;
 /// Chunks with nothing left to decide.
 const RESOLVED_FILL: f32 = 0.14;
@@ -75,7 +75,7 @@ struct Shared {
 }
 
 /// The colour of chunk `chunk` in `pane`, `None` where that pane has nothing to show for it.
-fn colour(chunk: &MergeChunk, pane: Pane) -> Option<u32> {
+fn colour(chunk: &MergeChunk, pane: Pane) -> Option<Tone> {
     let shape = |range: &Range<usize>| {
         if range.is_empty() {
             DELETED

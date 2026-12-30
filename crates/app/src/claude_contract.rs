@@ -75,8 +75,8 @@ pub struct PanelContext {
     pub add_dirs: Vec<PathBuf>,
     /// Repo names in the same order as `add_dirs`, for labels ("backend", "frontend").
     pub repo_names: Vec<String>,
-    /// The workspace accent colour as 0xRRGGBB.
-    pub accent: u32,
+    /// The workspace accent colour.
+    pub accent: crate::theme::Tone,
     /// Saved sessions of this ticket and which one is shown.
     pub sessions: Vec<SessionInfo>,
     pub active_session: Option<usize>,

@@ -44,7 +44,8 @@ browser tab lists the pages you opened in the project before, so its site and CM
 **Review.** Go through the changes side by side, leave out what does not belong, and commit. A
 branches popup, a log and a three-way merge are built in. *Checks* runs the tests of each repo, looks at
 the page in the browser tab, and can add the results to your pull requests. Cmd+click a name to go to its
-definition, or press ⌥F7 for its usages. Drag files onto a folder in the file tree to move them, or drag them in
+definition, or press ⌥F7 for its usages. ⌘E lists the files you had open last, in all repos. *Show Git Blame* in
+the editor's right-click menu tells who changed each line; click one to see its commit in the log. Drag files onto a folder in the file tree to move them, or drag them in
 from Finder to copy them. Pictures, PDFs and videos (mp4, m4v, mov, webm) open in a tab.
 Mermaid diagrams are drawn in answers, Markdown previews and pull requests; click one to see it large.
 

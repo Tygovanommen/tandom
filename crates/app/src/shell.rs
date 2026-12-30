@@ -53,6 +53,7 @@ use crate::new_ticket_dialog::{NewTicketDialog, NewTicketEvent};
 use crate::clone_dialog::{CloneDialog, CloneEvent};
 use crate::new_workspace_dialog::{NewWorkspaceDialog, NewWorkspaceEvent};
 use crate::settings_dialog::{SettingsDialog, SettingsEvent};
+use crate::recent_files::{RecentFilesEvent, RecentFilesPopup};
 use crate::search_modal::{SearchModal, SearchModalEvent};
 use crate::git_panel::{GitPanel, GitPanelEvent};
 use crate::terminal_panel::{TerminalPanel, TerminalPanelEvent};
@@ -391,6 +392,7 @@ pub struct Shell {
     /// The "Search files and text" popup while it is open (the dialog keeps it alive); used to
     /// put the cursor back in it when the search shortcut is pressed again.
     search_modal: Option<WeakEntity<SearchModal>>,
+    recent_popup: Option<WeakEntity<RecentFilesPopup>>,
     _search_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
@@ -562,6 +564,7 @@ impl Shell {
             pulls: pulls::PullsState::default(),
             setup: None,
             search_modal: None,
+            recent_popup: None,
             _search_subscription: None,
             _subscriptions: subscriptions,
             _poll: poll,
@@ -1300,6 +1303,7 @@ impl Shell {
         };
         view.files.update(cx, |files, cx| files.refresh(cx));
         view.editor.update(cx, |editor, cx| editor.reload_from_disk(window, cx));
+        view.editor.update(cx, |editor, cx| editor.refresh_blame(&[], window, cx));
         self.reload_diffs(dir, cx);
         self.reload_git_logs(dir, cx);
     }
@@ -1327,6 +1331,7 @@ impl Shell {
             diff.update(cx, |diff, cx| diff.reload_if_stale(moved, cx));
         }
         if !moved.is_empty() {
+            editor.update(cx, |editor, cx| editor.refresh_blame(moved, window, cx));
             for log in view.git.read(cx).logs() {
                 log.update(cx, |log, cx| {
                     if moved.contains(&log.repo_dir()) {
@@ -1404,6 +1409,7 @@ impl Shell {
             }
             EditorEvent::AddToClaude(captures) => self.add_to_claude(dir, captures.clone(), window, cx),
             EditorEvent::Symbol(symbol, to) => self.follow_symbol(symbol, to.clone(), window, cx),
+            EditorEvent::ShowCommit { path, hash } => self.show_commit(dir, path, hash.clone(), window, cx),
         }
     }
 
@@ -2197,6 +2203,7 @@ impl Shell {
             views,
             active_view,
             dirs: view.files.read(cx).expanded_dirs(),
+            recent: editor.recent().to_vec(),
         }
     }
 
@@ -2427,6 +2434,40 @@ impl Shell {
         };
         if let Some(view) = self.active_view() {
             view.editor.clone().update(cx, |editor, cx| editor.open(path, Some(at), true, window, cx));
+        }
+    }
+
+    /// Cmd+E: the files that were on screen last in this worktree. Again while it is open: the next one.
+    pub fn show_recent_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            if let Some(popup) = self.recent_popup.as_ref().and_then(WeakEntity::upgrade) {
+                popup.update(cx, |popup, cx| popup.next(cx));
+            }
+            return;
+        }
+        let Some(view) = self.active_view() else {
+            return;
+        };
+        let files = view.editor.read(cx).recent_elsewhere();
+        let repos = self.active_repos();
+        let popup = cx.new(|cx| RecentFilesPopup::new(files, &repos, window, cx));
+        cx.subscribe_in(&popup, window, |this, _, event: &RecentFilesEvent, window, cx| {
+            window.close_dialog(cx);
+            if let (RecentFilesEvent::Open(path), Some(view)) = (event, this.active_view()) {
+                view.editor.update(cx, |editor, cx| editor.open(path.clone(), None, true, window, cx));
+            }
+        })
+        .detach();
+        let content = popup.clone();
+        window.open_dialog(cx, move |dialog, _, _| dialog.w(px(560.)).p_0().rounded(px(12.)).bg(theme::panel()).close_button(false).child(content.clone()));
+        popup.update(cx, |popup, cx| popup.focus(window, cx));
+        self.recent_popup = Some(popup.downgrade());
+    }
+
+    /// Shows or hides who changed each line of the file in the editor.
+    pub fn toggle_blame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.active_view().filter(|_| !window.has_active_dialog(cx)) {
+            view.editor.clone().update(cx, |editor, cx| editor.toggle_blame(window, cx));
         }
     }
 

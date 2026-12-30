@@ -65,6 +65,19 @@ impl Shell {
         cx.notify();
     }
 
+    /// A line of the blame column was clicked: its commit in the log of the repo of the file.
+    pub(super) fn show_commit(&mut self, dir: &Path, path: &Path, hash: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((repo, _)) = self.repo_of(dir, path) else {
+            return;
+        };
+        let target = LogTarget { repo, path: None, is_file: false };
+        let key = target.key();
+        self.open_git_log(target, window, cx);
+        if let Some(log) = self.active_view().and_then(|view| view.git.read(cx).log(&key)) {
+            log.update(cx, |log, cx| log.reveal(hash, window, cx));
+        }
+    }
+
     /// The rail's Git button: shows the Git panel in the terminal's place, or hides it when it
     /// is showing. With no log open yet it opens the log of the repo of the file in the editor
     /// (else of the first repo).

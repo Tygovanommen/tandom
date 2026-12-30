@@ -21,6 +21,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api;
+use tandom_core::blame::{self, Blame};
 
 use crate::theme::px;
 use crate::file_tree::{moved_path, RepoRoot};
@@ -29,7 +30,7 @@ use crate::browser_panel::{BrowserEvent, BrowserPanel, FocusAddress};
 use crate::image_view::ImageView;
 use crate::markdown_preview::{self, MarkdownDoc, MdMode, PreviewAction, PREVIEW_DELAY};
 use crate::scripts_bar::{self, ManifestScripts};
-use crate::{assets, file_icons, keys, theme, ui};
+use crate::{assets, blame_column, file_icons, keys, theme, ui};
 use crate::ui_state::{SavedView, TicketUi};
 
 /// Which tab is shown: an open file, or a view tab (browser, preview, diff), which come after
@@ -133,6 +134,8 @@ pub enum EditorEvent {
     AddToClaude(Vec<crate::claude_contract::Capture>),
     /// A name in the code was followed: to the one place it is defined, or to the list.
     Symbol(Symbol, Option<(PathBuf, (usize, usize))>),
+    /// A line of the blame column was clicked: its commit, and the file it is a line of.
+    ShowCommit { path: PathBuf, hash: String },
 }
 
 /// When a file was last changed and how long it is: a refresh that finds the same skips reading it.
@@ -170,6 +173,16 @@ enum DiskAnswer {
     Keep,
 }
 
+/// The blame column of a tab.
+struct Blamed {
+    /// `None` until it was read.
+    blame: Option<Blame>,
+    /// The text `blame` is of.
+    text: SharedString,
+    /// The read under way; another one replaces it.
+    _read: Task<()>,
+}
+
 struct OpenFile {
     path: PathBuf,
     name: SharedString,
@@ -200,6 +213,8 @@ struct OpenFile {
     markdown: Option<MarkdownDoc>,
     /// `package.json` and `composer.json`: the scripts, for the row of Run buttons.
     scripts: Option<ManifestScripts>,
+    /// Who changed each line, when that is shown.
+    blamed: Option<Blamed>,
     _subscriptions: [Subscription; 3],
 }
 
@@ -234,6 +249,8 @@ pub struct EditorPane {
     link_menu: Option<(String, Point<Pixels>)>,
     /// Files whose tabs were closed, most recent last, for "Reopen Closed Tab".
     closed: Vec<PathBuf>,
+    /// The files that were on screen, the last one first, open or not ("Recent Files").
+    recent: Vec<PathBuf>,
     /// Numbers the browser tabs, so each gets its own key.
     #[cfg(target_os = "macos")]
     next_browser: u32,
@@ -284,6 +301,12 @@ enum SaveBy {
 /// How many closed files "Reopen Closed Tab" remembers.
 const CLOSED_HISTORY: usize = 30;
 
+/// How many files "Recent Files" lists.
+const RECENT_FILES: usize = 50;
+
+/// The blame is read again once nothing was typed for this long.
+const BLAME_DELAY: Duration = Duration::from_millis(400);
+
 /// How long the active tab's underline takes to slide to another tab.
 const UNDERLINE_SLIDE: Duration = Duration::from_millis(180);
 
@@ -322,6 +345,7 @@ impl EditorPane {
             text_menu: None,
             link_menu: None,
             closed: Vec::new(),
+            recent: Vec::new(),
             #[cfg(target_os = "macos")]
             next_browser: 0,
             place: None,
@@ -453,6 +477,39 @@ impl EditorPane {
         if let Some(active) = &saved.active {
             self.activate_path(active, window, cx);
         }
+        // Opening the tabs one by one is not looking at them.
+        if !saved.recent.is_empty() {
+            self.recent = saved.recent.clone();
+            self.note_recent();
+        }
+    }
+
+    /// The file on screen: of an editor, or a picture, PDF or video.
+    fn shown_file(&self) -> Option<PathBuf> {
+        match self.active? {
+            Tab::File(ix) => self.tabs.get(ix).map(|tab| tab.path.clone()),
+            Tab::View(ix) => self.views.get(ix).and_then(|tab| file_of_view(&tab.key)).map(Path::to_path_buf),
+        }
+    }
+
+    /// The file on screen is now the most recent one.
+    fn note_recent(&mut self) {
+        if let Some(path) = self.shown_file() {
+            self.recent.retain(|recent| *recent != path);
+            self.recent.insert(0, path);
+            self.recent.truncate(RECENT_FILES);
+        }
+    }
+
+    /// The files that were on screen, the last one first.
+    pub fn recent(&self) -> &[PathBuf] {
+        &self.recent
+    }
+
+    /// [`Self::recent`] to go to: not the file that is on screen, nor files that are gone.
+    pub fn recent_elsewhere(&self) -> Vec<PathBuf> {
+        let shown = self.shown_file();
+        self.recent.iter().filter(|path| Some(*path) != shown.as_ref() && path.is_file()).cloned().collect()
     }
 
     pub fn open_paths(&self) -> Vec<PathBuf> {
@@ -478,6 +535,71 @@ impl EditorPane {
         (String::new(), path.to_string_lossy().into_owned())
     }
 
+    // ----- blame -------------------------------------------------------------------------------
+
+    /// Shows or hides who changed each line, in the file on screen.
+    pub fn toggle_blame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Tab::File(ix)) = self.active else { return };
+        let Some(tab) = self.tabs.get_mut(ix).filter(|tab| !tab.loading && tab.error.is_none()) else { return };
+        if tab.blamed.take().is_none() {
+            let editor = tab.editor.clone();
+            tab.blamed = Some(Blamed { blame: None, text: editor.read(cx).value(), _read: Task::ready(()) });
+            // It is about the text, which a preview does not show.
+            if tab.markdown.as_ref().is_some_and(|doc| !doc.mode.shows_editor()) {
+                self.set_md_mode(ix, MdMode::Split, false, window, cx);
+            }
+            self.read_blame(&editor, Duration::ZERO, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The commits of `repos` moved (all of them when empty): what is committed may differ now.
+    pub fn refresh_blame(&mut self, repos: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let of = |tab: &&OpenFile| tab.blamed.is_some() && (repos.is_empty() || repos.iter().any(|repo| tab.path.starts_with(repo)));
+        let editors: Vec<Entity<EditorState>> = self.tabs.iter().filter(of).map(|tab| tab.editor.clone()).collect();
+        for editor in editors {
+            self.read_blame(&editor, Duration::ZERO, window, cx);
+        }
+    }
+
+    /// Reads the blame of the tab with `editor` after `delay`. Only a first read that fails is told
+    /// about, and hides the column; after that the one from before stays.
+    fn read_blame(&mut self, editor: &Entity<EditorState>, delay: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        let id = editor.entity_id();
+        let Some(tab) = self.tabs.iter().find(|tab| tab.editor.entity_id() == id) else { return };
+        let repo = self.repos.iter().filter(|repo| tab.path.starts_with(&repo.dir)).max_by_key(|repo| repo.dir.components().count());
+        let place = repo.and_then(|repo| Some((repo.dir.clone(), tab.path.strip_prefix(&repo.dir).ok()?.to_string_lossy().replace('\\', "/"))));
+        let text = editor.read(cx).value();
+        let read = cx.spawn_in(window, async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let read = cx
+                .background_spawn(async move {
+                    let (repo, path) = place.ok_or("This file is not in a repository of the worktree.")?;
+                    blame::read(&repo, &path, &text)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.editor.entity_id() == id) else { return };
+                let Some(blamed) = tab.blamed.as_mut() else { return };
+                match read {
+                    Ok(blame) => blamed.blame = Some(blame),
+                    Err(message) if blamed.blame.is_none() => {
+                        tab.blamed = None;
+                        window.push_notification(Notification::warning(message).closes_after(SHORT), cx);
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(blamed) = self.tabs.iter_mut().find(|tab| tab.editor.entity_id() == id).and_then(|tab| tab.blamed.as_mut()) {
+            blamed._read = read;
+        }
+    }
+
     fn attach_symbols(&self, editor: &Entity<EditorState>, path: PathBuf, cx: &mut Context<Self>) {
         let pane = cx.weak_entity();
         symbols::attach(editor, path, self.roots(), move |symbol, leads, _, cx| {
@@ -501,7 +623,7 @@ impl EditorPane {
             }
             (tab.path, tab.repo, tab.rel) = (path, repo.into(), rel);
         }
-        for path in &mut self.closed {
+        for path in self.closed.iter_mut().chain(&mut self.recent) {
             if let Some(to) = moved_path(path, moves) {
                 *path = to;
             }
@@ -661,6 +783,17 @@ impl EditorPane {
             if tab.markdown.is_some() {
                 Self::schedule_preview(tab, cx);
             }
+            if let Some(blamed) = tab.blamed.as_mut() {
+                let text = editor.read(cx).value();
+                if let Some(blame) = blamed.blame.as_mut() {
+                    blame.edited(&blamed.text, &text);
+                }
+                blamed.text = text;
+                this.read_blame(editor, BLAME_DELAY, window, cx);
+            }
+            let Some(tab) = this.tabs.iter_mut().find(|t| t.editor == *editor) else {
+                return;
+            };
             if let Some(scripts) = tab.scripts.as_mut() {
                 scripts.set_text(editor.read(cx).value().as_ref());
                 cx.notify();
@@ -721,6 +854,7 @@ impl EditorPane {
             jump,
             markdown,
             scripts: ManifestScripts::of(&path),
+            blamed: None,
             _subscriptions: [subscription, blur, moved],
         });
         let ix = self.tabs.len() - 1;
@@ -785,6 +919,7 @@ impl EditorPane {
             return;
         }
         self.active = Some(Tab::File(ix));
+        self.note_recent();
         self.tab_list_open = false;
         self.tab_scroll.scroll_to_item(ix);
         if focus {
@@ -1146,6 +1281,7 @@ impl EditorPane {
                     return;
                 }
                 self.active = Some(tab);
+                self.note_recent();
                 self.tab_list_open = false;
                 self.tab_scroll.scroll_to_item(self.tabs.len() + ix);
                 if focus {
@@ -2151,6 +2287,7 @@ impl EditorPane {
         let new_browser = if cfg!(target_os = "macos") { keys::hint("new-browser-tab", cx) } else { "".into() };
         let mut rows: Vec<(&'static str, &'static str, SharedString, Box<dyn Action>)> = vec![
             ("editor-empty-search", "Search Files and Text", keys::hint("search", cx), Box::new(crate::FocusSearch)),
+            ("editor-empty-recent", "Recent Files", keys::hint("recent-files", cx), Box::new(crate::RecentFiles)),
             ("editor-empty-new-file", "New File", keys::hint("new-file", cx), Box::new(crate::NewFile)),
         ];
         if cfg!(target_os = "macos") {
@@ -2326,6 +2463,12 @@ impl EditorPane {
                 })
                 .child(ui::menu_separator())
         });
+        let blame = self.has_git.then(|| {
+            let shown = self.tabs.iter().any(|tab| tab.editor == *editor && tab.blamed.is_some());
+            let label = if shown { "Hide Git Blame" } else { "Show Git Blame" };
+            let hint = Some(keys::hint("git-blame", cx));
+            div().flex().flex_col().child(ui::menu_separator()).child(row("text-menu-blame", label, hint, true, || Box::new(crate::ToggleBlame)))
+        });
         let popup = surface
             .children(code)
             .child(row(
@@ -2356,7 +2499,8 @@ impl EditorPane {
                 Some(ui::shortcut("A")),
                 true,
                 || Box::new(SelectAll),
-            ));
+            ))
+            .children(blame);
         ui::context_menu(*at, 1, popup)
     }
 
@@ -2474,9 +2618,15 @@ impl Render for EditorPane {
                         cx.theme().mono_font_size,
                     );
                     let pane = cx.weak_entity();
-                    let editor = || {
+                    let blame = tab.blamed.as_ref().map(|blamed| {
+                        let (pane, path) = (pane.clone(), tab.path.clone());
+                        blame_column::column(&tab.editor, blamed.blame.as_ref(), window, cx, move |hash, _, cx| {
+                            pane.update(cx, |_, cx| cx.emit(EditorEvent::ShowCommit { path: path.clone(), hash })).ok();
+                        })
+                    });
+                    let editor = move || {
                         let (pane, state) = (pane.clone(), tab.editor.clone());
-                        div().flex_1().min_w_0().min_h_0().child(
+                        let code = div().flex_1().min_w_0().h_full().child(
                             Editor::new(&tab.editor)
                                 // Draw the menu ourselves; an empty native menu is not shown.
                                 .context_menu(move |menu, window, cx| {
@@ -2498,7 +2648,9 @@ impl Render for EditorPane {
                                 .font_features(FontFeatures::disable_ligatures())
                                 .text_size(mono_size)
                                 .text_color(theme::hsla(theme::CODE_PLAIN)),
-                        )
+                        );
+                        // Reversed: the column is left of the code, and laid out after it.
+                        div().flex_1().min_w_0().min_h_0().flex().flex_row_reverse().child(code).children(blame)
                     };
                     let content = match (&tab.markdown, &self.preview_actions) {
                         (Some(doc), Some(actions)) => {
@@ -2706,6 +2858,28 @@ mod deleted_files {
     fn recheck(cx: &mut VisualTestContext) {
         cx.executor().advance_clock(DELETED_RECHECK * 2);
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn recent_files_are_the_other_ones_that_are_still_there(cx: &mut TestAppContext) {
+        let dir = folder("recent");
+        let (pane, mut cx) = open(&dir, &["a.txt", "b.txt", "app/c.txt", "app/d.png", "a.txt"], cx);
+        let cx = &mut cx;
+        let paths = |files: &[&str]| files.iter().map(|file| dir.join(file)).collect::<Vec<_>>();
+        pane.read_with(cx, |pane, _| assert_eq!(pane.recent_elsewhere(), paths(&["app/d.png", "app/c.txt", "b.txt"])));
+        // a closed file stays in the list, a deleted one does not
+        pane.update_in(cx, |pane, window, cx| pane.close(1, window, cx));
+        std::fs::remove_file(dir.join("app/c.txt")).unwrap();
+        pane.read_with(cx, |pane, _| assert_eq!(pane.recent_elsewhere(), paths(&["app/d.png", "b.txt"])));
+        let saved = crate::ui_state::TicketUi { files: paths(&["a.txt", "b.txt"]), active: Some(dir.join("a.txt")), recent: paths(&["a.txt", "app/d.png", "b.txt"]), ..Default::default() };
+        let root = RepoRoot { name: "repo".into(), dir: dir.clone() };
+        let restored = pane.update_in(cx, |_, window, cx| {
+            let pane = gpui_kit::AppContext::new(cx, |_| EditorPane::new(vec![root]));
+            pane.update(cx, |pane, cx| pane.restore(&saved, window, cx));
+            pane
+        });
+        restored.read_with(cx, |pane, _| assert_eq!(pane.recent(), saved.recent));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui_kit::test]

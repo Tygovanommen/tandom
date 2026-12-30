@@ -126,6 +126,8 @@ pub struct GitLogView {
     visible: Rc<Vec<usize>>,
     /// The selected commit, by hash, so a reload keeps it.
     selected: Option<String>,
+    /// The commit to select once it was read ([`Self::reveal`]).
+    wanted: Option<String>,
     details: Option<Result<CommitDetails, SharedString>>,
     files_scroll: UniformListScrollHandle,
     /// The read of `details` that is under way; replacing it drops the one before.
@@ -172,6 +174,7 @@ impl GitLogView {
             filter: String::new(),
             visible: Rc::default(),
             selected: None,
+            wanted: None,
             details: None,
             files_scroll: UniformListScrollHandle::new(),
             details_read: None,
@@ -236,6 +239,15 @@ impl GitLogView {
                         this.error = None;
                         this.data = Rc::new(data);
                         this.apply_filter();
+                        if !this.select_wanted(cx) {
+                            if this.data.more {
+                                // It is further back.
+                                this.limit *= 4;
+                                this.reload(cx);
+                                return;
+                            }
+                            this.wanted = None;
+                        }
                         let still_there = this.selected.as_ref().is_some_and(|h| this.data.commits.iter().any(|c| c.hash == *h));
                         if still_there {
                             // Its files may differ now (amended, rebased away): read them again.
@@ -262,6 +274,34 @@ impl GitLogView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Selects commit `hash` and brings it into view, reading further back when it is not in the list
+    /// yet. For a commit HEAD reaches.
+    pub fn reveal(&mut self, hash: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.clear();
+        self.filter_input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.apply_filter();
+        self.wanted = Some(hash);
+        // Else it is looked for in what is being read.
+        if !self.select_wanted(cx) && !self.loading {
+            self.reload(cx);
+        }
+        cx.notify();
+    }
+
+    /// False when there is a wanted commit that is not in the list.
+    fn select_wanted(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(hash) = self.wanted.clone() else {
+            return true;
+        };
+        let Some(row) = self.visible.iter().position(|&ix| self.data.commits[ix].hash == hash) else {
+            return false;
+        };
+        self.wanted = None;
+        self.select_hash(hash, cx);
+        self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+        true
     }
 
     fn apply_filter(&mut self) {

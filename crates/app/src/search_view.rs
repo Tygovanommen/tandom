@@ -1,8 +1,10 @@
-//! Search results in the Files panel: the rows that replace the tree while a query is typed,
-//! and how they are drawn. The searching itself is `tandom_core::search`.
+//! The results in the search popup and in the one with the recent files: their rows, and how they
+//! are drawn. The searching itself is `tandom_core::search`.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::search::{ClassHit, FileHit, TextHit};
@@ -57,6 +59,14 @@ impl SearchResults {
     /// A one-line note instead of results (e.g. "Keep typing…").
     pub fn note(text: impl Into<SharedString>) -> Self {
         SearchResults { rows: vec![SearchRow::Info(text.into())], ..Default::default() }
+    }
+
+    /// Only files, without a header above them; `none` when there are none.
+    pub fn of_files(files: Vec<FileHit>, none: &'static str) -> Self {
+        if files.is_empty() {
+            return SearchResults::note(none);
+        }
+        SearchResults { rows: (0..files.len()).map(SearchRow::File).collect(), selected: Some(0), files, ..Default::default() }
     }
 
     pub fn new(files: Vec<FileHit>, classes: Vec<ClassHit>, text: Vec<TextHit>) -> Self {
@@ -225,6 +235,66 @@ impl SearchResults {
         let (text, usages) = if self.symbol { (None, lines) } else { (lines, None) };
         [count(self.classes.len(), CLASS_LIMIT), count(self.files.len(), FILE_LIMIT), text, usages]
     }
+}
+
+/// At most this many result rows are shown before the list scrolls.
+const VISIBLE_ROWS: usize = 14;
+
+/// How high a result is.
+fn row_height() -> Pixels {
+    px(30.)
+}
+
+/// The rows of a popup, as high as they are up to [`VISIBLE_ROWS`]. `open` gets the index of the row
+/// that was clicked.
+pub fn list(
+    id: &'static str,
+    results: &Rc<SearchResults>,
+    repo_names: &Rc<Vec<String>>,
+    scroll: &UniformListScrollHandle,
+    cx: &App,
+    open: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let (results, repo_names, open) = (results.clone(), repo_names.clone(), Rc::new(open));
+    let mono = cx.theme().mono_font_family.clone();
+    let count = results.rows.len();
+    let height = row_height() * count.clamp(1, VISIBLE_ROWS) as f32;
+    let draw = move |ix: usize| {
+        let row = &results.rows[ix];
+        let selected = results.selected == Some(ix);
+        let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_) | SearchRow::Searching);
+        let line = ui::clickable(ui::eid("result", ix))
+            .list_row(Role::ListBoxOption, said(row, &results, &repo_names), selected, false)
+            .h(row_height())
+            .w_full()
+            .rounded(px(7.))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .map(|line| {
+                if selected {
+                    line.bg(theme::selected_raised())
+                } else if openable {
+                    line.hover(|s| s.bg(theme::hover()))
+                } else {
+                    line
+                }
+            })
+            .child(render_row(row, &results, &repo_names, &mono))
+            .when(openable, |line| {
+                let open = open.clone();
+                line.cursor_pointer().on_click(move |_, window, cx| open(ix, window, cx))
+            });
+        div().w_full().h(row_height()).child(line)
+    };
+    div()
+        .relative()
+        .mx(px(6.))
+        .mt(px(2.))
+        .mb(px(8.))
+        .h(height)
+        .child(uniform_list(id, count, move |range, _, _| range.map(&draw).collect::<Vec<_>>()).track_scroll(scroll).size_full())
+        .child(ui::scrollbar(scroll, true))
 }
 
 /// Draws one result row (without the click handling, which the panel adds).

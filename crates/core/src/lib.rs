@@ -12,6 +12,7 @@ pub mod jira;
 pub mod isolate_suggest;
 pub mod forge;
 pub mod git;
+pub mod blame;
 mod http;
 pub mod gitops;
 pub mod gitlog;

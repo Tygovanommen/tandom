@@ -119,11 +119,13 @@ pub static COMMANDS: &[Command] = &[
     // Double Shift is PhpStorm's "Search Everywhere", with its "Go to file" next to it. Cmd+P is
     // left free and Cmd+Shift+F is the editor's Replace.
     command!("Search and code", App, "search", "Search files and text", ["shift shift", main_mod!("shift-o")], crate::FocusSearch),
+    command!("Search and code", App, "recent-files", "Recent files", [main_mod!("e")], crate::RecentFiles),
     command!("Search and code", App, "go-to-definition", "Go to definition", [main_mod!("b")], crate::GoToSymbol),
     command!("Search and code", App, "find-usages", "Find usages", ["alt-f7"], crate::FindUsages),
     command!("Git", App, "git-commit", "Commit", [main_mod!("k")], crate::GitCommit),
     command!("Git", App, "git-push", "Push", [main_mod!("shift-k")], crate::GitPush),
     command!("Git", App, "git-update", "Update project", [main_mod!("t")], crate::GitPull),
+    command!("Git", App, "git-blame", "Show or hide who changed each line", [], crate::ToggleBlame),
     command!("Zoom", App, "zoom-in", "Zoom in", [main_mod!("="), main_mod!("shift-=")], crate::ZoomInterfaceIn),
     command!("Zoom", App, "zoom-out", "Zoom out", [main_mod!("-")], crate::ZoomInterfaceOut),
     command!("Zoom", App, "zoom-reset", "Actual size", [main_mod!("0")], crate::ZoomInterfaceReset),

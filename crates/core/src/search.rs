@@ -115,6 +115,19 @@ pub fn find_paths_cancellable(roots: &[PathBuf], query: &str, limit: usize, canc
     find_entries(roots, query, limit, cancel, true)
 }
 
+/// Those of `files` that match `query` as in [`find_files`], best first, equally good ones in the
+/// order they were in. An empty query keeps them all.
+pub fn filter_files(files: &[FileHit], query: &str) -> Vec<FileHit> {
+    let needle: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return files.to_vec();
+    }
+    let matching = files.iter().filter_map(|file| fuzzy_score(&needle, &file.rel).map(|(score, positions)| FileHit { score, positions, ..file.clone() }));
+    let mut hits: Vec<FileHit> = matching.collect();
+    hits.sort_by_key(|hit| std::cmp::Reverse(hit.score));
+    hits
+}
+
 fn find_entries(roots: &[PathBuf], query: &str, limit: usize, cancel: &AtomicBool, folders: bool) -> Vec<FileHit> {
     let needle: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
     if needle.is_empty() || limit == 0 {
@@ -961,6 +974,16 @@ mod tests {
         assert!(find_files(&roots, "  ", 10).is_empty());
         assert!(find_files(&roots, "login", 0).is_empty());
         assert_eq!(find_files(&roots, "o", 3).len(), 3);
+    }
+
+    #[test]
+    fn filtering_a_list_keeps_its_order_where_it_can() {
+        let file = |rel: &str| FileHit { path: rel.into(), root: 0, rel: rel.into(), is_dir: false, score: 0, positions: vec![] };
+        let files = [file("b/user.php"), file("app/uses_readers.md"), file("a/user.php"), file("notes.md")];
+        assert_eq!(rels(&filter_files(&files, " ")), ["b/user.php", "app/uses_readers.md", "a/user.php", "notes.md"]);
+        assert_eq!(rels(&filter_files(&files, "USER")), ["b/user.php", "a/user.php", "app/uses_readers.md"]);
+        assert_eq!(filter_files(&files, "notes")[0].positions, [0, 1, 2, 3, 4]);
+        assert!(filter_files(&files, "zz").is_empty());
     }
 
     #[test]

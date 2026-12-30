@@ -16,21 +16,13 @@ use gpui_kit::*;
 use tandom_core::search;
 
 use crate::access;
-use crate::search_view::{self, SearchResults, SearchRow, CLASS_LIMIT, FILE_LIMIT, TEXT_LIMIT};
+use crate::search_view::{self, SearchResults, CLASS_LIMIT, FILE_LIMIT, TEXT_LIMIT};
 use crate::symbols::Symbol;
 use crate::theme::px;
 use crate::{assets, theme, ui};
 
 /// How long typing must pause before a search starts.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(140);
-
-/// At most this many result rows are shown before the list scrolls.
-const VISIBLE_ROWS: usize = 14;
-
-/// How high a result is.
-fn row_height() -> Pixels {
-    px(30.)
-}
 
 /// Which kind of result the popup looks for, chosen with the tabs (or Tab / Shift-Tab).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,57 +287,10 @@ impl SearchModal {
     }
 
     fn render_results(&self, results: &Rc<SearchResults>, cx: &mut Context<Self>) -> impl IntoElement {
-        let results = results.clone();
-        let repo_names = self.repo_names.clone();
-        let mono = cx.theme().mono_font_family.clone();
         let view = cx.entity();
-        let count = results.rows.len();
-        let height = row_height() * count.clamp(1, VISIBLE_ROWS) as f32;
-        div()
-            .relative()
-            .mx(px(6.))
-            .mt(px(2.))
-            .mb(px(8.))
-            .h(height)
-            .child(
-                uniform_list("search-results", count, move |range, _window, _cx| {
-                    range
-                        .map(|ix| {
-                            let row = &results.rows[ix];
-                            let selected = results.selected == Some(ix);
-                            let openable = !matches!(row, SearchRow::Header(_) | SearchRow::Info(_) | SearchRow::Searching);
-                            let view = view.clone();
-                            let line = ui::clickable(ui::eid("result", ix))
-                                .list_row(Role::ListBoxOption, search_view::said(row, &results, &repo_names), selected, false)
-                                .h(row_height())
-                                .w_full()
-                                .rounded(px(7.))
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .map(|line| {
-                                    if selected {
-                                        line.bg(theme::selected_raised())
-                                    } else if openable {
-                                        line.hover(|s| s.bg(theme::hover()))
-                                    } else {
-                                        line
-                                    }
-                                })
-                                .child(search_view::render_row(row, &results, &repo_names, &mono))
-                                .when(openable, |line| {
-                                    line.cursor_pointer().on_click(move |_, window, cx| {
-                                        view.update(cx, |this, cx| this.open_result(ix, window, cx));
-                                    })
-                                });
-                            div().w_full().h(row_height()).child(line)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .track_scroll(&self.results_scroll)
-                .size_full(),
-            )
-            .child(ui::scrollbar(&self.results_scroll, true))
+        search_view::list("search-results", results, &self.repo_names, &self.results_scroll, cx, move |ix, window, cx| {
+            view.update(cx, |this, cx| this.open_result(ix, window, cx));
+        })
     }
 }
 

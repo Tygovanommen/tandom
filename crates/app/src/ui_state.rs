@@ -3,7 +3,7 @@
 //! (`<config dir>/tandom/ui-state.txt`) because `AppState` has no place for it.
 //!
 //! The format is one record per line, `kind<TAB>value`, where a `ticket` line starts a ticket
-//! and the lines after it belong to it: `file`, `active` and `dir` with a path, `page` with an
+//! and the lines after it belong to it: `file`, `active`, `dir` and `recent` with a path, `page` with an
 //! address, `view` with the path of a picture, PDF or video. A `front` line after a `page` or `view`
 //! says that tab is the active one. Values that contain a tab or a line break are left out. Reading and writing go through `tandom_core::api` (blocking: call
 //! from the background executor).
@@ -31,6 +31,8 @@ pub struct TicketUi {
     /// The active tab, when it is one of `views`: its index.
     pub active_view: Option<usize>,
     pub dirs: Vec<PathBuf>,
+    /// The files that were looked at, the last one first.
+    pub recent: Vec<PathBuf>,
 }
 
 /// Per ticket folder.
@@ -68,7 +70,7 @@ pub fn format(state: &UiState) -> String {
         None => false,
     };
     for (ticket, ui) in state {
-        if usable(ticket).is_none() || (ui.files.is_empty() && ui.views.is_empty() && ui.dirs.is_empty()) {
+        if usable(ticket).is_none() || (ui.files.is_empty() && ui.views.is_empty() && ui.dirs.is_empty() && ui.recent.is_empty()) {
             continue;
         }
         line("ticket", ticket);
@@ -89,6 +91,9 @@ pub fn format(state: &UiState) -> String {
         }
         for dir in &ui.dirs {
             line("dir", dir);
+        }
+        for file in &ui.recent {
+            line("recent", file);
         }
     }
     out
@@ -120,6 +125,7 @@ pub fn parse(text: &str) -> UiState {
             "view" => ui.views.push(SavedView::File(path)),
             "front" => ui.active_view = ui.views.len().checked_sub(1),
             "dir" => ui.dirs.push(path),
+            "recent" => ui.recent.push(path),
             _ => {}
         }
     }
@@ -140,6 +146,7 @@ mod tests {
                 files: vec!["/p/acme/LOGIN-42/backend/a b.php".into(), "/p/acme/LOGIN-42/frontend/x.vue".into()],
                 active: Some("/p/acme/LOGIN-42/frontend/x.vue".into()),
                 dirs: vec!["/p/acme/LOGIN-42/backend/app".into()],
+                recent: vec!["/p/acme/LOGIN-42/frontend/x.vue".into(), "/p/acme/LOGIN-42/backend/closed.php".into()],
                 ..TicketUi::default()
             },
         );

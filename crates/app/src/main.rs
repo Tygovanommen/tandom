@@ -54,6 +54,8 @@ mod pull_dialogs;
 mod pull_view;
 mod scripts_bar;
 mod search_modal;
+mod recent_files;
+mod blame_column;
 mod search_view;
 mod settings_dialog;
 mod shell;
@@ -89,12 +91,14 @@ actions!(
         ReopenClosedTab,
         NextTab,
         FocusSearch,
+        RecentFiles,
         GoToSymbol,
         FindUsages,
         Quit,
         GitCommit,
         GitPush,
         GitPull,
+        ToggleBlame,
         OpenSettings,
         DebugInject,
         NextArea,
@@ -172,6 +176,7 @@ pub(crate) fn set_menus(cx: &mut App) {
                 MenuItem::action("Close Tab", CloseTab),
                 MenuItem::separator(),
                 MenuItem::action("Search Files and Text", FocusSearch),
+                MenuItem::action("Recent Files", RecentFiles),
                 MenuItem::action("Go to Definition", GoToSymbol),
                 MenuItem::action("Find Usages", FindUsages),
                 MenuItem::action("Next Tab", NextTab),
@@ -208,6 +213,8 @@ pub(crate) fn set_menus(cx: &mut App) {
                 MenuItem::action("Commit…", GitCommit),
                 MenuItem::action("Push…", GitPush),
                 MenuItem::action("Update Project…", GitPull),
+                MenuItem::separator(),
+                MenuItem::action("Show or Hide Blame", ToggleBlame),
             ],
         },
     ]);
@@ -254,6 +261,8 @@ fn main() {
         cx.on_action(|_: &NextArea, cx| with_shell(cx, |shell, window, cx| shell.next_area(false, window, cx)));
         cx.on_action(|_: &PreviousArea, cx| with_shell(cx, |shell, window, cx| shell.next_area(true, window, cx)));
         cx.on_action(|_: &FocusSearch, cx| with_shell(cx, |shell, window, cx| shell.focus_search(window, cx)));
+        cx.on_action(|_: &RecentFiles, cx| with_shell(cx, |shell, window, cx| shell.show_recent_files(window, cx)));
+        cx.on_action(|_: &ToggleBlame, cx| with_shell(cx, |shell, window, cx| shell.toggle_blame(window, cx)));
         cx.on_action(|_: &GoToSymbol, cx| with_shell(cx, |shell, window, cx| shell.look_up_symbol(false, window, cx)));
         cx.on_action(|_: &FindUsages, cx| with_shell(cx, |shell, window, cx| shell.look_up_symbol(true, window, cx)));
         cx.on_action(|_: &NewFile, cx| with_shell(cx, |shell, window, cx| shell.new_file(window, cx)));

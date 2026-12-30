@@ -134,6 +134,9 @@ pub enum EditorEvent {
     AddToClaude(Vec<crate::claude_contract::Capture>),
     /// A name in the code was followed: to the one place it is defined, or to the list.
     Symbol(Symbol, Option<(PathBuf, (usize, usize))>),
+    /// "Add to pull request" on the tab of a recording.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the browser panel is macOS only
+    ShareVideo(PathBuf),
     /// A line of the blame column was clicked: its commit, and the file it is a line of.
     ShowCommit { path: PathBuf, hash: String },
 }
@@ -1595,6 +1598,8 @@ impl EditorPane {
         cx.subscribe_in(browser, window, move |this, browser, event: &BrowserEvent, window, cx| match event {
             BrowserEvent::NewTab(url) => this.new_browser_tab(url.clone(), window, cx),
             BrowserEvent::AddToClaude(captures) => cx.emit(EditorEvent::AddToClaude(captures.clone())),
+            BrowserEvent::Recorded(path) => this.open_video(path.clone(), false, window, cx),
+            BrowserEvent::ShareVideo(path) => cx.emit(EditorEvent::ShareVideo(path.clone())),
             BrowserEvent::Popup(parts) => {
                 if let Some(parts) = parts.borrow_mut().take() {
                     let popup = cx.new(|cx| BrowserPanel::popup(parts, window, cx));

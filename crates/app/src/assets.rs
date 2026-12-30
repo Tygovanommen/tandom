@@ -49,6 +49,7 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
         "file-diff",
         "list-checks",
         "square-dashed-mouse-pointer",
+        "video",
         "columns-2",
         "rows-2",
         "fold-vertical",
@@ -255,6 +256,9 @@ pub const ICON_ADD_TO_CLAUDE: &str = "icons/message-square-plus.svg";
 /// Lucide "square-dashed-mouse-pointer", embedded in `GIT_ICONS`: point at an element of a page.
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_PICK: &str = "icons/square-dashed-mouse-pointer.svg";
+/// Lucide "video": record the page of a browser tab.
+#[cfg(target_os = "macos")] // only the browser panel uses it
+pub const ICON_VIDEO: &str = "icons/video.svg";
 /// Claude's mark, for Claude sessions (the panel draws it in Claude's orange).
 pub const ICON_CLAUDE: &str = "icons/claude.svg";
 /// Tandom's own icon, in colour (for `img`, not `glyph`).

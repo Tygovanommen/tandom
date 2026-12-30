@@ -114,6 +114,7 @@ pub const AUTO_ALLOWED: &[&str] = &[
     "browser_console",
     "browser_network",
     "browser_resize",
+    "browser_record",
     "browser_close",
     "browser_click",
     "browser_type",
@@ -154,6 +155,9 @@ explorer for them. When the user asks where something is or wants to see it, edi
 them a file at a line and diff_open its changes; do not open what they did not ask to see. In Tandom a project is a \
 workspace, and each ticket in it a worktree: workspace_list lists them all, and worktree_open puts one on the user's \
 screen when they ask for it.";
+/// More of [`INSTRUCTIONS`], unless the user turned the videos off.
+const RECORD_INSTRUCTIONS: &str = " Once a change that can be seen in the page works, record a short demo of it with \
+browser_record, without being asked: the user's pull request then shows it.";
 /// Instead of [`INSTRUCTIONS`], for a session that only plans.
 const LOOK_INSTRUCTIONS: &str = "Tandom is the app the user runs you in. This session only plans, so these tools let you look at \
 what the user has open in the worktree you work in, and change or control nothing: browser_tabs, browser_snapshot, \
@@ -243,6 +247,17 @@ impl Tokens {
             Access::Look => &self.look,
         }
     }
+}
+
+/// Whether agents may record demos ([`crate::state::UiSettings::pull_videos`]).
+static RECORDS: AtomicBool = AtomicBool::new(true);
+
+pub fn set_records(on: bool) {
+    RECORDS.store(on, Ordering::SeqCst);
+}
+
+pub fn records() -> bool {
+    RECORDS.load(Ordering::SeqCst)
 }
 
 static SERVING: OnceLock<Serving> = OnceLock::new();
@@ -488,18 +503,15 @@ pub fn handle_message(message: &Value, dir: &Path, access: Access, call: &dyn Fn
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": SERVER_NAME, "title": "Tandom", "version": crate::update::CURRENT },
-                "instructions": match access {
-                    Access::All => format!("{INSTRUCTIONS}{SEARCH_INSTRUCTIONS}{COMMAND_INSTRUCTIONS}"),
-                    Access::NoCommands => format!("{INSTRUCTIONS}{SEARCH_INSTRUCTIONS}"),
-                    Access::Look => format!("{LOOK_INSTRUCTIONS}{SEARCH_INSTRUCTIONS}"),
-                },
+                "instructions": instructions(access, records()),
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools_for(access) }),
+        "tools/list" => json!({ "tools": tools_for(access, records()) }),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-            if !tools_for(access).iter().any(|tool| tool["name"] == name.as_str()) {
+            // a session that still knows browser_record is told that it was turned off, by the app
+            if !tools_for(access, true).iter().any(|tool| tool["name"] == name.as_str()) {
                 return Some(error_answer(id, -32602, &format!("Unknown tool: {name}")));
             }
             let args = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
@@ -548,10 +560,19 @@ fn target_properties(required: bool) -> (Value, Option<&'static str>) {
 
 const TAB: &str = "The browser tab's number from browser_tabs. Default: the tab shown, else the last one opened.";
 
+fn instructions(access: Access, records: bool) -> String {
+    let record = if records { RECORD_INSTRUCTIONS } else { "" };
+    match access {
+        Access::All => format!("{INSTRUCTIONS}{record}{SEARCH_INSTRUCTIONS}{COMMAND_INSTRUCTIONS}"),
+        Access::NoCommands => format!("{INSTRUCTIONS}{record}{SEARCH_INSTRUCTIONS}"),
+        Access::Look => format!("{LOOK_INSTRUCTIONS}{SEARCH_INSTRUCTIONS}"),
+    }
+}
+
 /// The tools an agent with `access` has.
-fn tools_for(access: Access) -> Vec<Value> {
+fn tools_for(access: Access, records: bool) -> Vec<Value> {
     let mut tools = tool_definitions();
-    tools.retain(|tool| tool["name"].as_str().is_some_and(|name| access.allows(name)));
+    tools.retain(|tool| tool["name"].as_str().is_some_and(|name| access.allows(name) && (records || name != "browser_record")));
     tools
 }
 
@@ -656,6 +677,17 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": with(json!({ "width": { "type": "integer", "description": "In CSS pixels, 200 or more. Leave it out for the full width." } }), None),
+            },
+            "annotations": acts,
+        }),
+        json!({
+            "name": "browser_record",
+            "title": "Record a demo",
+            "description": "Records the page as a short video of your finished change; Tandom puts it in the pull request the user opens. First bring the page to where the demo begins. Then start, do only the few steps that show the change (browser_click, browser_type, browser_scroll: the video has a mouse pointer that goes along), and stop. Waits are cut out. It ends by itself after 2 minutes. A new one replaces your last one. Do not record pages with personal or secret data, or a change that can not be seen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": with(json!({ "action": { "type": "string", "enum": ["start", "stop"] } }), None),
+                "required": ["action"],
             },
             "annotations": acts,
         }),
@@ -1098,6 +1130,16 @@ mod tests {
             let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
             let answer = handle_message(&hello, Path::new("/w"), access, &|_| ToolReply::text("ran")).unwrap();
             assert!(answer["result"]["instructions"].as_str().unwrap().contains(SEARCH_INSTRUCTIONS));
+        }
+    }
+
+    #[test]
+    fn without_videos_an_agent_hears_nothing_of_recording() {
+        for access in [Access::All, Access::NoCommands, Access::Look] {
+            let has = |records| tools_for(access, records).iter().any(|tool| tool["name"] == "browser_record");
+            assert_eq!((has(true), has(false)), (access != Access::Look, false));
+            assert_eq!(instructions(access, true).contains("browser_record"), access != Access::Look);
+            assert!(!instructions(access, false).contains("browser_record"));
         }
     }
 

@@ -1408,6 +1408,7 @@ impl Shell {
                 self.run_in_repo_terminal(dir, cwd, title.clone(), commands.clone(), window, cx)
             }
             EditorEvent::AddToClaude(captures) => self.add_to_claude(dir, captures.clone(), window, cx),
+            EditorEvent::ShareVideo(path) => self.share_video(dir, path.clone(), window, cx),
             EditorEvent::Symbol(symbol, to) => self.follow_symbol(symbol, to.clone(), window, cx),
             EditorEvent::ShowCommit { path, hash } => self.show_commit(dir, path, hash.clone(), window, cx),
         }
@@ -1815,6 +1816,7 @@ impl Shell {
         crate::ui::set_links_in_app_browser(self.state.ui.links_in_app_browser, cx);
         crate::updater::set_enabled(self.state.ui.check_updates, cx);
         tandom_core::links::set_enabled(self.state.ui.site_links);
+        tandom_core::app_tools::set_records(self.state.ui.pull_videos);
         crate::keys::set(&self.state.ui.keys, cx);
         self.update_awake(cx);
     }

@@ -19,6 +19,9 @@ use crate::forge::{first_line, run_cli, Forge};
 use crate::http::encode;
 use crate::{env, git, gitops};
 
+/// How long an upload may take.
+const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrState {
     Open,
@@ -180,6 +183,27 @@ fn parse_remote_url(url: &str) -> Option<(String, String)> {
     let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
     (!host.is_empty() && path.contains('/')).then(|| (host, path.to_string()))
+}
+
+/// *blocking*. Puts the picture or video at `file` at the end of the description of the GitHub pull
+/// request at `url`, where it is shown (a video in a player).
+pub(crate) fn attach(url: &str, file: &Path) -> Result<(), String> {
+    let cli = cli(Forge::GitHub)?;
+    let file = file.to_str().ok_or("The name of the file can not be read.")?;
+    let (ok, out, err) = crate::forge::run_cli_within(&cli, &["pr", "edit", url, "--attach", file], None, None, UPLOAD_TIMEOUT);
+    if ok {
+        return Ok(());
+    }
+    Err(attach_error(cli_error(Forge::GitHub, &out, &err)))
+}
+
+/// `gh` learned `--attach` in 2.99 (September 2026).
+fn attach_error(error: String) -> String {
+    if error.contains("unknown flag") {
+        "This needs GitHub CLI 2.99 or newer. Update it with `brew upgrade gh`.".into()
+    } else {
+        error
+    }
 }
 
 pub(crate) fn cli(forge: Forge) -> Result<PathBuf, String> {
@@ -602,6 +626,12 @@ pub fn base_branch(root: &Path, ticket: &str, repo: &str, repo_dir: &Path) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_gh_is_told_to_update() {
+        assert!(attach_error("unknown flag: --attach".into()).contains("brew upgrade gh"));
+        assert_eq!(attach_error("HTTP 403".into()), "HTTP 403");
+    }
 
     #[test]
     fn remote_urls_give_host_and_path() {

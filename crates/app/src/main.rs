@@ -49,6 +49,8 @@ mod new_ticket_dialog;
 mod new_workspace_dialog;
 mod notifications;
 mod page_history;
+#[cfg(target_os = "macos")]
+mod page_recorder;
 mod pull_dialog;
 mod pull_dialogs;
 mod pull_view;

@@ -578,6 +578,62 @@ impl Shell {
         cx.notify();
     }
 
+    /// Asks which pull request of the ticket at `dir` gets the video at `path`, and posts it
+    /// there as a comment.
+    pub(super) fn share_video(&mut self, dir: &Path, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ticket) = self.find_ticket(dir).map(|(_, ticket)| ticket) else {
+            return;
+        };
+        let roots = Self::repo_roots(ticket);
+        let open: Vec<(RepoRoot, PullRequest)> = self
+            .ticket_pulls(ticket)
+            .into_iter()
+            .filter(|(_, pr)| pr.is_open())
+            .filter_map(|(name, pr)| Some((roots.iter().find(|r| r.name == name)?.clone(), pr)))
+            .collect();
+        let elsewhere = !open.is_empty();
+        let targets: Vec<_> = open.into_iter().filter(|(_, pr)| pr.forge == api::Forge::GitHub).collect();
+        if targets.is_empty() {
+            let why = if elsewhere {
+                "Tandom can only add a video on GitHub for now. Use Show in Finder and drag the file into the pull request."
+            } else {
+                "This worktree has no open pull request yet. Open one first; the video stays in Movies → Tandom."
+            };
+            self.push_card(Some(dir), "The video was not added", why, Tone::Info, None, cx);
+            return;
+        }
+        let megabytes = std::fs::metadata(&path).map_or(0., |meta| meta.len() as f64 / 1_000_000.);
+        let text = format!("The video ({megabytes:.1} MB) goes at the end of the description. Everyone who can see the pull request can play it.");
+        let shell = cx.entity().downgrade();
+        let mut question = ui::confirm("Add the video to a pull request", text, "share-video-cancel");
+        for (ix, (repo, pull)) in targets.into_iter().enumerate() {
+            let label = format!("{} {}", repo.name, pull.reference());
+            let (shell, dir, path) = (shell.clone(), dir.to_path_buf(), path.clone());
+            question = question.action(ui::eid("share-video", ix), label, ui::ButtonKind::Secondary, move |_, cx| {
+                shell.update(cx, |this, cx| this.post_video(dir.clone(), repo.clone(), pull.clone(), path.clone(), cx)).ok();
+            });
+        }
+        question.open(window, cx);
+    }
+
+    fn post_video(&mut self, dir: PathBuf, repo: RepoRoot, pull: PullRequest, path: PathBuf, cx: &mut Context<Self>) {
+        let name = format!("{} {}", repo.name, pull.reference());
+        self.push_card(Some(&dir), format!("Adding the video to {name}…"), &pull.title, Tone::Info, None, cx);
+        cx.spawn(async move |this, cx| {
+            let url = pull.url.clone();
+            let posted = cx.background_spawn(async move { tandom_core::recordings::add(&url, &path) }).await;
+            this.update(cx, |this, cx| match posted {
+                Ok(()) => {
+                    this.push_card(Some(&dir), format!("The video is on {name}"), &pull.title, Tone::Info, Some(CardAction::Pull(repo, pull.number)), cx);
+                    this.reload_pull_tabs(&dir, cx);
+                }
+                Err(error) => this.push_card(Some(&dir), "The video was not added", &error, Tone::Error, None, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// After a merge from here: when that was the ticket's last open one, offers Finish.
     fn offer_finish(&mut self, cx: &mut Context<Self>) {
         let Some(dir) = self.pulls.merging.take() else {
@@ -604,6 +660,7 @@ impl Shell {
         };
         let root = ws.tickets_root.clone();
         let ticket_name = ticket.name.clone();
+        let videos = tandom_core::recordings::folder(&ws.root, &ticket.dir).filter(|_| self.state.ui.pull_videos);
         let issue = self.active_issue().map(|(_, link)| link);
         let issue_title_wanted = self.state.ui.jira.active() && self.state.ui.jira.title_in_pulls;
         let repos = self.own_repos();
@@ -612,17 +669,17 @@ impl Shell {
         }
         cx.spawn_in(window, async move |this, cx| {
             let name = ticket_name.clone();
-            let (with_bases, issue_title): (Vec<(RepoRoot, String)>, Option<String>) = cx
+            let (with_bases, issue_title, video): (Vec<(RepoRoot, String)>, Option<String>, Option<PathBuf>) = cx
                 .background_spawn(async move {
                     let with_bases = repos.into_iter().map(|repo| {
                         let base = api::ticket_base_branch(&root, &name, &repo.name, &repo.dir);
                         (repo, base)
                     }).collect();
-                    (with_bases, api::saved_issue_title(&root, &name).filter(|_| issue_title_wanted))
+                    (with_bases, api::saved_issue_title(&root, &name).filter(|_| issue_title_wanted), videos.and_then(|folder| tandom_core::recordings::to_add(&folder)))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                let dialog = cx.new(|cx| PullDialog::new(ticket_name.clone(), issue, issue_title, with_bases, window, cx));
+                let dialog = cx.new(|cx| PullDialog::new(ticket_name.clone(), issue, issue_title, with_bases, video, window, cx));
                 this.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &PullEvent, window, cx| {
                     let PullEvent::Created(created) = event;
                     this.pulls_created(created, window, cx);

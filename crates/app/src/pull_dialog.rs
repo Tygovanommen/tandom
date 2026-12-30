@@ -3,6 +3,8 @@
 //! the branch, whether it is pushed, an open pull request it may have already), then pushes what
 //! is not on the remote yet and opens the pull requests through `gh` / `glab`.
 
+use std::path::PathBuf;
+
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -51,6 +53,9 @@ pub struct PullDialog {
     title: Entity<InputState>,
     body: Entity<TextareaState>,
     draft: bool,
+    /// The last recording of the page, and whether it goes along (GitHub only).
+    video: Option<PathBuf>,
+    with_video: bool,
     phase: Phase,
     /// The user typed in the title or description: they are not filled in again.
     edited: bool,
@@ -61,7 +66,7 @@ impl EventEmitter<PullEvent> for PullDialog {}
 
 impl PullDialog {
     /// `repos`: each repo with the branch its pull request goes into.
-    pub fn new(ticket: String, issue_link: Option<String>, issue_title: Option<String>, repos: Vec<(RepoRoot, String)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(ticket: String, issue_link: Option<String>, issue_title: Option<String>, repos: Vec<(RepoRoot, String)>, video: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
         let body = cx.new(|cx| TextareaState::new(window, cx).placeholder("Description").auto_grow(4, 12));
         let subscriptions = vec![
@@ -89,6 +94,8 @@ impl PullDialog {
             title,
             body,
             draft: false,
+            with_video: video.is_some(),
+            video,
             phase: Phase::Reading,
             edited: false,
             _subscriptions: subscriptions,
@@ -147,6 +154,12 @@ impl PullDialog {
         }
     }
 
+    /// The recording, when a picked repo can take it.
+    fn video(&self) -> Option<&PathBuf> {
+        let github = |row: &Row| row.picked && row.plan.as_ref().and_then(|plan| plan.remote.as_ref().ok()).is_some_and(|remote| remote.forge == Forge::GitHub);
+        self.video.as_ref().filter(|_| self.rows.iter().any(github))
+    }
+
     /// Why Create can not be pressed; `None` when it can.
     fn problem(&self, cx: &App) -> Option<&'static str> {
         if !self.rows.iter().any(|r| r.picked) {
@@ -165,6 +178,7 @@ impl PullDialog {
         let title = self.title.read(cx).value().trim().to_string();
         let body = self.body.read(cx).value().trim().to_string();
         let draft = self.draft;
+        let video = self.video().filter(|_| self.with_video).cloned();
         let jobs: Vec<(usize, RepoRoot, NewPull)> = self
             .rows
             .iter()
@@ -179,14 +193,21 @@ impl PullDialog {
         self.phase = Phase::Creating;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let results = cx
+            let (results, unadded) = cx
                 .background_spawn(async move {
-                    jobs.into_iter().map(|(ix, repo, new)| (ix, api::create_pull(&repo.dir, &new).map_err(|e| format!("{}: {e}", repo.name)), repo)).collect::<Vec<_>>()
+                    let results: Vec<_> = jobs.into_iter().map(|(ix, repo, new)| (ix, api::create_pull(&repo.dir, &new).map_err(|e| format!("{}: {e}", repo.name)), repo)).collect();
+                    let opened = results.iter().filter_map(|(_, result, repo)| Some((result.as_ref().ok().filter(|pr| pr.forge == Forge::GitHub)?, repo)));
+                    let unadded: Vec<SharedString> = video
+                        .iter()
+                        .flat_map(|video| opened.clone().filter_map(move |(pr, repo)| tandom_core::recordings::add(&pr.url, video).err().map(|e| (repo, e))))
+                        .map(|(repo, e)| format!("{}: the pull request is open, but without the video. {e}", repo.name).into())
+                        .collect();
+                    (results, unadded)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 let mut created = Vec::new();
-                let mut failed = Vec::new();
+                let mut failed = unadded;
                 for (ix, result, repo) in results {
                     match result {
                         Ok(pr) => {
@@ -312,6 +333,27 @@ impl Render for PullDialog {
                     _ => div().hidden(),
                 },
             })
+            .children(self.video().map(|path| {
+                let made = std::fs::metadata(path).ok();
+                let seconds = |time: std::time::SystemTime| time.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                let age = made.as_ref().and_then(|meta| meta.modified().ok()).map_or(String::new(), |at| api::age(seconds(at), seconds(std::time::SystemTime::now())));
+                let size = crate::image_view::file_size(made.map_or(0, |meta| meta.len()));
+                let url = format!("file://{}", path.to_string_lossy().replace('%', "%25").replace(' ', "%20").replace('#', "%23").replace('?', "%3F"));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        ui::checkbox("pull-video", self.with_video, "Add the video of the page", div().child("Add the video of the page")).when(!busy, |check| {
+                            check.on_click(cx.listener(|this, _, _, cx| {
+                                this.with_video = !this.with_video;
+                                cx.notify();
+                            }))
+                        }),
+                    )
+                    .child(div().text_size(theme::font_small()).text_color(theme::muted()).child(format!("{age} · {size}")))
+                    .child(ui::clickable("pull-video-watch").cursor_pointer().text_size(theme::font_small()).text_color(theme::text_soft()).hover(|s| s.underline()).child("Watch").on_click(move |_, _, cx| cx.open_url(&url)))
+            }))
             .child(
                 ui::dialog_footer(
                     ui::checkbox("pull-draft", self.draft, "Open as draft", div().child("Open as draft"))

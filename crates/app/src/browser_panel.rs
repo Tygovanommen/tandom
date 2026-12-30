@@ -64,6 +64,7 @@ use crate::claude_contract::Capture;
 use crate::theme::px;
 use tandom_core::extensions::Extension;
 use crate::page_history::{self, PageHistory};
+use crate::page_recorder::{self, Pointer, Recorder};
 use crate::{assets, extensions, theme, ui};
 
 actions!(
@@ -441,6 +442,10 @@ pub enum BrowserEvent {
     Close,
     /// Bring this tab to the front.
     Activate,
+    /// A recording of the page is ready: show it.
+    Recorded(PathBuf),
+    /// "Add to pull request" on the tab of a recording.
+    ShareVideo(PathBuf),
 }
 
 /// One finished or running download, most recent first; see [`BrowserPanel::downloads`].
@@ -475,6 +480,8 @@ enum NativeEvent {
     /// A link is hovered (`Some(href)`), or the pointer left the page (`None`).
     Hover(Option<String>),
     FindResult { found: bool },
+    /// The page was clicked, at this part of its width and height from the top left.
+    Clicked(f64, f64),
     /// The address of the loaded page's icon, if it has one ([`FAVICON_SCRIPT`]).
     Favicon(Option<String>),
     DownloadStarted { id: usize, filename: String, path: PathBuf },
@@ -594,7 +601,7 @@ pub struct BrowserPanel {
     /// How wide the room for the page is, as last drawn.
     room: Rc<Cell<Pixels>>,
     downloads: Vec<Download>,
-    /// A one-line result of the last "Clear cache": shown briefly next to the "More" button.
+    /// A one-line result of the last "Clear cache", or why a recording failed: shown briefly next to the "More" button.
     cache_notice: Option<(SharedString, Instant)>,
     clearing_cache: bool,
     /// The "More" dropdown is open (its button stays highlighted).
@@ -605,6 +612,18 @@ pub struct BrowserPanel {
     picking: Option<Task<()>>,
     /// What had the keyboard focus before, and gets it back when nothing is pointed at.
     focus_before_picking: Option<FocusHandle>,
+    /// The page is being recorded ([`Self::record`]).
+    recorder: Option<Recorder>,
+    /// Takes the pictures, and then waits for the video.
+    _recording: Option<Task<()>>,
+    /// The agent makes the recording, and gets the video here once it asked for it.
+    demo: Option<Option<oneshot::Sender<Result<PathBuf, String>>>>,
+    /// The agent's video when it ended without being asked to (2 minutes, or the user stopped it).
+    demo_ended: Option<Result<PathBuf, String>>,
+    /// The seconds the toolbar shows while recording.
+    recorded_seconds: u64,
+    /// This tab plays a recording: its file, for "Add to pull request".
+    recording_file: Option<PathBuf>,
     /// The first screenshot of this capture was blank and another one was asked for.
     snapshot_retried: bool,
     find_open: bool,
@@ -744,7 +763,7 @@ impl BrowserPanel {
                         this.stop_picking(false, window, cx);
                     }
                     // GPUI hides the view's container while it is not painted.
-                    let shown = !this.webview.isHiddenOrHasHiddenAncestor();
+                    let shown = this.on_screen();
                     if shown {
                         crate::web_access::reachable(&this.webview);
                         this.sync_from_webview(window, cx);
@@ -818,6 +837,12 @@ impl BrowserPanel {
             capturing: None,
             picking: None,
             focus_before_picking: None,
+            recorder: None,
+            _recording: None,
+            demo: None,
+            demo_ended: None,
+            recorded_seconds: 0,
+            recording_file: None,
             snapshot_retried: false,
             find_open: false,
             find_query,
@@ -1028,6 +1053,7 @@ impl BrowserPanel {
             );
             self.webview.configuration().userContentController().addUserScript(&script);
         }
+        self.recording_file = tandom_core::recordings::is_recording(path).then(|| path.to_path_buf());
         self.open_file(path, window, cx);
     }
 
@@ -1353,6 +1379,12 @@ impl BrowserPanel {
             NativeEvent::Hover(href) => self.hovered_link = href,
             NativeEvent::Popup(parts) => cx.emit(BrowserEvent::Popup(Rc::new(RefCell::new(Some(parts))))),
             NativeEvent::Closed => cx.emit(BrowserEvent::Close),
+            NativeEvent::Clicked(x, y) => {
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.clicked(x, y);
+                }
+                return;
+            }
             NativeEvent::Activated => cx.emit(BrowserEvent::Activate),
             NativeEvent::FindResult { found } => self.find_no_match = !found,
             NativeEvent::DownloadStarted { id, filename, path } => {
@@ -1678,7 +1710,121 @@ impl BrowserPanel {
 
     /// The tab is drawn: GPUI hides the view while its tab or worktree is not shown.
     pub fn on_screen(&self) -> bool {
-        !self.webview.isHiddenOrHasHiddenAncestor()
+        match &self.recorder {
+            // the page may be elsewhere meanwhile
+            Some(recorder) => recorder.home_shown(),
+            None => !self.webview.isHiddenOrHasHiddenAncestor(),
+        }
+    }
+
+    // ----- recording ---------------------------------------------------------------------
+
+    /// "Record this page" in the menu: the video opens in a tab once it is stopped.
+    fn record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = tandom_core::api::local_time(tandom_core::api::history_now()).replace([' ', ':'], "-");
+        if let Err(error) = self.start_recording(&format!("{name}.mp4"), Pointer::Mouse, window, cx) {
+            self.recording_failed(&error);
+        }
+    }
+
+    fn start_recording(&mut self, name: &str, pointer: Pointer, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let folder = self.place.as_ref().and_then(|(root, worktree)| tandom_core::recordings::folder(root, worktree)).ok_or("There is no Movies folder.")?;
+        let (recorder, video) = Recorder::start(&self.webview, folder.join(name), pointer)?;
+        self.recorder = Some(recorder);
+        self.recorded_seconds = 0;
+        self._recording = Some(cx.spawn_in(window, async move |this, cx| {
+            while this.update_in(cx, |this, window, cx| this.record_picture(window, cx)).unwrap_or(false) {
+                cx.background_executor().timer(page_recorder::FRAME).await;
+            }
+            let video = video.await.unwrap_or_else(|_| Err("The video could not be written.".into()));
+            this.update(cx, |this, cx| {
+                match (this.demo.take(), video) {
+                    (Some(Some(agent)), video) => drop(agent.send(video)),
+                    // it ended by itself: the agent hears of it when it stops it
+                    (Some(None), video) => this.demo_ended = Some(video),
+                    (None, Ok(path)) => cx.emit(BrowserEvent::Recorded(path)),
+                    (None, Err(error)) => this.recording_failed(&error),
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+        Ok(())
+    }
+
+    fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        self.recorder = None;
+        cx.notify();
+    }
+
+    /// The agent's `browser_record`: starts its demo.
+    pub fn record_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.recorder.is_some() || self.demo.is_some() {
+            return Err("This tab is being recorded already.".into());
+        }
+        self.start_recording(tandom_core::recordings::DEMO, Pointer::Agent, window, cx)?;
+        self.demo = Some(None);
+        self.demo_ended = None;
+        Ok(())
+    }
+
+    /// Stops the agent's demo; the receiver gets the video. `None` when there is none.
+    pub fn stop_demo(&mut self, cx: &mut Context<Self>) -> Option<oneshot::Receiver<Result<PathBuf, String>>> {
+        let (sender, video) = oneshot::channel();
+        if let Some(ended) = self.demo_ended.take() {
+            sender.send(ended).ok();
+        } else {
+            *self.demo.as_mut()? = Some(sender);
+            self.stop_recording(cx);
+        }
+        Some(video)
+    }
+
+    pub fn is_recording_demo(&self) -> bool {
+        self.demo.is_some() && self.recorder.is_some()
+    }
+
+    /// The pointer in the agent's demo goes to this part of the page's width and height.
+    pub fn point_demo(&mut self, x: f64, y: f64) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.point_at(x, y);
+        }
+    }
+
+    /// The agent clicks there.
+    pub fn click_demo(&mut self, x: f64, y: f64) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.clicked(x, y);
+        }
+    }
+
+    fn recording_failed(&mut self, error: &str) {
+        tandom_core::log::warn(&format!("recording a page: {error}"));
+        self.cache_notice = Some((error.to_string().into(), Instant::now()));
+    }
+
+    /// Takes the next picture; false once the recording is over.
+    fn record_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.recorder.as_ref().is_some_and(Recorder::is_over) {
+            self.recorder = None;
+            cx.notify();
+        }
+        let Some(recorder) = &mut self.recorder else {
+            return false;
+        };
+        let came_back = recorder.tick();
+        let seconds = recorder.elapsed().as_secs();
+        if self.recorded_seconds != seconds {
+            self.recorded_seconds = seconds;
+            cx.notify();
+        }
+        if came_back && self.native.focus_handle(cx).is_focused(window) {
+            if let Some(native_window) = self.webview.window() {
+                native_window.makeFirstResponder(Some(&self.webview));
+            }
+        }
+        true
     }
 
     /// Makes the page `width` CSS pixels wide, at most the tab; `None` for the whole tab.
@@ -2280,8 +2426,8 @@ pub struct WebViewIvars {
 }
 
 define_class!(
-    // SAFETY: `WKWebView` may be subclassed; `TandomWebView` only adds to the right-click menu
-    // and does not implement `Drop`.
+    // SAFETY: `WKWebView` may be subclassed; `TandomWebView` only adds to the right-click menu,
+    // tells of clicks and does not implement `Drop`.
     #[unsafe(super(WKWebView, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WebViewIvars]
@@ -2295,6 +2441,18 @@ define_class!(
             // SAFETY: the method WebKit itself implements, with the arguments it was given.
             let _: () = unsafe { msg_send![super(self), willOpenMenu: menu, withEvent: event] };
             self.adjust_menu(menu);
+        }
+
+        /// Tells where, for the circle in a recording; the page gets the click as always.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let (at, size) = (self.convertPoint_fromView(event.locationInWindow(), None), self.bounds().size);
+            if size.width > 0. && size.height > 0. {
+                let y = if self.isFlipped() { at.y } else { size.height - at.y };
+                self.ivars().sender.unbounded_send(NativeEvent::Clicked(at.x / size.width, y / size.height)).ok();
+            }
+            // SAFETY: the method WebKit itself implements, with the argument it was given.
+            let _: () = unsafe { msg_send![super(self), mouseDown: event] };
         }
 
         #[unsafe(method(tandomOpenLinkInDefaultBrowser:))]
@@ -2718,6 +2876,8 @@ impl Render for BrowserPanel {
         let has_history = !self.offered("", 1, cx).is_empty();
         let can_capture = self.can_pick();
         let pointing = self.picking.is_some();
+        let recording = self.recorder.is_some();
+        let recording_file = self.recording_file.clone();
         let more_button = nav("browser-more", assets::ICON_MORE, true)
             .when(!self.menu_open, |b| b.explain("More"))
             .when(self.menu_open, |b| b.bg(theme::raised()));
@@ -2747,6 +2907,26 @@ impl Render for BrowserPanel {
                             .action(Box::new(crate::PointAtElement))
                             .disabled(!can_capture),
                     )
+                    .map(|menu| match &recording_file {
+                        None => menu.item(
+                            item(if recording { "Stop recording" } else { "Record this page" }, Some(assets::ICON_VIDEO), |this, window, cx| match this.recorder {
+                                Some(_) => this.stop_recording(cx),
+                                None => this.record(window, cx),
+                            })
+                            .disabled(!can_capture && !recording),
+                        ),
+                        Some(_) => menu
+                            .item(item("Add to pull request…", Some(assets::ICON_VIDEO), |this, _, cx| {
+                                if let Some(path) = this.recording_file.clone() {
+                                    cx.emit(BrowserEvent::ShareVideo(path));
+                                }
+                            }))
+                            .item(item("Show in Finder", None, |this, _, cx| {
+                                if let Some(path) = &this.recording_file {
+                                    cx.reveal_path(path);
+                                }
+                            })),
+                    })
                     .separator()
                     .item(zoom_item(view.clone()))
                     .separator()
@@ -2821,6 +3001,29 @@ impl Render for BrowserPanel {
                     .child(ui::glyph(assets::ICON_PICK, theme::icon_size(), if on { theme::accent() } else { theme::muted() }))
                     .when(!can, |b| b.opacity(0.4))
                     .when(can, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(cx.listener(|this, _, window, cx| this.pick_element(true, window, cx))))
+            })
+            // only while it goes on: starting it is in the menu
+            .when(self.recorder.is_some(), |bar| {
+                let seconds = self.recorded_seconds;
+                bar.child(
+                    ui::clickable("browser-record-stop")
+                        .aria_label("Stop recording")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .px(px(6.))
+                        .rounded(theme::radius())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::raised()))
+                        .text_size(small_size())
+                        .text_color(theme::muted())
+                        .explain("Stop recording")
+                        .child(div().flex_none().size(px(8.)).rounded_full().bg(theme::red_text()))
+                        .child(format!("{}:{:02}", seconds / 60, seconds % 60))
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_recording(cx))),
+                )
             })
             .children(extensions::running().into_iter().map(|extension| {
                 let badge = self.badges.iter().find(|(id, _)| *id == extension.id).map(|(_, text)| text.clone()).filter(|text| !text.is_empty());

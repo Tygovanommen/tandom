@@ -193,6 +193,9 @@ pub struct UiSettings {
     pub keep_workspaces: bool,
     /// The Mac does not go to sleep by itself while an agent works, also with the screen locked.
     pub keep_awake: bool,
+    /// Agents record a demo of a change that can be seen in the browser tab, and a new pull request
+    /// gets it. Off, the user can still record a page and add it to a pull request.
+    pub pull_videos: bool,
     /// Settings → Extensions → Jira.
     pub jira: crate::jira::Settings,
     /// Settings → Keyboard shortcuts: the keys of the commands that do not have their default ones,
@@ -278,6 +281,7 @@ impl Default for UiSettings {
             site_links: true,
             keep_workspaces: true,
             keep_awake: true,
+            pull_videos: true,
             jira: Default::default(),
             keys: BTreeMap::new(),
         }
@@ -939,6 +943,7 @@ mod tests {
             site_links: false,
             keep_workspaces: false,
             keep_awake: false,
+            pull_videos: false,
             jira: crate::jira::Settings { sites: vec!["acme.atlassian.net".into()], views: [("/p/acme".into(), crate::jira::View { sprint: true, ..Default::default() })].into(), ..Default::default() },
             keys: BTreeMap::from([("save".to_string(), vec!["ctrl-alt-s".to_string()]), ("quit".to_string(), Vec::new())]),
         };

@@ -17,6 +17,7 @@ mod http;
 pub mod gitops;
 pub mod gitlog;
 pub mod pulls;
+pub mod recordings;
 pub mod review;
 pub mod model;
 pub mod checkpoint;

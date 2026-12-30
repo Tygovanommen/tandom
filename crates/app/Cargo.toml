@@ -62,6 +62,11 @@ objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
 objc2-web-kit = "0.3"
+# Writes the recording of a page (`page_recorder.rs`).
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-media", "objc2-core-video", "AVAssetWriter", "AVAssetWriterInput", "AVMediaFormat", "AVVideoSettings"] }
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
 block2 = "0.6"
 # The NSView behind a GPUI window (`notifications.rs` hides the notification before closing it).
 raw-window-handle = "0.6"

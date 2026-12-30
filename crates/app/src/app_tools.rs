@@ -569,6 +569,8 @@ mod browser {
         Ok(ToolReply::text(format!("Closed browser tab {number}.")))
     }
 
+    /// How long the pointer in a recording takes to an element, before the agent clicks it.
+    const POINTER_TRAVEL: Duration = Duration::from_millis(500);
     /// Below this a page is no phone's any more.
     const MIN_WIDTH: u64 = 200;
 
@@ -611,6 +613,9 @@ mod browser {
         if name == "browser_navigate" {
             return act(editor, tab, name, args, &prefix, cx).await;
         }
+        if name == "browser_record" && args.get("action").and_then(Value::as_str) == Some("stop") {
+            return stop_recording(browser, &prefix, cx).await;
+        }
         off_limits(browser, &prefix, cx).await?;
         if name == "browser_evaluate" {
             // a script can reach into another tab that this page opened
@@ -626,6 +631,15 @@ mod browser {
         // a login that was filled in meanwhile may be in the answer
         off_limits(browser, &prefix, cx).await?;
         reply
+    }
+
+    async fn stop_recording(browser: &Entity<BrowserPanel>, prefix: &str, cx: &mut AsyncWindowContext) -> Result<ToolReply, String> {
+        let saved = browser.update(cx, |browser, cx| browser.stop_demo(cx)).ok_or(format!("{prefix}you are not recording it."))?;
+        let path = saved.await.map_err(|_| "The tab was closed.".to_string())??;
+        let (size, path) = (crate::image_view::file_size(std::fs::metadata(&path).map_or(0, |meta| meta.len())), path.display());
+        Ok(ToolReply::text(format!(
+            "{prefix}recorded ({size}), in {path}. Tandom adds it to the pull request the user opens. If you open it yourself, or it is open already, on GitHub: gh pr edit <url> --attach '{path}'."
+        )))
     }
 
     /// Fails while a login is filled in on the page.
@@ -675,6 +689,17 @@ mod browser {
                 Ok(ToolReply::text(format!("{prefix}{}", text_of(&answer))))
             }
             "browser_resize" => resize(editor, tab, args, cx).await,
+            "browser_record" => {
+                if args.get("action").and_then(Value::as_str) != Some("start") {
+                    return Err("action is start or stop.".into());
+                }
+                if !app_tools::records() {
+                    return Err("The user turned off videos for pull requests in Tandom's settings. Go on without one.".into());
+                }
+                wait_loaded(browser, LOAD_WAIT, cx).await;
+                cx.update(|window, cx| browser.update(cx, |browser, cx| browser.record_demo(window, cx))).map_err(|_| "Tandom's window is closed.")??;
+                Ok(ToolReply::text(format!("{prefix}recording. Do the steps to show, then stop.")))
+            }
             "browser_screenshot" => screenshot(editor, tab, args, cx).await,
             "browser_click" | "browser_type" | "browser_select" | "browser_press_key" | "browser_scroll" => {
                 let tool = &name["browser_".len()..];
@@ -682,6 +707,16 @@ mod browser {
                 wait_loaded(browser, LOAD_WAIT, cx).await;
                 // the user may have filled in a login during the wait
                 off_limits(browser, prefix, cx).await?;
+                // the pointer in a recording gets there first
+                let shown = browser.read_with(cx, |browser, _| browser.is_recording_demo()) && matches!(tool, "click" | "type" | "select");
+                if shown {
+                    let at = agent(browser, "where", args.clone(), cx).await.unwrap_or_default();
+                    if let (Some(x), Some(y)) = (at["x"].as_f64(), at["y"].as_f64()) {
+                        browser.update(cx, |browser, _| browser.point_demo(x, y));
+                        cx.background_executor().timer(POINTER_TRAVEL).await;
+                        browser.update(cx, |browser, _| browser.click_demo(x, y));
+                    }
+                }
                 let done = agent(browser, tool, args.clone(), cx).await?;
                 let typed = match tool {
                     "type" => Some(args.get("text").and_then(Value::as_str).unwrap_or_default()),

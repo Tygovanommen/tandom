@@ -292,6 +292,9 @@ impl Page {
                 "Sandbox",
                 "Dev servers",
                 "browser",
+                "Pull requests",
+                "Video",
+                "Record a demo",
                 "Keep the Mac awake",
                 "Sleep",
                 "Lock screen",
@@ -1976,7 +1979,7 @@ impl SettingsDialog {
     }
 
     /// The AI agents page: which agent new sessions use, a card per agent (its mark, how it
-    /// signs in, what a new session starts with), dev servers and sleep. Every agent in
+    /// signs in, what a new session starts with), dev servers, videos and sleep. Every agent in
     /// [`Provider::ALL`] gets its card; the instructions and the integrations are subpages.
     fn render_agents(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let accent = theme::active_accent(cx).color();
@@ -2001,6 +2004,20 @@ impl SettingsDialog {
                 "Open in a browser tab",
                 "When an agent starts a dev server, its page opens next to your files.",
                 |s| s.open_dev_servers = !s.open_dev_servers,
+                cx,
+            )],
+        ));
+        #[cfg(target_os = "macos")]
+        cards.push(card(
+            "Pull requests",
+            &self.query,
+            accent,
+            vec![self.ui_switch(
+                "settings-pull-videos",
+                self.settings.pull_videos,
+                "Add a video of the change",
+                "Agents record a short demo in the browser tab, and a new pull request on GitHub gets it. Off, you can still record a page yourself.",
+                |s| s.pull_videos = !s.pull_videos,
                 cx,
             )],
         ));

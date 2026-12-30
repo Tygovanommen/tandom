@@ -38,7 +38,7 @@ runs the agent CLI you already have, with your own login: [Claude Code](https://
 [Codex](https://github.com/openai/codex), [GitHub Copilot](https://github.com/features/copilot/cli/),
 [Kimi Code](https://github.com/MoonshotAI/kimi-code), [Antigravity](https://antigravity.google/docs/cli), or
 DeepSeek in Claude Code with an API key. The terminal opens a tab in each repo, and a browser tab lets you,
-and Claude, see the result. Point at an element on the page to ask about exactly that. A new
+and Claude, see the result. Point at an element on the page to ask about exactly that. Claude records a short video of a change you can see, and your pull request on GitHub gets it (a setting turns that off). A new
 browser tab lists the pages you opened in the project before, so its site and CMS are one click away. *Undo* on a turn puts its files back, in every repo at once.
 
 **Review.** Go through the changes side by side, leave out what does not belong, and commit. A

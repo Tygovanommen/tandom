@@ -385,6 +385,11 @@ pub(crate) fn run_cli(cli: &Path, args: &[&str], gitlab_host: Option<&str>) -> (
 
 /// [`run_cli`] with `input` on its stdin (the JSON body of an `api --input -` call).
 pub(crate) fn run_cli_input(cli: &Path, args: &[&str], gitlab_host: Option<&str>, input: Option<Vec<u8>>) -> (bool, String, String) {
+    run_cli_within(cli, args, gitlab_host, input, CLI_TIMEOUT)
+}
+
+/// [`run_cli_input`] with another time limit, for an upload.
+pub(crate) fn run_cli_within(cli: &Path, args: &[&str], gitlab_host: Option<&str>, input: Option<Vec<u8>>, limit: Duration) -> (bool, String, String) {
     let mut cmd = env::command(cli);
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
@@ -393,7 +398,7 @@ pub(crate) fn run_cli_input(cli: &Path, args: &[&str], gitlab_host: Option<&str>
     if let Some(host) = gitlab_host {
         cmd.env("GITLAB_HOST", host);
     }
-    match crate::proc::run(cmd, input, CLI_TIMEOUT) {
+    match crate::proc::run(cmd, input, limit) {
         Ok(done) => (done.ok(), done.out(), done.err()),
         Err(e) => (false, String::new(), format!("could not run {}: {e}", cli.display())),
     }

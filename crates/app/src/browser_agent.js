@@ -529,6 +529,15 @@
         return null;
     }
 
+    // Where the element is, as a part of the page's width and height: for the pointer in a recording.
+    function where(args) {
+        var el = resolve(args, false);
+        reveal(el);
+        var box = el.getClientRects()[0];
+        if (!box) return {};
+        return { x: (box.left + box.width / 2) / innerWidth, y: (box.top + box.height / 2) / innerHeight };
+    }
+
     function click(args) {
         var el = resolve(args, false);
         if (el.disabled) throw new Failure(short(el) + ' is disabled.');
@@ -847,6 +856,7 @@
         network: network,
         mark: mark,
         after: after,
+        where: where,
         click: click,
         type: typeText,
         select: choose,

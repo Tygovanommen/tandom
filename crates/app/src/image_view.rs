@@ -495,7 +495,7 @@ impl Render for ImageView {
 }
 
 /// "812 B", "24.5 kB", "3.2 MB" (powers of 1000, as Finder shows them).
-fn file_size(bytes: u64) -> String {
+pub fn file_size(bytes: u64) -> String {
     match bytes {
         0..1_000 => format!("{bytes} B"),
         1_000..1_000_000 => format!("{:.1} kB", bytes as f64 / 1e3),

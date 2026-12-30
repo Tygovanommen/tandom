@@ -632,7 +632,7 @@ mod tests {
 
         // too many files: the folder stays one entry
         let mut status = RepoStatus::parse_z("? new [dir]/\0? top.txt\0");
-        status.list_new_folders(&work, 2);
+        status.list_new_folders(&work, 1);
         assert_eq!(paths(&status), ["new [dir]/", "top.txt"]);
     }
 

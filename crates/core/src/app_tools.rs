@@ -683,7 +683,7 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({
             "name": "browser_record",
             "title": "Record a demo",
-            "description": "Records the page as a short video of your finished change; Tandom puts it in the pull request the user opens. First bring the page to where the demo begins. Then start, do only the few steps that show the change (browser_click, browser_type, browser_scroll: the video has a mouse pointer that goes along), and stop. Waits are cut out. It ends by itself after 2 minutes. A new one replaces your last one. Do not record pages with personal or secret data, or a change that can not be seen.",
+            "description": "Records the page as a short video of your finished change; Tandom puts it in the pull request the user opens. First bring the page to where the demo begins. Then start, do only the few steps that show the change (browser_click, browser_type, browser_scroll: the video has a mouse pointer that goes along, and a line at the top while the page loads), and stop. Waits are cut out. It ends by itself after 2 minutes. A new one replaces your last one. Do not record pages with personal or secret data, or a change that can not be seen.",
             "inputSchema": {
                 "type": "object",
                 "properties": with(json!({ "action": { "type": "string", "enum": ["start", "stop"] } }), None),

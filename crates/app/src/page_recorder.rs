@@ -4,7 +4,7 @@
 //! recording permission and nothing but the page is in the video. What macOS draws in a window
 //! of its own is not in it: the list of a `<select>`, an alert. The mouse pointer is drawn in, with
 //! a circle where it clicks. An agent has no mouse: its pointer is made up, and goes to what the agent
-//! clicks.
+//! clicks. While the page loads, a line runs along its top ([`loading`]).
 //!
 //! WebKit stops drawing a page that can not be seen: its tab is not shown, another window covers it, the app
 //! is hidden. While that is so, the page is in a window of its own that is see-through, lets
@@ -60,6 +60,14 @@ const MAX_SIDE: f64 = 1280.;
 const CLICK_SHOWN: Duration = Duration::from_millis(500);
 /// A page that does not change is shown this long at most: nobody watches an agent think.
 const STILL: f64 = 1.;
+/// The height of the line of a load, in points of a page of at most [`LINE_PAGE`] wide.
+const LINE: f64 = 3.;
+/// On a wider page the line grows along, so it is still seen where a pull request shows the video small.
+const LINE_PAGE: f64 = 800.;
+/// A load is shown this many seconds at least: a local page is there again before anyone sees it.
+const LOAD_SHOWN: f64 = 0.6;
+/// How long the full line of a finished load is seen, in seconds.
+const LOADED_SHOWN: f64 = 0.25;
 /// The time scale of the video: units per second.
 const TIME_SCALE: i32 = 600;
 
@@ -79,6 +87,23 @@ fn fit(image: (f64, f64), video: (f64, f64)) -> CGRect {
     CGRect::new(CGPoint::new((video.0 - width) / 2., (video.1 - height) / 2.), CGSize::new(width, height))
 }
 
+/// A load of the page.
+struct Load {
+    started: Instant,
+    ended: Option<Instant>,
+}
+
+/// How far the line is, 0 to 1, of a load that started `age` seconds ago and took `took` (`None`: it goes on); `None`
+/// once it is not shown any more. It stands still after a second, so that a long load is cut as every wait is ([`STILL`]).
+fn loading(age: f64, took: Option<f64>) -> Option<f64> {
+    let end = took.map_or(f64::INFINITY, |took| took.max(LOAD_SHOWN));
+    if age < end {
+        Some(0.85 * (1. - (1. - age.clamp(0., 1.)).powi(2)))
+    } else {
+        (age < end + LOADED_SHOWN).then_some(1.)
+    }
+}
+
 /// A picture of the page on its way to the video.
 struct Frame {
     image: CFRetained<CGImage>,
@@ -90,6 +115,8 @@ struct Frame {
     pointer: Option<(f64, f64)>,
     /// How wide the page is, in points.
     points: f64,
+    /// How far the line of a load is, 0 to 1.
+    loading: Option<f64>,
 }
 
 /// What the pointer in the video follows.
@@ -191,6 +218,7 @@ pub struct Recorder {
     agent_at: (f64, f64),
     agent_to: (f64, f64),
     clicks: Vec<(Instant, f64, f64)>,
+    load: Option<Load>,
     frames: mpsc::Sender<Frame>,
     /// WebKit is making a picture, or the last one is being written.
     busy: Arc<AtomicBool>,
@@ -238,7 +266,9 @@ impl Recorder {
             .map_err(|e| format!("Could not start recording: {e}"))?;
         let mut awake = KeepAwake::default();
         awake.set(true);
-        let recorder = Recorder { webview: Retained::from(webview), home, away: None, size, started, pointer, agent_at: (0.5, 0.5), agent_to: (0.5, 0.5), clicks: Vec::new(), frames, busy, broken, _awake: awake };
+        // SAFETY: reading a property on the main thread.
+        let load = unsafe { webview.isLoading() }.then_some(Load { started, ended: None });
+        let recorder = Recorder { webview: Retained::from(webview), home, away: None, size, started, pointer, agent_at: (0.5, 0.5), agent_to: (0.5, 0.5), clicks: Vec::new(), load, frames, busy, broken, _awake: awake };
         Ok((recorder, result))
     }
 
@@ -259,6 +289,11 @@ impl Recorder {
     /// The user clicked the page, at this part of its width and height.
     pub fn clicked(&mut self, x: f64, y: f64) {
         self.clicks.push((Instant::now(), x, y));
+    }
+
+    /// The page starts to load: again, or another one.
+    pub fn load_started(&mut self) {
+        self.load = Some(Load { started: Instant::now(), ended: None });
     }
 
     /// The agent's pointer goes to this part of the page's width and height.
@@ -299,6 +334,10 @@ impl Recorder {
             }
             _ => false,
         };
+        // SAFETY: reading a property on the main thread.
+        if let Some(load) = self.load.as_mut().filter(|load| load.ended.is_none() && !unsafe { self.webview.isLoading() }) {
+            load.ended = Some(Instant::now());
+        }
         self.take_picture();
         came_back
     }
@@ -319,11 +358,12 @@ impl Recorder {
         let clicks: Vec<(f64, f64)> = self.clicks.iter().map(|(_, x, y)| (*x, *y)).collect();
         let (frames, busy, at) = (self.frames.clone(), self.busy.clone(), self.started.elapsed().as_secs_f64());
         let (pointer, points) = (self.pointer_now(), self.webview.bounds().size.width);
+        let loading = self.load.as_ref().and_then(|load| loading(load.started.elapsed().as_secs_f64(), load.ended.map(|ended| (ended - load.started).as_secs_f64())));
         let clicks = Rc::new(Cell::new(clicks));
         let completion = RcBlock::new(move |image: *mut NSImage, _: *mut NSError| {
             // SAFETY: WebKit hands a valid image, or nil, for the duration of this call.
             let image = unsafe { image.as_ref() }.and_then(|image| unsafe { image.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None) });
-            let sent = image.is_some_and(|image| frames.send(Frame { image: image.into(), at, clicks: clicks.take(), pointer, points }).is_ok());
+            let sent = image.is_some_and(|image| frames.send(Frame { image: image.into(), at, clicks: clicks.take(), pointer, points, loading }).is_ok());
             if !sent {
                 busy.store(false, Ordering::Relaxed);
             }
@@ -485,6 +525,12 @@ unsafe fn draw(adaptor: &AVAssetWriterInputPixelBufferAdaptor, frame: &Frame, ar
         CGContext::set_rgb_fill_color(context, 1., 1., 1., 1.);
         CGContext::fill_rect(context, CGRect::new(CGPoint::new(0., 0.), CGSize::new(video.0, video.1)));
         CGContext::draw_image(context, page, Some(&frame.image));
+        if let Some(done) = frame.loading {
+            let points = frame.points.max(1.);
+            let line = LINE * (points / LINE_PAGE).max(1.) * page.size.width / points;
+            CGContext::set_rgb_fill_color(context, 0.886, 0.647, 0.227, 1.);
+            CGContext::fill_rect(context, CGRect::new(CGPoint::new(page.origin.x, page.origin.y + page.size.height - line), CGSize::new(page.size.width * done, line)));
+        }
         let radius = video.0.max(video.1) / 64.;
         for (x, y) in &frame.clicks {
             // measured from the bottom left here
@@ -529,6 +575,16 @@ mod tests {
         assert_eq!((narrow.origin.x, narrow.origin.y, narrow.size.width, narrow.size.height), (440., 0., 400., 800.));
     }
 
+    #[test]
+    fn a_load_is_seen_and_a_long_one_stands_still() {
+        assert!(loading(0.3, Some(0.02)).is_some_and(|line| line < 1.), "a fast one is still shown");
+        assert_eq!(loading(0.7, Some(0.02)), Some(1.));
+        assert_eq!(loading(0.9, Some(0.02)), None);
+        assert_eq!(loading(2., None), loading(9., None), "so the wait is cut");
+        assert_eq!(loading(9.1, Some(9.)), Some(1.));
+        assert_eq!(loading(9.3, Some(9.)), None);
+    }
+
     /// A picture of one colour.
     fn picture(width: usize, height: usize, grey: f64) -> CFRetained<CGImage> {
         // SAFETY: a context that makes its own memory.
@@ -548,7 +604,7 @@ mod tests {
         let path = dir.join("a.mp4");
         let (sender, frames) = mpsc::channel();
         for (ix, grey) in [0.2, 0.2, 0.8].into_iter().enumerate() {
-            sender.send(Frame { image: picture(320, 200, grey), at: ix as f64 * 0.1, clicks: vec![(0.5, 0.5)], pointer: Some((0.5, 0.5)), points: 320. }).unwrap();
+            sender.send(Frame { image: picture(320, 200, grey), at: ix as f64 * 0.1, clicks: vec![(0.5, 0.5)], pointer: Some((0.5, 0.5)), points: 320., loading: Some(0.5) }).unwrap();
         }
         drop(sender);
         let busy = AtomicBool::new(true);

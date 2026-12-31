@@ -1345,6 +1345,9 @@ impl BrowserPanel {
         match event {
             NativeEvent::NavigationStarted => {
                 self.error = None;
+                if let Some(recorder) = &mut self.recorder {
+                    recorder.load_started();
+                }
                 // the page that was pointed at is gone, and its script with it
                 self.picking = None;
                 self.focus_before_picking = None;

@@ -1,10 +1,12 @@
 //! The dialogs around pull requests that are open already: picking reviewers, assignees or labels
 //! ([`PickDialog`]), merging one or several in the order the user puts them ([`MergeDialog`]),
-//! and the open requests of the workspace's repos ([`OpenPullsDialog`]).
+//! the open requests of the workspace's repos ([`OpenPullsDialog`]), and which one gets a video
+//! ([`VideoDialog`]).
 
 use std::path::PathBuf;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -18,6 +20,60 @@ use crate::{assets, theme, ui};
 
 fn note(text: impl Into<SharedString>, color: Hsla) -> Div {
     div().text_size(theme::font_small()).text_color(color).child(access::prose(text))
+}
+
+// ----- a video ---------------------------------------------------------------------------------------
+
+pub enum VideoEvent {
+    Add(RepoRoot, PullRequest),
+}
+
+/// Which of several open pull requests gets a video.
+pub struct VideoDialog {
+    pulls: Vec<(RepoRoot, PullRequest)>,
+    chosen: usize,
+    /// Of the video, as text.
+    size: String,
+}
+
+impl EventEmitter<VideoEvent> for VideoDialog {}
+
+impl VideoDialog {
+    pub fn new(pulls: Vec<(RepoRoot, PullRequest)>, size: String) -> Self {
+        VideoDialog { pulls, chosen: 0, size }
+    }
+}
+
+impl Render for VideoDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let labels: Vec<String> = self.pulls.iter().map(|(repo, pull)| format!("{} {} · {}", repo.name, pull.reference(), pull.title)).collect();
+        let (view, chosen) = (cx.entity(), self.chosen);
+        let picker = crate::settings_dialog::picker("video-pull", "Pull request", labels.get(chosen).cloned().unwrap_or_default())
+            .w_full()
+            .dropdown_menu(move |menu, window, _| {
+                labels.iter().enumerate().fold(menu.min_w(px(420.)).max_w(px(420.)).max_h(px(320.)).scrollable(true), |menu, (ix, label)| {
+                    let pick = window.listener_for(&view, move |this: &mut VideoDialog, _, _, cx| {
+                        this.chosen = ix;
+                        cx.notify();
+                    });
+                    let label = label.clone();
+                    // a long title ends in an ellipsis instead of at the edge of the menu
+                    let row = PopupMenuItem::element(move |_, _| div().w(px(360.)).truncate().child(label.clone()));
+                    menu.item(row.checked(ix == chosen).on_click(pick))
+                })
+            });
+        ui::dialog_body()
+            .child(div().flex().flex_col().gap(px(6.)).child(ui::field_label("Pull request")).child(picker))
+            .child(note(format!("The video ({}) goes at the end of its description.", self.size), theme::muted()))
+            .child(ui::dialog_footer(ui::cancel_button("share-video-cancel", "Cancel", false)).child(
+                ui::button("share-video", "Add video", ui::ButtonKind::Primary(theme::active_accent(cx).color()), false).on_click(cx.listener(|this, _, window, cx| {
+                    if let Some((repo, pull)) = this.pulls.get(this.chosen).cloned() {
+                        window.close_dialog(cx);
+                        cx.emit(VideoEvent::Add(repo, pull));
+                    }
+                })),
+            ))
+    }
 }
 
 // ----- reviewers, assignees, labels ------------------------------------------------------------------

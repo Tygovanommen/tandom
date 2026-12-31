@@ -2062,7 +2062,7 @@ impl SettingsDialog {
                 "settings-pull-videos",
                 self.settings.pull_videos,
                 "Add a video of the change",
-                "Agents record a short demo in the browser tab, and a new pull request on GitHub gets it. Off, you can still record a page yourself.",
+                "Agents record a short demo in the browser tab, and a new pull request on GitHub or GitLab gets it. Off, you can still record a page yourself.",
                 |s| s.pull_videos = !s.pull_videos,
                 cx,
             )],

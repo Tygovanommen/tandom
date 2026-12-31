@@ -134,7 +134,7 @@ pub enum EditorEvent {
     AddToClaude(Vec<crate::claude_contract::Capture>),
     /// A name in the code was followed: to the one place it is defined, or to the list.
     Symbol(Symbol, Option<(PathBuf, (usize, usize))>),
-    /// "Add to pull request" on the tab of a recording.
+    /// "Add to pull request…" above a recording.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the browser panel is macOS only
     ShareVideo(PathBuf),
     /// A line of the blame column was clicked: its commit, and the file it is a line of.

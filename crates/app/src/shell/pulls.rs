@@ -21,7 +21,7 @@ use super::{Menu, Shell};
 use crate::file_tree::RepoRoot;
 use crate::editor_pane::TabIcon;
 use crate::pull_dialog::{PullDialog, PullEvent};
-use crate::pull_dialogs::{make_worktree, MergeDialog, MergeEvent, OpenPullsDialog, OpenPullsEvent, PickDialog, PickEvent};
+use crate::pull_dialogs::{make_worktree, MergeDialog, MergeEvent, OpenPullsDialog, OpenPullsEvent, PickDialog, PickEvent, VideoDialog, VideoEvent};
 use crate::pull_view::{PullView, PullViewEvent};
 use crate::theme::px;
 use crate::vcs_dialogs::{UpdateDialog, UpdateEvent};
@@ -375,7 +375,7 @@ impl Shell {
                     .child(
                         ui::menu_row("pull-create", false).child(ui::glyph(assets::ICON_PLUS, px(13.), theme::muted()))
                             .child("Create pull request…")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_create_pull(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.open_create_pull(None, window, cx))),
                     )
                     .child(
                         ui::menu_row("pull-list", false).child(ui::glyph(assets::ICON_GRID, px(13.), theme::muted()))
@@ -578,8 +578,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Asks which pull request of the ticket at `dir` gets the video at `path`, and posts it
-    /// there as a comment.
+    /// Asks which pull request of the ticket at `dir` gets the video at `path`, and puts it in its
+    /// description. Without an open one it offers to make one, with the video.
     pub(super) fn share_video(&mut self, dir: &Path, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ticket) = self.find_ticket(dir).map(|(_, ticket)| ticket) else {
             return;
@@ -591,29 +591,47 @@ impl Shell {
             .filter(|(_, pr)| pr.is_open())
             .filter_map(|(name, pr)| Some((roots.iter().find(|r| r.name == name)?.clone(), pr)))
             .collect();
-        let elsewhere = !open.is_empty();
-        let targets: Vec<_> = open.into_iter().filter(|(_, pr)| pr.forge == api::Forge::GitHub).collect();
-        if targets.is_empty() {
-            let why = if elsewhere {
-                "Tandom can only add a video on GitHub for now. Use Show in Finder and drag the file into the pull request."
-            } else {
-                "This worktree has no open pull request yet. Open one first; the video stays in Movies → Tandom."
-            };
-            self.push_card(Some(dir), "The video was not added", why, Tone::Info, None, cx);
+        let none_open = open.is_empty();
+        let targets: Vec<_> = open.into_iter().filter(|(_, pr)| tandom_core::pulls::can_attach(pr.forge)).collect();
+        let accent = theme::active_accent(cx).color();
+        let shell = cx.entity().downgrade();
+        if none_open {
+            ui::confirm(
+                "No open pull request yet",
+                "Tandom found no open pull request for this worktree. Create one now, and the video goes in its description.",
+                "share-video-cancel",
+            )
+            .action("share-video-create", "Create pull request…", ui::ButtonKind::Primary(accent), move |window, cx| {
+                shell.update(cx, |this, cx| this.open_create_pull(Some(path.clone()), window, cx)).ok();
+            })
+            .open(window, cx);
             return;
         }
-        let megabytes = std::fs::metadata(&path).map_or(0., |meta| meta.len() as f64 / 1_000_000.);
-        let text = format!("The video ({megabytes:.1} MB) goes at the end of the description. Everyone who can see the pull request can play it.");
-        let shell = cx.entity().downgrade();
-        let mut question = ui::confirm("Add the video to a pull request", text, "share-video-cancel");
-        for (ix, (repo, pull)) in targets.into_iter().enumerate() {
-            let label = format!("{} {}", repo.name, pull.reference());
-            let (shell, dir, path) = (shell.clone(), dir.to_path_buf(), path.clone());
-            question = question.action(ui::eid("share-video", ix), label, ui::ButtonKind::Secondary, move |_, cx| {
-                shell.update(cx, |this, cx| this.post_video(dir.clone(), repo.clone(), pull.clone(), path.clone(), cx)).ok();
-            });
+        if targets.is_empty() {
+            let why = "Tandom can not add a video on Bitbucket. Use Show in Finder above the video, and add the file there yourself.";
+            self.push_card(Some(dir), "The video was not added", why, Tone::Error, None, cx);
+            return;
         }
-        question.open(window, cx);
+        let size = crate::image_view::file_size(std::fs::metadata(&path).map_or(0, |meta| meta.len()));
+        if let [(repo, pull)] = targets.as_slice() {
+            let title = format!("Add the video to {} {}?", repo.name, pull.reference());
+            let text = format!("The video ({size}) goes at the end of the description of “{}”.", pull.title);
+            let (dir, repo, pull) = (dir.to_path_buf(), repo.clone(), pull.clone());
+            ui::confirm(title, text, "share-video-cancel")
+                .action("share-video", "Add video", ui::ButtonKind::Primary(accent), move |_, cx| {
+                    shell.update(cx, |this, cx| this.post_video(dir.clone(), repo.clone(), pull.clone(), path.clone(), cx)).ok();
+                })
+                .open(window, cx);
+            return;
+        }
+        let dir = dir.to_path_buf();
+        let dialog = cx.new(|_| VideoDialog::new(targets, size));
+        self.dialog_subscription = Some(cx.subscribe(&dialog, move |this, _, event: &VideoEvent, cx| {
+            let VideoEvent::Add(repo, pull) = event;
+            this.post_video(dir.clone(), repo.clone(), pull.clone(), path.clone(), cx);
+        }));
+        window.open_dialog(cx, move |d, _, _| crate::ui::dialog(d).title("Add the video to a pull request").w(px(460.)).overlay_closable(false).child(dialog.clone()));
+        cx.notify();
     }
 
     fn post_video(&mut self, dir: PathBuf, repo: RepoRoot, pull: PullRequest, path: PathBuf, cx: &mut Context<Self>) {
@@ -652,8 +670,8 @@ impl Shell {
     // ----- Create pull request ---------------------------------------------------------------------
 
     /// The Create pull request dialog for the active ticket's own checkouts, each into the branch
-    /// it started from.
-    pub(super) fn open_create_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// it started from. `video` goes along; without one, the last recording is offered.
+    pub(super) fn open_create_pull(&mut self, video: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         let (Some((_, ws)), Some(ticket)) = (self.active_workspace(), self.active_ticket()) else {
             return;
@@ -675,7 +693,7 @@ impl Shell {
                         let base = api::ticket_base_branch(&root, &name, &repo.name, &repo.dir);
                         (repo, base)
                     }).collect();
-                    (with_bases, api::saved_issue_title(&root, &name).filter(|_| issue_title_wanted), videos.and_then(|folder| tandom_core::recordings::to_add(&folder)))
+                    (with_bases, api::saved_issue_title(&root, &name).filter(|_| issue_title_wanted), video.or_else(|| tandom_core::recordings::to_add(&videos?)))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {

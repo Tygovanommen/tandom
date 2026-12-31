@@ -379,7 +379,7 @@ impl Shell {
                     .child(
                         ui::menu_row("ticket-create-pull", false).child(ui::glyph(assets::ICON_PULL_REQUEST, px(13.), theme::muted()))
                             .child("Create pull request…")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_create_pull(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.open_create_pull(None, window, cx))),
                     )
                 })
         });

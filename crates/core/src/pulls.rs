@@ -185,9 +185,17 @@ fn parse_remote_url(url: &str) -> Option<(String, String)> {
     (!host.is_empty() && path.contains('/')).then(|| (host, path.to_string()))
 }
 
+/// Whether [`attach`] works there. Bitbucket has no way to add a file to a description.
+pub fn can_attach(forge: Forge) -> bool {
+    matches!(forge, Forge::GitHub | Forge::GitLab)
+}
+
 /// *blocking*. Puts the picture or video at `file` at the end of the description of the GitHub pull
-/// request at `url`, where it is shown (a video in a player).
+/// request or GitLab merge request at `url`, where it is shown (a video in a player).
 pub(crate) fn attach(url: &str, file: &Path) -> Result<(), String> {
+    if let Some((host, project, number)) = merge_request_of(url) {
+        return attach_gitlab(&host, &project, number, file);
+    }
     let cli = cli(Forge::GitHub)?;
     let file = file.to_str().ok_or("The name of the file can not be read.")?;
     let (ok, out, err) = crate::forge::run_cli_within(&cli, &["pr", "edit", url, "--attach", file], None, None, UPLOAD_TIMEOUT);
@@ -197,9 +205,51 @@ pub(crate) fn attach(url: &str, file: &Path) -> Result<(), String> {
     Err(attach_error(cli_error(Forge::GitHub, &out, &err)))
 }
 
+/// Host, project path and number of a merge request's page; `None` for any other page.
+fn merge_request_of(url: &str) -> Option<(String, String, u64)> {
+    let (project, number) = url.split_once("/-/merge_requests/")?;
+    let (host, path) = parse_remote_url(project)?;
+    let number = number.split(['/', '?', '#']).next()?.parse().ok()?;
+    Some((host, path, number))
+}
+
+/// GitLab takes the file into the project first, and answers with the Markdown that shows it.
+fn attach_gitlab(host: &str, project: &str, number: u64, file: &Path) -> Result<(), String> {
+    let cli = cli(Forge::GitLab)?;
+    let file = file.to_str().ok_or("The name of the file can not be read.")?;
+    let call = |args: &[&str], input: Option<Vec<u8>>| -> Result<Value, String> {
+        let (ok, out, err) = crate::forge::run_cli_within(&cli, args, Some(host), input, UPLOAD_TIMEOUT);
+        if !ok {
+            return Err(attach_error(cli_error(Forge::GitLab, &out, &err)));
+        }
+        serde_json::from_str(&out).map_err(|e| format!("Unexpected answer from glab: {e}"))
+    };
+    let project = format!("projects/{}", encode(project));
+    let request = format!("{project}/merge_requests/{number}");
+    let uploaded = call(&["api", "--method", "POST", &format!("{project}/uploads"), "--form", &format!("file=@{file}")], None)?;
+    let shown = text(&uploaded, "markdown");
+    if shown.is_empty() {
+        return Err("GitLab did not say where the video is.".into());
+    }
+    // read after the upload, which can take minutes: someone may have edited it meanwhile
+    let now = call(&["api", &request], None)?;
+    let body = serde_json::json!({ "description": with_attachment(&text(&now, "description"), &shown) });
+    call(&["api", "--method", "PUT", &request, "--input", "-", "-H", "Content-Type: application/json"], Some(body.to_string().into_bytes()))?;
+    Ok(())
+}
+
+fn with_attachment(description: &str, shown: &str) -> String {
+    match description.trim_end() {
+        "" => shown.to_string(),
+        text => format!("{text}\n\n{shown}"),
+    }
+}
+
 /// `gh` learned `--attach` in 2.99 (September 2026).
 fn attach_error(error: String) -> String {
-    if error.contains("unknown flag") {
+    if error.contains("unknown flag: --form") {
+        "This needs a newer GitLab CLI. Update it with `brew upgrade glab`.".into()
+    } else if error.contains("unknown flag") {
         "This needs GitHub CLI 2.99 or newer. Update it with `brew upgrade gh`.".into()
     } else {
         error
@@ -630,7 +680,22 @@ mod tests {
     #[test]
     fn an_old_gh_is_told_to_update() {
         assert!(attach_error("unknown flag: --attach".into()).contains("brew upgrade gh"));
+        assert!(attach_error("unknown flag: --form".into()).contains("brew upgrade glab"));
         assert_eq!(attach_error("HTTP 403".into()), "HTTP 403");
+    }
+
+    #[test]
+    fn a_merge_request_is_known_by_its_page() {
+        let of = |host: &str, path: &str, number| Some((host.to_string(), path.to_string(), number));
+        assert_eq!(merge_request_of("https://gitlab.com/acme/web/shop/-/merge_requests/561"), of("gitlab.com", "acme/web/shop", 561));
+        assert_eq!(merge_request_of("https://git.acme.nl/a/b/-/merge_requests/7/diffs?x=1"), of("git.acme.nl", "a/b", 7));
+        assert_eq!(merge_request_of("https://github.com/acme/shop/pull/12"), None);
+    }
+
+    #[test]
+    fn a_video_goes_after_the_description() {
+        assert_eq!(with_attachment("", "![v](/u/v.mp4)"), "![v](/u/v.mp4)");
+        assert_eq!(with_attachment("Why.\n", "![v](/u/v.mp4)"), "Why.\n\n![v](/u/v.mp4)");
     }
 
     #[test]

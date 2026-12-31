@@ -444,7 +444,7 @@ pub enum BrowserEvent {
     Activate,
     /// A recording of the page is ready: show it.
     Recorded(PathBuf),
-    /// "Add to pull request" on the tab of a recording.
+    /// "Add to pull request…" above a recording.
     ShareVideo(PathBuf),
 }
 
@@ -622,7 +622,7 @@ pub struct BrowserPanel {
     demo_ended: Option<Result<PathBuf, String>>,
     /// The seconds the toolbar shows while recording.
     recorded_seconds: u64,
-    /// This tab plays a recording: its file, for "Add to pull request".
+    /// This tab plays a recording: its file, for the bar above it.
     recording_file: Option<PathBuf>,
     /// The first screenshot of this capture was blank and another one was asked for.
     snapshot_retried: bool,
@@ -1062,6 +1062,9 @@ impl BrowserPanel {
         let typed = self.address.read(cx).value().trim().to_string();
         if typed.is_empty() {
             return;
+        }
+        if !typed.starts_with("file://") {
+            self.recording_file = None;
         }
         // A file URL goes through `loadFileURL`: a plain request for one is refused by WebKit.
         // Read access is limited to that one file.
@@ -3200,6 +3203,36 @@ impl Render for BrowserPanel {
                 .child(ui::small_button("browser-script-ignore", go_on).on_click(cx.listener(|this, _, _, cx| this.ignore_script_warning(cx))))
         });
 
+        // what to do with a recording: it opens by itself once it is stopped
+        let recording_bar = self.recording_file.is_some().then(|| {
+            h_flex()
+                .flex_none()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .bg(theme::panel())
+                .border_b_1()
+                .border_color(theme::border())
+                .child(ui::glyph(assets::ICON_VIDEO, theme::icon_size(), theme::muted()))
+                .child(div().flex_1().min_w_0().truncate().text_size(small_size()).child("Recording saved in Movies → Tandom"))
+                .child(ui::small_button("browser-recording-reveal", "Show in Finder").on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(path) = &this.recording_file {
+                        cx.reveal_path(path);
+                    }
+                })))
+                .child(
+                    ui::button("browser-recording-share", "Add to pull request…", ui::ButtonKind::Primary(theme::active_accent(cx).color()), false)
+                        .h(px(24.))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(path) = this.recording_file.clone() {
+                                cx.emit(BrowserEvent::ShareVideo(path));
+                            }
+                        })),
+                )
+        });
+
         let hover_status = self.hovered_link.clone().map(|href| {
             div()
                 .absolute()
@@ -3322,6 +3355,7 @@ impl Render for BrowserPanel {
             .child(toolbar)
             .child(progress_bar)
             .children(script_warning)
+            .children(recording_bar)
             .child(
                 div()
                     .flex_1()

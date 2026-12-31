@@ -43,7 +43,8 @@ pub fn to_add(folder: &Path) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
-/// *blocking* (an upload). Puts the video at the end of the description of the GitHub pull request at `url`.
+/// *blocking* (an upload). Puts the video at the end of the description of the pull request at `url`
+/// (see [`crate::pulls::can_attach`]).
 pub fn add(url: &str, video: &Path) -> Result<(), String> {
     crate::pulls::attach(url, video)?;
     if let Some(folder) = video.parent().filter(|_| is_recording(video)) {

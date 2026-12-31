@@ -53,7 +53,7 @@ pub struct PullDialog {
     title: Entity<InputState>,
     body: Entity<TextareaState>,
     draft: bool,
-    /// The last recording of the page, and whether it goes along (GitHub only).
+    /// The last recording of the page, and whether it goes along (not on Bitbucket).
     video: Option<PathBuf>,
     with_video: bool,
     phase: Phase,
@@ -156,8 +156,8 @@ impl PullDialog {
 
     /// The recording, when a picked repo can take it.
     fn video(&self) -> Option<&PathBuf> {
-        let github = |row: &Row| row.picked && row.plan.as_ref().and_then(|plan| plan.remote.as_ref().ok()).is_some_and(|remote| remote.forge == Forge::GitHub);
-        self.video.as_ref().filter(|_| self.rows.iter().any(github))
+        let takes_it = |row: &Row| row.picked && row.plan.as_ref().and_then(|plan| plan.remote.as_ref().ok()).is_some_and(|remote| tandom_core::pulls::can_attach(remote.forge));
+        self.video.as_ref().filter(|_| self.rows.iter().any(takes_it))
     }
 
     /// Why Create can not be pressed; `None` when it can.
@@ -196,7 +196,7 @@ impl PullDialog {
             let (results, unadded) = cx
                 .background_spawn(async move {
                     let results: Vec<_> = jobs.into_iter().map(|(ix, repo, new)| (ix, api::create_pull(&repo.dir, &new).map_err(|e| format!("{}: {e}", repo.name)), repo)).collect();
-                    let opened = results.iter().filter_map(|(_, result, repo)| Some((result.as_ref().ok().filter(|pr| pr.forge == Forge::GitHub)?, repo)));
+                    let opened = results.iter().filter_map(|(_, result, repo)| Some((result.as_ref().ok().filter(|pr| tandom_core::pulls::can_attach(pr.forge))?, repo)));
                     let unadded: Vec<SharedString> = video
                         .iter()
                         .flat_map(|video| opened.clone().filter_map(move |(pr, repo)| tandom_core::recordings::add(&pr.url, video).err().map(|e| (repo, e))))

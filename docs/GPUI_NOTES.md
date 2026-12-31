@@ -1040,6 +1040,7 @@ on macOS with the driver.
 | `markdown::fenced_blocks(text) -> Vec<FencedBlock>` | `lang`, `code`, `start..end` bytes, `line`, `heading`. |
 | `markdown::is_runnable(lang)`, `markdown::commands(lang, code)` | Only `bash sh zsh shell console`; `console` keeps the `$ ` lines without the prompt. |
 | `AppState.terminal_open`, `AppState.terminal_height` / `terminal_height()` | Panel shown, its height (clamped 100..2000, default 260). |
+| `AppState.files_width()`, `claude_share()`, `agentic_share()` | The other splits: Files in pixels at 100% zoom (it is `fixed()`), the conversation as a part of its split, which keeps its proportions when the window resizes. |
 
 ## Round 3: git workflow
 

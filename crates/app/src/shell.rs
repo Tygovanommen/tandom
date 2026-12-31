@@ -405,9 +405,21 @@ impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let all_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search workspaces"));
         let rows = cx.new(|_| ResizableState::default());
+        let columns = cx.new(|_| ResizableState::default());
+        let work_columns = cx.new(|_| ResizableState::default());
+        let agentic_columns = cx.new(|_| ResizableState::default());
         let subscriptions = vec![
-            // The terminal's height is remembered when the user drags it.
+            // The sizes of the panels are remembered when the user drags them.
             cx.subscribe(&rows, |this, rows, _: &ResizablePanelEvent, cx| this.terminal_resized(&rows, cx)),
+            cx.subscribe(&work_columns, |this, split, _: &ResizablePanelEvent, cx| this.files_resized(&split, cx)),
+            cx.subscribe(&columns, |this, split, _: &ResizablePanelEvent, cx| {
+                if !this.state.claude_collapsed {
+                    this.share_resized(&split, |state| &mut state.claude_share, cx);
+                }
+            }),
+            cx.subscribe(&agentic_columns, |this, split, _: &ResizablePanelEvent, cx| {
+                this.share_resized(&split, |state| &mut state.agentic_share, cx);
+            }),
             // The circles of the usage limits in the title bar.
             crate::claude_panel::observe_usage(window, cx, |this, window, cx| {
                 this.warn_about_limits(window, cx);
@@ -521,9 +533,9 @@ impl Shell {
             menu_closed: None,
             rail_picker: None,
             tasks_drawn: Default::default(),
-            columns: cx.new(|_| ResizableState::default()),
-            work_columns: cx.new(|_| ResizableState::default()),
-            agentic_columns: cx.new(|_| ResizableState::default()),
+            columns,
+            work_columns,
+            agentic_columns,
             rows,
             zoom_sizes: Default::default(),
             files_slide: SidePanel::default(),
@@ -2729,6 +2741,40 @@ impl Shell {
         }
     }
 
+    /// Remembers the width of the Files panel after the user dragged its edge.
+    fn files_resized(&mut self, split: &Entity<ResizableState>, cx: &mut Context<Self>) {
+        if self.state.files_collapsed {
+            return;
+        }
+        let Some(files) = split.read(cx).sizes().first().copied() else {
+            return;
+        };
+        // As the terminal's height: without the half gap, at 100% zoom.
+        let width = f32::from(files - theme::gap() / 2.) / theme::zoom();
+        if (width - self.state.files_width).abs() >= 1. {
+            self.state.files_width = width.round();
+            self.save_state(cx);
+        }
+    }
+
+    /// Remembers which part of `split` its second panel takes after the user dragged the edge
+    /// between the two.
+    fn share_resized(&mut self, split: &Entity<ResizableState>, field: fn(&mut AppState) -> &mut Option<f32>, cx: &mut Context<Self>) {
+        let split = split.read(cx);
+        let (Some(&size), whole) = (split.sizes().get(1), split.container_size()) else {
+            return;
+        };
+        if whole <= px(0.) {
+            return;
+        }
+        let share = size / whole;
+        let kept = field(&mut self.state);
+        if kept.is_none_or(|kept| (kept - share).abs() >= 0.0005) {
+            *kept = Some(share);
+            self.save_state(cx);
+        }
+    }
+
     /// A new browser tab in the editor (the + next to the editor tabs, Cmd+Shift+B).
     pub fn new_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
@@ -3240,10 +3286,14 @@ impl Render for Shell {
         // never at the cost of the editor's minimum.
         let work_width = self.work_columns.read(cx).container_size();
         let files_max = if work_width > px(0.) { work_width - editor_min } else { Pixels::MAX };
+        // What the splits start with; after that they keep their sizes themselves.
+        let body_width = room.width - theme::rail_width() - theme::gap() * 3.;
+        let files_width = px(self.state.files_width()) + half;
+        let claude_width = self.state.claude_share().map_or(px(380.) + half, |share| body_width * share);
         // How far each side panel is open; they slide in and out (`collapse.rs`).
         let slides = if self.active_view().is_some() {
-            let files = self.files_slide.frame("files-panel-slide", !self.state.files_collapsed, px(270.) + half, window, cx);
-            let claude = self.claude_slide.frame("claude-panel-slide", !self.state.claude_collapsed, px(380.) + half, window, cx);
+            let files = self.files_slide.frame("files-panel-slide", !self.state.files_collapsed, files_width, window, cx);
+            let claude = self.claude_slide.frame("claude-panel-slide", !self.state.claude_collapsed, claude_width, window, cx);
             let terminal_height = px(self.state.terminal_height()) + half;
             let terminal = self.terminal_slide.frame("terminal-panel-slide", self.state.terminal_open, terminal_height, window, cx);
             for (side, slide) in [(Side::Files, &files), (Side::Claude, &claude), (Side::Terminal, &terminal)] {
@@ -3291,7 +3341,9 @@ impl Render for Shell {
                 let content = if beside {
                     // Editor | conversation, half each until the (invisible) handle in the gap
                     // between them is dragged; the split then keeps its proportions as the
-                    // window resizes, and for the next time the editor shows here.
+                    // window resizes, and for the next time the editor shows here (also after a restart).
+                    let split_width = if show_sessions { body_width - sessions::sessions_width() - theme::gap() } else { body_width };
+                    let conversation_width = self.state.agentic_share().map(|share| split_width * share);
                     let island = div().size_full().bg(theme::panel()).rounded(theme::radius_panel()).overflow_hidden();
                     let no_handle = std::rc::Rc::new(|_: &_, _: &mut Window, _: &mut App| Some(div().into_any_element()));
                     let columns = h_resizable("agentic-columns")
@@ -3305,6 +3357,7 @@ impl Render for Shell {
                         .child(
                             resizable_panel()
                                 .size_range(px(320.) * across + half..Pixels::MAX)
+                                .when_some(conversation_width, |panel, width| panel.size(width))
                                 .child(div().size_full().pl(half).child(cached(&view.claude, window))),
                         );
                     div().flex_1().min_w_0().h_full().overflow_hidden().child(columns)
@@ -3336,7 +3389,7 @@ impl Render for Shell {
                     .with_state(&self.work_columns)
                     .with_handle_appearance(no_handle())
                     .child(
-                        slid(resizable_panel().size(px(270.) + half).fixed(), &files, files_min, files_max)
+                        slid(resizable_panel().size(files_width).fixed(), &files, files_min, files_max)
                             .ml(files.margin())
                             .child(div().relative().size_full().pr(half).child(access::area("area-files", "Files and changes", &self.areas.files, island().child(cached(&view.files, window)), window)).child(files.measure(false))),
                     )
@@ -3351,7 +3404,7 @@ impl Render for Shell {
                     .with_handle_appearance(no_handle())
                     .child(resizable_panel().size_range(px(520.) * across..Pixels::MAX).child(div().size_full().pr(half).overflow_hidden().child(work_columns)))
                     .child(
-                        slid(resizable_panel().size(px(380.) + half), &claude, claude_min, Pixels::MAX)
+                        slid(resizable_panel().size(claude_width), &claude, claude_min, Pixels::MAX)
                             .mr(claude.margin())
                             .child(div().relative().size_full().pl(half).child(access::area("area-claude", "Conversation", &self.areas.claude, island().child(cached(&view.claude, window)), window)).child(claude.measure(false))),
                     );

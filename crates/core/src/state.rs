@@ -96,6 +96,18 @@ pub struct AppState {
     /// keeps it in range.
     #[serde(deserialize_with = "lenient")]
     pub terminal_height: f32,
+    /// Width of the Files panel in pixels at 100% zoom; use [`AppState::files_width`], which
+    /// keeps it in range.
+    #[serde(deserialize_with = "lenient")]
+    pub files_width: f32,
+    /// The part of the window's body the Claude panel takes, as that split keeps its proportions
+    /// when the window resizes; use [`AppState::claude_share`]. `None` until it was resized.
+    #[serde(deserialize_with = "lenient")]
+    pub claude_share: Option<f32>,
+    /// Agentic mode: the part the conversation takes next to the editor; use
+    /// [`AppState::agentic_share`]. `None` (half each) until it was resized.
+    #[serde(deserialize_with = "lenient")]
+    pub agentic_share: Option<f32>,
     /// The usage limits the user was warned about as almost reached: per agent, the limit's
     /// [`RateWindow::kind`](crate::agent::RateWindow::kind) and when it starts over (Unix
     /// seconds, 0 when unknown), so that a restart does not warn again.
@@ -497,6 +509,9 @@ impl Default for AppState {
             agentic_mode: false,
             terminal_open: false,
             terminal_height: AppState::DEFAULT_TERMINAL_HEIGHT,
+            files_width: AppState::DEFAULT_FILES_WIDTH,
+            claude_share: None,
+            agentic_share: None,
             limits_warned: BTreeMap::new(),
         }
     }
@@ -506,6 +521,9 @@ impl AppState {
     pub const DEFAULT_TERMINAL_HEIGHT: f32 = 260.0;
     pub const MIN_TERMINAL_HEIGHT: f32 = 100.0;
     pub const MAX_TERMINAL_HEIGHT: f32 = 2000.0;
+    pub const DEFAULT_FILES_WIDTH: f32 = 270.0;
+    pub const MIN_FILES_WIDTH: f32 = 100.0;
+    pub const MAX_FILES_WIDTH: f32 = 2000.0;
 
     /// The terminal panel's height, within range whatever the file said (0 or missing gives
     /// the default).
@@ -515,6 +533,26 @@ impl AppState {
         } else {
             Self::DEFAULT_TERMINAL_HEIGHT
         }
+    }
+
+    /// The Files panel's width, within range whatever the file said (0 or missing gives the
+    /// default).
+    pub fn files_width(&self) -> f32 {
+        if self.files_width.is_finite() && self.files_width > 0.0 {
+            self.files_width.clamp(Self::MIN_FILES_WIDTH, Self::MAX_FILES_WIDTH)
+        } else {
+            Self::DEFAULT_FILES_WIDTH
+        }
+    }
+
+    /// [`Self::claude_share`](field@Self::claude_share), when it is one a split can have.
+    pub fn claude_share(&self) -> Option<f32> {
+        self.claude_share.filter(|share| *share > 0.0 && *share < 1.0)
+    }
+
+    /// [`Self::agentic_share`](field@Self::agentic_share), when it is one a split can have.
+    pub fn agentic_share(&self) -> Option<f32> {
+        self.agentic_share.filter(|share| *share > 0.0 && *share < 1.0)
     }
 
     /// `<OS config dir>/tandom/state.json`.
@@ -1084,6 +1122,25 @@ mod tests {
         assert_eq!(load_from(&file).open_tabs.len(), 0);
         std::fs::write(&file, r#"{"terminalHeight": "tall", "openTabs": ["/x"]}"#).unwrap();
         assert_eq!(load_from(&file).open_tabs.len(), 1); // a bad value does not lose the rest
+    }
+
+    #[test]
+    fn panel_sizes_are_kept_and_bad_ones_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        let state = AppState { files_width: 340.0, claude_share: Some(0.4), agentic_share: Some(0.6), ..AppState::default() };
+        save_to(&state, &file).unwrap();
+        let loaded = load_from(&file);
+        assert_eq!((loaded.files_width(), loaded.claude_share(), loaded.agentic_share()), (340.0, Some(0.4), Some(0.6)));
+
+        std::fs::write(&file, r#"{"openTabs": ["/x"]}"#).unwrap();
+        let old = load_from(&file);
+        assert_eq!((old.files_width(), old.claude_share(), old.agentic_share()), (AppState::DEFAULT_FILES_WIDTH, None, None));
+
+        std::fs::write(&file, r#"{"filesWidth": "wide", "claudeShare": 7, "agenticShare": "half", "openTabs": ["/x"]}"#).unwrap();
+        let bad = load_from(&file);
+        assert_eq!(bad.open_tabs.len(), 1);
+        assert_eq!((bad.files_width(), bad.claude_share(), bad.agentic_share()), (AppState::DEFAULT_FILES_WIDTH, None, None));
     }
 
     #[test]

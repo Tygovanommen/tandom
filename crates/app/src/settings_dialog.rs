@@ -371,6 +371,8 @@ pub struct SettingsDialog {
     agent_models: Vec<(Provider, Vec<ModelChoice>)>,
     /// Each agent's CLI: its version here and the latest one, looked up when the dialog opens.
     clis: Vec<CliStatus>,
+    /// The agents whose options are unfolded below their row; all are folded when the dialog opens.
+    open_agents: Vec<Provider>,
     /// The open workspace, if any: its root and name. `None` when no ticket is open (a plain
     /// folder's "workspace" still counts: it just has no project instructions worth a field of
     /// its own, since finishing or reopening it keeps nothing).
@@ -584,6 +586,7 @@ impl SettingsDialog {
                 .map(|p| (p, api::models_for(p)))
                 .collect(),
             clis: Provider::ALL.into_iter().map(|provider| CliStatus { provider, installed: None, latest: None }).collect(),
+            open_agents: Vec::new(),
             workspace: workspace.map(|(root, name, _)| (root, name)),
             open_workspace: None,
             colour_picker: None,
@@ -725,6 +728,7 @@ impl SettingsDialog {
                 )
                 .explain(tip.clone())
                 .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
                     cx.emit(SettingsEvent::UpdateCli { provider, command: command.clone(), version: version.clone() })
                 }))
                 .into_any_element()
@@ -745,23 +749,46 @@ impl SettingsDialog {
             .aria_label(label.clone())
             .explain(label)
             .on_click(cx.listener(move |_, _, _, cx| {
+                cx.stop_propagation();
                 cx.emit(SettingsEvent::UninstallCli { provider, command: command.clone(), program: program.clone() })
             }));
         Some(button.into_any_element())
     }
 
-    /// An agent of the Agents card: its mark, its version, and whether new sessions use it.
+    /// Whether an agent has options to unfold: one that is not installed has only its row, unless
+    /// new sessions start with it.
+    fn has_options(&self, provider: Provider) -> bool {
+        provider == self.claude.provider
+            || !self.clis.iter().any(|cli| cli.provider == provider && cli.installed.as_ref().is_some_and(|found| found.program.is_none()))
+    }
+
+    /// Claude Code is set to use an API key that is not there.
+    fn key_missing(&self) -> bool {
+        self.claude.connection == ClaudeConnection::ApiKeyEnv && !api::api_key_in_env()
+    }
+
+    /// An agent of the Agents card: its mark, its version, and whether new sessions use it. A
+    /// click on it unfolds its options below it.
     fn cli_row_with(&self, provider: Provider, about: Div, state: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let accent = theme::active_accent(cx).color();
         let starts = self.claude.provider == provider;
-        let id = SharedString::from(format!("settings-{}-start", provider.name().to_ascii_lowercase()));
-        div()
+        let id = |what: &str| SharedString::from(format!("settings-{}-{what}", provider.name().to_ascii_lowercase()));
+        let options = self.has_options(provider);
+        // a search shows the options it finds, so there is nothing to fold then
+        let found = options && options_match(provider, &self.query);
+        let folds = options && !found;
+        let open = found || (options && self.open_agents.contains(&provider));
+        let row = ui::fade_row(id("options"), gpui_kit::transparent_black())
             .flex()
             .items_center()
             .gap(px(12.))
             .min_h(px(56.))
             .px(px(14.))
             .py(px(8.))
+            // an agent without options keeps the place of the chevron, so the marks line up
+            .child(div().flex_none().size(theme::chevron_size()).when(options, |place| {
+                place.child(collapse::chevron(id("options-chevron"), open, theme::muted()))
+            }))
             .child(provider_mark(provider, px(20.)))
             .child(
                 div()
@@ -771,18 +798,37 @@ impl SettingsDialog {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().font_weight(FontWeight::MEDIUM).child(marked(provider.cli_name(), &self.query, accent)))
-                    .child(about),
+                    .child(about)
+                    // the options say what to do about it
+                    .when(provider == Provider::Claude && !open && self.key_missing(), |text| {
+                        text.child(hint("ANTHROPIC_API_KEY isn't set", theme::amber_text()))
+                    }),
             )
             .child(state)
             .child(if starts {
                 hint("Starts new sessions", theme::text_soft()).flex_none().into_any_element()
             } else {
-                ui::button(id, "Start new sessions with this", ui::ButtonKind::Secondary, false)
-                    .on_click(cx.listener(move |this, _, _, cx| this.change_claude(|s| s.provider = provider, cx)))
+                ui::button(id("start"), "Start new sessions with this", ui::ButtonKind::Secondary, false)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.change_claude(|s| s.provider = provider, cx)
+                    }))
                     .into_any_element()
             })
             .children(self.uninstall_button(provider, cx))
-            .into_any_element()
+            .when(folds, |row| {
+                row.aria_label(format!("{} options", provider.cli_name())).aria_expanded(open).cursor_pointer().on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if this.open_agents.contains(&provider) {
+                            this.open_agents.retain(|p| *p != provider);
+                        } else {
+                            this.open_agents.push(provider);
+                        }
+                        cx.notify();
+                    },
+                ))
+            });
+        div().child(row).when(open, |agent| agent.child(self.agent_options(provider, cx))).into_any_element()
     }
 
     /// The open workspace, for the "This workspace" card of the Workspaces page.
@@ -1045,6 +1091,13 @@ impl SettingsDialog {
 }
 
 // ----- building blocks of a page -----------------------------------------------------------------
+
+/// Whether the (lower-case) search text is in one of an agent's options.
+fn options_match(provider: Provider, query: &str) -> bool {
+    let sign_in: &[&str] = if provider == Provider::Claude { &["Sign in with", "API key", "login"] } else { &[] };
+    !query.is_empty()
+        && ["Model", "Effort", provider.permission_title()].iter().chain(sign_in).any(|word| word.to_ascii_lowercase().contains(query))
+}
 
 /// `text` with the search text in it drawn in the accent colour.
 fn marked(text: &'static str, query: &str, accent: Hsla) -> StyledText {
@@ -1978,22 +2031,15 @@ impl SettingsDialog {
         self.row(title, text, div().flex().items_center().gap(px(12.)).children(choice).child(toggle), cx)
     }
 
-    /// The AI agents page: which agent new sessions use, a card per agent (its mark, how it
-    /// signs in, what a new session starts with), dev servers, videos and sleep. Every agent in
-    /// [`Provider::ALL`] gets its card; the instructions and the integrations are subpages.
+    /// The AI agents page: the agents, each with its options folded below its row (how it
+    /// signs in, what a new session starts with), then what counts for all of them: dev servers,
+    /// videos and sleep. The instructions and the integrations are subpages.
     fn render_agents(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let accent = theme::active_accent(cx).color();
         let claude = &self.claude;
 
         let agents = Provider::ALL.into_iter().map(|provider| self.agent_row(provider, cx)).collect();
         let mut cards = vec![card("Agents", &self.query, accent, agents)];
-        // an agent that is not installed has only its row above
-        let missing = |provider: Provider| {
-            self.clis.iter().any(|cli| cli.provider == provider && cli.installed.as_ref().is_some_and(|found| found.program.is_none()))
-        };
-        for provider in Provider::ALL.into_iter().filter(|p| *p == claude.provider || !missing(*p)) {
-            cards.push(self.agent_card(provider, cx));
-        }
         cards.push(card(
             "Dev servers",
             &self.query,
@@ -2038,9 +2084,8 @@ impl SettingsDialog {
         cards
     }
 
-    /// One agent's card: its mark and name above, then how it signs in and what a new session
-    /// of it starts with.
-    fn agent_card(&self, provider: Provider, cx: &mut Context<Self>) -> Div {
+    /// The options below an agent's row: how it signs in and what a new session of it starts with.
+    fn agent_options(&self, provider: Provider, cx: &mut Context<Self>) -> Div {
         let view = cx.entity();
         let defaults = self.claude.defaults_for(provider);
         let models = self
@@ -2211,7 +2256,12 @@ impl SettingsDialog {
             cx,
         ));
 
-        titled(format!("New {} sessions start with", provider.cli_name()), rows)
+        // lined up with the agent's name: past the chevron and the mark of its row
+        div()
+            .pl(theme::chevron_size() + px(44.))
+            .pb(px(6.))
+            .child(hint(format!("New {} sessions start with", provider.cli_name()), theme::muted()).px(px(14.)).pt(px(2.)))
+            .children(rows)
     }
 
     /// Claude Code's sign-in: its own login or an API key.
@@ -2241,8 +2291,7 @@ impl SettingsDialog {
                     )
                 })
             });
-        let key_missing = current == ClaudeConnection::ApiKeyEnv && !api::api_key_in_env();
-        let key_note = key_missing.then(|| {
+        let key_note = self.key_missing().then(|| {
             hint(
                 "ANTHROPIC_API_KEY isn't set where Tandom was started. Start it with the key set, or sign in with Claude Code instead.",
                 theme::amber_text(),
@@ -2481,7 +2530,7 @@ impl SettingsDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::Page;
+    use super::{options_match, Page, Provider};
 
     #[test]
     fn search_finds_pages_by_title_and_words() {
@@ -2507,6 +2556,13 @@ mod tests {
         assert_eq!(found("skill"), vec![Page::Integrations]);
         assert_eq!(found("version"), vec![Page::Agents, Page::Updates]);
         assert!(found("nothing like this").is_empty());
+    }
+
+    #[test]
+    fn search_unfolds_the_agents_with_a_matching_option() {
+        assert!(Provider::ALL.into_iter().all(|p| options_match(p, "model") && !options_match(p, "") && !options_match(p, "battery")));
+        assert!(options_match(Provider::Codex, "sandbox") && !options_match(Provider::Claude, "sandbox"));
+        assert!(options_match(Provider::Claude, "api key") && !options_match(Provider::Codex, "api key"));
     }
 
     #[test]

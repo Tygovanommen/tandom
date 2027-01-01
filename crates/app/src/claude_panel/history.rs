@@ -17,8 +17,8 @@ pub(super) struct HistoryList {
 }
 
 impl HistoryList {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<ClaudePanel>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search earlier sessions"));
+    pub(super) fn new(chat: bool, window: &mut Window, cx: &mut Context<ClaudePanel>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(if chat { "Search chats" } else { "Search earlier sessions" }));
         let events = cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
                 this.history_list.selected = None;
@@ -60,6 +60,7 @@ impl ClaudePanel {
                 this.history = found;
                 this.history_loaded = true;
                 this.history_loading = false;
+                this.tidy_chats(cx);
                 cx.notify();
             })
             .ok();
@@ -137,18 +138,73 @@ impl ClaudePanel {
             .children(history)
     }
 
+    /// The header of Chats: the shown conversation, which opens the list of all of them; a new one,
+    /// and the size of the panel.
+    pub(super) fn render_chat_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let session = self.sessions.get(self.active);
+        let title = session.filter(|session| !session.info.title.is_empty()).map_or("New chat".into(), |session| tab_title(&session.info));
+        let state = session.map(status_of).filter(|status| *status != ui::Status::Idle);
+        let others = self.sessions.iter().enumerate().filter(|(ix, session)| *ix != self.active && status_of(session) != ui::Status::Idle).count();
+        let button = ghost("chats-list", theme::tab_height(), self.history_open)
+            .opens_popover()
+            .aria_label(format!("{title}. All chats"))
+            .aria_expanded(self.history_open)
+            .max_w_full()
+            .children(state.map(|state| ui::status(state, px(13.))))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(ui::glyph(assets::ICON_CHEVRON_DOWN, px(9.), theme::muted()))
+            .when(others > 0, |button| button.child(div().flex_none().text_size(theme::font_small()).text_color(theme::muted()).child(format!("{others} more active"))))
+            .into_any_element();
+        let history = self.history_open.then(|| {
+            let content = self.render_history(window, cx);
+            popover_surface("claude-history-surface", self.opened, content, cx)
+        });
+        let list = Popover::new("chats-list-popover")
+            .anchor(Anchor::TopLeft)
+            .appearance(false)
+            .track_focus(&self.history_list.search.read(cx).focus_handle(cx))
+            .open(self.history_open)
+            .on_open_change(cx.listener(|this, open: &bool, window, cx| this.open_history(*open, window, cx)))
+            .trigger(ui::MenuTrigger(button))
+            .children(history);
+        let tool = |id: &'static str, icon: &'static str, about: &'static str| ui::tool_button(id, icon).aria_label(about).explain(about);
+        let (size_icon, size_about) = if self.wide { (assets::ICON_REDUCE, "Make smaller") } else { (assets::ICON_ENLARGE, "Make larger") };
+        h_flex()
+            .h(theme::tab_bar_height())
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .px(px(6.))
+            .gap(px(2.))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(h_flex().flex_1().min_w_0().child(list))
+            .child(tool("chats-new", assets::ICON_PLUS, "New chat").on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx))))
+            .child(tool("chats-size", size_icon, size_about).on_click(cx.listener(|_, _, _, cx| cx.emit(ClaudePanelEvent::Enlarge))))
+            .child(tool("chats-hide", assets::ICON_CLOSE, "Close").on_click(cx.listener(|_, _, _, cx| cx.emit(ClaudePanelEvent::Hide))))
+    }
+
     fn render_history(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_unix();
         let rows = self.history_rows(cx);
         let selected = self.history_selection(&rows);
         // whose session it is only matters when there are both
         let mixed = self.history.iter().any(|past| past.provider != self.history[0].provider);
+        // Chats has no tabs to reach a conversation by that the agent has not written down (yet).
+        let searching = !self.history_list.search.read(cx).value().trim().is_empty();
+        let unlisted: Vec<(u64, SharedString, ui::Status)> = self
+            .sessions
+            .iter()
+            .filter(|session| self.ctx.chat && !searching && !session.items.is_empty())
+            .filter(|session| !self.history.iter().any(|past| session.info.id.as_deref() == Some(past.id.as_str())))
+            .map(|session| (session.key, tab_title(&session.info), status_of(session)))
+            .collect();
         let empty = if !self.history_loaded {
             None
-        } else if self.history.is_empty() {
-            Some("No earlier sessions in this worktree yet.")
-        } else if rows.is_empty() {
-            Some("No session matches your search.")
+        } else if self.history.is_empty() && unlisted.is_empty() {
+            Some(if self.ctx.chat { "No chats yet." } else { "No earlier sessions in this worktree yet." })
+        } else if rows.is_empty() && unlisted.is_empty() {
+            Some(if self.ctx.chat { "No chat matches your search." } else { "No session matches your search." })
         } else {
             None
         };
@@ -191,11 +247,28 @@ impl ClaudePanel {
                     .mb(px(4.))
                     .child(ui::glyph(assets::ICON_SEARCH, px(13.), theme::muted()))
                     .child(div().flex_1().min_w_0().child(
-                        Input::new(&self.history_list.search).text_size(theme::font_size()).id("claude-history-search").aria_label("Search earlier sessions").appearance(false).bordered(false).focus_bordered(false),
+                        Input::new(&self.history_list.search).text_size(theme::font_size()).id("claude-history-search").aria_label(if self.ctx.chat { "Search chats" } else { "Search earlier sessions" }).appearance(false).bordered(false).focus_bordered(false),
                     )),
             )
             .when(!self.history_loaded, |list| list.child(div().px_2().py(px(8.)).child(ui::loading("Looking for earlier sessions…"))))
             .children(empty.map(|text| div().px_2().py(px(8.)).text_color(theme::muted()).child(text)))
+            .children(unlisted.into_iter().map(|(key, title, status)| {
+                ui::fade_row(("chats-open", key as usize), hex(CONTROL_BG))
+                    .aria_label(title.clone())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(30.))
+                    .px_2()
+                    .gap(px(10.))
+                    .rounded(theme::radius_row())
+                    .cursor_pointer()
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(ui::status(status, px(12.)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_session(key, window, cx);
+                    }))
+            }))
             // the thin scrollbar sits in the popover's padding, clear of the times
             .child(
                 div()
@@ -252,7 +325,9 @@ impl ClaudePanel {
                         div().truncate().text_size(theme::font_small()).text_color(quiet).child(format!("Last: {last}"))
                     })),
             )
-            .when(self.is_open_in_tab(past), |row| {
+            // Chats has no tabs: only what one is doing, or that its answer was not seen yet
+            .children(self.sessions.iter().filter(|_| self.ctx.chat).find(|open| open.info.id.as_deref() == Some(past.id.as_str())).map(status_of).filter(|status| *status != ui::Status::Idle).map(|status| ui::status(status, px(12.))))
+            .when(self.is_open_in_tab(past) && !self.ctx.chat, |row| {
                 row.child(
                     div()
                         .flex_none()

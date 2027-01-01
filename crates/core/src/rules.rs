@@ -129,9 +129,14 @@ pub(crate) fn for_session(rules: &[String]) -> Value {
     json!([{ "type": "addRules", "rules": rules, "behavior": "allow", "destination": "session" }])
 }
 
-/// The `--settings` value that allows `rules`; `None` without any.
-pub(crate) fn settings_json(rules: &[String]) -> Option<String> {
-    (!rules.is_empty()).then(|| json!({ "permissions": { "allow": rules } }).to_string())
+/// The `--settings` value: allows `rules`, and leaves the lines that name Claude as an author out of
+/// commits and pull requests (empty texts do that; checked with Claude Code 2.1.358 on 2027-01-01).
+pub(crate) fn settings_json(rules: &[String]) -> String {
+    let mut settings = json!({ "attribution": { "commit": "", "pr": "" } });
+    if !rules.is_empty() {
+        settings["permissions"] = json!({ "allow": rules });
+    }
+    settings.to_string()
 }
 
 #[cfg(test)]
@@ -179,7 +184,8 @@ mod tests {
             for_session(&rules),
             json!([{ "type": "addRules", "rules": [{ "toolName": "Bash", "ruleContent": "f(x)" }, { "toolName": "WebSearch" }], "behavior": "allow", "destination": "session" }])
         );
-        assert_eq!(settings_json(&rules).unwrap(), r#"{"permissions":{"allow":["Bash(f\\(x\\))","WebSearch"]}}"#);
-        assert_eq!(settings_json(&[]), None);
+        let settings = |rules: &[String]| serde_json::from_str::<Value>(&settings_json(rules)).unwrap();
+        assert_eq!(settings(&rules)["permissions"]["allow"], json!([r"Bash(f\(x\))", "WebSearch"]));
+        assert_eq!(settings(&[]), json!({ "attribution": { "commit": "", "pr": "" } }));
     }
 }

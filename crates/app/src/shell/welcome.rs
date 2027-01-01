@@ -78,6 +78,15 @@ impl Shell {
             false,
             cx.listener(|this, _, window, cx| this.open_folder(window, cx)),
         ));
+        actions.push(action(
+            "welcome-chats",
+            assets::ICON_ASK,
+            "Ask a question",
+            "A chat without a project".into(),
+            theme::text_soft(),
+            false,
+            cx.listener(|this, _, window, cx| this.open_chats(true, window, cx)),
+        ));
 
         let projects = div()
             .flex()

@@ -110,6 +110,7 @@ impl Demo {
                 ClaudePanelEvent::OpenServer(url) => format!("OpenServer {url}"),
                 ClaudePanelEvent::OpenLink(url) => format!("OpenLink {url}"),
                 ClaudePanelEvent::Hide => "Hide".to_string(),
+                ClaudePanelEvent::Enlarge => "enlarge".to_string(),
                 ClaudePanelEvent::ShowChange(path) => format!("ShowChange {}", path.display()),
                 ClaudePanelEvent::ShowCommit => "ShowCommit".to_string(),
                 ClaudePanelEvent::SaveFiles => "SaveFiles".to_string(),
@@ -216,6 +217,8 @@ fn main() {
         settings,
         project_instructions: String::new(),
         workspace_key: String::new(),
+        chat: false,
+        projects_dir: Default::default(),
     };
 
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {

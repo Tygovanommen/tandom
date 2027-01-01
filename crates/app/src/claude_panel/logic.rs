@@ -255,7 +255,8 @@ pub fn line_totals(files: &[ChangedFile]) -> (u32, u32) {
 }
 
 /// What a call that waits for permission wants: "Claude wants to run a command in backend".
-pub fn permission_title(provider: &str, tool: &str, line: &ToolLine) -> String {
+/// `place`: see [`place_of`].
+pub fn permission_title(provider: &str, tool: &str, line: &ToolLine, place: Option<&str>) -> String {
     let what = match tool {
         "Bash" => "run a command".to_string(),
         "Edit" | "MultiEdit" | "NotebookEdit" => "edit a file".to_string(),
@@ -264,12 +265,46 @@ pub fn permission_title(provider: &str, tool: &str, line: &ToolLine) -> String {
         "WebFetch" => "read a web page".to_string(),
         "WebSearch" => "search the web".to_string(),
         "" => "go on".to_string(),
+        "mcp__tandom__terminal_run" => "run a command".to_string(),
+        "mcp__tandom__terminal_input" => "answer a command".to_string(),
+        "mcp__tandom__terminal_stop" => "stop a command".to_string(),
+        "mcp__tandom__workspace_open" => "open a workspace".to_string(),
+        "mcp__tandom__workspace_close" => "close a workspace".to_string(),
+        "mcp__tandom__worktree_create" => "create a worktree".to_string(),
+        "mcp__tandom__worktree_finish" => "finish a worktree".to_string(),
         other => format!("use {other}"),
     };
-    match line.repo.as_str() {
-        "" => format!("{provider} wants to {what}"),
-        repo => format!("{provider} wants to {what} in {repo}"),
+    match place.or(Some(line.repo.as_str()).filter(|repo| !repo.is_empty())) {
+        None => format!("{provider} wants to {what}"),
+        Some(place) => format!("{provider} wants to {what} in {place}"),
     }
+}
+
+/// Where a call of one of Tandom's own tools acts, when it names that: "acme/LOGIN-42", or the
+/// workspace of a new worktree. The user must see it before they allow it (Chats can reach any).
+pub fn place_of(tool: &str, input: &serde_json::Value) -> Option<String> {
+    let tool = tool.strip_prefix("mcp__tandom__")?;
+    let given = |name: &str| input.get(name).and_then(serde_json::Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+    let last = |path: &str, parts: usize| {
+        let names: Vec<String> = Path::new(path).iter().map(|part| part.to_string_lossy().into_owned()).filter(|part| part != "/").collect();
+        names[names.len().saturating_sub(parts)..].join("/")
+    };
+    match tool {
+        // these are about what the row names
+        "workspace_list" | "workspace_open" | "workspace_close" => None,
+        "worktree_create" | "worktree_open" | "worktree_finish" => given("workspace").map(|workspace| last(workspace, 1)),
+        _ => given("worktree").map(|worktree| last(worktree, 2)),
+    }
+}
+
+/// The name of a tool there are no words for: "mcp__tandom__browser_open" as "Browser open".
+fn tool_words(name: &str) -> String {
+    let Some((_, tool)) = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) else {
+        return name.to_string();
+    };
+    let words = tool.replace(['_', '-'], " ");
+    let mut letters = words.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
 }
 
 /// The title of the Changes card: "3 files changed in 2 repos".
@@ -369,11 +404,12 @@ pub fn tool_line(name: &str, summary: &str, roots: &[(PathBuf, String)]) -> Tool
         "" => (ToolKind::Other, "Tool"),
         other => (ToolKind::Other, other),
     };
+    let verb = if verb == name { tool_words(name) } else { verb.to_string() };
     let has_path = matches!(name, "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Delete");
     let (detail, repo) =
         if has_path { relative_to_roots(summary, roots) } else { (summary.to_string(), String::new()) };
     let path = Some(PathBuf::from(summary.trim())).filter(|path| has_path && path.is_absolute());
-    ToolLine { kind, verb: verb.to_string(), detail, repo, is_file: has_path && !summary.trim().is_empty(), path, lines: None }
+    ToolLine { kind, verb, detail, repo, is_file: has_path && !summary.trim().is_empty(), path, lines: None }
 }
 
 /// `path` relative to the longest root that contains it, with that root's label.
@@ -1194,6 +1230,24 @@ mod tests {
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, short_changes_title, line_totals, repo_list, Change, ToolLine};
     use super::{completion_trigger, matching_agents, matching_commands, offered_agents, PanelCommand, mention_path, mention_text, CompletionKind, Trigger};
     use tandom_core::api::{AgentEntry, SlashCommand};
+
+    /// Chats can reach any project: the card says which one a call is for.
+    #[test]
+    fn a_tandom_tool_is_asked_about_with_its_place() {
+        use super::{permission_title, place_of, tool_line};
+        use serde_json::json;
+        let title = |tool: &str, input: serde_json::Value| {
+            let name = format!("mcp__tandom__{tool}");
+            permission_title("Claude", &name, &tool_line(&name, "", &[]), place_of(&name, &input).as_deref())
+        };
+        assert_eq!(title("terminal_run", json!({ "worktree": "/p/acme/LOGIN-42" })), "Claude wants to run a command in acme/LOGIN-42");
+        assert_eq!(title("worktree_create", json!({ "name": "SHOP-7", "workspace": "acme" })), "Claude wants to create a worktree in acme");
+        assert_eq!(title("workspace_open", json!({ "workspace": "acme" })), "Claude wants to open a workspace");
+        assert_eq!(title("terminal_run", json!({})), "Claude wants to run a command");
+        assert_eq!(place_of("mcp__other__run", &json!({ "worktree": "/p/acme/main" })), None);
+        assert_eq!(tool_line("mcp__tandom__browser_open", "", &[]).verb, "Browser open");
+        assert_eq!(tool_line("WebSearch", "", &[]).verb, "WebSearch");
+    }
 
     #[test]
     fn an_at_word_or_a_leading_slash_word_at_the_cursor_is_completed() {

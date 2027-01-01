@@ -112,6 +112,7 @@ actions!(
         OpenFolder,
         CloneRepository,
         CheckForUpdates,
+        NewChat,
         NewFile,
         NewBrowserTab,
         PointAtElement,
@@ -168,6 +169,7 @@ pub(crate) fn set_menus(cx: &mut App) {
             name: "File".into(),
             disabled: false,
             items: vec![
+                MenuItem::action("New Chat", NewChat),
                 MenuItem::action("New File…", NewFile),
                 #[cfg(target_os = "macos")]
                 MenuItem::action("New Browser Tab", NewBrowserTab),
@@ -270,6 +272,7 @@ fn main() {
         cx.on_action(|_: &ToggleBlame, cx| with_shell(cx, |shell, window, cx| shell.toggle_blame(window, cx)));
         cx.on_action(|_: &GoToSymbol, cx| with_shell(cx, |shell, window, cx| shell.look_up_symbol(false, window, cx)));
         cx.on_action(|_: &FindUsages, cx| with_shell(cx, |shell, window, cx| shell.look_up_symbol(true, window, cx)));
+        cx.on_action(|_: &NewChat, cx| with_shell(cx, |shell, window, cx| shell.open_chats(true, window, cx)));
         cx.on_action(|_: &NewFile, cx| with_shell(cx, |shell, window, cx| shell.new_file(window, cx)));
         cx.on_action(|_: &NewBrowserTab, cx| with_shell(cx, |shell, window, cx| shell.new_browser_tab(window, cx)));
         #[cfg(target_os = "macos")]

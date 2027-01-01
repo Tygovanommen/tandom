@@ -417,6 +417,14 @@ impl EditorPane {
         self.tabs.get(ix).map(|tab| tab.path.clone())
     }
 
+    /// The tab in front, in words: the path of its file, else its title.
+    pub fn active_in_words(&self, cx: &App) -> Option<String> {
+        match self.active? {
+            Tab::File(ix) => self.tabs.get(ix).map(|tab| tab.path.display().to_string()),
+            Tab::View(ix) => self.views.get(ix).map(|view| format!("\"{}\"", (view.title)(cx))),
+        }
+    }
+
     /// The tabs after the files that come back at the next start (web pages, pictures, PDFs and videos;
     /// not diffs and the like, which are of the moment), and which of them is shown.
     pub fn views_to_keep(&self, cx: &App) -> (Vec<SavedView>, Option<usize>) {

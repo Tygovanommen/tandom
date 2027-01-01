@@ -39,6 +39,10 @@ pub fn start(window: &mut Window, cx: &mut Context<Shell>) -> Option<Task<()>> {
 }
 
 async fn run(shell: WeakEntity<Shell>, call: ToolCall, cx: &mut AsyncWindowContext) -> ToolReply {
+    let call = match crate::shell::workspace_tools::placed(&shell, call, cx) {
+        Ok(call) => call,
+        Err(error) => return ToolReply::error(error),
+    };
     let Some((editor, terminal)) = shell.update(cx, |shell, _| shell.tool_views(&call.dir)).ok().flatten() else {
         return ToolReply::error(format!("The worktree {} is not open in Tandom.", call.dir.display()));
     };
@@ -739,6 +743,19 @@ mod browser {
                     text.push_str("\n(A page is still loading.)");
                 }
                 Ok(ToolReply::text(text))
+            }
+            "browser_fill_form" => {
+                wait_loaded(browser, LOAD_WAIT, cx).await;
+                // the user may have filled in a login during the wait
+                off_limits(browser, prefix, cx).await?;
+                let mark = agent(browser, "mark", json!({}), cx).await?;
+                let selector = args.get("selector").and_then(Value::as_str);
+                let filled = browser.update(cx, |browser, cx| browser.fill_form(selector, cx));
+                let filled = filled.ok_or(format!("{prefix}the form can not be filled in now: the user is pointing at an element, or it is being filled in already."))?;
+                let filled = filled.await.map_err(|_| "The tab was closed.".to_string())??;
+                // what the page logged meanwhile
+                let after = agent(browser, "after", json!({ "mark": mark }), cx).await.map(|a| text_of(&a)).unwrap_or_default();
+                Ok(ToolReply::text(format!("{prefix}{}\n{after}", filled.report())))
             }
             "browser_wait_for" => {
                 let (text, selector) = (args.get("text").and_then(Value::as_str), args.get("selector").and_then(Value::as_str));

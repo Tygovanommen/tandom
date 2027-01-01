@@ -330,7 +330,9 @@ pub(super) fn render_item(
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(42.))
+                                // the usual ones line up; a tool with a longer name takes its room
+                                .min_w(px(42.))
+                                .max_w(px(150.))
                                 .truncate()
                                 .text_color(verb_colour)
                                 .child(SharedString::from(row.line.verb.clone())),

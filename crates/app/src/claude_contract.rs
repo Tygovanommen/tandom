@@ -87,6 +87,10 @@ pub struct PanelContext {
     pub project_instructions: String,
     /// [`tandom_core::api::AppState::key`] of the workspace's root: which helpers are off is kept under it.
     pub workspace_key: String,
+    /// This is Chats (`shell/chats.rs`): questions without a project.
+    pub chat: bool,
+    /// Where the user's projects are; only Chats looks there.
+    pub projects_dir: PathBuf,
 }
 
 /// What the panel tells the shell.
@@ -150,6 +154,8 @@ pub enum ClaudePanelEvent {
     OpenLink(String),
     /// The hide button in the panel's header: collapse the panel (the title bar reopens it).
     Hide,
+    /// Chats: larger, or small again.
+    Enlarge,
     /// A file in the Changes card under an answer was clicked: show its local changes (the
     /// full path of a file Claude changed in one of the ticket's repos).
     ShowChange(PathBuf),

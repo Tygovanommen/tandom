@@ -217,7 +217,7 @@ impl Shell {
             return;
         };
         self.dismiss_card(id, cx);
-        let Some(dir) = card.dir.filter(|dir| self.find_ticket(dir).is_some()) else {
+        let Some(dir) = card.dir.filter(|dir| self.find_ticket(dir).is_some() || self.is_chats(dir)) else {
             return;
         };
         match card.action {

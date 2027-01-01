@@ -69,7 +69,7 @@ use crate::{assets, extensions, theme, ui};
 
 actions!(
     browser,
-    [Reload, HardReload, GoBack, GoForward, FocusAddress, ZoomIn, ZoomOut, ZoomReset, FindOnPage, FindNext, FindPrevious, ShowDevTools, StopPointing]
+    [Reload, HardReload, GoBack, GoForward, FocusAddress, ZoomIn, ZoomOut, ZoomReset, FindOnPage, FindNext, FindPrevious, ShowDevTools, FillForm, StopPointing]
 );
 
 /// The key context of the panel while the user points at an element, besides "Browser".
@@ -151,6 +151,13 @@ const GUARD_HANDLER: &str = "tandomGuard";
 fn guard_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
     // SAFETY: on the main thread.
     unsafe { WKContentWorld::worldWithName(&NSString::from_str(GUARD_HANDLER), mtm) }
+}
+
+/// The JavaScript world of [`FILL_SCRIPT`]. Not the page's: React puts a `value` of its own on a field
+/// there, and would not notice what a script sets.
+fn fill_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
+    // SAFETY: on the main thread.
+    unsafe { WKContentWorld::worldWithName(&NSString::from_str("tandomFill"), mtm) }
 }
 
 /// Delegated to every page before its own scripts run: keeps what the page logs and which
@@ -425,6 +432,11 @@ const FAVICON_SCRIPT: &str = r#"
 const PICK_SCRIPT: &str = include_str!("browser_pick.js");
 /// Takes the outline away, and ends pointing when the user still is.
 const PICK_END: &str = "if (window.__tandomPick) window.__tandomPick.end();";
+/// Fills in the form on the page ([`BrowserPanel::fill_form`]).
+const FILL_SCRIPT: &str = include_str!("browser_fill.js");
+/// Between two fields while an agent records the page, so the video shows them one by one.
+const FILL_PAUSE: Duration = Duration::from_millis(150);
+
 /// A favicon larger than this is not one; it is not read further.
 const MAX_FAVICON_BYTES: usize = 1 << 20;
 
@@ -601,7 +613,7 @@ pub struct BrowserPanel {
     /// How wide the room for the page is, as last drawn.
     room: Rc<Cell<Pixels>>,
     downloads: Vec<Download>,
-    /// A one-line result of the last "Clear cache", or why a recording failed: shown briefly next to the "More" button.
+    /// A one-line result of the last "Clear cache" or "Fill in the form", or why a recording failed: shown briefly next to the "More" button.
     cache_notice: Option<(SharedString, Instant)>,
     clearing_cache: bool,
     /// The "More" dropdown is open (its button stays highlighted).
@@ -612,6 +624,10 @@ pub struct BrowserPanel {
     picking: Option<Task<()>>,
     /// What had the keyboard focus before, and gets it back when nothing is pointed at.
     focus_before_picking: Option<FocusHandle>,
+    /// The form on the page is being filled in ([`Self::fill_form`]).
+    filling: Option<Task<()>>,
+    /// Where that runs. Kept: WebKit forgets a world nobody holds, and what was filled in with it.
+    fill_world: Retained<WKContentWorld>,
     /// The page is being recorded ([`Self::record`]).
     recorder: Option<Recorder>,
     /// Takes the pictures, and then waits for the video.
@@ -729,6 +745,7 @@ impl BrowserPanel {
         // A page could keep these keys for itself.
         native.reserve_action::<StopPointing>();
         native.reserve_action::<crate::PointAtElement>();
+        native.reserve_action::<FillForm>();
 
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("Open a URL, e.g. localhost:3000"));
         let find_query = cx.new(|cx| InputState::new(window, cx).placeholder("Find on page"));
@@ -837,6 +854,8 @@ impl BrowserPanel {
             capturing: None,
             picking: None,
             focus_before_picking: None,
+            filling: None,
+            fill_world: fill_world(mtm),
             recorder: None,
             _recording: None,
             demo: None,
@@ -1541,6 +1560,45 @@ impl BrowserPanel {
         cx.notify();
     }
 
+    /// "Fill in the form": puts made-up data in the fields of the form on the page ([`FILL_SCRIPT`]).
+    /// Again: other data. What the user filled in stays. An agent can name the form with a CSS
+    /// `selector`, and gets what was filled in; `None` when it can not be done now.
+    pub fn fill_form(&mut self, selector: Option<&str>, cx: &mut Context<Self>) -> Option<oneshot::Receiver<Result<Filled, String>>> {
+        if !self.can_fill() {
+            return None;
+        }
+        let pause = if self.is_recording_demo() { FILL_PAUSE.as_millis() as u64 } else { 0 };
+        let ask = serde_json::json!({ "selector": selector, "pause": pause });
+        let answer = call_js_in(&self.webview, &format!("var ask = {ask};\n{FILL_SCRIPT}"), None, &self.fill_world);
+        let (sender, receiver) = oneshot::channel();
+        self.filling = Some(cx.spawn(async move |this, cx| {
+            let filled = match answer.await {
+                Ok(Ok(json)) => Filled::from_json(&json),
+                _ => Err("The page went away while the form was filled in.".to_string()),
+            };
+            // The password is no secret: agents may go on using the page.
+            if let Some(password) = filled.as_ref().ok().map(|filled| filled.password.clone()).filter(|password| !password.is_empty()) {
+                if let Ok(told) = this.update(cx, |this, _| this.agent_typed(&password)) {
+                    told.await;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.filling = None;
+                let notice = filled.as_ref().map_or_else(|_| "The form could not be filled in".to_string(), |filled| filled.notice());
+                this.cache_notice = Some((notice.into(), Instant::now()));
+                cx.notify();
+            })
+            .ok();
+            sender.send(filled).ok();
+        }));
+        cx.notify();
+        Some(receiver)
+    }
+
+    fn can_fill(&self) -> bool {
+        self.loaded && self.filling.is_none() && self.picking.is_none()
+    }
+
     /// Asks the page what it is and what it logged ([`PAGE_STATE_SCRIPT`]).
     fn read_page(&self) {
         let sender = self.sender.clone();
@@ -2161,6 +2219,61 @@ fn page_report(state: &PageState, load_error: Option<&str>) -> PageReport {
         }
     }
     PageReport { name: page_name(&state.url), text }
+}
+
+/// What [`FILL_SCRIPT`] did.
+pub struct Filled {
+    filled: usize,
+    /// The password it filled in, empty without one.
+    password: String,
+    /// The names of the required fields that are still empty or not right.
+    left: Vec<String>,
+    /// The name of each field and what it got.
+    fields: Vec<(String, String)>,
+}
+
+impl Filled {
+    fn from_json(json: &str) -> Result<Filled, String> {
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|_| "The page gave no answer.")?;
+        if let Some(error) = value["error"].as_str() {
+            return Err(error.to_string());
+        }
+        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+        let list = |name: &str| value[name].as_array().cloned().unwrap_or_default();
+        Ok(Filled {
+            filled: value["filled"].as_u64().unwrap_or_default() as usize,
+            password: text(&value["password"]),
+            left: list("left").iter().map(text).collect(),
+            fields: list("fields").iter().map(|field| (text(&field[0]), text(&field[1]))).collect(),
+        })
+    }
+
+    /// What an agent is told.
+    pub fn report(&self) -> String {
+        let mut text = match self.filled {
+            0 => "There was no empty field to fill in.".to_string(),
+            1 => "Filled in 1 field. The form is not sent yet.".to_string(),
+            n => format!("Filled in {n} fields. The form is not sent yet."),
+        };
+        for (name, value) in &self.fields {
+            let value = if value.is_empty() { "(empty)".to_string() } else { value.replace('\n', " ") };
+            text.push_str(&format!("\n- {name}: {value}"));
+        }
+        if !self.left.is_empty() {
+            text.push_str(&format!("\nRequired, and still empty or not right: {}.", self.left.join(", ")));
+        }
+        text
+    }
+
+    fn notice(&self) -> String {
+        let fields = |n: usize| format!("{n} field{}", if n == 1 { "" } else { "s" });
+        match (self.filled, self.left.len()) {
+            (0, 0) => "No empty fields to fill in".to_string(),
+            (0, left) => format!("{} left for you", fields(left)),
+            (filled, 0) => format!("Filled in {}", fields(filled)),
+            (filled, left) => format!("Filled in {}, {left} left for you", fields(filled)),
+        }
+    }
 }
 
 /// The element the user pointed at, as `browser_pick.js` describes it.
@@ -2882,6 +2995,7 @@ impl Render for BrowserPanel {
         let has_history = !self.offered("", 1, cx).is_empty();
         let can_capture = self.can_pick();
         let pointing = self.picking.is_some();
+        let can_fill = self.can_fill();
         let recording = self.recorder.is_some();
         let recording_file = self.recording_file.clone();
         let more_button = nav("browser-more", assets::ICON_MORE, true)
@@ -2913,6 +3027,7 @@ impl Render for BrowserPanel {
                             .action(Box::new(crate::PointAtElement))
                             .disabled(!can_capture),
                     )
+                    .item(item("Fill in the form", Some(assets::ICON_FILL), |this, _, cx| drop(this.fill_form(None, cx))).action(Box::new(FillForm)).disabled(!can_fill))
                     .map(|menu| match &recording_file {
                         None => menu.item(
                             item(if recording { "Stop recording" } else { "Record this page" }, Some(assets::ICON_VIDEO), |this, window, cx| match this.recorder {
@@ -3007,6 +3122,23 @@ impl Render for BrowserPanel {
                     .child(ui::glyph(assets::ICON_PICK, theme::icon_size(), if on { theme::accent() } else { theme::muted() }))
                     .when(!can, |b| b.opacity(0.4))
                     .when(can, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(cx.listener(|this, _, window, cx| this.pick_element(true, window, cx))))
+            })
+            .child({
+                let key = crate::keys::hint("browser-fill-form", cx);
+                let tip = if key.is_empty() { "Fill in the form with test data".to_string() } else { format!("Fill in the form with test data ({key})") };
+                ui::clickable("browser-fill")
+                    .aria_label("Fill in the form with test data")
+                    .unusable(!can_fill)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(theme::radius())
+                    .explain(tip)
+                    .child(ui::glyph(assets::ICON_FILL, theme::icon_size(), theme::muted()))
+                    .when(!can_fill, |b| b.opacity(0.4))
+                    .when(can_fill, |b| b.cursor_pointer().hover(|s| s.bg(theme::raised())).on_click(cx.listener(|this, _, _, cx| drop(this.fill_form(None, cx)))))
             })
             // only while it goes on: starting it is in the menu
             .when(self.recorder.is_some(), |bar| {
@@ -3346,6 +3478,7 @@ impl Render for BrowserPanel {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom_reset(cx)))
             .on_action(cx.listener(Self::open_find))
             .on_action(cx.listener(Self::show_inspector))
+            .on_action(cx.listener(|this, _: &FillForm, _, cx| drop(this.fill_form(None, cx))))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.find_open && event.keystroke.key == "escape" {
                     this.close_find(window, cx);
@@ -3372,7 +3505,7 @@ impl Render for BrowserPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_keep, download_name, fetch_favicon, is_flat_png, page_name, page_report, PageState, Picked};
+    use super::{can_keep, download_name, fetch_favicon, is_flat_png, page_name, page_report, Filled, PageState, Picked};
 
     #[test]
     fn only_pages_that_can_be_opened_again_are_kept() {
@@ -3421,6 +3554,21 @@ mod tests {
         assert!(is_flat_png(&png(3_000)));
         assert!(!is_flat_png(&png(35_000)));
         assert!(!is_flat_png(b"short"));
+    }
+
+    #[test]
+    fn filling_in_a_form_tells_what_is_left() {
+        for (json, notice) in [
+            (r#"{"filled":0,"password":"","left":[]}"#, "No empty fields to fill in"),
+            (r#"{"filled":1,"password":"","left":[]}"#, "Filled in 1 field"),
+            (r#"{"filled":9,"password":"x","left":["Photo"]}"#, "Filled in 9 fields, 1 left for you"),
+            (r#"{"filled":0,"password":"","left":["Photo","Code"]}"#, "2 fields left for you"),
+        ] {
+            assert_eq!(Filled::from_json(json).unwrap().notice(), notice);
+        }
+        let filled = Filled::from_json(r#"{"filled":2,"password":"","left":["Photo"],"fields":[["City","Utrecht"],["Address","Spui 70\nDen Haag"]]}"#).unwrap();
+        assert_eq!(filled.report(), "Filled in 2 fields. The form is not sent yet.\n- City: Utrecht\n- Address: Spui 70 Den Haag\nRequired, and still empty or not right: Photo.");
+        assert_eq!(Filled::from_json(r#"{"error":"No form"}"#).err().as_deref(), Some("No form"));
     }
 
     #[test]

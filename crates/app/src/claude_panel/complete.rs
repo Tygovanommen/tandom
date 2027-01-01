@@ -561,9 +561,13 @@ impl ClaudePanel {
                 cx.notify();
             }))
             .child(popover_surface("claude-complete-surface", self.opened, content, cx));
-        // above the card, as wide as it is, over the conversation
+        // above the card, as wide as it is, over the conversation; a new chat is only a low panel at the
+        // top of the window, with the room below it
+        let below = self.ctx.chat && !self.wide && !self.started();
+        let place = div().absolute().left_0().right_0();
+        let place = if below { place.top_full().pt(px(6.)) } else { place.bottom_full().pb(px(6.)) };
         Some(
-            deferred(div().absolute().bottom_full().left_0().right_0().pb(px(6.)).child(surface))
+            deferred(place.child(surface))
                 .with_priority(1)
                 .into_any_element(),
         )

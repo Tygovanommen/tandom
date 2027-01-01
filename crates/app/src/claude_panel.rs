@@ -91,13 +91,20 @@ use transcript::*;
 
 /// The placeholder of a session's input. It is cut, not wrapped, so it has to fit the panel at
 /// its narrowest.
-fn input_placeholder(provider: Provider, begun: bool, running: bool) -> String {
+fn input_placeholder(provider: Provider, begun: bool, running: bool, chat: bool) -> String {
     match (running, begun) {
         (true, _) => "Add to the queue".to_string(),
+        (_, true) if chat => "Ask something else".to_string(),
         (_, true) => "Ask for a change".to_string(),
         _ => format!("Ask {}, or drop files here", provider.name()),
     }
 }
+
+/// What an agent in Chats is told: it would take the folder it runs in for a project.
+const CHAT_INSTRUCTIONS: &str = "This is a general conversation in Tandom's Chats, not work on a project. The working directory is \
+a folder Tandom keeps for these conversations, not a codebase: do not explore it to answer a question. Answer the user directly, \
+and search the web when the answer may have changed. When the user asks for a file, write it there and say where it is. Read or \
+change one of the user's projects only when their message is about it; a request that names none (\"create a button\") stands on its own.";
 
 /// How often a dev server Claude named is tried before its tab opens, how long apart, and how
 /// long each try waits for a connection: up to about 5 s for a server still starting.
@@ -362,7 +369,7 @@ impl ClaudePanel {
             history_loaded: false,
             history_loading: false,
             history_open: false,
-            history_list: HistoryList::new(window, cx),
+            history_list: HistoryList::new(ctx.chat, window, cx),
             model_open: false,
             older_models: false,
             provider_open: false,
@@ -541,6 +548,11 @@ impl ClaudePanel {
         cx.notify();
     }
 
+    /// Another projects folder was chosen; for conversations that start from now on.
+    pub fn set_projects_dir(&mut self, dir: PathBuf) {
+        self.ctx.projects_dir = dir;
+    }
+
     pub fn set_has_git(&mut self, has_git: bool, cx: &mut Context<Self>) {
         if self.has_git != has_git {
             self.has_git = has_git;
@@ -568,6 +580,11 @@ impl ClaudePanel {
     /// A turn is in progress in one of the sessions.
     pub fn is_running(&self) -> bool {
         self.sessions.iter().any(|session| session.running)
+    }
+
+    /// A call in one of the sessions waits for Allow or an answer.
+    pub fn waits_for_user(&self) -> bool {
+        self.sessions.iter().any(|session| session.waits_for_user())
     }
 
     /// Like [`Self::is_running`], and also a turn the CLI began on its own, after a background task.
@@ -977,7 +994,7 @@ impl ClaudePanel {
         self.next_key += 1;
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder(input_placeholder(info.provider, false, false))
+                .placeholder(input_placeholder(info.provider, false, false, self.ctx.chat))
                 .auto_grow(2, 10)
                 .submit_on_enter(true)
         });
@@ -1096,6 +1113,60 @@ impl ClaudePanel {
         let session = self.make_session(info, window, cx);
         self.sessions.push(session);
         self.select(self.sessions.len() - 1, window, cx);
+    }
+
+    /// New chat: the conversation nothing was said in yet, else a new one.
+    pub fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let blank = |session: &Session| {
+            session.info.id.is_none() && !session.running && session.items.is_empty() && session.queue.is_empty()
+        };
+        let found = self.sessions.get(self.active).filter(|session| blank(session)).map(|_| self.active);
+        match found.or_else(|| self.sessions.iter().position(blank)) {
+            Some(ix) => self.select(ix, window, cx),
+            None => self.new_tab(window, cx),
+        }
+        self.read_history(cx);
+    }
+
+    /// Escape in Chats: closes the popover that is open, if any.
+    fn close_popovers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let open = self.history_open || self.provider_open || self.model_open || self.permission_open || self.usage_open;
+        if open {
+            (self.history_open, self.provider_open, self.model_open, self.permission_open, self.usage_open) = (false, false, false, false, false);
+            self.focus_input(window, cx);
+            cx.notify();
+        }
+        open
+    }
+
+    /// Chats has no tabs to close: a conversation that is not shown, has nothing going on and is in
+    /// the history goes, and its process with it. Choosing it there opens it again.
+    fn tidy_chats(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = self.active_session_key().filter(|_| self.ctx.chat) else {
+            return;
+        };
+        let done = |session: &Session, cx: &App| {
+            session.key != shown
+                && !session.running
+                && session.mark.is_none()
+                && session.queue.is_empty()
+                && session.attachments.is_empty()
+                && !session.agents.busy()
+                && session.input.read(cx).value().trim().is_empty()
+                && self.history.iter().any(|past| session.info.id.as_deref() == Some(past.id.as_str()))
+        };
+        let keys: Vec<u64> = self.sessions.iter().filter(|session| done(session, cx)).map(|session| session.key).collect();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            let cut = self.cut_off(key);
+            if let Some(ix) = self.sessions.iter().position(|session| session.key == key) {
+                stop_closed(self.sessions.remove(ix).claude, cut, cx);
+            }
+        }
+        self.active = self.sessions.iter().position(|session| session.key == shown).unwrap_or(0);
+        self.emit_sessions(cx);
     }
 
     /// New session: the tab that is shown starts over, its session closed (asked first while it
@@ -1375,7 +1446,7 @@ impl ClaudePanel {
         let own = tandom_core::isolate::for_agent(&self.ctx.ticket_dir).unwrap_or_default();
         let helpers = if info.provider.runs_claude_code() { helpers::list(&helpers::dir()) } else { Vec::new() };
         let asked = helpers::instructions(&helpers, &self.settings.helpers, &self.ctx.workspace_key);
-        let rules = if info.provider.runs_claude_code() {
+        let mut rules = if info.provider.runs_claude_code() {
             let workspace = self.ctx.workspace_key.as_str();
             let off = helpers::denied(&helpers, &self.settings.helpers, workspace);
             let mut deny = rules::deny("Agent", off.iter().map(String::as_str));
@@ -1384,7 +1455,14 @@ impl ClaudePanel {
         } else {
             rules::Rules::default()
         };
-        let parts: Vec<&str> = [self.settings.general_instructions.trim(), self.ctx.project_instructions.trim(), own.as_str(), asked.as_str()]
+        let (chat, projects) = match self.ctx.chat {
+            true => (CHAT_INSTRUCTIONS, tandom_core::chat_tools::projects_note(&self.ctx.projects_dir)),
+            false => ("", String::new()),
+        };
+        if self.ctx.chat && info.provider.runs_claude_code() {
+            rules.allow.extend(tandom_core::chat_tools::look_rules(&self.ctx.projects_dir));
+        }
+        let parts: Vec<&str> = [chat, projects.as_str(), self.settings.general_instructions.trim(), self.ctx.project_instructions.trim(), own.as_str(), asked.as_str()]
             .into_iter()
             .filter(|s| !s.is_empty())
             .collect();
@@ -1403,6 +1481,7 @@ impl ClaudePanel {
             mcp_servers: {
                 // Tandom's own (its browser and terminals), when the app serves them; a server
                 // of the user's under the same name gives way
+                // (Chats has them in a form of its own, `tandom_core::chat_tools`)
                 let own = tandom_core::app_tools::server_config(&self.ctx.ticket_dir);
                 let serving = own.is_some();
                 let theirs = self.settings.mcp_servers.iter().filter(|s| s.enabled && !(serving && s.name == tandom_core::app_tools::SERVER_NAME));
@@ -1850,7 +1929,7 @@ impl ClaudePanel {
     /// Answers a tool's permission prompt ([`PendingPermission`]): it runs, once or from now on, or
     /// Claude is told the user did not allow it. Does nothing if the row was already answered or
     /// is gone.
-    fn respond_permission(&mut self, key: u64, request_id: String, permit: Permit, cx: &mut Context<Self>) {
+    fn respond_permission(&mut self, key: u64, request_id: String, permit: Permit, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session_mut(key) else {
             return;
         };
@@ -1874,6 +1953,8 @@ impl ClaudePanel {
                 _ => claude.respond_permission(&request_id, permit == Permit::Once, &pending.input),
             }
         }
+        // (the click took the keyboard from the input)
+        session.input.update(cx, |input, cx| input.focus(window, cx));
         if permit == Permit::Always {
             cx.emit(ClaudePanelEvent::AlwaysAllow { workspace: self.ctx.workspace_key.clone(), rules: pending.always });
         }
@@ -2084,7 +2165,7 @@ impl ClaudePanel {
             let session = &mut self.sessions[ix];
             session.info = info;
             session.stale = false;
-            session.input.update(cx, |input, cx| input.set_placeholder(input_placeholder(provider, false, false), window, cx));
+            session.input.update(cx, |input, cx| input.set_placeholder(input_placeholder(provider, false, false, false), window, cx));
             self.emit_sessions(cx);
             cx.notify();
             return;

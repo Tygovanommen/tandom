@@ -49,6 +49,7 @@ pub mod extensions;
 pub mod browser_history;
 pub mod browser_shim;
 pub mod app_tools;
+pub mod chat_tools;
 pub mod weblinks;
 pub mod workspace_ops;
 pub mod ops;

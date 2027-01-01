@@ -17,6 +17,8 @@ use crate::config::{WorkspaceConfig, FILE_NAME};
 use crate::git::is_git_dir;
 
 pub const MAIN: &str = "main";
+/// What the place for questions without a project is called ([`load_chats`]).
+const CHATS: &str = "Chats";
 
 /// A folder with a `.workspace.json`, e.g. `~/PhpstormProjects/acme`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -289,6 +291,31 @@ pub(crate) fn load_folder_in(dir: &Path, home: &Path) -> Option<Workspace> {
     Some(Workspace { name, root: dir.to_path_buf(), single_repo: true, folder: true, tickets_root, tickets, issue_url: None })
 }
 
+/// Where the agents of conversations without a project run: `~/.tandom/chats`. They need some
+/// folder, and a CLI keeps its conversations per folder.
+pub fn chats_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(std::env::temp_dir).join(".tandom").join("chats")
+}
+
+/// *blocking*. [`chats_dir`], made when it is not there yet, as a plain folder called Chats.
+/// `None` when it can not be made.
+pub fn load_chats() -> Option<Workspace> {
+    load_chats_in(&chats_dir())
+}
+
+fn load_chats_in(dir: &Path) -> Option<Workspace> {
+    std::fs::create_dir_all(dir).ok()?;
+    let mut ws = load_folder(dir)?;
+    ws.name = CHATS.to_string();
+    for ticket in ws.tickets.iter_mut().filter(|ticket| ticket.is_main) {
+        ticket.name = CHATS.to_string();
+        for repo in &mut ticket.repos {
+            repo.name = CHATS.to_string();
+        }
+    }
+    Some(ws)
+}
+
 /// The folder that holds the workspaces Tandom keeps for the tickets of plain folders:
 /// `~/.tandom/worktrees`. Not in the projects folder (they are not workspaces of their own) and
 /// without spaces in the path (scripts and dev servers in a ticket run from there).
@@ -550,6 +577,22 @@ mod tests {
         assert_eq!(shape(&broken.tickets[0]), [("api".to_string(), RepoKind::Clone)]);
         assert!(load_workspace(&p.join("plain-folder")).is_none());
         assert!(discover_workspaces(&p.join("nope")).is_empty());
+    }
+
+    #[test]
+    fn chats_is_a_folder_made_when_needed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".tandom").join("chats");
+        let w = load_chats_in(&dir).unwrap();
+        assert!(dir.is_dir() && w.folder && !w.has_tickets());
+        assert_eq!((w.name.as_str(), w.root.as_path()), ("Chats", dir.as_path()));
+        assert_eq!((w.tickets[0].name.as_str(), w.tickets[0].dir.as_path()), ("Chats", dir.as_path()));
+        // again, with a file an agent left there
+        fs::write(dir.join("list.md"), "x").unwrap();
+        assert_eq!(load_chats_in(&dir), Some(w));
+        // a file in the way
+        fs::write(tmp.path().join("file"), "x").unwrap();
+        assert_eq!(load_chats_in(&tmp.path().join("file")), None);
     }
 
     #[test]

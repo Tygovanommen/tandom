@@ -15,9 +15,9 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use serde_json::Value;
 use tandom_core::api::{self, ProblemKind, RepoChoice, SetupRun, Ticket, Workspace};
-use tandom_core::app_tools::ToolReply;
+use tandom_core::app_tools::{ToolCall, ToolReply};
 use tandom_core::drafts::{DraftPrompt, SessionDraft};
-use tandom_core::{config, model};
+use tandom_core::{chat_tools, config, model};
 
 use super::Shell;
 use crate::app_tools::{owns, pick_view};
@@ -41,13 +41,22 @@ type Reply = Result<ToolReply, String>;
 pub(crate) async fn run(shell: &WeakEntity<Shell>, name: &str, args: &Value, dir: &Path, cx: &mut AsyncWindowContext) -> Reply {
     match name {
         "workspace_list" => shell.read_with(cx, |shell, cx| ToolReply::text(shell.describe_workspaces(dir, cx))).map_err(|_| CLOSED.to_string()),
-        "workspace_open" => workspace_open(shell, args, cx).await,
+        "workspace_open" => workspace_open(shell, args, dir, cx).await,
         "workspace_close" => workspace_close(shell, args, dir, cx),
         "worktree_open" => worktree_open(shell, args, dir, cx),
         "worktree_create" => worktree_create(shell, args, dir, cx).await,
         "worktree_finish" => worktree_finish(shell, args, dir, cx).await,
         _ => Err(format!("Unknown tool: {name}")),
     }
+}
+
+/// `call` with the worktree it is for as its folder: a chat is in none, and names it.
+pub(crate) fn placed(shell: &WeakEntity<Shell>, mut call: ToolCall, cx: &mut AsyncWindowContext) -> Result<ToolCall, String> {
+    if chat_tools::is_chat(&call.dir) && chat_tools::needs_worktree(&call.name) {
+        let ticket = shell.read_with(cx, |shell, _| shell.worktree_arg(&call.args, &call.dir)).map_err(|_| CLOSED)??;
+        call.dir = ticket.dir;
+    }
+    Ok(call)
 }
 
 /// Argument `name` as text; `None` when it is not given or empty.
@@ -108,8 +117,11 @@ fn choices(repos: &[String], asked: Option<&Vec<Value>>, base: Option<&str>) -> 
 }
 
 impl Shell {
-    /// The workspace and worktree the agent in `dir` runs in.
+    /// The workspace and worktree the agent in `dir` runs in; `None` for a chat.
     fn worktree_of_agent(&self, dir: &Path) -> Option<(usize, &Ticket)> {
+        if self.is_chats(dir) {
+            return None;
+        }
         let all: Vec<(usize, &Ticket)> = self.workspaces.iter().enumerate().flat_map(|(ix, ws)| ws.tickets.iter().map(move |ticket| (ix, ticket))).collect();
         pick_view(all.iter().map(|found| (&found.1.dir, found)), dir).copied()
     }
@@ -130,10 +142,11 @@ impl Shell {
     /// The worktree a call is about (`worktree`, in `workspace`).
     fn worktree_arg(&self, args: &Value, dir: &Path) -> Result<Ticket, String> {
         let given = text_arg(args, "worktree").ok_or("Say which worktree (worktree).")?;
-        // a folder says it all; a name is one of the workspace
-        let tickets: Vec<&Ticket> = match path_of(given) {
-            Some(_) => self.workspaces.iter().flat_map(|ws| &ws.tickets).collect(),
-            None => self.workspaces[self.workspace_arg(args, dir)?].tickets.iter().collect(),
+        // a folder says it all; a name is one of the workspace, or of any when there is none to go by
+        let any = path_of(given).is_some() || self.is_chats(dir) && text_arg(args, "workspace").is_none();
+        let tickets: Vec<&Ticket> = match any {
+            true => self.workspaces.iter().flat_map(|ws| &ws.tickets).collect(),
+            false => self.workspaces[self.workspace_arg(args, dir)?].tickets.iter().collect(),
         };
         let items: Vec<(String, PathBuf)> = tickets.iter().map(|ticket| (ticket.name.clone(), ticket.dir.clone())).collect();
         pick("worktree", &items, given).map(|ix| tickets[ix].clone())
@@ -165,6 +178,34 @@ impl Shell {
         }
         if lines.is_empty() {
             return "Tandom knows no workspaces.".into();
+        }
+        if self.is_chats(dir) {
+            lines.push(format!("\n{}", self.describe_screen(cx)));
+        }
+        lines.join("\n")
+    }
+
+    /// What the user has on screen, for a chat.
+    fn describe_screen(&self, cx: &App) -> String {
+        let found = self.active.as_ref().and_then(|dir| Some((self.find_ticket(dir)?, self.views.get(dir)?)));
+        let Some(((ix, ticket), view)) = found else {
+            return "On the user's screen: no worktree.".into();
+        };
+        let mut lines = vec![format!("On the user's screen: {} of {} in {}", ticket.name, self.workspaces[ix].name, ticket.dir.display())];
+        let editor = view.editor.read(cx);
+        if self.state.agentic_mode {
+            lines.push("  - agentic mode: its agents fill the window, without the editor".into());
+        } else if let Some(tab) = editor.active_in_words(cx) {
+            lines.push(format!("  - the tab in front: {tab}"));
+        }
+        #[cfg(target_os = "macos")]
+        for (number, browser, _) in editor.browser_tabs() {
+            let browser = browser.read(cx);
+            let title = browser.title_now().map(|title| format!(" \"{title}\"")).unwrap_or_default();
+            lines.push(format!("  - browser tab {number}:{title} {}", browser.url(cx).unwrap_or_else(|| "(empty)".into())));
+        }
+        for (label, _, busy, _) in view.terminal.read(cx).agent_tabs(cx) {
+            lines.push(format!("  - terminal tab \"{label}\": {}", if busy { "a command is running" } else { "at the prompt" }));
         }
         lines.join("\n")
     }
@@ -268,12 +309,13 @@ async fn answer_of(job: async_channel::Receiver<Reply>, still: String, cx: &mut 
     Ok(ToolReply::text(still))
 }
 
-async fn workspace_open(shell: &WeakEntity<Shell>, args: &Value, cx: &mut AsyncWindowContext) -> Reply {
+async fn workspace_open(shell: &WeakEntity<Shell>, args: &Value, agent: &Path, cx: &mut AsyncWindowContext) -> Reply {
     let given = text_arg(args, "workspace").ok_or("Say which workspace (workspace).")?;
     let known = shell
         .update_in(cx, |shell, window, cx| {
             let ix = shell.workspace_named(given)?;
             shell.switch_workspace(ix, window, cx);
+            shell.chats_aside(agent, cx);
             Ok::<_, String>(shell.workspaces[ix].name.clone())
         })
         .map_err(|_| CLOSED)?;
@@ -288,7 +330,12 @@ async fn workspace_open(shell: &WeakEntity<Shell>, args: &Value, cx: &mut AsyncW
     });
     let ws = found.await.ok_or_else(|| format!("{} is not a folder.", dir.display()))?;
     let (name, root) = (ws.name.clone(), ws.root.clone());
-    shell.update_in(cx, |shell, window, cx| shell.open_loaded_folder(dir.clone(), ws, window, cx)).map_err(|_| CLOSED)?;
+    shell
+        .update_in(cx, |shell, window, cx| {
+            shell.open_loaded_folder(dir.clone(), ws, window, cx);
+            shell.chats_aside(agent, cx);
+        })
+        .map_err(|_| CLOSED)?;
     // it can also be a worktree of a workspace that is known
     let shown = until(shell, cx, |shell| {
         shell.active.as_ref() == Some(&dir) || shell.active_workspace().is_some_and(|(_, ws)| ws.root == root)
@@ -375,6 +422,7 @@ fn worktree_open(shell: &WeakEntity<Shell>, args: &Value, dir: &Path, cx: &mut A
         .update_in(cx, |shell, window, cx| {
             let ticket = shell.worktree_arg(args, dir)?;
             shell.activate(ticket.dir.clone(), window, cx);
+            shell.chats_aside(dir, cx);
             Ok(ToolReply::text(format!("The user sees {} ({}) now.", ticket.name, ticket.dir.display())))
         })
         .map_err(|_| CLOSED)?
@@ -399,7 +447,7 @@ async fn worktree_create(shell: &WeakEntity<Shell>, args: &Value, dir: &Path, cx
 
     let still = format!("{key} is still being made in {}; it opens in Tandom when it is ready. workspace_list shows whether it is there.", ws.name);
     let (send, job) = async_channel::bounded(1);
-    let shell = shell.clone();
+    let (shell, agent) = (shell.clone(), dir.to_path_buf());
     // on its own: it must open and be set up also when the agent does not wait for it
     cx.spawn(async move |cx| {
         let made = cx.background_executor().spawn(async move {
@@ -410,6 +458,9 @@ async fn worktree_create(shell: &WeakEntity<Shell>, args: &Value, dir: &Path, cx
             Ok((made, branch)) => open_created(&shell, made, &branch, prompt, show, cx).await,
             Err(error) => Err(error),
         };
+        if show && reply.is_ok() {
+            shell.update(cx, |shell, cx| shell.chats_aside(&agent, cx)).ok();
+        }
         send.send(reply).await.ok();
     })
     .detach();

@@ -980,6 +980,8 @@ pub fn build_args_with(
     .iter()
     .map(OsString::from)
     .collect();
+    args.push("--settings".into());
+    args.push(crate::rules::settings_json(&rules.allow).into());
     if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
         args.push("--model".into());
         args.push(model.into());
@@ -999,10 +1001,6 @@ pub fn build_args_with(
     if let Some(config) = mcp_config {
         args.push("--mcp-config".into());
         args.push(config.into());
-    }
-    if let Some(settings) = crate::rules::settings_json(&rules.allow) {
-        args.push("--settings".into());
-        args.push(settings.into());
     }
     let mut disallowed = rules.deny.clone();
     // with the browser comes what it keeps: the vaults and the cookies of the user's logins
@@ -2659,7 +2657,9 @@ mod tests {
         args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
     }
 
-    const BASE_ARGS: [&str; 11] = [
+    /// Of a session without rules.
+    const SETTINGS: &str = r#"{"attribution":{"commit":"","pr":""}}"#;
+    const BASE_ARGS: [&str; 13] = [
         "-p",
         "--output-format",
         "stream-json",
@@ -2671,6 +2671,8 @@ mod tests {
         "acceptEdits",
         "--permission-prompt-tool",
         "stdio",
+        "--settings",
+        SETTINGS,
     ];
 
     #[test]
@@ -2692,9 +2694,9 @@ mod tests {
             ..Launch::default()
         };
         let args = strings(&build_args_with(&launch(Some("opus"), "plan"), None, &[], None, &[], None, &Rules::default()));
-        assert_eq!(args[7..], ["--permission-mode", "plan", "--permission-prompt-tool", "stdio", "--model", "opus"]);
+        assert_eq!(args[7..], ["--permission-mode", "plan", "--permission-prompt-tool", "stdio", "--settings", SETTINGS, "--model", "opus"]);
         let args = strings(&build_args_with(&launch(None, "bypassPermissions"), None, &[], None, &[], None, &Rules::default()));
-        assert_eq!(args[7..], ["--permission-mode", "bypassPermissions", "--permission-prompt-tool", "stdio"]);
+        assert_eq!(args[7..], ["--permission-mode", "bypassPermissions", "--permission-prompt-tool", "stdio", "--settings", SETTINGS]);
         assert!(!args.iter().any(|a| a.contains("dangerously")), "{args:?}");
         assert_eq!(strings(&build_args_with(&launch(None, "nonsense"), None, &[], None, &[], None, &Rules::default())), BASE_ARGS);
     }
@@ -2710,17 +2712,17 @@ mod tests {
         assert_eq!(effort_arg(Some("--model")), None);
         let with = |effort: &str| Launch { effort: Some(effort.into()), ..Launch::default() };
         let args = strings(&build_args_with(&with("max"), Some("abc"), &[PathBuf::from("/p/b")], None, &[], None, &Rules::default()));
-        assert_eq!(args[..11], BASE_ARGS);
-        assert_eq!(args[11..], ["--effort", "max", "--resume", "abc", "--add-dir", "/p/b"]);
+        assert_eq!(args[..13], BASE_ARGS);
+        assert_eq!(args[13..], ["--effort", "max", "--resume", "abc", "--add-dir", "/p/b"]);
         let both = Launch { model: Some("opus".into()), effort: Some("low".into()), ..Launch::default() };
-        assert_eq!(strings(&build_args_with(&both, None, &[], None, &[], None, &Rules::default()))[11..], ["--model", "opus", "--effort", "low"]);
+        assert_eq!(strings(&build_args_with(&both, None, &[], None, &[], None, &Rules::default()))[13..], ["--model", "opus", "--effort", "low"]);
         assert_eq!(strings(&build_args_with(&with("extreme"), None, &[], None, &[], None, &Rules::default())), BASE_ARGS);
     }
 
     #[test]
     fn system_prompt_addition_is_appended() {
         let args = strings(&build_args_with(&Launch::default(), None, &[], Some("  Always use tabs.  "), &[], None, &Rules::default()));
-        assert_eq!(args[11..], ["--append-system-prompt", "Always use tabs."]);
+        assert_eq!(args[13..], ["--append-system-prompt", "Always use tabs."]);
         assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], Some("   "), &[], None, &Rules::default())), BASE_ARGS, "blank adds nothing");
         assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], None, &[], None, &Rules::default())), BASE_ARGS);
     }
@@ -2729,7 +2731,7 @@ mod tests {
     fn what_is_off_is_denied_beside_the_browser_s_files() {
         let off = Rules { deny: vec!["Agent(tester)".into(), "Skill(security)".into()], ..Default::default() };
         let args = strings(&build_args_with(&Launch::default(), None, &[], None, &[], None, &off));
-        assert_eq!(args[11..], ["--disallowedTools", "Agent(tester),Skill(security)"]);
+        assert_eq!(args[13..], ["--disallowedTools", "Agent(tester),Skill(security)"]);
         let own = McpServerConfig { name: crate::app_tools::SERVER_NAME.into(), enabled: true, ..Default::default() };
         let args = strings(&build_args_with(&Launch::default(), None, &[], None, &[own], None, &off));
         assert_eq!(args.iter().filter(|arg| *arg == "--disallowedTools").count(), 1);
@@ -2740,7 +2742,8 @@ mod tests {
     fn what_is_always_allowed_goes_along_as_settings() {
         let rules = Rules { allow: vec!["Bash(php -v)".into()], ..Default::default() };
         let args = strings(&build_args_with(&Launch::default(), None, &[], None, &[], None, &rules));
-        assert_eq!(args[11..], ["--settings", r#"{"permissions":{"allow":["Bash(php -v)"]}}"#]);
+        assert_eq!(args[11], "--settings");
+        assert_eq!(serde_json::from_str::<Value>(&args[12]).unwrap()["permissions"]["allow"], json!(["Bash(php -v)"]));
         let line = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"php -v"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"php -v"}],"behavior":"allow","destination":"localSettings"}]}}"#;
         let Some(ClaudeEvent::PermissionRequest { always, input, .. }) = parse_line(line).pop() else { panic!() };
         assert_eq!(always, rules.allow);
@@ -2766,7 +2769,7 @@ mod tests {
         // and another permission mode was chosen
         file.ensure(&mcp_config_json(std::slice::from_ref(&server)).unwrap()).unwrap();
         let args = strings(&build_args_with(&Launch::default(), None, &[], None, std::slice::from_ref(&server), Some(&path), &Rules::default()));
-        assert_eq!(args[11..], ["--mcp-config".to_string(), path.display().to_string()], "nothing of the servers is in the arguments");
+        assert_eq!(args[13..], ["--mcp-config".to_string(), path.display().to_string()], "nothing of the servers is in the arguments");
         let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(config["mcpServers"]["docs"]["command"], "npx");
         assert_eq!(config["mcpServers"]["docs"]["args"], json!(["-y", "docs-mcp"]));
@@ -2853,14 +2856,14 @@ mod tests {
     fn args_with_resume_and_dirs() {
         let dirs = [PathBuf::from("/p/acme/LOGIN-42/backend"), PathBuf::from("/p/acme/LOGIN-42/front end")];
         let args = strings(&build_args(None, Some("0b1f3c1e"), &dirs));
-        assert_eq!(args[..11], BASE_ARGS);
+        assert_eq!(args[..13], BASE_ARGS);
         assert_eq!(
-            args[11..],
+            args[13..],
             ["--resume", "0b1f3c1e", "--add-dir", "/p/acme/LOGIN-42/backend", "--add-dir", "/p/acme/LOGIN-42/front end"]
         );
 
         let only_dirs = strings(&build_args(None, None, &dirs[..1]));
-        assert_eq!(only_dirs[11..], ["--add-dir", "/p/acme/LOGIN-42/backend"]);
+        assert_eq!(only_dirs[13..], ["--add-dir", "/p/acme/LOGIN-42/backend"]);
     }
 
     #[test]
@@ -2880,9 +2883,9 @@ mod tests {
     fn args_with_a_model() {
         let dirs = [PathBuf::from("/p/backend")];
         let args = strings(&build_args(Some("opus"), Some("abc"), &dirs));
-        assert_eq!(args[..11], BASE_ARGS);
-        assert_eq!(args[11..], ["--model", "opus", "--resume", "abc", "--add-dir", "/p/backend"]);
-        assert_eq!(strings(&build_args(Some("sonnet"), None, &[]))[11..], ["--model", "sonnet"]);
+        assert_eq!(args[..13], BASE_ARGS);
+        assert_eq!(args[13..], ["--model", "opus", "--resume", "abc", "--add-dir", "/p/backend"]);
+        assert_eq!(strings(&build_args(Some("sonnet"), None, &[]))[13..], ["--model", "sonnet"]);
         assert_eq!(strings(&build_args(Some("  "), None, &[])), BASE_ARGS);
     }
 
@@ -3397,7 +3400,7 @@ done
             assert_eq!(fake.until_done(), answer("fake-1"));
             let first_pid = fake.pid();
             let args = fake.log("args.log");
-            assert!(args[0].contains("--permission-mode plan --permission-prompt-tool stdio --effort high"), "{}", args[0]);
+            assert!(args[0].contains(&format!("--permission-mode plan --permission-prompt-tool stdio --settings {} --effort high", super::SETTINGS)), "{}", args[0]);
 
             fake.session.set_effort(Some(" Max ".into()));
             assert_eq!(fake.session.effort().as_deref(), Some("max"));
@@ -3410,7 +3413,7 @@ done
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 2, "{args:?}");
-            assert!(args[1].ends_with("--permission-mode plan --permission-prompt-tool stdio --effort max --resume fake-1"), "{}", args[1]);
+            assert!(args[1].ends_with(&format!("--permission-mode plan --permission-prompt-tool stdio --settings {} --effort max --resume fake-1", super::SETTINGS)), "{}", args[1]);
             wait_for(|| (!is_running(&first_pid)).then_some(()));
             fake.assert_quiet();
 
@@ -3424,7 +3427,7 @@ done
             assert_eq!(fake.until_done(), answer_without_init());
             let args = fake.log("args.log");
             assert_eq!(args.len(), 3, "{args:?}");
-            assert!(args[2].ends_with("--permission-mode bypassPermissions --permission-prompt-tool stdio --resume fake-1"), "{}", args[2]);
+            assert!(args[2].ends_with(&format!("--permission-mode bypassPermissions --permission-prompt-tool stdio --settings {} --resume fake-1", super::SETTINGS)), "{}", args[2]);
 
             // the same choices again: the process stays
             fake.session.set_permission_mode(Some("bypassPermissions".into()));

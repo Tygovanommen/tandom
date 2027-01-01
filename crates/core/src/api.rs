@@ -83,6 +83,11 @@ pub fn load_folder(dir: &Path) -> Option<Workspace> {
     crate::model::load_folder(dir)
 }
 
+/// *blocking*. The place for questions without a project: a folder Tandom keeps, made when needed.
+pub fn load_chats() -> Option<Workspace> {
+    crate::model::load_chats()
+}
+
 /// The lines each of `files` gained and lost since the last commit, by path; a new file gained
 /// all of its lines. Pictures and other binary files are left out.
 pub fn changed_lines(repo_dir: &Path, files: &[FileChange]) -> std::collections::HashMap<String, (u32, u32)> {

@@ -5,6 +5,7 @@
 mod all_workspaces;
 mod background_tasks;
 mod cards;
+mod chats;
 mod checks;
 mod conflicts;
 mod git_menu;
@@ -306,6 +307,8 @@ pub struct Shell {
     last_ticket: HashMap<PathBuf, PathBuf>,
     /// Git state per checkout folder, as last read.
     statuses: HashMap<PathBuf, RepoStatus>,
+    /// Questions without a project, over whatever is shown.
+    chats: chats::Chats,
     menu: Option<Menu>,
     /// The menu a click outside just closed, so the click on its own button does not reopen it.
     menu_closed: Option<(Menu, Instant)>,
@@ -522,6 +525,7 @@ impl Shell {
             ui_state: UiState::new(),
             drafts: Drafts::new(),
             quit_asked: None,
+            chats: chats::Chats::new(cx),
             projects_dir: PathBuf::new(),
             workspaces: Vec::new(),
             loaded: false,
@@ -878,6 +882,8 @@ impl Shell {
                     settings: self.state.claude.clone(),
                     project_instructions: self.state.project_instructions_for(ws_root).to_string(),
                     workspace_key: AppState::key(ws_root),
+                    chat: self.is_chats(&dir),
+                    projects_dir: self.projects_dir.clone(),
                 },
                 window,
                 cx,
@@ -933,7 +939,8 @@ impl Shell {
                 move |this, _, cx| {
                     this.update_awake(cx);
                     let hidden = this.active.as_deref() != Some(dir.as_path());
-                    if hidden && (this.state.agentic_mode || this.background_tasks_changed(cx)) {
+                    // (the button of Chats shows whether they work)
+                    if hidden && (this.is_chats(&dir) || this.state.agentic_mode || this.background_tasks_changed(cx)) {
                         cx.notify();
                     }
                 }
@@ -1107,7 +1114,7 @@ impl Shell {
                     dialog.update(cx, |dialog, cx| dialog.set_workspace_count(dir, count, cx));
                 }
                 // Views of tickets that are gone go too (their Claude sessions stop).
-                let gone: Vec<PathBuf> = this.views.keys().filter(|dir| this.find_ticket(dir).is_none()).cloned().collect();
+                let gone: Vec<PathBuf> = this.views.keys().filter(|dir| this.find_ticket(dir).is_none() && !this.is_chats(dir)).cloned().collect();
                 for dir in gone {
                     this.rescue_unsaved(&dir, window, cx);
                     this.forget_ticket(&dir, cx);
@@ -1428,6 +1435,9 @@ impl Shell {
     }
 
     fn on_claude_event(&mut self, dir: &Path, event: &ClaudePanelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_chats(dir) && self.on_chats_event(event, window, cx) {
+            return;
+        }
         match event {
             ClaudePanelEvent::SessionsChanged { sessions, active } => {
                 let key = AppState::key(dir);
@@ -1558,6 +1568,8 @@ impl Shell {
                     self.toggle_claude_panel(window, cx);
                 }
             }
+            // (only Chats has a button for it: `on_chats_event`)
+            ClaudePanelEvent::Enlarge => {}
             ClaudePanelEvent::ShowChange(path) => self.show_claude_change(dir, path, window, cx),
             ClaudePanelEvent::SaveFiles => self.save_open_files(cx),
             ClaudePanelEvent::ShowCommit => {
@@ -1667,19 +1679,21 @@ impl Shell {
     /// The Claude session is in front of the user: the window is active, its ticket is shown
     /// with the Claude panel open, and its tab is the one shown.
     fn session_watched(&self, dir: &Path, session: u64, window: &Window, cx: &App) -> bool {
+        // (open, Chats covers the conversation of the worktree)
+        let shown = if self.chats.open { self.is_chats(dir) } else { self.active.as_deref() == Some(dir) && !self.claude_hidden() };
         window.is_window_active()
-            && self.active.as_deref() == Some(dir)
-            && !self.claude_hidden()
+            && shown
             && self.views.get(dir).is_some_and(|view| view.claude.read(cx).active_session_key() == Some(session))
     }
 
     /// The shown Claude session came into view (ticket shown, panel opened, window activated):
     /// its tab loses its dot.
     fn claude_session_seen(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !window.is_window_active() || self.claude_hidden() {
+        if !window.is_window_active() || (self.claude_hidden() && !self.chats.open) {
             return;
         }
-        if let Some(view) = self.active_view() {
+        let shown = if self.chats.open { self.views.get(&self.chats.dir) } else { self.active_view() };
+        if let Some(view) = shown {
             view.claude.update(cx, |panel, cx| panel.mark_seen(cx));
         }
     }
@@ -1688,9 +1702,17 @@ impl Shell {
     /// open, and the session's tab.
     pub fn show_claude_session(&mut self, dir: &Path, session: u64, window: &mut Window, cx: &mut Context<Self>) {
         window.activate_window();
+        if self.is_chats(dir) {
+            self.open_chats(false, window, cx);
+            if let Some(view) = self.views.get(dir) {
+                view.claude.update(cx, |panel, cx| panel.show_session(session, window, cx));
+            }
+            return;
+        }
         if self.find_ticket(dir).is_none() {
             return;
         }
+        self.close_chats(window, cx);
         if self.active.as_deref() != Some(dir) {
             self.activate(dir.to_path_buf(), window, cx);
         }
@@ -1721,10 +1743,11 @@ impl Shell {
         if watched {
             return;
         }
-        let Some((ws_ix, ticket)) = self.find_ticket(dir) else {
-            return;
+        let mut parts = match self.find_ticket(dir) {
+            Some((ws_ix, ticket)) => vec![self.workspaces[ws_ix].name.clone(), ticket.name.clone()],
+            None if self.is_chats(dir) => vec!["Chats".to_string()],
+            None => return,
         };
-        let mut parts = vec![self.workspaces[ws_ix].name.clone(), ticket.name.clone()];
         if !session_title.trim().is_empty() {
             parts.push(session_title.trim().to_string());
         }
@@ -2151,12 +2174,17 @@ impl Shell {
             }
             return;
         }
+        let chats = self.views.remove_entry(&self.chats.dir);
         let open: Vec<PathBuf> = self.views.keys().cloned().collect();
         for ticket in &open {
             self.remember_ui(ticket, cx);
         }
         // Dropped here, so that the reload does not take them for tickets that were deleted.
         self.views.clear();
+        if let Some((_, view)) = &chats {
+            view.claude.update(cx, |claude, _| claude.set_projects_dir(dir.clone()));
+        }
+        self.views.extend(chats);
         self.unread.clear();
         self.active = None;
         self.projects_dir = dir.clone();
@@ -2384,6 +2412,9 @@ impl Shell {
     }
 
     pub fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_focused_chats(window, cx) {
+            return;
+        }
         if let Some(view) = self.active_view() {
             view.editor.update(cx, |editor, cx| editor.close_active(window, cx));
         }
@@ -3483,6 +3514,7 @@ impl Render for Shell {
                     .child(body),
             )
             .children(self.render_rail_card(cx))
+            .children(self.render_chats(window, cx))
             .when(self.menu == Some(Menu::AllWorkspaces), |shell| shell.child(self.render_all_workspaces(window, cx)))
             .when_some(self.menu, |shell, menu| match menu {
                 Menu::RailContext { rail, at } => shell.children(self.render_rail_menu(rail, at, cx)),

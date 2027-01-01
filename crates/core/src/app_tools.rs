@@ -119,6 +119,7 @@ pub const AUTO_ALLOWED: &[&str] = &[
     "browser_click",
     "browser_type",
     "browser_select",
+    "browser_fill_form",
     "browser_press_key",
     "browser_scroll",
     "browser_wait_for",
@@ -495,6 +496,7 @@ pub fn handle_message(message: &Value, dir: &Path, access: Access, call: &dyn Fn
     // requests we never make
     let id = id.filter(|_| !method.is_empty())?;
     let params = message.get("params").cloned().unwrap_or(Value::Null);
+    let chat = crate::chat_tools::is_chat(dir);
     let result = match method {
         "initialize" => {
             let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
@@ -503,11 +505,18 @@ pub fn handle_message(message: &Value, dir: &Path, access: Access, call: &dyn Fn
                 "protocolVersion": version,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": SERVER_NAME, "title": "Tandom", "version": crate::update::CURRENT },
-                "instructions": instructions(access, records()),
+                "instructions": if chat { format!("{}{SEARCH_INSTRUCTIONS}", crate::chat_tools::instructions(access)) } else { instructions(access, records()) },
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tools_for(access, records()) }),
+        "tools/list" => {
+            // (a demo is for the pull request of the worktree an agent works in)
+            let mut tools = tools_for(access, records() && !chat);
+            if chat {
+                crate::chat_tools::adapt(&mut tools);
+            }
+            json!({ "tools": tools })
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
             // a session that still knows browser_record is told that it was turned off, by the app
@@ -738,6 +747,16 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": with(json!({ "values": { "type": "array", "items": { "type": "string" }, "description": "The options to choose (one, unless it is a multiple select)." } }), Some(true)),
                 "required": ["values"],
+            },
+            "annotations": acts,
+        }),
+        json!({
+            "name": "browser_fill_form",
+            "title": "Fill in a form",
+            "description": "Fills in a whole form at once with test data that fits each field and belongs together, always of John or Jane Doe and recognisable as a test (name, e-mail, address, dates, choices), and says what each field got. Use it to try out a form, instead of typing into its fields one by one; then change only the fields that need a value of their own with browser_type or browser_select. It leaves what is filled in already, and fills its own data in anew when called again. It does not send the form: click its button. The password is always Tandom-Test-123!, so you can log in with the account later.",
+            "inputSchema": {
+                "type": "object",
+                "properties": with(json!({ "selector": { "type": "string", "description": "A CSS selector of the form. Default: the form with the cursor in it, else the open dialog, else every form on the page." } }), None),
             },
             "annotations": acts,
         }),
@@ -1181,6 +1200,22 @@ mod tests {
         assert_eq!(answer["result"]["content"][0]["text"], "browser_snapshot in /w/LOGIN-42 with {\"tab\":2}");
         let answer = ask(json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": { "name": "rm_rf" } })).unwrap();
         assert_eq!(answer["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn a_chat_has_the_tools_in_its_own_form() {
+        let chats = crate::model::chats_dir();
+        let ask = |method: &str, dir: &Path| handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": {} }), dir, Access::All, &|_| ToolReply::text("ran")).unwrap();
+        let names_worktree = |dir: &Path| {
+            let answer = ask("tools/list", dir);
+            let tools = answer["result"]["tools"].as_array().unwrap();
+            let open = tools.iter().find(|tool| tool["name"] == "browser_open").unwrap();
+            open["inputSchema"]["required"].as_array().unwrap().contains(&json!("worktree"))
+        };
+        assert!(names_worktree(&chats) && !names_worktree(Path::new("/w")));
+        let told = |dir: &Path| ask("initialize", dir)["result"]["instructions"].as_str().unwrap().to_string();
+        assert!(told(&chats).contains("Leave the projects alone") && told(&chats).contains(SEARCH_INSTRUCTIONS));
+        assert_eq!(told(Path::new("/w")), instructions(Access::All, records()));
     }
 
     #[test]

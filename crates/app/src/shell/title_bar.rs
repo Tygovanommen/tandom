@@ -49,7 +49,7 @@ impl Shell {
                 .rounded(theme::radius())
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::raised()))
-                .child(ui::glyph(icon, theme::tool_icon(), theme::muted()))
+                .child(ui::glyph(icon, theme::tool_icon(), theme::text_soft()))
         };
 
         div()
@@ -67,14 +67,15 @@ impl Shell {
                     .flex()
                     .items_center()
                     .pr(px(8.))
-                    // The room for the traffic lights on macOS; it drags and zooms like the rest.
-                    .child(self.title_region("title-bar-left", cx).w(theme::title_bar_left()).h_full().flex_none())
                     .child(
                         div()
                             .flex()
-                            .flex_none()
+                            .flex_1()
                             .items_center()
+                            .h_full()
                             .gap(theme::gap())
+                            // The room for the traffic lights on macOS; it drags and zooms like the rest.
+                            .child(self.title_region("title-bar-left", cx).w(theme::title_bar_left() - theme::gap()).h_full().flex_none())
                             // Always there, also with no workspace open: its menu lists every
                             // workspace, then New workspace, Open folder and Clone repository.
                             .child(
@@ -138,17 +139,24 @@ impl Shell {
                                         .text_size(theme::font_small())
                                         .child(ui::late("git-running-line", ui::working_line(running, theme::amber_text()))),
                                 )
-                            }),
+                            })
+                            // The empty stretch between the two groups: a double click zooms the
+                            // window, and on macOS it moves it.
+                            .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::gap()).h_full()),
                     )
-                    // The empty stretch between the two groups: a double
-                    // click zooms the window, and on macOS it moves it.
-                    .child(self.title_region("title-bar-centre", cx).flex_1().min_w(theme::gap()).h_full())
                     .child({
-                        let right = div().flex().flex_none().items_center().gap(theme::gap()).children(self.render_background_tasks(cx)).children(self.render_limits(cx));
+                        let right = div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(theme::gap())
+                            .children(self.render_background_tasks(cx))
+                            .children(self.render_limits(cx))
+                            .child(self.render_chats_button(cx));
                         let agentic = self.state.agentic_mode;
                         let right = right.when(self.active_view().is_some(), |right| {
                             right.child(
-                                toggle("toggle-agentic-mode", if agentic { assets::ICON_CODE } else { assets::ICON_CHAT })
+                                toggle("toggle-agentic-mode", if agentic { assets::ICON_CODE } else { assets::ICON_ROBOT })
                                     .explain(if agentic { "Back to the editor" } else { "Agentic mode: sessions, conversation and changes" })
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_agentic_mode(window, cx))),
                             )

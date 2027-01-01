@@ -35,7 +35,7 @@ const STATUS_ICONS: &[(&str, &[u8])] =
     embed!("icons", ["status-working", "status-needs", "status-done", "status-failed", "status-idle"]);
 
 /// The mode switch in the title bar, the buttons of the message box and a page of Settings (Lucide, as below).
-const COMPOSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square", "code", "paperclip", "shield", "keyboard"]);
+const COMPOSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square", "message-square-question", "robot", "maximize-2", "minimize-2", "code", "paperclip", "shield", "keyboard"]);
 
 /// Lucide icons of the git workflow that gpui-kit's default bundle (`default-icons.txt`) leaves
 /// out: its `Assets` only serves the listed ~100 icons, so these are copied into
@@ -49,6 +49,7 @@ const GIT_ICONS: &[(&str, &[u8])] = embed!(
         "file-diff",
         "list-checks",
         "square-dashed-mouse-pointer",
+        "text-cursor-input",
         "video",
         "columns-2",
         "rows-2",
@@ -240,8 +241,13 @@ pub const ICON_HISTORY: &str = "icons/clock.svg";
 pub const ICON_MINUS: &str = "icons/minus.svg";
 pub const ICON_COPY: &str = "icons/copy.svg";
 /// "Generate commit message" (Lucide sparkles, as PhpStorm's AI actions).
-/// To agentic mode, and from it back to the editor.
 pub const ICON_CHAT: &str = "icons/message-square.svg";
+/// To Chats: questions without a project.
+pub const ICON_ASK: &str = "icons/message-square-question.svg";
+/// To agentic mode; [`ICON_CODE`] goes back to the editor.
+pub const ICON_ROBOT: &str = "icons/robot.svg";
+pub const ICON_ENLARGE: &str = "icons/maximize-2.svg";
+pub const ICON_REDUCE: &str = "icons/minimize-2.svg";
 pub const ICON_CODE: &str = "icons/code.svg";
 pub const ICON_PAPERCLIP: &str = "icons/paperclip.svg";
 pub const ICON_SHIELD: &str = "icons/shield.svg";
@@ -256,6 +262,9 @@ pub const ICON_ADD_TO_CLAUDE: &str = "icons/message-square-plus.svg";
 /// Lucide "square-dashed-mouse-pointer", embedded in `GIT_ICONS`: point at an element of a page.
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_PICK: &str = "icons/square-dashed-mouse-pointer.svg";
+/// Lucide "text-cursor-input", embedded in `GIT_ICONS`: fill in the form on a page.
+#[cfg(target_os = "macos")] // only the browser panel uses it
+pub const ICON_FILL: &str = "icons/text-cursor-input.svg";
 /// Lucide "video": record the page of a browser tab.
 #[cfg(target_os = "macos")] // only the browser panel uses it
 pub const ICON_VIDEO: &str = "icons/video.svg";

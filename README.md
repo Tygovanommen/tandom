@@ -38,8 +38,12 @@ runs the agent CLI you already have, with your own login: [Claude Code](https://
 [Codex](https://github.com/openai/codex), [GitHub Copilot](https://github.com/features/copilot/cli/),
 [Kimi Code](https://github.com/MoonshotAI/kimi-code), [Antigravity](https://antigravity.google/docs/cli), or
 DeepSeek in Claude Code with an API key. The terminal opens a tab in each repo, and a browser tab lets you,
-and Claude, see the result. Point at an element on the page to ask about exactly that. Claude records a short video of a change you can see, and your pull request on GitHub or GitLab gets it (a setting turns that off). A new
+and Claude, see the result. Point at an element on the page to ask about exactly that. ⇧⌘L fills in the form on the page with test data that fits each field, always of John or Jane Doe so nobody takes it for a real customer (the password is always `Tandom-Test-123!`), without AI; press it again for other data. Claude can do the same when it tries out a form. Claude records a short video of a change you can see, and your pull request on GitHub or GitLab gets it (a setting turns that off). A new
 browser tab lists the pages you opened in the project before, so its site and CMS are one click away. *Undo* on a turn puts its files back, in every repo at once.
+
+**Ask.** For questions that are not about a project, press ⇧⌘N or click the chat box with the question mark in the title bar. The chat
+opens over your work, and goes on when you close it. It knows what you have open in Tandom and can open or
+make workspaces and worktrees for you, but it only looks in a project when you mention one.
 
 **Review.** Go through the changes side by side, leave out what does not belong, and commit. A
 branches popup, a log and a three-way merge are built in. *Checks* runs the tests of each repo, looks at

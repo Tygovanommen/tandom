@@ -58,8 +58,16 @@ impl Render for ClaudePanel {
                 this.attach_paths(paths.paths().to_vec(), cx);
             }))
             .relative()
+            .when(self.ctx.chat, |panel| {
+                panel.capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
+                    if this.close_popovers(window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+            })
             // a new session needs no title: the list next to it says what is shown
             .children(match () {
+                _ if self.ctx.chat => Some(self.render_chat_header(window, cx).into_any_element()),
                 _ if !self.wide => Some(self.render_tabs(accent, window, cx).into_any_element()),
                 _ if empty && self.beside.sessions => None,
                 _ => Some(self.render_title(window, cx).into_any_element()),
@@ -463,7 +471,11 @@ impl ClaudePanel {
             .then(|| div().text_size(theme::font_small()).text_color(theme::red_text()).child("Full access: it edits files and runs commands without asking."));
         let wide = input.is_some();
         let worktree = &self.ctx.ticket_name;
-        let hero = if wide {
+        let hero = if self.ctx.chat {
+            v_flex().mx(px(12.)).gap(px(6.)).child(
+                div().text_size(px(if wide { 24. } else { 15. })).line_height(px(30.)).font_weight(FontWeight::SEMIBOLD).child(format!("What do you want to ask {name}?")),
+            )
+        } else if wide {
             v_flex().mx(px(12.)).gap(px(6.)).child(
                 div().text_size(px(24.)).line_height(px(30.)).font_weight(FontWeight::SEMIBOLD).child(format!("What should {name} do in {worktree}?")),
             )
@@ -503,7 +515,7 @@ impl ClaudePanel {
             (assets::ICON_FOLDER, "Explain how the code fits together", explain),
         ];
         // Outside git there is no branch to review. The ids stay put so tests keep finding them.
-        for (ix, (icon, label, prompt)) in prompts.into_iter().enumerate().filter(|(ix, _)| self.has_git || *ix != 0) {
+        for (ix, (icon, label, prompt)) in prompts.into_iter().enumerate().filter(|(ix, _)| !self.ctx.chat && (self.has_git || *ix != 0)) {
             let where_ = (wide && ix == 0).then(|| self.ctx.repo_names.join(", "));
             starter_rows.push(
                 row(SharedString::from(format!("claude-starter-{ix}")), icon, label.into(), where_)
@@ -514,6 +526,8 @@ impl ClaudePanel {
         let latest = self
             .history
             .iter()
+            // (the title of a chat lists them)
+            .filter(|_| !self.ctx.chat)
             .find(|past| !self.sessions.iter().any(|open| open.info.id.as_deref() == Some(past.id.as_str())))
             .cloned();
         if let Some(past) = latest {
@@ -526,7 +540,7 @@ impl ClaudePanel {
             );
         }
         // in line with the input, which keeps its own side margins
-        let starters = v_flex().when(wide, |list| {
+        let starters = v_flex().when(wide && !starter_rows.is_empty(), |list| {
             list.mx(px(12.)).child(
                 div().px(px(12.)).pb(px(4.)).text_size(theme::font_tiny()).font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child("Start with"),
             )
@@ -676,7 +690,8 @@ impl ClaudePanel {
         let detail = SharedString::from(row.line.detail.clone());
         let is_file = row.line.is_file;
         let file_name = last_part(&row.line.detail).to_string();
-        let title = logic::permission_title(provider.name(), &row.name, &row.line);
+        let place = row.pending_permission.as_ref().and_then(|pending| logic::place_of(&row.name, &pending.input));
+        let title = logic::permission_title(provider.name(), &row.name, &row.line, place.as_deref());
 
         // -- what it wants to do, and how many calls wait when more than one
         let header = h_flex()
@@ -708,13 +723,13 @@ impl ClaudePanel {
         let always = (!always.is_empty()).then(|| {
             ui::button(SharedString::from(format!("claude-perm-always-{key}")), "Always allow", ui::ButtonKind::Secondary, false)
                 .explain(format!("In this workspace, from now on:\n{covers}\nRemove it in Settings, Permissions"))
-                .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, always_request.clone(), Permit::Always, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.respond_permission(key, always_request.clone(), Permit::Always, window, cx)))
         });
         let deny_request = request_id.clone();
         let deny = ui::button(SharedString::from(format!("claude-perm-deny-{key}")), "Deny", ui::ButtonKind::Secondary, false)
-            .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, deny_request.clone(), Permit::Deny, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| this.respond_permission(key, deny_request.clone(), Permit::Deny, window, cx)));
         let allow = ui::button(SharedString::from(format!("claude-perm-allow-{key}")), "Allow", ui::ButtonKind::Primary(accent), false)
-            .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, request_id.clone(), Permit::Once, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| this.respond_permission(key, request_id.clone(), Permit::Once, window, cx)));
 
         let card = v_flex()
             .flex_none()
@@ -747,7 +762,7 @@ impl ClaudePanel {
         let key = session.key;
         let blank = session.items.is_empty() && !session.running;
         let focused = session.input.read(cx).focus_handle(cx).is_focused(window);
-        let placeholder = input_placeholder(session.info.provider, !blank, session.running);
+        let placeholder = input_placeholder(session.info.provider, !blank, session.running, self.ctx.chat);
         if session.placeholder != placeholder {
             session.input.update(cx, |input, cx| input.set_placeholder(placeholder.clone(), window, cx));
             self.sessions[self.active].placeholder = placeholder;

@@ -7743,7 +7743,7 @@ dependencies = [
 
 [[package]]
 name = "tandom"
-version = "1.2.60"
+version = "1.2.61"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7773,7 +7773,7 @@ dependencies = [
 
 [[package]]
 name = "tandom_core"
-version = "1.2.60"
+version = "1.2.61"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",

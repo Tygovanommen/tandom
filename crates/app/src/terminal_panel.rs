@@ -11,7 +11,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::access::Explained as _;
-use crate::collapse::PanelHover;
 use crate::editor_pane::CloseWhich;
 use crate::theme::px;
 use crate::file_tree::RepoRoot;
@@ -369,7 +368,7 @@ impl TerminalPanel {
         self.focus_active(window, cx);
     }
 
-    fn render_header(&self, hover: &PanelHover, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let hide = ui::tool_button("terminal-hide", assets::ICON_MINUS)
             .aria_label("Hide the terminal")
             .explain("Hide")
@@ -488,13 +487,13 @@ impl TerminalPanel {
                         .on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))),
                 )
             })
-            .child(hover.reveal(hide, window, cx))
+            // always shown, unlike other panels' hide button: it sits beside one that is
+            .child(hide)
     }
 }
 
 impl Render for TerminalPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hover = PanelHover::new("terminal-panel-hover", window, cx);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tabs.get(self.active) {
             Some(tab) => div().flex_1().min_h_0().child(tab.view.clone()).into_any_element(),
             None => div()
@@ -506,14 +505,14 @@ impl Render for TerminalPanel {
                 .child("No terminal open. The + button starts one.")
                 .into_any_element(),
         };
-        hover
-            .track(div().id("terminal-panel"))
+        div()
+            .id("terminal-panel")
             .size_full()
             .flex()
             .flex_col()
             .on_action(cx.listener(Self::close_active))
             .on_action(cx.listener(Self::new_tab_action))
-            .child(self.render_header(&hover, window, cx))
+            .child(self.render_header(cx))
             .child(body)
             .children(self.render_tab_menu(cx))
     }

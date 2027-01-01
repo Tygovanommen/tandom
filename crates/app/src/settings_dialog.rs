@@ -11,7 +11,7 @@
 //! Notifications (cards, desktop notifications, sounds), Extensions (`extensions_page.rs`: a catalog of add-ons for the browser tabs, and Jira, which has a subpage
 //! once it is installed: `jira_page.rs`), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: its CLI's version with an Update
-//! button, sign-in and what a new session starts with; dev servers) with its subpages below it, shown and hidden with the chevron in its row: Instructions (sent along with
+//! button, sign-in and what a new session starts with; dev servers) with its subpages below it, shown while one of them or the page itself is open, or with the chevron in its row: Instructions (sent along with
 //! every session's prompt, and the commit-message prompt), Helpers (`helpers_page.rs`: the user's own subagents), Skills (`skills_page.rs`), Permissions (`permissions_page.rs`) and Integrations (MCP servers); and About. Every change is applied and saved at once by the shell
 //! (`SettingsEvent`), so there is nothing to confirm: Escape or the cross closes the dialog.
 
@@ -929,12 +929,9 @@ impl SettingsDialog {
         cx.notify();
     }
 
-    /// Its row in the sidebar was clicked: the page, and its subpages below it. Only the chevron hides them.
+    /// Its row in the sidebar was clicked: the page, with the subpages below it. Those of other pages fold.
     fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        let unfolded = &mut cx.default_global::<Unfolded>().0;
-        if page.folds(self.settings.jira.installed) && !unfolded.contains(&page) {
-            unfolded.push(page);
-        }
+        cx.default_global::<Unfolded>().0 = vec![page.parent().unwrap_or(page)];
         self.select(page, cx);
     }
 

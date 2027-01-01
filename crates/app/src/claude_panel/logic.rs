@@ -1929,7 +1929,7 @@ mod tests {
         };
         let text = |past: &[PastSession], chat: bool| super::clear_history_text(past, chat, |provider| provider != Provider::Kimi);
         let (claude, kimi) = (past(Provider::Claude), past(Provider::Kimi));
-        assert!(text(&[claude.clone()], true).starts_with("Move 1 chat to the Trash? It also goes"));
+        assert!(text(std::slice::from_ref(&claude), true).starts_with("Move 1 chat to the Trash? It also goes"));
         assert!(text(&[claude.clone(), claude.clone()], false).starts_with("Move 2 earlier sessions of this worktree to the Trash? They also go"));
         assert!(text(&[kimi.clone(), kimi.clone()], true).starts_with("Delete 2 chats? This can not be undone."));
         let mixed = text(&[claude, kimi.clone(), kimi], true);

@@ -2,8 +2,12 @@
 //! day it was last used, with a search field. The arrow keys, Enter and Escape work while typing.
 
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::notification::Notification;
+use tandom_core::forget;
 
 use crate::access::Explained as _;
+use crate::file_menu;
+use crate::toast::{Countdown as _, LONG};
 use super::*;
 
 /// What the popover keeps. The conversations are [`ClaudePanel::history`], which the starters of
@@ -70,6 +74,70 @@ impl ClaudePanel {
 
     fn is_open_in_tab(&self, past: &PastSession) -> bool {
         self.sessions.iter().any(|session| session.info.id.as_deref() == Some(past.id.as_str()))
+    }
+
+    /// The conversations "Clear history" takes out: all that are not open.
+    fn clearable(&self) -> Vec<PastSession> {
+        self.history.iter().filter(|past| !self.is_open_in_tab(past)).cloned().collect()
+    }
+
+    /// The cross of a row. What goes to the Trash can come back, so only the rest is asked about.
+    fn request_forget(&mut self, past: PastSession, window: &mut Window, cx: &mut Context<Self>) {
+        if file_menu::TRASH && forget::stored_as_files(past.provider) {
+            self.forget(vec![past], window, cx);
+            return;
+        }
+        let text = format!("Delete \u{201c}{}\u{201d}? It also goes from {}'s own list. This can not be undone.", past.title, past.provider.cli_name());
+        self.open_history(false, window, cx);
+        let view = cx.entity().downgrade();
+        ui::confirm(if self.ctx.chat { "Delete chat" } else { "Delete session" }, text, "history-delete-cancel")
+            .action("history-delete-confirm", "Delete", ui::ButtonKind::Danger, move |window, cx| {
+                view.update(cx, |this, cx| this.forget(vec![past.clone()], window, cx)).ok();
+            })
+            .open(window, cx);
+    }
+
+    fn request_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let past = self.clearable();
+        if past.is_empty() {
+            return;
+        }
+        let text = logic::clear_history_text(&past, self.ctx.chat, |provider| file_menu::TRASH && forget::stored_as_files(provider));
+        self.open_history(false, window, cx);
+        let view = cx.entity().downgrade();
+        ui::confirm("Clear history", text, "history-clear-cancel")
+            .action("history-clear-confirm", "Clear history", ui::ButtonKind::Danger, move |window, cx| {
+                // one of them can have been opened since
+                let past = past.clone();
+                view.update(cx, |this, cx| {
+                    let past = past.into_iter().filter(|past| !this.is_open_in_tab(past)).collect();
+                    this.forget(past, window, cx);
+                })
+                .ok();
+            })
+            .open(window, cx);
+    }
+
+    /// Takes `gone` off the list at once and out of the agents' history, then reads that again:
+    /// what could not go is back in the list, and a notification says why.
+    fn forget(&mut self, gone: Vec<PastSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.retain(|past| !gone.iter().any(|gone| gone.id == past.id && gone.provider == past.provider));
+        self.history_list.selected = None;
+        cx.notify();
+        let cwd = self.ctx.ticket_dir.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let done = cx.background_spawn(async move { forget::forget_sessions(&cwd, &gone, file_menu::move_to_trash) }).await;
+            this.update_in(cx, |this, window, cx| {
+                this.read_history(cx);
+                if let Some(text) = logic::not_forgotten_text(&done) {
+                    // (that one still runs is no error)
+                    let note = if done.errors.is_empty() { Notification::info(text) } else { Notification::error(text) };
+                    window.push_notification(note.closes_after(LONG), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn history_rows(&self, cx: &App) -> Vec<HistoryRow> {
@@ -225,6 +293,16 @@ impl ClaudePanel {
                 HistoryRow::Past(past) => self.render_past(*past, selected == Some(ix), mixed, now, cx),
             })
             .collect();
+        // (it is about all of them, not about what a search found)
+        let clear = (!searching && self.history.iter().any(|past| !self.is_open_in_tab(past))).then(|| {
+            h_flex().flex_none().justify_end().mt(px(4.)).pt(px(4.)).border_t_1().border_color(theme::border()).child(
+                ghost("claude-history-clear", px(26.), false)
+                    .text_color(theme::muted())
+                    .child(ui::glyph(assets::ICON_TRASH, px(12.), theme::muted()))
+                    .child("Clear history…")
+                    .on_click(cx.listener(|this, _, window, cx| this.request_clear(window, cx))),
+            )
+        });
         let scroll = &self.history_list.scroll;
         v_flex()
             // the panel can be narrower than this: the popover then reaches over what is left of it
@@ -285,6 +363,7 @@ impl ClaudePanel {
                     )
                     .child(ui::scrollbar(scroll, true)),
             )
+            .children(clear)
     }
 
     /// One conversation: what it began with, below it what was asked last when that is something
@@ -295,8 +374,12 @@ impl ClaudePanel {
         let quiet = if selected { theme::text_soft() } else { theme::muted() };
         let key = SharedString::from(format!("claude-history-row-{}", past.id));
         let (rest, hover) = if selected { (theme::selected(), theme::selected()) } else { (motion::clear(hex(CONTROL_BG)), hex(CONTROL_BG)) };
+        let group = SharedString::from(format!("claude-history-group-{}", past.id));
+        let open = self.is_open_in_tab(past);
+        let gone = past.clone();
         let row = h_flex()
             .id(key.clone())
+            .group(group.clone())
             .flex_none()
             .h(px(if past.last_prompt.is_some() { 44. } else { 30. }))
             .px_2()
@@ -327,7 +410,7 @@ impl ClaudePanel {
             )
             // Chats has no tabs: only what one is doing, or that its answer was not seen yet
             .children(self.sessions.iter().filter(|_| self.ctx.chat).find(|open| open.info.id.as_deref() == Some(past.id.as_str())).map(status_of).filter(|status| *status != ui::Status::Idle).map(|status| ui::status(status, px(12.))))
-            .when(self.is_open_in_tab(past) && !self.ctx.chat, |row| {
+            .when(open && !self.ctx.chat, |row| {
                 row.child(
                     div()
                         .flex_none()
@@ -340,8 +423,42 @@ impl ClaudePanel {
                         .child("Open"),
                 )
             })
+            // the cross takes the place of the time while the mouse is on the row
             .child(
-                div().flex_none().text_size(theme::font_small()).text_color(quiet).child(logic::history_when(now, past.modified_unix)),
+                h_flex()
+                    .relative()
+                    .flex_none()
+                    .min_w(px(18.))
+                    .justify_end()
+                    .child(
+                        div()
+                            .text_size(theme::font_small())
+                            .text_color(quiet)
+                            .when(!open, |time| time.group_hover(group.clone(), |s| s.invisible()))
+                            .child(logic::history_when(now, past.modified_unix)),
+                    )
+                    .when(!open, |end| {
+                        end.child(
+                            ui::clickable(SharedString::from(format!("claude-history-remove-{}", past.id)))
+                                .aria_label("Remove from history")
+                                .absolute()
+                                .right_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.))
+                                .rounded(px(4.))
+                                .invisible()
+                                .group_hover(group, |s| s.visible())
+                                .hover(|s| s.bg(theme::border_input()))
+                                .explain("Remove from history")
+                                .child(ui::glyph(assets::ICON_CLOSE, px(12.), theme::muted()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.request_forget(gone.clone(), window, cx);
+                                })),
+                        )
+                    }),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.open_past(chosen.clone(), window, cx)))
             .into_any_element()

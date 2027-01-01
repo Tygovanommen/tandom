@@ -42,6 +42,9 @@ mod image_view;
 #[path = "../mermaid.rs"]
 #[allow(dead_code)]
 mod mermaid;
+#[path = "../file_menu.rs"]
+#[allow(dead_code)]
+mod file_menu;
 #[path = "../file_icons.rs"]
 #[allow(dead_code)]
 mod file_icons;

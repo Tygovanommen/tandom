@@ -28,7 +28,7 @@
 //!
 //! Not checked: any of the three with a real account, and how Antigravity names its tool calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
@@ -1469,6 +1469,21 @@ fn sessions_in(provider: Provider, cwd: &Path, answer: &Value) -> Vec<PastSessio
         .collect()
 }
 
+/// *blocking*. Has the agent delete the conversations `ids` for good. What went wrong, for the user.
+pub(crate) fn delete_sessions(agent: &Agent, program: Option<&Path>, cwd: &Path, ids: &HashSet<String>) -> Vec<String> {
+    let name = agent.provider.cli_name();
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let connection = match Connection::open(agent, program, &cwd, &[], refuse_all()) {
+        Ok(connection) => Closing(connection),
+        Err(error) => return vec![error],
+    };
+    if !connection.0.can("/sessionCapabilities/delete") {
+        return vec![format!("{name} has no way to delete its sessions from another app.")];
+    }
+    let delete = |id: &String| connection.0.request("session/delete", json!({ "sessionId": id }), Some(LOOKUP_TIMEOUT)).err();
+    ids.iter().filter_map(delete).map(|error| format!("{name} did not delete a session: {error}")).collect()
+}
+
 /// *blocking*. What was said in the stored conversation `id`: the agent repeats it when it loads.
 pub fn load_transcript(provider: Provider, cwd: &Path, id: &str) -> Vec<TranscriptItem> {
     let Some(agent) = agent(provider) else {
@@ -1810,6 +1825,28 @@ while read -r line; do
   esac
 done
 "#;
+
+    #[test]
+    fn deletes_only_with_an_agent_that_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = HashSet::from(["s1".to_string()]);
+        let delete = |name: &str, script: &str| {
+            let program = dir.path().join(name);
+            crate::test_support::write_program(&program, script);
+            let errors = delete_sessions(agent(Provider::Kimi).unwrap(), Some(&program), dir.path(), &ids);
+            (errors, std::fs::read_to_string(dir.path().join(format!("{name}.log"))).unwrap())
+        };
+        let (errors, log) = delete("cannot", FAKE);
+        assert_eq!(errors.len(), 1);
+        assert!(!log.contains("session/delete"));
+
+        let able = FAKE
+            .replace(r#""loadSession":true"#, r#""loadSession":true,"sessionCapabilities":{"delete":{}}"#)
+            .replace(r#"*'"session/set_config_option"'*)"#, r#"*'"session/delete"'*)"#);
+        let (errors, log) = delete("can", &able);
+        assert_eq!(errors, Vec::<String>::new());
+        assert!(log.lines().any(|line| line.contains("session/delete") && line.contains(r#""sessionId":"s1""#)));
+    }
 
     struct Fake {
         dir: tempfile::TempDir,

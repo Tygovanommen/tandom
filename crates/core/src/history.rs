@@ -13,7 +13,7 @@
 //!   These are the long-standing shapes. If any is wrong the list is empty or the titles are
 //!   missing; nothing fails.
 //!
-//! Only reads. Never writes to or deletes from Claude's folders.
+//! Only reads. What the user takes out of the history goes through [`crate::forget`].
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -60,11 +60,9 @@ pub fn folder_name(cwd: &Path) -> String {
     cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/// The conversations stored under `projects_dir` for working directory `cwd`, newest first.
-/// See [`crate::api::list_past_sessions`]. A transcript without a prompt in its first
-/// 200 lines is left out.
-pub fn list_past_sessions_in(projects_dir: &Path, cwd: &Path) -> Vec<PastSession> {
-    // The CLI may have recorded the folder by its real path (e.g. /private/var on macOS).
+/// The names the transcript folder of `cwd` can have: the CLI may have recorded it by its real path
+/// (e.g. /private/var on macOS).
+fn folder_names(cwd: &Path) -> Vec<String> {
     let mut folders = vec![folder_name(&crate::links::normalize(cwd))];
     if let Ok(real) = std::fs::canonicalize(cwd) {
         let name = folder_name(&real);
@@ -72,8 +70,26 @@ pub fn list_past_sessions_in(projects_dir: &Path, cwd: &Path) -> Vec<PastSession
             folders.push(name);
         }
     }
+    folders
+}
+
+/// What is stored of conversation `id` of `cwd`: its transcript, and the folder next to it with
+/// those of its subagents.
+pub(crate) fn session_files(projects_dir: &Path, cwd: &Path, id: &str) -> Vec<PathBuf> {
+    // an id is a file name here: never let it walk out of the folder
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Vec::new();
+    }
+    let dirs = folder_names(cwd).into_iter().map(|folder| projects_dir.join(folder));
+    dirs.flat_map(|dir| [dir.join(format!("{id}.jsonl")), dir.join(id)]).filter(|path| path.exists()).collect()
+}
+
+/// The conversations stored under `projects_dir` for working directory `cwd`, newest first.
+/// See [`crate::api::list_past_sessions`]. A transcript without a prompt in its first
+/// 200 lines is left out.
+pub fn list_past_sessions_in(projects_dir: &Path, cwd: &Path) -> Vec<PastSession> {
     let mut out: Vec<PastSession> = Vec::new();
-    for folder in folders {
+    for folder in folder_names(cwd) {
         let Ok(entries) = std::fs::read_dir(projects_dir.join(folder)) else {
             continue;
         };

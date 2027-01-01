@@ -11,6 +11,7 @@ pub mod isolate;
 pub mod jira;
 pub mod isolate_suggest;
 pub mod forge;
+pub mod forget;
 pub mod git;
 pub mod blame;
 mod http;

@@ -49,6 +49,7 @@
 //! Not checked: what a CLI that is not signed in prints, and `mcp_tool_call` / `web_search`
 //! items (parsed after the published `codex exec --json` item types, shown as tool rows).
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1170,6 +1171,17 @@ fn folder_forms(cwd: &Path) -> Vec<PathBuf> {
         }
     }
     forms
+}
+
+/// The rollout files of each of the conversations `ids`; one can have several.
+pub(crate) fn session_files(sessions_dir: &Path, ids: &HashSet<String>) -> Vec<Vec<PathBuf>> {
+    let mut found: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for path in rollout_files(sessions_dir) {
+        if let Some((id, _)) = session_meta(&path, None).filter(|(id, _)| ids.contains(id)) {
+            found.entry(id).or_default().push(path);
+        }
+    }
+    found.into_values().collect()
 }
 
 /// Every `rollout-*.jsonl` under `dir` (`YYYY/MM/DD/…`), at most four levels deep.

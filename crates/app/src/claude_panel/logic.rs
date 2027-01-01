@@ -521,6 +521,47 @@ pub fn history_rows(sessions: &[PastSession], query: &str, now_unix: u64) -> Vec
     rows
 }
 
+/// What "Clear history" asks. `to_trash`: whether the sessions of an agent go to the Trash; else
+/// they are deleted for good.
+pub fn clear_history_text(past: &[PastSession], chat: bool, to_trash: impl Fn(Provider) -> bool) -> String {
+    let what = |count: usize| match (count, chat) {
+        (1, true) => "1 chat".to_string(),
+        (1, false) => "1 earlier session of this worktree".to_string(),
+        (_, true) => format!("{count} chats"),
+        (_, false) => format!("{count} earlier sessions of this worktree"),
+    };
+    let lost: Vec<&PastSession> = past.iter().filter(|past| !to_trash(past.provider)).collect();
+    let mut agents: Vec<&str> = Vec::new();
+    for past in &lost {
+        if !agents.contains(&past.provider.cli_name()) {
+            agents.push(past.provider.cli_name());
+        }
+    }
+    let first = match lost.len() {
+        0 => format!("Move {} to the Trash?", what(past.len())),
+        count if count == past.len() => format!("Delete {}? This can not be undone.", what(count)),
+        count => format!("Clear {}? {count} of them, from {}, can not be undone; the rest goes to the Trash.", what(past.len()), agents.join(" and ")),
+    };
+    let also = match past.len() {
+        1 => "It also goes from the agent's own list, so it can not be resumed in a terminal either.",
+        _ => "They also go from the agent's own list, so they can not be resumed in a terminal either.",
+    };
+    format!("{first} {also} What is open stays.")
+}
+
+/// What to say when not everything could be taken out of the history.
+pub fn not_forgotten_text(done: &tandom_core::forget::Forgotten) -> Option<String> {
+    let in_use = match done.in_use {
+        0 => None,
+        1 => Some("1 session is still running somewhere else, so it was kept.".to_string()),
+        count => Some(format!("{count} sessions are still running somewhere else, so they were kept.")),
+    };
+    // (a full disk fails for each file)
+    let more = done.errors.len().saturating_sub(3);
+    let lines: Vec<String> = in_use.into_iter().chain(done.errors.iter().take(3).cloned()).chain((more > 0).then(|| format!("And {more} more."))).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 fn history_day(today: i64, day: i64) -> &'static str {
     match today - day {
         ..=0 => "Today",
@@ -1873,6 +1914,35 @@ mod tests {
         assert_eq!(history_when(1000, 1010), "now");
         assert_eq!(history_when(10_000, 10_000 - 750), "12 min");
         assert_eq!([0, 1, 2, 6, 7].map(|back| history_day(100, 100 - back)), ["Today", "Yesterday", "Last 7 days", "Last 7 days", "Older"]);
+    }
+
+    #[test]
+    fn clearing_the_history_says_what_is_lost() {
+        let past = |provider: Provider| PastSession {
+            provider,
+            id: "x".into(),
+            title: String::new(),
+            full_title: String::new(),
+            last_prompt: None,
+            search_text: String::new(),
+            modified_unix: 0,
+        };
+        let text = |past: &[PastSession], chat: bool| super::clear_history_text(past, chat, |provider| provider != Provider::Kimi);
+        let (claude, kimi) = (past(Provider::Claude), past(Provider::Kimi));
+        assert!(text(&[claude.clone()], true).starts_with("Move 1 chat to the Trash? It also goes"));
+        assert!(text(&[claude.clone(), claude.clone()], false).starts_with("Move 2 earlier sessions of this worktree to the Trash? They also go"));
+        assert!(text(&[kimi.clone(), kimi.clone()], true).starts_with("Delete 2 chats? This can not be undone."));
+        let mixed = text(&[claude, kimi.clone(), kimi], true);
+        assert!(mixed.starts_with(&format!("Clear 3 chats? 2 of them, from {}, can not be undone;", Provider::Kimi.cli_name())), "{mixed}");
+    }
+
+    #[test]
+    fn what_could_not_be_forgotten() {
+        use tandom_core::forget::Forgotten;
+        assert_eq!(super::not_forgotten_text(&Forgotten::default()), None);
+        let errors = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        let text = super::not_forgotten_text(&Forgotten { in_use: 2, errors }).unwrap();
+        assert_eq!(text, "2 sessions are still running somewhere else, so they were kept.\na\nb\nc\nAnd 2 more.");
     }
 
     #[test]

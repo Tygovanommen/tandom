@@ -397,8 +397,9 @@ pub use crate::claude::{read_catalog, tool_detail};
 pub use crate::claude_models::{
     claude_model_families, claude_models, default_claude_model, restore as restore_claude_models,
 };
+pub use crate::commit_message::{Writer, WritingTask};
 pub use crate::skills::{AgentEntry, Catalog};
-pub use crate::skills::{claude_skills_dir, delete_skill, is_command_name, list_skills, slash_commands, write_new_skill, SkillEntry, SlashCommand};
+pub use crate::skills::{claude_skills_dir, delete_skill, is_command_name, list_skills, slash_commands, SkillEntry, SlashCommand};
 
 /// A workspace that was created (or got repos added), and what went wrong on the way.
 #[derive(Debug, Clone, PartialEq)]
@@ -788,18 +789,17 @@ pub fn git_outgoing_of(repo_dir: &Path, branch: &str) -> Result<Outgoing, GitErr
     crate::gitops::outgoing_of(repo_dir, Some(branch))
 }
 
-/// Asks `provider`'s CLI (one-shot, no tools) for a commit message for the ticked files of
+/// Asks the CLI of `by` (one-shot, no tools) for a commit message for the ticked files of
 /// `repos`; with `amend` for the last commit with them added. `system_prompt`: the stored
 /// [`ClaudeSettings::commit_message_instructions`], or empty to use the built-in default. Takes a
 /// few seconds.
 pub fn generate_commit_message(
     repos: &[CommitChanges],
     amend: bool,
-    connection: ClaudeConnection,
-    provider: Provider,
+    by: &Writer,
     system_prompt: &str,
 ) -> Result<String, String> {
-    crate::commit_message::generate(repos, amend, connection, provider, system_prompt)
+    crate::commit_message::generate(repos, amend, by, system_prompt)
 }
 
 // ---------------------------------------------------------------------------------------------

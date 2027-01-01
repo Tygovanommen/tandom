@@ -1159,16 +1159,17 @@ pub fn matching_commands(
     ranked.into_iter().map(|(_, c)| c).collect()
 }
 
-/// From how many characters on a subagent is offered above the files that match.
-const AGENT_QUERY: usize = 3;
+/// The helpers an `@` can name: the user's `own` (from their files, so a new one is there at once)
+/// before those the CLI lists, without the ones that are `off` in this workspace.
+pub fn offered_agents(own: Vec<AgentEntry>, listed: &[AgentEntry], off: &[String]) -> Vec<AgentEntry> {
+    let others: Vec<AgentEntry> = listed.iter().filter(|agent| !own.iter().any(|own| own.name == agent.name)).cloned().collect();
+    own.into_iter().chain(others).filter(|agent| !off.contains(&agent.name)).collect()
+}
 
 /// The subagents to offer for what was typed after an `@`: all of them when nothing was, else
 /// those whose name starts with it, with or without the `agent-` that a prompt names them by.
 pub fn matching_agents(agents: &[AgentEntry], query: &str) -> Vec<AgentEntry> {
     let query = query.to_lowercase();
-    if !query.is_empty() && query.chars().count() < AGENT_QUERY {
-        return Vec::new();
-    }
     let matches = |agent: &&AgentEntry| {
         let name = agent.name.to_lowercase();
         name.starts_with(&query) || format!("agent-{name}").starts_with(&query)
@@ -1191,7 +1192,7 @@ mod tests {
     };
     use super::{coming_label, compact_tokens, context_window, fraction, level, limit_hit, limit_label, limit_level, limit_ring, limit_warning, limits_to_warn, percent, percent_left, resets_in, resets_line, Level, RateWindow};
     use super::{attachment_file, attachments_dir, text_attachment_file, unique_attachment_name, changed_files, changes_title, short_changes_title, line_totals, repo_list, Change, ToolLine};
-    use super::{completion_trigger, matching_agents, matching_commands, PanelCommand, mention_path, mention_text, CompletionKind, Trigger};
+    use super::{completion_trigger, matching_agents, matching_commands, offered_agents, PanelCommand, mention_path, mention_text, CompletionKind, Trigger};
     use tandom_core::api::{AgentEntry, SlashCommand};
 
     #[test]
@@ -1268,15 +1269,22 @@ mod tests {
     }
 
     #[test]
-    fn subagents_are_offered_by_name_once_enough_is_typed() {
+    fn subagents_are_offered_by_name() {
         let agents = ["Explore", "Plan", "design:critic"].map(|name| AgentEntry { name: name.into(), description: String::new() });
         let names = |query: &str| matching_agents(&agents, query).into_iter().map(|agent| agent.name).collect::<Vec<_>>();
         assert_eq!(names(""), ["Explore", "Plan", "design:critic"]);
-        assert!(names("pl").is_empty());
+        assert_eq!(names("p"), ["Plan"]);
         assert_eq!(names("pla"), ["Plan"]);
         assert_eq!(names("agent-ex"), ["Explore"]);
         assert_eq!(names("age"), ["Explore", "Plan", "design:critic"]);
         assert!(names("src/plan").is_empty());
+    }
+
+    #[test]
+    fn the_users_own_helpers_come_first_and_those_that_are_off_not_at_all() {
+        let entries = |names: &[&str]| names.iter().map(|name| AgentEntry { name: name.to_string(), description: String::new() }).collect::<Vec<_>>();
+        let offered = offered_agents(entries(&["security", "tester"]), &entries(&["Explore", "security", "tester"]), &["security".to_string()]);
+        assert_eq!(offered, entries(&["tester", "Explore"]));
     }
 
     #[test]

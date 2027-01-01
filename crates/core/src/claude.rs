@@ -216,6 +216,7 @@ use base64::Engine;
 use crate::agent::{clean_model, AgentOutcome, Attachment, ClaudeEvent, ClaudeOptions, Provider, Question, QuestionOption, RateWindow};
 use crate::skills::{is_command_name, AgentEntry, Catalog, SlashCommand};
 use crate::proc::{collect_stderr, join_within, lock, terminate_owned, TERM_GRACE};
+use crate::rules::Rules;
 use crate::state::{ClaudeConnection, McpServerConfig};
 use crate::text::{capped, one_line, str_field};
 
@@ -295,7 +296,8 @@ fn parse_control_request(value: &Value) -> Vec<ClaudeEvent> {
         }
     }
     let summary = tool_summary(&tool_name, &input);
-    vec![ClaudeEvent::PermissionRequest { request_id, tool_use_id, tool_name, summary, input }]
+    let always = crate::rules::offered(request.get("permission_suggestions").unwrap_or(&Value::Null));
+    vec![ClaudeEvent::PermissionRequest { request_id, tool_use_id, tool_name, summary, input, always }]
 }
 
 /// The questions of an `AskUserQuestion` input (see the module docs' "Questions" section).
@@ -957,6 +959,7 @@ pub fn build_args_with(
     system_prompt_addition: Option<&str>,
     mcp_servers: &[McpServerConfig],
     mcp_config: Option<&Path>,
+    rules: &Rules,
 ) -> Vec<OsString> {
     let model = launch.model.as_deref();
     let permission_mode = launch.permission_mode.as_deref();
@@ -997,10 +1000,18 @@ pub fn build_args_with(
         args.push("--mcp-config".into());
         args.push(config.into());
     }
+    if let Some(settings) = crate::rules::settings_json(&rules.allow) {
+        args.push("--settings".into());
+        args.push(settings.into());
+    }
+    let mut disallowed = rules.deny.clone();
     // with the browser comes what it keeps: the vaults and the cookies of the user's logins
     if mcp_servers.iter().any(|s| s.enabled && s.name == crate::app_tools::SERVER_NAME) {
+        disallowed.push(crate::app_tools::disallowed_tools_arg());
+    }
+    if !disallowed.is_empty() {
         args.push("--disallowedTools".into());
-        args.push(crate::app_tools::disallowed_tools_arg().into());
+        args.push(disallowed.join(",").into());
     }
     // Tandom's own tools: which of them run without asking in this mode
     if mcp_servers.iter().any(|s| s.enabled && s.name == crate::app_tools::SERVER_NAME) {
@@ -1208,8 +1219,11 @@ fn interrupt_line(request_id: &str) -> String {
 /// The stdin line (without the newline) that answers a `can_use_tool` control request (see the
 /// module docs' "Permissions" section): `allow` runs the call with `input` sent back unchanged,
 /// else Claude is told the user did not allow it.
-fn permission_response_line(request_id: &str, allow: bool, input: &Value) -> String {
-    let response = if allow {
+/// With `always`, what those rules say is allowed for the rest of the session.
+fn permission_response_line(request_id: &str, allow: bool, input: &Value, always: &[String]) -> String {
+    let response = if allow && !always.is_empty() {
+        json!({ "behavior": "allow", "updatedInput": input, "updatedPermissions": crate::rules::for_session(always) })
+    } else if allow {
         json!({ "behavior": "allow", "updatedInput": input })
     } else {
         json!({ "behavior": "deny", "message": "The user did not allow this tool call." })
@@ -1303,6 +1317,8 @@ struct State {
     reported_model: Option<String>,
     /// The model, effort and permission mode the user wants.
     launch: Launch,
+    /// [`ClaudeOptions::rules`] and what was allowed for good since, for a process started again.
+    rules: Rules,
     /// What the live process was started with.
     process_launch: Launch,
     next_request: u64,
@@ -1378,6 +1394,7 @@ impl Session {
                 last_session_id: resume.clone(),
                 reported_model: None,
                 launch: Launch::from_options(options),
+                rules: options.rules.clone(),
                 process_launch: Launch::default(),
                 next_request: 0,
                 watchdogs: Vec::new(),
@@ -1520,6 +1537,16 @@ impl Session {
     /// at once; does nothing if the process has since exited or restarted (the request_id was for
     /// an earlier one) — the request is then simply never answered.
     pub fn respond_permission(&self, request_id: &str, allow: bool, input: &Value) {
+        self.answer_permission(permission_response_line(request_id, allow, input, &[]));
+    }
+
+    /// Lets the call run, and what `rules` say for as long as this session lives.
+    pub fn always_allow(&self, request_id: &str, input: &Value, rules: &[String]) {
+        lock(&self.shared.state).rules.allow.extend(rules.iter().cloned());
+        self.answer_permission(permission_response_line(request_id, true, input, rules));
+    }
+
+    fn answer_permission(&self, line: String) {
         let stdin = {
             let state = lock(&self.shared.state);
             let Some(process) = &state.process else {
@@ -1527,7 +1554,7 @@ impl Session {
             };
             process.stdin.clone()
         };
-        let _ = stdin.send(permission_response_line(request_id, allow, input));
+        let _ = stdin.send(line);
     }
 
     /// Answers an `AskUserQuestion` request reported as [`ClaudeEvent::Questions`] (see the
@@ -1771,6 +1798,7 @@ fn spawn_process(shared: &Arc<Shared>, state: &mut State, resume: Option<&str>) 
             shared.system_prompt_addition.as_deref(),
             &shared.mcp_servers,
             shared.mcp_config.as_ref().map(|file| file.path.as_path()),
+            &state.rules,
         ))
         .current_dir(&shared.cwd)
         .stdin(Stdio::piped())
@@ -1901,7 +1929,7 @@ mod tests {
 
     /// [`build_args_with`] with the default permission mode and effort.
     fn build_args(model: Option<&str>, resume: Option<&str>, add_dirs: &[PathBuf]) -> Vec<OsString> {
-        build_args_with(&Launch { model: model.map(String::from), ..Launch::default() }, resume, add_dirs, None, &[], None)
+        build_args_with(&Launch { model: model.map(String::from), ..Launch::default() }, resume, add_dirs, None, &[], None, &Rules::default())
     }
 
     // -- parser --------------------------------------------------------------------------------
@@ -2663,12 +2691,12 @@ mod tests {
             permission_mode: Some(mode.into()),
             ..Launch::default()
         };
-        let args = strings(&build_args_with(&launch(Some("opus"), "plan"), None, &[], None, &[], None));
+        let args = strings(&build_args_with(&launch(Some("opus"), "plan"), None, &[], None, &[], None, &Rules::default()));
         assert_eq!(args[7..], ["--permission-mode", "plan", "--permission-prompt-tool", "stdio", "--model", "opus"]);
-        let args = strings(&build_args_with(&launch(None, "bypassPermissions"), None, &[], None, &[], None));
+        let args = strings(&build_args_with(&launch(None, "bypassPermissions"), None, &[], None, &[], None, &Rules::default()));
         assert_eq!(args[7..], ["--permission-mode", "bypassPermissions", "--permission-prompt-tool", "stdio"]);
         assert!(!args.iter().any(|a| a.contains("dangerously")), "{args:?}");
-        assert_eq!(strings(&build_args_with(&launch(None, "nonsense"), None, &[], None, &[], None)), BASE_ARGS);
+        assert_eq!(strings(&build_args_with(&launch(None, "nonsense"), None, &[], None, &[], None, &Rules::default())), BASE_ARGS);
     }
 
     #[test]
@@ -2681,20 +2709,44 @@ mod tests {
         assert_eq!(effort_arg(Some("bogus")), None);
         assert_eq!(effort_arg(Some("--model")), None);
         let with = |effort: &str| Launch { effort: Some(effort.into()), ..Launch::default() };
-        let args = strings(&build_args_with(&with("max"), Some("abc"), &[PathBuf::from("/p/b")], None, &[], None));
+        let args = strings(&build_args_with(&with("max"), Some("abc"), &[PathBuf::from("/p/b")], None, &[], None, &Rules::default()));
         assert_eq!(args[..11], BASE_ARGS);
         assert_eq!(args[11..], ["--effort", "max", "--resume", "abc", "--add-dir", "/p/b"]);
         let both = Launch { model: Some("opus".into()), effort: Some("low".into()), ..Launch::default() };
-        assert_eq!(strings(&build_args_with(&both, None, &[], None, &[], None))[11..], ["--model", "opus", "--effort", "low"]);
-        assert_eq!(strings(&build_args_with(&with("extreme"), None, &[], None, &[], None)), BASE_ARGS);
+        assert_eq!(strings(&build_args_with(&both, None, &[], None, &[], None, &Rules::default()))[11..], ["--model", "opus", "--effort", "low"]);
+        assert_eq!(strings(&build_args_with(&with("extreme"), None, &[], None, &[], None, &Rules::default())), BASE_ARGS);
     }
 
     #[test]
     fn system_prompt_addition_is_appended() {
-        let args = strings(&build_args_with(&Launch::default(), None, &[], Some("  Always use tabs.  "), &[], None));
+        let args = strings(&build_args_with(&Launch::default(), None, &[], Some("  Always use tabs.  "), &[], None, &Rules::default()));
         assert_eq!(args[11..], ["--append-system-prompt", "Always use tabs."]);
-        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], Some("   "), &[], None)), BASE_ARGS, "blank adds nothing");
-        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], None, &[], None)), BASE_ARGS);
+        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], Some("   "), &[], None, &Rules::default())), BASE_ARGS, "blank adds nothing");
+        assert_eq!(strings(&build_args_with(&Launch::default(), None, &[], None, &[], None, &Rules::default())), BASE_ARGS);
+    }
+
+    #[test]
+    fn what_is_off_is_denied_beside_the_browser_s_files() {
+        let off = Rules { deny: vec!["Agent(tester)".into(), "Skill(security)".into()], ..Default::default() };
+        let args = strings(&build_args_with(&Launch::default(), None, &[], None, &[], None, &off));
+        assert_eq!(args[11..], ["--disallowedTools", "Agent(tester),Skill(security)"]);
+        let own = McpServerConfig { name: crate::app_tools::SERVER_NAME.into(), enabled: true, ..Default::default() };
+        let args = strings(&build_args_with(&Launch::default(), None, &[], None, &[own], None, &off));
+        assert_eq!(args.iter().filter(|arg| *arg == "--disallowedTools").count(), 1);
+        assert!(args.iter().any(|arg| arg.starts_with("Agent(tester),Skill(security),Read(")));
+    }
+
+    #[test]
+    fn what_is_always_allowed_goes_along_as_settings() {
+        let rules = Rules { allow: vec!["Bash(php -v)".into()], ..Default::default() };
+        let args = strings(&build_args_with(&Launch::default(), None, &[], None, &[], None, &rules));
+        assert_eq!(args[11..], ["--settings", r#"{"permissions":{"allow":["Bash(php -v)"]}}"#]);
+        let line = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"php -v"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"php -v"}],"behavior":"allow","destination":"localSettings"}]}}"#;
+        let Some(ClaudeEvent::PermissionRequest { always, input, .. }) = parse_line(line).pop() else { panic!() };
+        assert_eq!(always, rules.allow);
+        let answer: Value = serde_json::from_str(&permission_response_line("r1", true, &input, &always)).unwrap();
+        let updated = &answer["response"]["response"]["updatedPermissions"][0];
+        assert_eq!((&updated["destination"], &updated["rules"][0]["ruleContent"]), (&json!("session"), &json!("php -v")));
     }
 
     #[test]
@@ -2713,7 +2765,7 @@ mod tests {
         file.ensure("{}").unwrap();
         // and another permission mode was chosen
         file.ensure(&mcp_config_json(std::slice::from_ref(&server)).unwrap()).unwrap();
-        let args = strings(&build_args_with(&Launch::default(), None, &[], None, std::slice::from_ref(&server), Some(&path)));
+        let args = strings(&build_args_with(&Launch::default(), None, &[], None, std::slice::from_ref(&server), Some(&path), &Rules::default()));
         assert_eq!(args[11..], ["--mcp-config".to_string(), path.display().to_string()], "nothing of the servers is in the arguments");
         let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(config["mcpServers"]["docs"]["command"], "npx");
@@ -2737,7 +2789,7 @@ mod tests {
         let own = McpServerConfig { name: SERVER_NAME.into(), enabled: true, ..Default::default() };
         let allowed = |mode: &str| {
             let launch = Launch { permission_mode: Some(mode.into()), ..Launch::default() };
-            let args = strings(&build_args_with(&launch, None, &[], None, std::slice::from_ref(&own), None));
+            let args = strings(&build_args_with(&launch, None, &[], None, std::slice::from_ref(&own), None, &Rules::default()));
             let at = args.iter().position(|arg| arg == "--allowedTools").unwrap();
             args[at + 1].split(',').map(String::from).collect::<Vec<_>>()
         };
@@ -2939,6 +2991,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 summary: "rm -rf /tmp/x".into(),
                 input: json!({"command": "rm -rf /tmp/x"}),
+                always: Vec::new(),
             }]
         );
     }
@@ -2954,6 +3007,7 @@ mod tests {
                 tool_name: "AskUserQuestion".into(),
                 summary: String::new(),
                 input: Value::Null,
+                always: Vec::new(),
             }]
         );
     }
@@ -3008,7 +3062,7 @@ mod tests {
     #[test]
     fn permission_response_lines_are_well_formed() {
         let input = json!({"command": "rm -rf /tmp/x"});
-        let allow = permission_response_line("r1", true, &input);
+        let allow = permission_response_line("r1", true, &input, &[]);
         assert!(!allow.contains('\n'));
         let value: Value = serde_json::from_str(&allow).unwrap();
         assert_eq!(value["type"], "control_response");
@@ -3017,7 +3071,7 @@ mod tests {
         assert_eq!(value["response"]["response"]["behavior"], "allow");
         assert_eq!(value["response"]["response"]["updatedInput"], input);
 
-        let deny = permission_response_line("r1", false, &input);
+        let deny = permission_response_line("r1", false, &input, &[]);
         let value: Value = serde_json::from_str(&deny).unwrap();
         assert_eq!(value["response"]["response"]["behavior"], "deny");
         assert!(value["response"]["response"]["message"].as_str().unwrap().contains("did not allow"));

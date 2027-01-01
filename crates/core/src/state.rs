@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::agent::Provider;
+use crate::commit_message::{Writer, WritingTask};
 use crate::sound::Sound;
 #[cfg(doc)]
 use crate::{agent::ClaudeEvent, api::load_folder, model::{Ticket, Workspace}};
@@ -357,6 +358,18 @@ pub struct ClaudeSettings {
     /// MCP servers added from Settings, merged into every session of every agent in addition to
     /// whatever the project or the CLI's own user config already configures.
     pub mcp_servers: Vec<McpServerConfig>,
+    /// When the user's own helpers are asked, and where they are off; see [`crate::helpers`].
+    #[serde(deserialize_with = "lenient")]
+    pub helpers: crate::helpers::HelperSettings,
+    /// The user's own skills that are off in a workspace.
+    #[serde(deserialize_with = "lenient")]
+    pub skills_off: crate::helpers::Off,
+    /// What agents may do without asking, per workspace ([`AppState::key`] of its root); see [`crate::rules`].
+    #[serde(deserialize_with = "lenient")]
+    pub allowed: BTreeMap<String, Vec<String>>,
+    /// The Claude model the user picked for a writing task; the others have their [`WritingTask::usual_model`].
+    #[serde(deserialize_with = "lenient")]
+    pub writing_models: BTreeMap<WritingTask, String>,
 }
 
 /// One MCP server configured from Settings. Passed to Claude via `--mcp-config` (a JSON string in
@@ -387,6 +400,30 @@ pub struct ProviderDefaults {
 }
 
 impl ClaudeSettings {
+    pub fn writer(&self, task: WritingTask) -> Writer {
+        let model = self.writing_models.get(&task).map_or(task.usual_model(), String::as_str);
+        Writer { provider: self.provider, connection: self.connection, model: model.to_string() }
+    }
+
+    /// Keeps the model for `task`; its usual one is not kept, so that it follows when that changes.
+    pub fn set_writing_model(&mut self, task: WritingTask, model: &str) {
+        if model == task.usual_model() {
+            self.writing_models.remove(&task);
+        } else {
+            self.writing_models.insert(task, model.to_string());
+        }
+    }
+
+    /// Keeps `rules` for a workspace, each once.
+    pub fn allow(&mut self, workspace: &str, rules: &[String]) {
+        let kept = self.allowed.entry(workspace.to_string()).or_default();
+        for rule in rules {
+            if !kept.contains(rule) {
+                kept.push(rule.clone());
+            }
+        }
+    }
+
     /// The name of the sound the user chose for `sound`; `None` = the default.
     pub fn sound_name(&self, sound: Sound) -> Option<&str> {
         match sound {
@@ -486,6 +523,10 @@ impl Default for ClaudeSettings {
             general_instructions: String::new(),
             commit_message_instructions: String::new(),
             mcp_servers: Vec::new(),
+            helpers: Default::default(),
+            skills_off: Default::default(),
+            allowed: BTreeMap::new(),
+            writing_models: BTreeMap::new(),
         }
     }
 }
@@ -777,6 +818,19 @@ pub fn save_to(state: &AppState, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_writing_task_has_a_model_of_its_own() {
+        let mut settings = ClaudeSettings::default();
+        settings.set_writing_model(WritingTask::Skill, "opus");
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains(r#""writingModels":{"skill":"opus"}"#), "{json}");
+        let mut settings: ClaudeSettings = serde_json::from_str(&json).unwrap();
+        let models = |s: &ClaudeSettings| [WritingTask::CommitMessage, WritingTask::Helper, WritingTask::Skill].map(|task| s.writer(task).model);
+        assert_eq!(models(&settings), ["haiku", "sonnet", "opus"]);
+        settings.set_writing_model(WritingTask::Skill, "sonnet");
+        assert!(settings.writing_models.is_empty(), "the usual model is not kept");
+    }
 
     #[test]
     fn chosen_sounds() {

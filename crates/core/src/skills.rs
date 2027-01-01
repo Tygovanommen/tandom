@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::frontmatter;
+
 /// A skill found under `~/.claude/skills/*/SKILL.md` ([`list_skills`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillEntry {
@@ -12,6 +14,41 @@ pub struct SkillEntry {
     pub dir: PathBuf,
     /// Its frontmatter `description:`, else the first non-empty, non-heading line of the body.
     pub description: String,
+    /// Everything below the frontmatter.
+    pub instructions: String,
+    /// Claude does not use it by itself, only when the user types it.
+    pub only_called: bool,
+    /// How many other files and folders are in its folder.
+    pub others: usize,
+}
+
+/// What the user fills in about a skill.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillDraft {
+    /// When to use it, on one line.
+    pub description: String,
+    pub instructions: String,
+    pub only_called: bool,
+}
+
+impl SkillEntry {
+    fn read(name: String, dir: PathBuf) -> Option<SkillEntry> {
+        let text = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
+        let others = std::fs::read_dir(&dir).map_or(0, |files| files.flatten().filter(|f| f.file_name() != "SKILL.md" && f.file_name() != ".DS_Store").count());
+        let (front, body) = frontmatter::split(&text).unwrap_or_else(|| (Default::default(), text.clone()));
+        Some(SkillEntry {
+            name,
+            dir,
+            description: skill_description(&text),
+            instructions: body.trim().to_string(),
+            only_called: front.get("disable-model-invocation").as_deref() == Some("true"),
+            others,
+        })
+    }
+
+    pub fn draft(&self) -> SkillDraft {
+        SkillDraft { description: self.description.clone(), instructions: self.instructions.clone(), only_called: self.only_called }
+    }
 }
 
 /// `~/.claude/skills`, where Claude Code looks for the user's own skills.
@@ -30,9 +67,7 @@ pub fn list_skills(dir: &Path) -> Vec<SkillEntry> {
         .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|entry| {
             let dir = entry.path();
-            let text = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            Some(SkillEntry { name, dir, description: skill_description(&text) })
+            SkillEntry::read(entry.file_name().to_string_lossy().into_owned(), dir)
         })
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -41,18 +76,10 @@ pub fn list_skills(dir: &Path) -> Vec<SkillEntry> {
 
 /// A `SKILL.md`'s frontmatter `description:`, else its first non-empty, non-heading line.
 pub fn skill_description(text: &str) -> String {
-    let mut body = text;
-    if let Some(rest) = text.strip_prefix("---\n") {
-        if let Some((frontmatter, after)) = rest.split_once("\n---") {
-            for line in frontmatter.lines() {
-                if let Some(value) = line.strip_prefix("description:") {
-                    return value.trim().trim_matches('"').to_string();
-                }
-            }
-            body = after;
-        }
-    }
-    body.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#')).unwrap_or_default().to_string()
+    let (front, body) = frontmatter::split(text).unwrap_or_else(|| (Default::default(), text.to_string()));
+    front
+        .get("description")
+        .unwrap_or_else(|| body.lines().map(str::trim).find(|line| !line.is_empty() && !line.starts_with('#')).unwrap_or_default().to_string())
 }
 
 /// `name` as a folder-safe slug: lower case, runs of anything but letters and digits become one
@@ -72,23 +99,129 @@ pub fn slugify(name: &str) -> String {
     slug.trim_end_matches('-').to_string()
 }
 
-/// Writes `<dir>/<slugified name>/SKILL.md` from a minimal template (`dir` is normally
-/// [`claude_skills_dir`]). Refuses a name that slugifies to nothing, or a skill that already
-/// exists.
-pub fn write_new_skill(dir: &Path, name: &str) -> Result<(), String> {
+fn check(draft: &SkillDraft) -> Result<(), String> {
+    if draft.description.trim().is_empty() {
+        return Err("Say when to use the skill: Claude reads that to choose it.".into());
+    }
+    if draft.instructions.trim().is_empty() {
+        return Err("Give the skill instructions.".into());
+    }
+    Ok(())
+}
+
+/// `text` (a `SKILL.md`, or nothing for a new one) with what `draft` says; other fields stay.
+fn written(text: &str, name: &str, draft: &SkillDraft) -> String {
+    let (mut front, _) = frontmatter::split(text).unwrap_or_default();
+    if text.is_empty() {
+        front.set("name", Some(name.to_string()));
+    }
+    if text.is_empty() || skill_description(text) != frontmatter::one_line(&draft.description) {
+        front.set_text("description", &draft.description);
+    }
+    if (front.get("disable-model-invocation").as_deref() == Some("true")) != draft.only_called {
+        front.set("disable-model-invocation", draft.only_called.then(|| "true".to_string()));
+    }
+    front.with_body(&draft.instructions)
+}
+
+/// *blocking*. Makes `<dir>/<slugified name>/SKILL.md` (`dir` is normally [`claude_skills_dir`]); the name it got.
+pub fn create_skill(dir: &Path, name: &str, draft: &SkillDraft) -> Result<String, String> {
     let slug = slugify(name);
     if slug.is_empty() {
         return Err("Give the skill a name.".to_string());
     }
+    check(draft)?;
     let dir = dir.join(&slug);
     if dir.exists() {
         return Err(format!("A skill named \"{slug}\" already exists."));
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let template = format!(
-        "---\nname: {slug}\ndescription: {name}\n---\n\n# {name}\n\nDescribe when Claude should use this skill, and what it should do.\n"
-    );
-    std::fs::write(dir.join("SKILL.md"), template).map_err(|e| format!("Could not write SKILL.md: {e}"))
+    std::fs::write(dir.join("SKILL.md"), written("", &slug, draft)).map_err(|e| format!("Could not write SKILL.md: {e}"))?;
+    Ok(slug)
+}
+
+/// *blocking*. Changes a skill's `SKILL.md`; the other files in its folder stay.
+pub fn save_skill(skill: &SkillEntry, draft: &SkillDraft) -> Result<(), String> {
+    check(draft)?;
+    let file = skill.dir.join("SKILL.md");
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+    std::fs::write(&file, written(&text, &skill.name, draft)).map_err(|e| format!("Could not write {}: {e}", file.display()))
+}
+
+/// A skill to start from; nothing is made until the user adds it.
+pub struct SkillExample {
+    pub name: &'static str,
+    /// For the user.
+    pub about: &'static str,
+    description: &'static str,
+    instructions: &'static str,
+}
+
+impl SkillExample {
+    pub fn draft(&self) -> SkillDraft {
+        SkillDraft { description: self.description.into(), instructions: self.instructions.into(), only_called: false }
+    }
+}
+
+pub const SKILL_EXAMPLES: [SkillExample; 3] = [
+    SkillExample {
+        name: "find-the-cause",
+        about: "See a bug happen and find its cause before changing anything",
+        description: "Use when the user reports a bug or something that fails: find the cause before changing code.",
+        instructions: "1. See it happen first: with a test, a command or the page. If you can not, say what you tried and ask for what you miss.
+2. Follow it back to the place where it first goes wrong, not where it shows. Say how you know that is the cause.
+3. Look whether the same mistake is in other places, also in the other repositories.
+4. Fix the cause, not the symptom, with the smallest change that does it.
+5. Show that it works: do the same as in step 1 again, and add a test when the project has tests for that part.
+
+Report the cause in one or two sentences before you say what you changed.",
+    },
+    SkillExample {
+        name: "client-update",
+        about: "Explain a change to a client, without technical words",
+        description: "Use when the user wants a message for a client or a colleague who is no developer about what changed.",
+        instructions: "Read what was asked and what changed in every repository (`git log` and `git diff` against the base branch).
+
+Write a short message in the language the client uses:
+- what they can do now, or what no longer goes wrong, from their point of view
+- where to find it and how to try it, in a few steps
+- what they still have to do or decide, if anything
+
+No file names, no technical words, no promises about what is not done. At most ten lines. Show it in the conversation; do not send it.",
+    },
+    SkillExample {
+        name: "release-notes",
+        about: "Write what is new since the last release",
+        description: "Use when the user asks for release notes or a changelog.",
+        instructions: "1. Find the last release in each repository (`git describe --tags --abbrev=0`) and read the commits and merged pull requests since. Without a \
+tag, ask from where.
+2. Group what users notice under New, Better and Fixed. Put what belongs together over several repositories in one line. Leave out work they do \
+not notice, except what they must do for the update.
+3. One line each, in plain words, starting with what it does for the user.
+
+Follow the style of earlier release notes or a `CHANGELOG.md` when there are. Show the text first; only change a file when asked.",
+    },
+];
+
+const WRITER: &str = "You write skills for Claude Code: a fixed way of working that Claude follows when the task calls for it. You get a user's \
+wish for one.
+
+Answer with one JSON object and nothing else, no code fences:
+{\"name\": \"one to three words, lower case, with dashes\", \"description\": \"one or two sentences that start with when to use it\", \
+\"instructions\": \"the way of working, in Markdown: the steps, what to watch for, and what the result looks like\"}
+
+Write in the language of the wish; the name in English. Keep the instructions short and concrete, under 250 words. Add no demands the wish does not ask for.";
+
+/// *blocking*. Lets Claude write a skill from the user's own words; its name and the rest. Nothing is saved.
+pub fn write_skill_from(wish: &str, claude: &crate::commit_message::Writer) -> Result<(String, SkillDraft), String> {
+    let answer = claude.ask(WRITER, wish)?;
+    read_written(&answer).ok_or_else(|| crate::helpers::UNREADABLE.into())
+}
+
+fn read_written(answer: &str) -> Option<(String, SkillDraft)> {
+    let value = crate::helpers::json_in(answer)?;
+    let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(|text| text.trim().to_string()).filter(|text| !text.is_empty());
+    Some((slugify(&text("name")?), SkillDraft { description: frontmatter::one_line(&text("description")?), instructions: text("instructions")?, only_called: false }))
 }
 
 /// Deletes a skill's folder ([`SkillEntry::dir`]) with everything in it.
@@ -184,6 +317,32 @@ pub fn is_command_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_new_skill(dir: &Path, name: &str) -> Result<String, String> {
+        create_skill(dir, name, &SkillDraft { description: name.into(), instructions: "Do it.".into(), only_called: false })
+    }
+
+    #[test]
+    fn a_changed_skill_keeps_its_other_fields_and_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        for example in &SKILL_EXAMPLES {
+            assert_eq!(create_skill(tmp.path(), example.name, &example.draft()).as_deref(), Ok(example.name));
+        }
+        let dir = tmp.path().join("deploy");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "---\nname: deploy\nallowed-tools: Bash(ls *)\n---\n# Deploy\n\nShip it.\n").unwrap();
+        std::fs::write(dir.join("steps.md"), "x").unwrap();
+        let skill = list_skills(tmp.path()).into_iter().find(|skill| skill.name == "deploy").unwrap();
+        assert_eq!((skill.description.as_str(), skill.only_called, skill.others), ("Ship it.", false, 1));
+        save_skill(&skill, &SkillDraft { only_called: true, ..skill.draft() }).unwrap();
+        let text = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert_eq!(text, "---\nname: deploy\nallowed-tools: Bash(ls *)\ndisable-model-invocation: true\n---\n\n# Deploy\n\nShip it.\n");
+        let skill = list_skills(tmp.path()).into_iter().find(|skill| skill.name == "deploy").unwrap();
+        save_skill(&skill, &SkillDraft { description: "Ships: all".into(), only_called: false, ..skill.draft() }).unwrap();
+        let text = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert!(text.contains("description: \"Ships: all\"") && !text.contains("disable-model"), "{text}");
+        assert!(save_skill(&skill, &SkillDraft::default()).is_err() && dir.join("steps.md").exists());
+    }
 
     #[test]
     fn slugs_are_lower_case_with_single_dashes() {

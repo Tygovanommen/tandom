@@ -154,6 +154,17 @@ impl ToolRow {
 pub(super) struct PendingPermission {
     pub(super) request_id: String,
     pub(super) input: serde_json::Value,
+    /// The rules that would allow it from now on; empty when the agent offers none.
+    pub(super) always: Vec<String>,
+}
+
+/// The user's answer to a [`PendingPermission`].
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Permit {
+    Deny,
+    Once,
+    /// From now on, in this workspace.
+    Always,
 }
 
 /// An attachment waiting in the input box.
@@ -584,7 +595,7 @@ impl ClaudePanel {
                 };
                 push_call_row(&mut session.items, row);
             }
-            ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input, tool_use_id } => {
+            ClaudeEvent::PermissionRequest { request_id, tool_name, summary, input, tool_use_id, always } => {
                 session.streaming = None;
                 // What is asked, from the request itself: the card must never show another call
                 // than the one that gets the permission.
@@ -597,7 +608,7 @@ impl ClaudePanel {
                     Some(row) => {
                         row.line = ToolLine { lines: row.line.lines, ..line };
                         row.detail = detail;
-                        row.pending_permission = Some(PendingPermission { request_id, input });
+                        row.pending_permission = Some(PendingPermission { request_id, input, always });
                     }
                     None => {
                         let shows_output = dev_server::shows_command_output(&tool_name, &summary);
@@ -606,7 +617,7 @@ impl ClaudePanel {
                             line,
                             ok: None,
                             denied: false,
-                            pending_permission: Some(PendingPermission { request_id, input }),
+                            pending_permission: Some(PendingPermission { request_id, input, always }),
                             declined: false,
                             asking: None,
                             fail_reason: None,

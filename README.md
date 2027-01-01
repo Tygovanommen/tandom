@@ -111,6 +111,15 @@ also when they run in Docker.
 - **Claude edits files without asking by default.** Change that in Settings, or per session with the
   shield button under the input. *Full access* also runs every command without asking. In the `main`
   tab, Claude works in your real clones.
+- **Give Claude helpers.** *Settings → AI agents → Helpers* makes agents with one job, such as a tester or a
+  reviewer: write one yourself, let Claude write it, or start with an example. Choose per helper when it is asked: only when you
+  call it with `@`, when it helps, or after every code change, and turn it on or off per workspace. They are ordinary Claude Code
+  subagents in `~/.claude/agents`. Claude is told to ask them, which is not a guarantee, and each one uses some of your limit.
+- **Write down how you work.** *Settings → AI agents → Skills* makes Claude Code skills the same way: fixed ways of working that Claude
+  follows when they fit, or that you call with `/`. They live in `~/.claude/skills`. One that is off in a workspace is not used there by Claude.
+- **Allow something once and for all.** *Always allow* on a question from Claude keeps the rule Claude Code itself suggests, such as
+  `Bash(php artisan test:*)`, for that workspace only. *Settings → AI agents → Permissions* lists them, to remove or add one. A rule that
+  allows every command is refused: that is *Full access*.
 - **The permission mode also counts for Tandom's own tools.** A session that only plans can look at your
   browser tabs, terminals and file tree, but can not click, type, open files or run anything there.
 - **Undo covers files, not everything.** Commits, a database and files that git ignores stay as they

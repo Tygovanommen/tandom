@@ -891,7 +891,7 @@ impl CommitPanel {
             let result = cx
                 .background_spawn(async move {
                     let claude = api::AppState::load().claude;
-                    api::generate_commit_message(&repos, amend, claude.connection, claude.provider, &claude.commit_message_instructions)
+                    api::generate_commit_message(&repos, amend, &claude.writer(api::WritingTask::CommitMessage), &claude.commit_message_instructions)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {

@@ -3,6 +3,7 @@
 
 use crate::access::{self, Explained as _};
 use crate::collapse::PanelHover;
+use super::session::Permit;
 use super::*;
 
 /// How wide the conversation and input get in agentic (wide) mode: narrower than the content
@@ -671,6 +672,7 @@ impl ClaudePanel {
         let row = waiting.next()?;
         let more = waiting.count();
         let request_id = row.pending_permission.as_ref()?.request_id.clone();
+        let always = row.pending_permission.as_ref()?.always.clone();
         let detail = SharedString::from(row.line.detail.clone());
         let is_file = row.line.is_file;
         let file_name = last_part(&row.line.detail).to_string();
@@ -698,11 +700,21 @@ impl ClaudePanel {
                 .child(div().flex_1().min_w_0().line_clamp(6).text_ellipsis().font_family(mono).child(detail))
         });
 
+        // what "Always allow" covers, as the agent's own rules say it; in sight when that is not just this command
+        let covers = always.join("\n");
+        let more_than_this = (!always.is_empty() && always != [rules::Rule { tool: row.name.clone(), content: Some(row.line.detail.clone()) }.to_string()])
+            .then(|| div().text_size(theme::font_small()).text_color(theme::muted()).line_clamp(4).child(format!("Always allow is for {}", always.join(", "))));
+        let always_request = request_id.clone();
+        let always = (!always.is_empty()).then(|| {
+            ui::button(SharedString::from(format!("claude-perm-always-{key}")), "Always allow", ui::ButtonKind::Secondary, false)
+                .explain(format!("In this workspace, from now on:\n{covers}\nRemove it in Settings, Permissions"))
+                .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, always_request.clone(), Permit::Always, cx)))
+        });
         let deny_request = request_id.clone();
         let deny = ui::button(SharedString::from(format!("claude-perm-deny-{key}")), "Deny", ui::ButtonKind::Secondary, false)
-            .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, deny_request.clone(), false, cx)));
+            .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, deny_request.clone(), Permit::Deny, cx)));
         let allow = ui::button(SharedString::from(format!("claude-perm-allow-{key}")), "Allow", ui::ButtonKind::Primary(accent), false)
-            .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, request_id.clone(), true, cx)));
+            .on_click(cx.listener(move |this, _, _, cx| this.respond_permission(key, request_id.clone(), Permit::Once, cx)));
 
         let card = v_flex()
             .flex_none()
@@ -716,7 +728,8 @@ impl ClaudePanel {
             .bg(theme::raised())
             .child(header)
             .children(action)
-            .child(h_flex().gap(px(8.)).child(div().flex_1()).child(deny).child(allow));
+            .children(more_than_this)
+            .child(h_flex().gap(px(8.)).child(div().flex_1()).child(deny).children(always).child(allow));
         Some(motion::enter(card, SharedString::from(format!("claude-perm-card-{key}")), item_rise(), cx))
     }
 

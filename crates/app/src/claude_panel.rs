@@ -73,6 +73,8 @@ use tandom_core::setup::{npm, readiness, setup_step, Npm, Readiness, SetupStep};
 use tandom_core::{dev_server, weblinks};
 
 use crate::theme::px;
+use tandom_core::{helpers, rules};
+
 use crate::claude_contract::{AgentTask, Capture, ClaudePanelEvent, PanelContext};
 use crate::image_view;
 use crate::{assets, file_icons, theme, ui};
@@ -1371,8 +1373,21 @@ impl ClaudePanel {
 
     fn options_for(&self, info: &SessionInfo) -> ClaudeOptions {
         let own = tandom_core::isolate::for_agent(&self.ctx.ticket_dir).unwrap_or_default();
-        let parts: Vec<&str> =
-            [self.settings.general_instructions.trim(), self.ctx.project_instructions.trim(), own.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+        let helpers = if info.provider.runs_claude_code() { helpers::list(&helpers::dir()) } else { Vec::new() };
+        let asked = helpers::instructions(&helpers, &self.settings.helpers, &self.ctx.workspace_key);
+        let rules = if info.provider.runs_claude_code() {
+            let workspace = self.ctx.workspace_key.as_str();
+            let off = helpers::denied(&helpers, &self.settings.helpers, workspace);
+            let mut deny = rules::deny("Agent", off.iter().map(String::as_str));
+            deny.extend(rules::deny("Skill", self.settings.skills_off.names(workspace)));
+            rules::Rules { allow: self.settings.allowed.get(workspace).cloned().unwrap_or_default(), deny }
+        } else {
+            rules::Rules::default()
+        };
+        let parts: Vec<&str> = [self.settings.general_instructions.trim(), self.ctx.project_instructions.trim(), own.as_str(), asked.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
         ClaudeOptions {
             provider: info.provider,
             model: info.model.clone(),
@@ -1393,6 +1408,7 @@ impl ClaudePanel {
                 let theirs = self.settings.mcp_servers.iter().filter(|s| s.enabled && !(serving && s.name == tandom_core::app_tools::SERVER_NAME));
                 theirs.cloned().chain(own).collect()
             },
+            rules,
         }
     }
 
@@ -1831,10 +1847,10 @@ impl ClaudePanel {
         cx.notify();
     }
 
-    /// Answers a tool's permission prompt ([`PendingPermission`]): `allow` lets it run, else
+    /// Answers a tool's permission prompt ([`PendingPermission`]): it runs, once or from now on, or
     /// Claude is told the user did not allow it. Does nothing if the row was already answered or
     /// is gone.
-    fn respond_permission(&mut self, key: u64, request_id: String, allow: bool, cx: &mut Context<Self>) {
+    fn respond_permission(&mut self, key: u64, request_id: String, permit: Permit, cx: &mut Context<Self>) {
         let Some(session) = self.session_mut(key) else {
             return;
         };
@@ -1851,11 +1867,15 @@ impl ClaudePanel {
         let Some(pending) = row.pending_permission.take() else {
             return;
         };
-        if !allow {
-            row.declined = true;
-        }
+        row.declined = permit == Permit::Deny;
         if let Some(claude) = &session.claude {
-            claude.respond_permission(&request_id, allow, &pending.input);
+            match permit {
+                Permit::Always => claude.always_allow(&request_id, &pending.input, &pending.always),
+                _ => claude.respond_permission(&request_id, permit == Permit::Once, &pending.input),
+            }
+        }
+        if permit == Permit::Always {
+            cx.emit(ClaudePanelEvent::AlwaysAllow { workspace: self.ctx.workspace_key.clone(), rules: pending.always });
         }
         cx.notify();
     }

@@ -12,8 +12,7 @@
 //! once it is installed: `jira_page.rs`), AI agents (which agent new sessions
 //! use, and per agent in `Provider::ALL` a card with its mark: its CLI's version with an Update
 //! button, sign-in and what a new session starts with; dev servers) with its subpages below it, shown and hidden with the chevron in its row: Instructions (sent along with
-//! every session's prompt, and the commit-message prompt) and Integrations (MCP servers,
-//! skills); and About. Every change is applied and saved at once by the shell
+//! every session's prompt, and the commit-message prompt), Helpers (`helpers_page.rs`: the user's own subagents), Skills (`skills_page.rs`), Permissions (`permissions_page.rs`) and Integrations (MCP servers); and About. Every change is applied and saved at once by the shell
 //! (`SettingsEvent`), so there is nothing to confirm: Escape or the cross closes the dialog.
 
 use std::path::PathBuf;
@@ -24,12 +23,15 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{FocusableExt as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, ColourTheme, McpServerConfig, Account, Forge, ModelChoice, Provider, Sound, UiSettings};
+use tandom_core::api::{self, ClaudeConnection, ClaudeSettings, ColourTheme, McpServerConfig, Account, Forge, ModelChoice, Provider, Sound, UiSettings, WritingTask};
 
 use crate::access::{self, Explained as _};
 use crate::theme::px;
 use crate::claude_panel::{logic, provider_mark};
 use crate::colour_picker::{ColourPicked, ColourPicker};
+use crate::helpers_page::{HelpersPage, HelpersPageEvent};
+use crate::permissions_page::{PermissionsPage, PermissionsPageEvent};
+use crate::skills_page::{SkillsPage, SkillsPageEvent};
 use crate::jira_page::{JiraPage, JiraPageEvent};
 use crate::keys_page::{KeysPage, KeysPageEvent};
 use crate::sign_in::{SignInEvent, SignInView};
@@ -41,7 +43,7 @@ pub enum SettingsEvent {
     /// Another projects folder was chosen (it exists): save it and look for workspaces there.
     ProjectsDir(PathBuf),
     /// A Claude setting changed: save it and pass it to every open Claude panel.
-    Claude(ClaudeSettings),
+    Claude(Box<ClaudeSettings>),
     /// The open workspace's instructions changed: save them (keyed by `root`) and pass them to
     /// every open panel of that workspace.
     ProjectInstructions { root: PathBuf, text: String },
@@ -95,12 +97,18 @@ enum Page {
     /// subpages follow it.
     Agents,
     Instructions,
+    /// The user's own subagents (`helpers_page.rs`).
+    Helpers,
+    /// The user's own skills (`skills_page.rs`).
+    Skills,
+    /// What Claude may do without asking (`permissions_page.rs`).
+    Permissions,
     Integrations,
     Updates,
 }
 
 impl Page {
-    const ALL: [Page; 11] = [
+    const ALL: [Page; 14] = [
         Page::Appearance,
         Page::Workspaces,
         Page::GitAccounts,
@@ -110,6 +118,9 @@ impl Page {
         Page::Jira,
         Page::Agents,
         Page::Instructions,
+        Page::Helpers,
+        Page::Skills,
+        Page::Permissions,
         Page::Integrations,
         Page::Updates,
     ];
@@ -117,7 +128,7 @@ impl Page {
     /// The page it sits under in the sidebar: listed below it while that one is unfolded.
     fn parent(self) -> Option<Page> {
         match self {
-            Page::Instructions | Page::Integrations => Some(Page::Agents),
+            Page::Instructions | Page::Helpers | Page::Skills | Page::Permissions | Page::Integrations => Some(Page::Agents),
             Page::Jira => Some(Page::Extensions),
             _ => None,
         }
@@ -161,6 +172,9 @@ impl Page {
             Page::Extensions => "Extensions",
             Page::Agents => "AI agents",
             Page::Instructions => "Instructions",
+            Page::Helpers => "Helpers",
+            Page::Skills => "Skills",
+            Page::Permissions => "Permissions",
             Page::Integrations => "Integrations",
             Page::Updates => "About",
         }
@@ -178,6 +192,9 @@ impl Page {
             Page::Extensions => "Your issue tracker, and password managers for the built-in browser.".into(),
             Page::Agents => "".into(),
             Page::Instructions => "Sent along with what you type.".into(),
+            Page::Helpers => "Agents with one job, that Claude asks for help. Call one yourself with @ in your message.".into(),
+            Page::Skills => "Ways of working that Claude follows when they fit. Call one yourself with / at the start of your message.".into(),
+            Page::Permissions => "What Claude Code may do without asking, per workspace.".into(),
             Page::Integrations => "Tools every session can use.".into(),
             Page::Updates => "".into(),
         }
@@ -194,7 +211,7 @@ impl Page {
             Page::Extensions => Some(assets::ICON_PUZZLE),
             Page::Agents => Some(assets::ICON_SPARKLES),
             Page::Updates => Some("icons/info.svg"),
-            Page::Jira | Page::Instructions | Page::Integrations => None,
+            Page::Jira | Page::Instructions | Page::Helpers | Page::Skills | Page::Permissions | Page::Integrations => None,
         }
     }
 
@@ -210,6 +227,9 @@ impl Page {
             Page::Extensions => "settings-page-extensions",
             Page::Agents => "settings-page-agents",
             Page::Instructions => "settings-page-instructions",
+            Page::Helpers => "settings-page-helpers",
+            Page::Skills => "settings-page-skills",
+            Page::Permissions => "settings-page-permissions",
             Page::Integrations => "settings-page-integrations",
             Page::Updates => "settings-page-updates",
         }
@@ -299,6 +319,11 @@ impl Page {
                 "Sleep",
                 "Lock screen",
                 "Battery",
+                "Models for writing",
+                "Commit messages",
+                "Haiku",
+                "Sonnet",
+                "Opus",
             ],
             Page::Instructions => &[
                 "General instructions",
@@ -309,7 +334,10 @@ impl Page {
                 "System prompt",
                 "CLAUDE.md",
             ],
-            Page::Integrations => &["MCP", "MCP servers", "Skills", "SKILL.md", "plugins", "tools"],
+            Page::Helpers => &["Subagents", "Agents", "Team", "Tester", "Reviewer", "Security check", "@"],
+            Page::Skills => &["SKILL.md", "Slash commands", "Way of working"],
+            Page::Permissions => &["Always allow", "Allowed commands", "Rules", "Ask first"],
+            Page::Integrations => &["MCP", "MCP servers", "plugins", "tools"],
             Page::Updates => &["Updates", "Check automatically", "Check now", "version", "GitHub", "Diagnostics", "log", "crash", "bug", "Report a problem", "issue", "Licences", "Third-party", "trademarks"],
         }
     }
@@ -387,9 +415,6 @@ pub struct SettingsDialog {
     commit_message_instructions: Entity<TextareaState>,
     mcp_rows: Vec<McpServerRow>,
     next_mcp_row: u64,
-    skills: Vec<api::SkillEntry>,
-    skills_error: Option<SharedString>,
-    new_skill_name: Entity<InputState>,
     /// Who is signed in on each of [`FORGES`]; `None` while that is asked. Asked when the page is
     /// first shown, as it runs the hosts' CLIs.
     git_accounts: [Option<Account>; 3],
@@ -405,6 +430,9 @@ pub struct SettingsDialog {
     #[cfg(target_os = "macos")]
     extensions: Entity<crate::extensions_page::ExtensionsPage>,
     jira: Entity<JiraPage>,
+    helpers: Entity<HelpersPage>,
+    skills: Entity<SkillsPage>,
+    permissions: Entity<PermissionsPage>,
     keys: Entity<KeysPage>,
     /// The sign-in to each of [`FORGES`].
     sign_ins: Vec<Entity<SignInView>>,
@@ -491,7 +519,6 @@ impl SettingsDialog {
             claude.commit_message_instructions.clone()
         };
         let commit_message_instructions = text_area("", &commit_default, window, cx);
-        let new_skill_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name of a new skill"));
         let sign_ins: Vec<Entity<SignInView>> = FORGES.into_iter().map(|forge| cx.new(|_| SignInView::new(forge))).collect();
         let mut subscriptions = vec![
             cx.subscribe_in(&dir_input, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -558,6 +585,23 @@ impl SettingsDialog {
                 cx.emit(SettingsEvent::WorkspaceJira(site.clone()));
             }
         }));
+        let open = workspace.as_ref().map(|(root, name, _)| (api::AppState::key(root), name.clone()));
+        let helpers = cx.new(|cx| HelpersPage::new(claude.helpers.clone(), open.clone(), window, cx));
+        subscriptions.push(cx.subscribe(&helpers, |this: &mut Self, _, event: &HelpersPageEvent, cx| match event {
+            HelpersPageEvent::Changed(helpers) => this.change_claude(|s| s.helpers = helpers.clone(), cx),
+        }));
+        let skills = cx.new(|cx| SkillsPage::new(claude.skills_off.clone(), open.clone(), window, cx));
+        subscriptions.push(cx.subscribe(&skills, |this: &mut Self, _, event: &SkillsPageEvent, cx| match event {
+            SkillsPageEvent::Changed(off) => this.change_claude(|s| s.skills_off = off.clone(), cx),
+        }));
+        let permissions = cx.new(|cx| PermissionsPage::new(claude.allowed.clone(), open, window, cx));
+        subscriptions.push(cx.subscribe(&permissions, |this: &mut Self, _, event: &PermissionsPageEvent, cx| match event {
+            PermissionsPageEvent::Changed(allowed) => this.change_claude(|s| s.allowed = allowed.clone(), cx),
+        }));
+        // drawn by this view
+        subscriptions.push(cx.observe(&helpers, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(&skills, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe(&permissions, |_, _, cx| cx.notify()));
         let keys = cx.new(|cx| KeysPage::new(settings.keys.clone(), window, cx));
         subscriptions.push(cx.subscribe(&keys, |this: &mut Self, _, event: &KeysPageEvent, cx| match event {
             KeysPageEvent::Changed(keys) => this.change(|s| s.keys = keys.clone(), cx),
@@ -595,9 +639,6 @@ impl SettingsDialog {
             commit_message_instructions,
             mcp_rows: Vec::new(),
             next_mcp_row: 0,
-            skills: Vec::new(),
-            skills_error: None,
-            new_skill_name,
             git_accounts: [None, None, None],
             git_asked: false,
             git_loading: None,
@@ -607,6 +648,9 @@ impl SettingsDialog {
             #[cfg(target_os = "macos")]
             extensions,
             jira,
+            helpers,
+            skills,
+            permissions,
             keys,
             sign_ins,
             _subscriptions: subscriptions,
@@ -614,13 +658,18 @@ impl SettingsDialog {
         for server in claude.mcp_servers {
             this.add_mcp_row(server, window, cx);
         }
-        this.reload_skills(window, cx);
         this.check_clis(cx);
         if this.page == Page::GitAccounts {
             this.load_git_accounts(cx);
         }
         if this.page == Page::Jira {
             this.jira.update(cx, |jira, cx| jira.shown(cx));
+        }
+        if this.page == Page::Helpers {
+            this.helpers.update(cx, |helpers, cx| helpers.shown(cx));
+        }
+        if this.page == Page::Skills {
+            this.skills.update(cx, |skills, cx| skills.shown(cx));
         }
         this
     }
@@ -863,6 +912,12 @@ impl SettingsDialog {
         if page == Page::Jira {
             self.jira.update(cx, |jira, cx| jira.shown(cx));
         }
+        if page == Page::Helpers {
+            self.helpers.update(cx, |helpers, cx| helpers.shown(cx));
+        }
+        if page == Page::Skills {
+            self.skills.update(cx, |skills, cx| skills.shown(cx));
+        }
         // the open page is always in sight
         if let Some(parent) = page.parent() {
             let unfolded = &mut cx.default_global::<Unfolded>().0;
@@ -872,6 +927,15 @@ impl SettingsDialog {
         }
         cx.set_global(LastPage(page));
         cx.notify();
+    }
+
+    /// Its row in the sidebar was clicked: the page, and its subpages below it. Only the chevron hides them.
+    fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        let unfolded = &mut cx.default_global::<Unfolded>().0;
+        if page.folds(self.settings.jira.installed) && !unfolded.contains(&page) {
+            unfolded.push(page);
+        }
+        self.select(page, cx);
     }
 
     /// Shows or hides the subpages of `page`. When the open page is one of them, `page` opens.
@@ -962,7 +1026,7 @@ impl SettingsDialog {
         let before = self.claude.clone();
         edit(&mut self.claude);
         if self.claude != before {
-            cx.emit(SettingsEvent::Claude(self.claude.clone()));
+            cx.emit(SettingsEvent::Claude(Box::new(self.claude.clone())));
             cx.notify();
         }
     }
@@ -1033,60 +1097,6 @@ impl SettingsDialog {
     fn sync_mcp_servers(&mut self, cx: &mut Context<Self>) {
         let servers: Vec<McpServerConfig> = self.mcp_rows.iter().map(|row| row.to_config(cx)).collect();
         self.change_claude(|s| s.mcp_servers = servers, cx);
-    }
-
-    // ----- skills ---------------------------------------------------------------------------
-
-    /// Reads `~/.claude/skills` again, off the UI thread.
-    fn reload_skills(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.skills_error = None;
-        cx.spawn_in(window, async move |this, cx| {
-            let skills = cx.background_spawn(async move { api::list_skills(&api::claude_skills_dir()) }).await;
-            this.update(cx, |this, cx| {
-                this.skills = skills;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Creates `~/.claude/skills/<slug>/SKILL.md` from the typed name and reloads the list.
-    fn create_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.new_skill_name.read(cx).value().trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_spawn(async move { api::write_new_skill(&api::claude_skills_dir(), &name) }).await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(()) => {
-                    this.new_skill_name.update(cx, |input, cx| input.set_value("", window, cx));
-                    this.reload_skills(window, cx);
-                }
-                Err(error) => {
-                    this.skills_error = Some(error.into());
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn delete_skill(&mut self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_spawn(async move { api::delete_skill(&dir) }).await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(()) => this.reload_skills(window, cx),
-                Err(error) => {
-                    this.skills_error = Some(error.into());
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
     }
 }
 
@@ -1326,7 +1336,7 @@ impl SettingsDialog {
                                     })),
                             )
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| this.select(page, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_page(page, cx)))
                         .into_any_element()
                 })
                 .collect()
@@ -1404,6 +1414,15 @@ impl SettingsDialog {
             Page::Extensions => self.render_extensions(cx),
             Page::Agents => self.render_agents(cx),
             Page::Instructions => self.render_instructions(cx),
+            Page::Helpers => {
+                let claude = self.claude.writer(WritingTask::Helper);
+                self.helpers.update(cx, |helpers, cx| helpers.view(claude, cx))
+            }
+            Page::Skills => {
+                let claude = self.claude.writer(WritingTask::Skill);
+                self.skills.update(cx, |skills, cx| skills.view(claude, cx))
+            }
+            Page::Permissions => self.permissions.update(cx, |permissions, cx| permissions.view(cx)),
             Page::Integrations => self.render_integrations(cx),
             Page::Updates => self.render_updates(cx),
         };
@@ -2081,7 +2100,39 @@ impl SettingsDialog {
                 cx,
             )],
         ));
+        // Another agent writes the commit messages with its own model; helpers and skills are always Claude's.
+        let commit = match self.claude.provider.runs_claude_code() {
+            true => "When you click Write the message in the commit panel.",
+            false => "Used when new sessions start with Claude. Your agent now uses its own model.",
+        };
+        cards.push(card(
+            "Models for writing",
+            &self.query,
+            accent,
+            vec![
+                self.writing_model("settings-model-commit", WritingTask::CommitMessage, "Commit messages", commit, cx),
+                self.writing_model("settings-model-helper", WritingTask::Helper, "New helpers", "When you let Claude write a helper for you.", cx),
+                self.writing_model("settings-model-skill", WritingTask::Skill, "New skills", "When you let Claude write a skill for you.", cx),
+            ],
+        ));
         cards
+    }
+
+    /// A row that picks the Claude model for one writing task.
+    fn writing_model(&self, id: &'static str, task: WritingTask, title: &'static str, text: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        const MODELS: [(&str, &str); 3] = [("haiku", "Haiku"), ("sonnet", "Sonnet"), ("opus", "Opus")];
+        let now = self.claude.writer(task).model;
+        let label = MODELS.iter().find(|(id, _)| *id == now).map_or_else(|| now.clone(), |(_, label)| label.to_string());
+        let view = cx.entity();
+        let choice = picker(id, title, label).dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+            MODELS.into_iter().fold(menu, |menu, (id, label)| {
+                let label = if id == task.usual_model() { format!("{label} (default)") } else { label.to_string() };
+                menu.item(PopupMenuItem::new(label).checked(now == id).on_click(window.listener_for(&view, move |this: &mut SettingsDialog, _, _, cx| {
+                    this.change_claude(|s| s.set_writing_model(task, id), cx)
+                })))
+            })
+        });
+        self.row(title, text, choice, cx)
     }
 
     /// The options below an agent's row: how it signs in and what a new session of it starts with.
@@ -2342,9 +2393,7 @@ impl SettingsDialog {
         ]
     }
 
-    /// MCP servers (sent in every Claude session's `--mcp-config`, and as Codex's `-c
-    /// mcp_servers.*` overrides) and Claude Code skills (read and written directly under
-    /// `~/.claude/skills`; Codex has no skills equivalent, so that card only affects Claude).
+    /// MCP servers, sent in every Claude session's `--mcp-config`, and as Codex's `-c mcp_servers.*` overrides.
     fn render_integrations(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let mcp_rows: Vec<AnyElement> = self
             .mcp_rows
@@ -2382,54 +2431,7 @@ impl SettingsDialog {
         let add = ui::button_with_icon("settings-mcp-add", assets::ICON_PLUS, "Add server", ui::ButtonKind::Secondary)
             .on_click(cx.listener(|this, _, window, cx| this.add_mcp_row(McpServerConfig { enabled: true, ..Default::default() }, window, cx)));
 
-        let mut skill_rows: Vec<AnyElement> = self
-            .skills
-            .iter()
-            .enumerate()
-            .map(|(ix, skill)| {
-                let remove_dir = skill.dir.clone();
-                let open_dir = skill.dir.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(skill.name.clone()))
-                            .child(hint(skill.description.clone(), theme::muted())),
-                    )
-                    .child(
-                        ui::ghost_button(ui::eid("settings-skill-open", ix), "Open folder")
-                            .on_click(move |_, _, cx| cx.reveal_path(&open_dir)),
-                    )
-                    .child(
-                        ui::icon_button(ui::eid("settings-skill-delete", ix), assets::ICON_TRASH, false).aria_label(format!("Delete {}", skill.name))
-                            .on_click(cx.listener(move |this, _, window, cx| this.delete_skill(remove_dir.clone(), window, cx))),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        if let Some(error) = &self.skills_error {
-            skill_rows.push(div().px(px(14.)).py(px(10.)).child(hint(error.clone(), theme::red_text())).into_any_element());
-        }
-        let create = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(div().w(px(240.)).child(Input::new(&self.new_skill_name).bg(theme::input_bg()).id("settings-skill-name").aria_label("Name of the skill").h(px(30.)).text_size(theme::font_size())))
-            .child(
-                ui::button("settings-skill-create", "Create skill", ui::ButtonKind::Secondary, false)
-                    .on_click(cx.listener(|this, _, window, cx| this.create_skill(window, cx))),
-            );
-
-        vec![titled("MCP servers", mcp_rows).child(div().flex().child(add)), titled("Skills", skill_rows).child(create)]
+        vec![titled("MCP servers", mcp_rows).child(div().flex().child(add))]
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2552,8 +2554,10 @@ mod tests {
         assert_eq!(found("herd"), vec![Page::Workspaces]);
         assert_eq!(found("model"), vec![Page::Agents]);
         assert_eq!(found("openai"), vec![Page::Agents]);
-        assert_eq!(found("commit message"), vec![Page::Instructions]);
-        assert_eq!(found("skill"), vec![Page::Integrations]);
+        assert_eq!(found("commit message"), vec![Page::Agents, Page::Instructions]);
+        assert_eq!(found("skill"), vec![Page::Skills]);
+        assert_eq!(found("always allow"), vec![Page::Permissions]);
+        assert_eq!(found("subagent"), vec![Page::Helpers]);
         assert_eq!(found("version"), vec![Page::Agents, Page::Updates]);
         assert!(found("nothing like this").is_empty());
     }

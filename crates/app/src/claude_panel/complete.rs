@@ -1,5 +1,5 @@
-//! The popup above the input that completes the word being typed: a file, folder or subagent
-//! after an `@`, a skill or command after a `/` that starts the prompt (subagents and commands:
+//! The popup above the input that completes the word being typed: a helper (subagent), file or folder
+//! after an `@`, the helpers first, a skill or command after a `/` that starts the prompt (subagents and commands:
 //! Claude Code only; see "Slash commands" in `tandom_core::claude`). Up and Down choose, Enter or
 //! Tab puts the choice in the prompt (Tab goes into a folder), Escape closes the popup until
 //! another word is started. The panel's own commands ([`PanelCommand`]) are carried out at once.
@@ -18,7 +18,7 @@ use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api;
-use tandom_core::search;
+use tandom_core::{helpers, search};
 
 use super::logic::{self, CompletionKind, PanelCommand, Trigger};
 use super::render::popover_surface;
@@ -97,6 +97,10 @@ impl Row {
             into: (hit.is_dir && !path.contains(char::is_whitespace)).then(|| format!("@{path}")),
             action: None,
         }
+    }
+
+    fn is_agent(&self) -> bool {
+        matches!(self.icon, Some(RowIcon::Glyph(assets::ICON_SPARKLES)))
     }
 
     fn agent(agent: api::AgentEntry) -> Row {
@@ -201,8 +205,10 @@ impl ClaudePanel {
             &self.commands_found,
             &open.trigger.query,
         );
+        let workspace = &self.ctx.workspace_key;
         open.rows = matching
             .into_iter()
+            .filter(|command| self.settings.skills_off.is_on(&command.name, workspace))
             .map(|command| {
                 let action = PanelCommand::named(&command.name);
                 Row {
@@ -326,12 +332,11 @@ impl ClaudePanel {
             }
             let flag = cancel.clone();
             let typed = query.clone();
-            let mut rows = cx
+            let (mut rows, own) = cx
                 .background_spawn(async move {
-                    search::complete_path(&ticket_dir, &roots, &typed, FILE_LIMIT, &flag)
-                        .iter()
-                        .map(|hit| Row::path(hit, &ticket_dir))
-                        .collect::<Vec<_>>()
+                    let files = search::complete_path(&ticket_dir, &roots, &typed, FILE_LIMIT, &flag);
+                    let rows = files.iter().map(|hit| Row::path(hit, &ticket_dir)).collect::<Vec<_>>();
+                    (rows, if claude { helpers::list(&helpers::dir()) } else { Vec::new() })
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
@@ -340,10 +345,9 @@ impl ClaudePanel {
                     return;
                 }
                 if claude {
-                    let agents = logic::matching_agents(&this.catalog.agents, &query).into_iter().map(Row::agent);
-                    // named: above the files; nothing typed yet: below them
-                    let at = if query.is_empty() { rows.len() } else { 0 };
-                    rows.splice(at..at, agents);
+                    let off = helpers::denied(&own, &this.settings.helpers, &this.ctx.workspace_key);
+                    let agents = logic::offered_agents(helpers::entries(&own), &this.catalog.agents, &off);
+                    rows.splice(0..0, logic::matching_agents(&agents, &query).into_iter().map(Row::agent));
                 }
                 let Some(open) = &mut this.completion else {
                     return;
@@ -483,10 +487,9 @@ impl ClaudePanel {
         }
         let rows = open.rows.iter().enumerate().map(|(ix, row)| {
             let selected = ix == open.selected;
-            // the subagents under a title of their own; in one child with the first of them, as
-            // the list scrolls to a row by its place
-            let agent = |row: &Row| matches!(row.icon, Some(RowIcon::Glyph(assets::ICON_SPARKLES)));
-            let title = (ix > 0 && agent(row) && !agent(&open.rows[ix - 1])).then(|| ui::menu_title("Agents"));
+            // the files under a title of their own, below the helpers; in one child with the first
+            // of them, as the list scrolls to a row by its place
+            let title = (ix > 0 && !row.is_agent() && open.rows[ix - 1].is_agent()).then(|| ui::menu_title("Files"));
             let line = ui::menu_row(("claude-complete-row", ix), selected)
                 .in_list()
                 .role(Role::ListBoxOption)
@@ -537,12 +540,13 @@ impl ClaudePanel {
             note("No file matches").into_any_element()
         };
         let title = match open.rows.first() {
-            Some(first) if files && matches!(first.icon, Some(RowIcon::Glyph(assets::ICON_SPARKLES))) => "Agents",
+            Some(first) if files && first.is_agent() => "Helpers",
             _ if files => "Files",
             _ => "Commands",
         };
-        let keys = (files && !open.rows.is_empty()).then(|| {
-            div().px(px(10.)).pt(px(8.)).pb(px(4.)).text_size(theme::font_small()).text_color(theme::muted()).child("↩ adds the path    ⇥ opens a folder")
+        let keys = open.rows.get(open.selected).filter(|_| files).map(|row| {
+            let keys = if row.is_agent() { "↩ asks this helper" } else { "↩ adds the path    ⇥ opens a folder" };
+            div().px(px(10.)).pt(px(8.)).pb(px(4.)).text_size(theme::font_small()).text_color(theme::muted()).child(keys)
         });
         let said = match open.rows.get(open.selected) {
             Some(row) => format!("{} {}, {} of {}", row.name, row.detail, open.selected + 1, open.rows.len()),

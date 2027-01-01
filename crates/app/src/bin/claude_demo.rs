@@ -94,6 +94,7 @@ impl Demo {
                         .collect();
                     format!("SessionsChanged active={active:?} {}", list.join(" "))
                 }
+                ClaudePanelEvent::AlwaysAllow { rules, .. } => format!("AlwaysAllow {rules:?}"),
                 ClaudePanelEvent::FilesTouched => "FilesTouched".to_string(),
                 ClaudePanelEvent::TurnFinished { session, session_title, provider, ok, stopped, seconds, attention, tasks_running } => {
                     format!(
@@ -214,6 +215,7 @@ fn main() {
         sessions,
         settings,
         project_instructions: String::new(),
+        workspace_key: String::new(),
     };
 
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx: &mut App| {

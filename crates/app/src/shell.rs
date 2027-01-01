@@ -877,6 +877,7 @@ impl Shell {
                     active_session: self.state.active_session_for(&dir),
                     settings: self.state.claude.clone(),
                     project_instructions: self.state.project_instructions_for(ws_root).to_string(),
+                    workspace_key: AppState::key(ws_root),
                 },
                 window,
                 cx,
@@ -1441,6 +1442,11 @@ impl Shell {
                 };
                 self.save_state(cx);
             }
+            ClaudePanelEvent::AlwaysAllow { workspace, rules } => {
+                let mut settings = self.state.claude.clone();
+                settings.allow(workspace, rules);
+                self.set_claude_settings(settings, cx);
+            }
             ClaudePanelEvent::FilesTouched => {
                 // A commit Claude made reaches the logs through refresh_git.
                 self.refresh_changed_files_of(dir, window, cx, &[]);
@@ -1862,6 +1868,10 @@ impl Shell {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // before the saved settings are read it would hold the defaults, and a change there save those
+        if !self.loaded {
+            return;
+        }
         self.menu = None;
         let (settings, claude) = (self.state.ui.clone(), self.state.claude.clone());
         let (dir, count) = (self.projects_dir.clone(), self.workspaces.len());
@@ -1882,7 +1892,7 @@ impl Shell {
         self.dialog_subscription = Some(cx.subscribe_in(&dialog, window, |this, _, event: &SettingsEvent, window, cx| match event {
             SettingsEvent::Ui(settings) => this.set_ui_settings(settings.clone(), window, cx),
             SettingsEvent::ProjectsDir(dir) => this.set_projects_dir(dir.clone(), window, cx),
-            SettingsEvent::Claude(settings) => this.set_claude_settings(settings.clone(), cx),
+            SettingsEvent::Claude(settings) => this.set_claude_settings((**settings).clone(), cx),
             SettingsEvent::ProjectInstructions { root, text } => this.set_project_instructions(root.clone(), text.clone(), cx),
             SettingsEvent::UpdateCli { provider, command, version } => this.update_cli(*provider, command.clone(), version.clone(), window, cx),
             SettingsEvent::UninstallCli { provider, command, program } => this.confirm_uninstall_cli(*provider, command.clone(), program.clone(), window, cx),

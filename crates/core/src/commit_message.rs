@@ -34,6 +34,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::agent::{ClaudeEvent, Provider};
 use crate::state::ClaudeConnection;
 use crate::{claude, env, git, proc};
@@ -76,18 +78,12 @@ pub struct RepoChanges {
     pub paths: Vec<String>,
 }
 
-/// Writes a commit message for `repos` with `provider`'s CLI on the PATH. With `amend` the
+/// Writes a commit message for `repos` with the CLI of `by` on the PATH. With `amend` the
 /// message is for the last commit with the ticked changes added to it. `system_prompt`: the
 /// stored instructions, or empty to use the built-in [`SYSTEM_PROMPT`].
-pub fn generate(
-    repos: &[RepoChanges],
-    amend: bool,
-    connection: ClaudeConnection,
-    provider: Provider,
-    system_prompt: &str,
-) -> Result<String, String> {
-    let program = provider.find_program().ok_or_else(|| provider.not_found())?;
-    generate_with(&program, &[], repos, amend, connection, provider, system_prompt)
+pub fn generate(repos: &[RepoChanges], amend: bool, by: &Writer, system_prompt: &str) -> Result<String, String> {
+    let program = by.provider.find_program().ok_or_else(|| by.provider.not_found())?;
+    generate_with(&program, &[], repos, amend, by, system_prompt)
 }
 
 /// [`generate`] with the CLI at `program`, started with `pre_args` before the CLI's own
@@ -97,10 +93,10 @@ pub fn generate_with(
     pre_args: &[OsString],
     repos: &[RepoChanges],
     amend: bool,
-    connection: ClaudeConnection,
-    provider: Provider,
+    by: &Writer,
     system_prompt: &str,
 ) -> Result<String, String> {
+    let provider = by.provider;
     let repos: Vec<&RepoChanges> = repos.iter().filter(|r| !r.paths.is_empty()).collect();
     let Some(first) = repos.first() else {
         return Err(if amend { "Tick the files to add to the commit first." } else { "Tick the files to commit first." }.into());
@@ -109,7 +105,7 @@ pub fn generate_with(
     let system_prompt = if system_prompt.trim().is_empty() { SYSTEM_PROMPT } else { system_prompt };
     match provider {
         Provider::Claude | Provider::DeepSeek => {
-            let out = run_cli(program, pre_args, &first.dir, &prompt, provider, connection, system_prompt)?;
+            let out = run_cli(program, pre_args, &first.dir, &prompt, provider, by.connection, system_prompt, &by.model)?;
             parse_output(&out)
         }
         Provider::Codex => run_codex_cli(program, pre_args, &first.dir, &prompt, system_prompt),
@@ -222,7 +218,7 @@ fn truncate(text: &mut String, max: usize, note: &str) {
 }
 
 /// The CLI's arguments after `pre_args`.
-fn cli_args(system_prompt: &str) -> Vec<OsString> {
+fn cli_args(system_prompt: &str, model: &str) -> Vec<OsString> {
     [
         "-p",
         "--output-format",
@@ -232,7 +228,7 @@ fn cli_args(system_prompt: &str) -> Vec<OsString> {
         "",
         "--strict-mcp-config",
         "--model",
-        MODEL,
+        model,
         "--system-prompt",
         system_prompt,
     ]
@@ -241,7 +237,47 @@ fn cli_args(system_prompt: &str) -> Vec<OsString> {
     .collect()
 }
 
+/// What Claude writes outside the conversations. Each has its own model, see `ClaudeSettings::writer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WritingTask {
+    CommitMessage,
+    Helper,
+    Skill,
+}
+
+impl WritingTask {
+    /// Its model until the user picks another. The text of a helper or a skill steers every later
+    /// run, so that is not the smallest.
+    pub fn usual_model(self) -> &'static str {
+        match self {
+            WritingTask::CommitMessage => MODEL,
+            WritingTask::Helper | WritingTask::Skill => "sonnet",
+        }
+    }
+}
+
+/// Who does a [`WritingTask`].
+#[derive(Debug, Clone)]
+pub struct Writer {
+    pub provider: Provider,
+    pub connection: ClaudeConnection,
+    /// Claude Code only; the other agents use their own.
+    pub model: String,
+}
+
+impl Writer {
+    /// *blocking*. One question to Claude: no tools, no session saved.
+    pub(crate) fn ask(&self, system_prompt: &str, prompt: &str) -> Result<String, String> {
+        let provider = if self.provider.runs_claude_code() { self.provider } else { Provider::Claude };
+        let program = provider.find_program().ok_or_else(|| provider.not_found())?;
+        let out = run_cli(&program, &[], &std::env::temp_dir(), prompt, provider, self.connection, system_prompt, &self.model)?;
+        parse_output(&out)
+    }
+}
+
 /// Runs the CLI in `cwd` with `prompt` on stdin; its stdout on a clean exit.
+#[allow(clippy::too_many_arguments)]
 fn run_cli(
     program: &Path,
     pre_args: &[OsString],
@@ -250,10 +286,11 @@ fn run_cli(
     provider: Provider,
     connection: ClaudeConnection,
     system_prompt: &str,
+    model: &str,
 ) -> Result<String, String> {
     let mut cmd = env::command(program);
     cmd.args(pre_args)
-        .args(cli_args(system_prompt))
+        .args(cli_args(system_prompt, model))
         .current_dir(cwd);
     claude::apply_account(&mut cmd, provider, connection)?;
     let done = proc::run(cmd, Some(prompt.as_bytes().to_vec()), TIMEOUT).map_err(|e| format!("Could not start Claude: {e}"))?;
@@ -469,7 +506,7 @@ mod tests {
 
     #[test]
     fn nothing_ticked_is_refused() {
-        let err = generate_with(Path::new("/nonexistent"), &[], &[], false, ClaudeConnection::Login, Provider::Claude, "").unwrap_err();
+        let err = generate_with(Path::new("/nonexistent"), &[], &[], false, &Writer { provider: Provider::Claude, connection: ClaudeConnection::Login, model: MODEL.into() }, "").unwrap_err();
         assert_eq!(err, "Tick the files to commit first.");
     }
 
@@ -494,8 +531,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
             &[script.into()],
             &[changes(&dir, &["a.txt"])],
             false,
-            ClaudeConnection::Login,
-            Provider::Claude,
+            &Writer { provider: Provider::Claude, connection: ClaudeConnection::Login, model: MODEL.into() },
             "",
         )
         .unwrap();
@@ -522,8 +558,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
             &[script.into()],
             &[changes(&dir, &["a.txt"])],
             false,
-            ClaudeConnection::Login,
-            Provider::Claude,
+            &Writer { provider: Provider::Claude, connection: ClaudeConnection::Login, model: MODEL.into() },
             "Always mention llamas.",
         )
         .unwrap();
@@ -541,8 +576,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
             &[script.into()],
             &[changes(&dir, &["a.txt"])],
             false,
-            ClaudeConnection::Login,
-            Provider::Claude,
+            &Writer { provider: Provider::Claude, connection: ClaudeConnection::Login, model: MODEL.into() },
             "",
         )
         .unwrap_err();
@@ -572,8 +606,7 @@ printf '%s\n' '{"type":"turn.completed"}'
             &[script.into()],
             &[changes(&dir, &["a.txt"])],
             false,
-            ClaudeConnection::Login,
-            Provider::Codex,
+            &Writer { provider: Provider::Codex, connection: ClaudeConnection::Login, model: MODEL.into() },
             "",
         )
         .unwrap();
@@ -597,8 +630,7 @@ printf '%s\n' '{"type":"turn.failed","error":{"message":"not logged in"}}'
             &[script.into()],
             &[changes(&dir, &["a.txt"])],
             false,
-            ClaudeConnection::Login,
-            Provider::Codex,
+            &Writer { provider: Provider::Codex, connection: ClaudeConnection::Login, model: MODEL.into() },
             "",
         )
         .unwrap_err();

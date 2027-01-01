@@ -1398,6 +1398,7 @@ impl Shared {
                             tool_name: known.name,
                             summary: known.summary,
                             input: known.input,
+                            always: Vec::new(),
                         });
                     }
                 }

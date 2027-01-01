@@ -260,7 +260,8 @@ pub enum ClaudeEvent {
     /// `codex` module docs) and never asks.
     /// `tool_use_id` is the id of the call it is about ([`ClaudeEvent::ToolUse`]): of calls made
     /// side by side any may be the one that asks.
-    PermissionRequest { request_id: String, tool_use_id: Option<String>, tool_name: String, summary: String, input: Value },
+    /// `always`: the rules that would allow it from now on ([`crate::rules`]); empty when there are none to offer.
+    PermissionRequest { request_id: String, tool_use_id: Option<String>, tool_name: String, summary: String, input: Value, always: Vec<String> },
     /// Claude asks the user questions (its `AskUserQuestion` tool, which arrives as a
     /// `can_use_tool` request like [`PermissionRequest`](ClaudeEvent::PermissionRequest)) and
     /// waits for the answers. Answer with [`ClaudeSession::answer_questions`]; `input` is the
@@ -415,6 +416,8 @@ pub struct ClaudeOptions {
     pub system_prompt_addition: Option<String>,
     /// MCP servers to add to the session, already filtered to the enabled ones.
     pub mcp_servers: Vec<McpServerConfig>,
+    /// What it may do without asking, and which helpers and skills it may not use; Claude Code only.
+    pub rules: crate::rules::Rules,
 }
 
 /// One entry of the permissions picker.
@@ -777,6 +780,14 @@ impl ClaudeSession {
     /// A no-op for Codex, which never sends a `PermissionRequest`.
     pub fn respond_permission(&self, request_id: &str, allow: bool, input: &Value) {
         each!(self, session => session.respond_permission(request_id, allow, input))
+    }
+
+    /// Allows the call, and what `rules` say for the rest of the session. Only Claude Code offers them.
+    pub fn always_allow(&self, request_id: &str, input: &Value, rules: &[String]) {
+        match &self.inner {
+            SessionInner::Claude(session) => session.always_allow(request_id, input, rules),
+            _ => self.respond_permission(request_id, true, input),
+        }
     }
 
     /// Answers a [`ClaudeEvent::Questions`]: `Some(answers)` gives Claude one answer per

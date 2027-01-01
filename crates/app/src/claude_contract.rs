@@ -85,6 +85,8 @@ pub struct PanelContext {
     /// [`ClaudeSettings::general_instructions`]; empty when the workspace has none (or this is a
     /// plain folder, which has no workspace of its own).
     pub project_instructions: String,
+    /// [`tandom_core::api::AppState::key`] of the workspace's root: which helpers are off is kept under it.
+    pub workspace_key: String,
 }
 
 /// What the panel tells the shell.
@@ -95,6 +97,8 @@ pub enum ClaudePanelEvent {
         sessions: Vec<SessionInfo>,
         active: Option<usize>,
     },
+    /// "Always allow" was clicked: keep these rules for the workspace ([`tandom_core::rules`]).
+    AlwaysAllow { workspace: String, rules: Vec<String> },
     /// Claude finished a turn that used tools: files and git state may have changed, refresh them.
     FilesTouched,
     /// A turn ended (answer complete, error, or stopped by the user). The shell uses it for the

@@ -8010,7 +8010,7 @@ dependencies = [
 
 [[package]]
 name = "tandom"
-version = "1.2.62"
+version = "1.2.63"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8042,7 +8042,7 @@ dependencies = [
 
 [[package]]
 name = "tandom_core"
-version = "1.2.62"
+version = "1.2.63"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -8063,7 +8063,7 @@ dependencies = [
 
 [[package]]
 name = "tandom_whisper"
-version = "1.2.62"
+version = "1.2.63"
 dependencies = [
  "serde",
  "serde_json",

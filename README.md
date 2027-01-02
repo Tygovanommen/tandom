@@ -45,6 +45,10 @@ browser tab lists the pages you opened in the project before, so its site and CM
 opens over your work, and goes on when you close it. It knows what you have open in Tandom and can open or
 make workspaces and worktrees for you, but it only looks in a project when you mention one.
 
+**Talk.** On a Mac you can dictate a prompt: click the microphone next to Send, or press ⇧⌘D. The text appears while you talk, also
+when you mix languages. Your voice is turned into text on your own Mac. When you stop, Claude takes out the "uh"s and fixes misheard words;
+one click shows what you really said, and nothing is sent until you send it.
+
 **Review.** Go through the changes side by side, leave out what does not belong, and commit. A
 branches popup, a log and a three-way merge are built in. *Checks* runs the tests of each repo, looks at
 the page in the browser tab, and can add the results to your pull requests. Cmd+click a name to go to its
@@ -141,6 +145,9 @@ also when they run in Docker.
   is named, whether the issue moves to in progress, and whether it moves to in review when you open the
   pull requests. Git's credential helper keeps the token (the
   Keychain on a Mac).
+- **Dictation needs one download** of 574 MB, which Tandom offers the first time. *Settings → Dictation* removes it again, and has the
+  microphone with a test, your languages, and names it should know. Cleaning up sends the text, never the sound, to Claude; a switch
+  there turns that off.
 - **Checks never start by themselves**, because a test suite can empty a database. The command is
   guessed; change it in the Checks tab, or as `check` per repo in `.workspace.json`.
 - **Finish deletes the worktree's folder.** It refuses while there is uncommitted work, and your
@@ -160,7 +167,7 @@ You need a current stable Rust ([rustup.rs](https://rustup.rs)).
 
 ### macOS
 
-Also needs the Xcode command line tools (`xcode-select --install`).
+Also needs the Xcode command line tools (`xcode-select --install`) and CMake (`brew install cmake`).
 
 ```bash
 git clone https://github.com/Tygovanommen/tandom.git
@@ -172,7 +179,7 @@ open /Applications/Tandom.app
 ```
 
 To update later: `git pull`, then the last four commands again. To try it without installing:
-`cargo run --release -p tandom --bin tandom`.
+`cargo run --release -p tandom --bin tandom`. Dictation needs a real app: `scripts/dev-macos.sh`.
 
 ### Linux
 
@@ -184,7 +191,8 @@ Builds and runs, but there is no packaged release. The system packages are liste
 Bug reports and pull requests are welcome. For anything bigger than a small fix, please open an
 issue first to talk about the approach.
 
-`crates/core` holds all logic (git, worktrees, the CLIs, search) and has no GUI code; `crates/app` is
+`crates/core` holds all logic (git, worktrees, the CLIs, search) and has no GUI code; `crates/whisper` turns speech
+into text for dictation (macOS only); `crates/app` is
 the interface, built on [gpui-kit](https://github.com/longbridge/gpui-kit). Read
 [docs/GPUI_NOTES.md](docs/GPUI_NOTES.md) before changing the interface. These must pass:
 
@@ -203,7 +211,9 @@ File icons from [Symbols](https://github.com/miguelsolorio/vscode-symbols) by Mi
 Folder and interface icons from [Lucide](https://lucide.dev) (ISC, bundled with gpui-kit). Fonts:
 [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) (OFL).
 Icons of the coding agents from [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT). Jira's logo from
-[Atlaskit](https://www.npmjs.com/package/@atlaskit/logo) (Apache 2.0). Their
+[Atlaskit](https://www.npmjs.com/package/@atlaskit/logo) (Apache 2.0). Dictation uses
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp), and downloads OpenAI's [Whisper](https://github.com/openai/whisper) and
+[Silero VAD](https://github.com/snakers4/silero-vad) (all MIT). Their
 licences are next to the files in `crates/app/assets/`. The packaged app holds these and the licences of
 all libraries: *Settings → About → Third-party licences*.
 

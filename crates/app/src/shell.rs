@@ -383,6 +383,9 @@ pub struct Shell {
     hovered_card: Option<u64>,
     /// macOS: a press on the empty part of the title bar that may become a window drag.
     title_drag: bool,
+    /// The recording in the title bar: its worktree, its session and how many seconds it says.
+    #[cfg(target_os = "macos")]
+    talking_shown: Option<(PathBuf, u64, u64)>,
     /// Agentic mode: a file of Claude's Changes card was opened, so the editor shows next to the
     /// conversation while a diff tab is open. Cleared when agentic mode is switched.
     agentic_review: bool,
@@ -575,6 +578,8 @@ impl Shell {
             cli_offered: HashMap::new(),
             hovered_card: None,
             title_drag: false,
+            #[cfg(target_os = "macos")]
+            talking_shown: None,
             agentic_review: false,
             vcs: vcs::VcsState::default(),
             pulls: pulls::PullsState::default(),
@@ -938,6 +943,8 @@ impl Shell {
                 let dir = dir.clone();
                 move |this, _, cx| {
                     this.update_awake(cx);
+                    #[cfg(target_os = "macos")]
+                    this.talking_changed(cx);
                     let hidden = this.active.as_deref() != Some(dir.as_path());
                     // (the button of Chats shows whether they work)
                     if hidden && (this.is_chats(&dir) || this.state.agentic_mode || this.background_tasks_changed(cx)) {
@@ -1456,6 +1463,19 @@ impl Shell {
                 let mut settings = self.state.claude.clone();
                 settings.allow(workspace, rules);
                 self.set_claude_settings(settings, cx);
+            }
+            #[cfg(target_os = "macos")]
+            ClaudePanelEvent::Microphone(name) => {
+                let mut settings = self.state.claude.clone();
+                settings.dictation.microphone = name.clone();
+                self.set_claude_settings(settings, cx);
+            }
+            #[cfg(target_os = "macos")]
+            ClaudePanelEvent::DictationSettings => {
+                self.open_settings(window, cx);
+                if let Some(dialog) = self.settings_dialog.as_ref().and_then(WeakEntity::upgrade) {
+                    dialog.update(cx, |dialog, cx| dialog.show_dictation(cx));
+                }
             }
             ClaudePanelEvent::FilesTouched => {
                 // A commit Claude made reaches the logs through refresh_git.
@@ -2834,6 +2854,40 @@ impl Shell {
         };
         if !editor.update(cx, |editor, cx| editor.point_at_element(window, cx)) {
             window.push_notification(Notification::info("Open a page in a browser tab first, then point at an element of it.").closes_after(SHORT), cx);
+        }
+    }
+
+    /// The key of dictating: in Chats when that is open, else in the conversation of the worktree.
+    #[cfg(target_os = "macos")]
+    pub fn dictate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let view = if self.chats.open { self.views.get(&self.chats.dir) } else { self.active_view() };
+        let Some(panel) = view.map(|view| view.claude.clone()) else { return };
+        if !self.chats.open && self.claude_hidden() {
+            self.toggle_claude_panel(window, cx);
+        }
+        panel.update(cx, |panel, cx| panel.toggle_dictation(window, cx));
+    }
+
+    /// The recording that runs where the user does not see it, with its worktree: in another session, in another worktree, or in a
+    /// hidden panel.
+    #[cfg(target_os = "macos")]
+    fn talking_elsewhere(&self, cx: &App) -> Option<(PathBuf, crate::claude_panel::Talking)> {
+        let (dir, view, talking) = self.views.iter().find_map(|(dir, view)| Some((dir, view, view.claude.read(cx).talking()?)))?;
+        let shown = if self.chats.open { self.is_chats(dir) } else { self.active.as_deref() == Some(dir.as_path()) && !self.claude_hidden() };
+        let in_view = shown && view.claude.read(cx).active_session_key() == Some(talking.session);
+        (!in_view).then(|| (dir.clone(), talking))
+    }
+
+    /// A panel drew its recording: the title bar follows, once a second.
+    #[cfg(target_os = "macos")]
+    fn talking_changed(&mut self, cx: &mut Context<Self>) {
+        let now = self.talking_elsewhere(cx).map(|(dir, talking)| (dir, talking.session, talking.seconds));
+        if now != self.talking_shown {
+            self.talking_shown = now;
+            cx.notify();
         }
     }
 

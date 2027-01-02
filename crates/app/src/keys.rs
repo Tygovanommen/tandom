@@ -104,6 +104,8 @@ macro_rules! command {
 pub static COMMANDS: &[Command] = &[
     command!("General", App, "save", "Save", [main_mod!("s")], crate::Save),
     command!("General", App, "new-chat", "New chat", [main_mod!("shift-n")], crate::NewChat),
+    #[cfg(target_os = "macos")]
+    command!("General", App, "dictate", "Dictate a prompt, or stop", ["cmd-shift-d"], crate::Dictate),
     command!("General", App, "new-file", "New file", [main_mod!("n")], crate::NewFile),
     #[cfg(target_os = "macos")]
     command!("General", App, "new-browser-tab", "New browser tab", ["cmd-shift-b"], crate::NewBrowserTab),
@@ -474,8 +476,12 @@ fn bind(cx: &mut App) {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    let dictate = hint("dictate", cx);
     cx.clear_key_bindings();
     cx.bind_keys(bindings);
+    #[cfg(target_os = "macos")]
+    cx.set_global(crate::dictation::Key(dictate));
     // The menu bar shows the keys of the moment it is made.
     crate::set_menus(cx);
 }

@@ -1,0 +1,15 @@
+[package]
+name = "tandom_whisper"
+description = "Dictation for Tandom: Whisper, and the process it runs in. macOS only, empty elsewhere."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+# whisper.cpp itself. Building it needs CMake; its settings are in .cargo/config.toml.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs-sys = { version = "0.15", features = ["metal"] }

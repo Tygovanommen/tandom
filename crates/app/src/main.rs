@@ -23,6 +23,10 @@ mod colour_picker;
 mod commit_panel;
 mod conflicts_dialog;
 mod diagnostics;
+#[cfg(target_os = "macos")]
+mod dictation;
+#[cfg(target_os = "macos")]
+mod dictation_page;
 mod diff_view;
 mod editor_pane;
 mod file_icons;
@@ -116,6 +120,7 @@ actions!(
         NewFile,
         NewBrowserTab,
         PointAtElement,
+        Dictate,
         ZoomInterfaceIn,
         ZoomInterfaceOut,
         ZoomInterfaceReset
@@ -232,6 +237,11 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == tandom_core::app_tools::BRIDGE_ARG) {
         std::process::exit(tandom_core::app_tools::run_bridge());
     }
+    // Started by Tandom itself, to turn speech into text (`dictation.rs`).
+    #[cfg(target_os = "macos")]
+    if let Some(code) = dictation::as_process(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     // Before anything reads the state: settings saved under the old name are moved over.
     tandom_core::api::AppState::move_old_folder();
     tandom_core::api::restore_claude_models();
@@ -276,6 +286,8 @@ fn main() {
         cx.on_action(|_: &NewFile, cx| with_shell(cx, |shell, window, cx| shell.new_file(window, cx)));
         cx.on_action(|_: &NewBrowserTab, cx| with_shell(cx, |shell, window, cx| shell.new_browser_tab(window, cx)));
         #[cfg(target_os = "macos")]
+        #[cfg(target_os = "macos")]
+        cx.on_action(|_: &Dictate, cx| with_shell(cx, |shell, window, cx| shell.dictate(window, cx)));
         cx.on_action(|_: &PointAtElement, cx| with_shell(cx, |shell, window, cx| shell.point_at_element(window, cx)));
         cx.on_action(|_: &ZoomInterfaceIn, cx| with_shell(cx, |shell, window, cx| shell.zoom_ui(Some(true), window, cx)));
         cx.on_action(|_: &ZoomInterfaceOut, cx| with_shell(cx, |shell, window, cx| shell.zoom_ui(Some(false), window, cx)));

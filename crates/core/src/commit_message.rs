@@ -244,6 +244,8 @@ pub enum WritingTask {
     CommitMessage,
     Helper,
     Skill,
+    /// Repairing what was dictated ([`crate::dictation`]).
+    Dictation,
 }
 
 impl WritingTask {
@@ -253,6 +255,8 @@ impl WritingTask {
         match self {
             WritingTask::CommitMessage => MODEL,
             WritingTask::Helper | WritingTask::Skill => "sonnet",
+            // Haiku left most of what was misheard as it was, and was hardly faster
+            WritingTask::Dictation => "sonnet",
         }
     }
 }

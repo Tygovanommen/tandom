@@ -26,6 +26,7 @@ can refine earlier ones. Do not guess GPUI APIs from memory: they change often. 
 `gpui_platform_apple` and `gpui_platform_macos` come from `vendor/`, with two changes that keep the app
 from standing still: while macOS has no drawing buffer free, and when an input method does not answer a click. `vendor/README.md` says what to do with it
 when GPUI is updated.
+Bugs of GPUI and gpui-kit that are left in: `docs/KNOWN_ISSUES.md`.
 
 The fallback (`gpui` + `gpui-component` by git rev) was not needed. `Cargo.lock` is committed-ready
 and pins all 896 packages; do not run `cargo update`.
@@ -1392,3 +1393,21 @@ Rule: nothing may look or act differently for who uses the mouse. `access.rs` ho
   the visible ones, except behind a dialog.
 - **Looking at the tree**: with `WS_DEBUG_INJECT` (debug build, macOS) a line `a11y<TAB><file>`
   writes the elements at the top and the whole tree as JSON.
+
+## Dictation
+
+macOS only. `dictation.rs` owns the microphone and a second process of Tandom itself (`--dictation`, `crates/whisper`) that holds the
+speech model; `claude_panel/dictate.rs` is the interface in the prompt, `dictation_page.rs` the one in Settings.
+
+- **The words being said are in the input**, not below it: a draft is real text, dimmed with `set_decorations`, and the next one takes its
+  place. The input moves that range along when the user types around it. The whole recording is one undo group (`begin_undo_group`), and
+  the clean-up after it a step of its own, so each way out of a recording must go through `end_writing`.
+- **Red means that the microphone is on**, and nothing else does: the border, the dot, the tab of the session, and the pill in the title
+  bar when that session is not in view (`Shell::talking_elsewhere`). Before and after that the input has its usual colour.
+
+- **The microphone needs an app bundle.** macOS ends a program that asks for it without `NSMicrophoneUsageDescription`, and a binary
+  started from a terminal counts as the app that terminal is in. `cargo run` therefore shows a message instead of asking. To try the real
+  microphone: `scripts/dev-macos.sh`, which builds the debug version, wraps it in an app and opens that.
+- **Without a microphone**: `TANDOM_DICTATION_SOUND=<file>` plays a file of raw `f32` samples at 16 kHz as if it were said. Works with
+  `cargo run` and the driver, and asks for no permission.
+- **The model** is in `dictation/` in the state folder. With a temporary `HOME`, copy it there (`cp -c`) instead of downloading it again.

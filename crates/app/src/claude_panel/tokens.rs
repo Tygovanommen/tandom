@@ -25,6 +25,8 @@ pub fn tab_scroll_step() -> Pixels { px(120.) }
 /// Below this width of the row under the input the pickers there drop their details; below
 /// [`composer_narrow()`] effort and permissions show only their icon.
 pub fn composer_roomy() -> Pixels { px(430.) }
+/// From this width how full the context is has its bar too, next to the percentage.
+pub fn composer_metered() -> Pixels { px(390.) }
 pub fn composer_narrow() -> Pixels { px(330.) }
 
 /// Hover and press colours (point 10 of round 2: 120 ms ease).

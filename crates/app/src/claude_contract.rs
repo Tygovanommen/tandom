@@ -103,6 +103,12 @@ pub enum ClaudePanelEvent {
     },
     /// "Always allow" was clicked: keep these rules for the workspace ([`tandom_core::rules`]).
     AlwaysAllow { workspace: String, rules: Vec<String> },
+    /// Another microphone was chosen for dictating; `None` is the one the Mac uses. Saved with the settings.
+    #[cfg(target_os = "macos")]
+    Microphone(Option<String>),
+    /// Settings, at Dictation.
+    #[cfg(target_os = "macos")]
+    DictationSettings,
     /// Claude finished a turn that used tools: files and git state may have changed, refresh them.
     FilesTouched,
     /// A turn ended (answer complete, error, or stopped by the user). The shell uses it for the

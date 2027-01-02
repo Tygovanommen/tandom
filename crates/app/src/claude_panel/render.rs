@@ -245,10 +245,17 @@ impl ClaudePanel {
                 ui::Status::Failed => Some(format!("{name} stopped with an error")),
                 ui::Status::Idle => None,
             };
+            #[cfg(target_os = "macos")]
+            let (state_tip, shape) = match self.hears(key) {
+                true => (Some("The microphone is on".to_string()), h_flex().size(px(12.)).justify_center().child(dictate::red_dot()).into_any_element()),
+                false => (state_tip, ui::status(state, px(12.)).into_any_element()),
+            };
+            #[cfg(not(target_os = "macos"))]
+            let shape = ui::status(state, px(12.));
             let mark = div()
                 .id(("claude-tab-mark", key as usize))
                 .flex_none()
-                .child(ui::status(state, px(12.)))
+                .child(shape)
                 .when_some(state_tip.clone(), |mark, text| mark.explain(text));
             tabs.push(
                 ui::fade_on(tab, group.clone(), rest, rest)
@@ -422,6 +429,27 @@ impl ClaudePanel {
             .child(history)
     }
 
+    /// Ends the turn that runs in session `key`.
+    fn render_stop(&self, key: u64, cx: &mut Context<Self>) -> AnyElement {
+        let stop = h_flex()
+            .id("claude-stop")
+            .flex_none()
+            .h(control_size())
+            .px_3()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(theme::font_size())
+            .text_color(theme::text())
+            .font_weight(FontWeight::MEDIUM);
+        ui::fade_on(stop, "claude-stop", hex(CONTROL_BG), hex(CONTROL_PRESSED))
+            .pressed(theme::border_popover())
+            .child(div().size(px(8.)).rounded(px(2.)).bg(theme::red_text()))
+            .child("Stop")
+            .on_click(cx.listener(move |this, _, _, cx| this.stop(key, cx)))
+            .into_any_element()
+    }
+
     /// An invisible element that keeps [`ClaudePanel::composer_width`] up to date: the row under
     /// the input is measured after layout, and the panel renders again when that changed what
     /// the pickers can show.
@@ -430,7 +458,7 @@ impl ClaudePanel {
         let view = cx.entity_id();
         canvas(
             move |bounds, _, cx| {
-                let tier = |w: Pixels| (w == px(0.) || w >= composer_roomy(), w < composer_narrow());
+                let tier = |w: Pixels| (w == px(0.) || w >= composer_roomy(), w < composer_metered(), w < composer_narrow());
                 let before = width.replace(bounds.size.width);
                 if tier(before) != tier(bounds.size.width) {
                     // after this frame: a notify while drawing is lost
@@ -763,6 +791,8 @@ impl ClaudePanel {
         let blank = session.items.is_empty() && !session.running;
         let focused = session.input.read(cx).focus_handle(cx).is_focused(window);
         let placeholder = input_placeholder(session.info.provider, !blank, session.running, self.ctx.chat);
+        #[cfg(target_os = "macos")]
+        let placeholder = self.dictation_placeholder(key, placeholder, !blank && !session.running, cx);
         if session.placeholder != placeholder {
             session.input.update(cx, |input, cx| input.set_placeholder(placeholder.clone(), window, cx));
             self.sessions[self.active].placeholder = placeholder;
@@ -1148,7 +1178,8 @@ impl ClaudePanel {
         );
 
         // -- how full the context is
-        let usage = self.render_usage(session, roomy, cx);
+        // (Queue and Stop need the room of the bar)
+        let usage = self.render_usage(session, roomy || (!session.running && width >= composer_metered()), cx);
 
         let limit = self.render_limit(session, cx);
         let queue = self.render_queue(session, accent, cx);
@@ -1164,22 +1195,7 @@ impl ClaudePanel {
                 .on_click(cx.listener(move |this, _, window, cx| this.send(key, window, cx)))
         });
         let action = if session.running {
-            let stop = h_flex()
-                .id("claude-stop")
-                .flex_none()
-                .h(control_size())
-                .px_3()
-                .gap(px(6.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_size(theme::font_size())
-                .text_color(theme::text())
-                .font_weight(FontWeight::MEDIUM);
-            ui::fade_on(stop, "claude-stop", hex(CONTROL_BG), hex(CONTROL_PRESSED)).pressed(theme::border_popover())
-            .child(div().size(px(8.)).rounded(px(2.)).bg(theme::red_text()))
-            .child("Stop")
-            .on_click(cx.listener(move |this, _, _, cx| this.stop(key, cx)))
-            .into_any_element()
+            self.render_stop(key, cx)
         } else {
             // One button for both states, so it eases between them: dim and inert with nothing
             // to send, the accent once there is text or a file.
@@ -1226,6 +1242,20 @@ impl ClaudePanel {
         let paste_view = cx.entity().downgrade();
         let (menu_view, menu_input) = (paste_view.clone(), session.input.clone());
 
+        #[cfg(target_os = "macos")]
+        let (dictate, said, talking) = {
+            // an agent that works can be stopped while the user talks
+            let stop = session.running.then(|| self.render_stop(key, cx));
+            (Some(self.render_dictate_button(cx)), self.render_dictation(key, accent, cx), self.render_dictation_bar(key, stop, cx))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (dictate, said, talking): (Option<AnyElement>, Option<AnyElement>, Option<AnyElement>) = (None, None, None);
+        // the border and its glow: red while the microphone is on, whatever has the keyboard
+        #[cfg(target_os = "macos")]
+        let lit = if self.hears(key) { Some(theme::red()) } else { focused.then_some(accent) };
+        #[cfg(not(target_os = "macos"))]
+        let lit = focused.then_some(accent);
+
         let completion = self.render_completion(key, cx);
         // The popup of `@` files and `/` commands sees the input's keys first; a key it has no
         // use for goes on to the input.
@@ -1250,7 +1280,13 @@ impl ClaudePanel {
                 }
             }))
             .capture_action(cx.listener(move |this, _: &input::IndentInline, window, cx| tab(this, window, cx)))
-            .capture_action(cx.listener(move |this, _: &input::Escape, window, cx| escape(this, window, cx)))
+            .capture_action(cx.listener(move |this, _: &input::Escape, window, cx| {
+                #[cfg(target_os = "macos")]
+                if this.drop_dictation(window, cx) {
+                    return cx.stop_propagation();
+                }
+                escape(this, window, cx)
+            }))
             // The cursor leaves the word: draw again, so that the popup goes.
             .capture_action(cx.listener(|this, _: &input::MoveLeft, _, cx| this.completion_moved(cx)))
             .capture_action(cx.listener(|this, _: &input::MoveRight, _, cx| this.completion_moved(cx)))
@@ -1279,9 +1315,9 @@ impl ClaudePanel {
                 _ => 10.,
             }))
             .border_1()
-            .border_color(if focused { accent } else { theme::border_input() })
-            .when(focused, |card| {
-                card.shadow(vec![BoxShadow { color: accent.opacity(0.16), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(3.), inset: false }])
+            .border_color(lit.unwrap_or(theme::border_input()))
+            .when_some(lit, |card, lit| {
+                card.shadow(vec![BoxShadow { color: lit.opacity(0.16), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(3.), inset: false }])
             })
             .rounded(px(10.))
             .bg(theme::input_bg())
@@ -1319,7 +1355,8 @@ impl ClaudePanel {
                         menu
                     })),
             )
-            .child(
+            .children(said)
+            .child(talking.unwrap_or_else(|| {
                 h_flex()
                     .relative()
                     .min_w_0()
@@ -1336,9 +1373,11 @@ impl ClaudePanel {
                     .child(div().flex_1().min_w(px(4.)))
                     .children(usage)
                     .children(queue_button)
+                    .children(dictate)
                     .child(action)
-                    .child(self.measure_composer(cx)),
-            );
+                    .child(self.measure_composer(cx))
+                    .into_any_element()
+            }));
         match (todos, limit, queue, questions, permission) {
             (None, None, None, None, None) => card.into_any_element(),
             // only the questions card gives way when the panel is too low for all of these
@@ -1586,7 +1625,7 @@ impl ClaudePanel {
     pub(super) fn render_usage(
         &self,
         session: &Session,
-        roomy: bool,
+        metered: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         // Codex does not report it
@@ -1600,7 +1639,7 @@ impl ClaudePanel {
         };
         let button = ghost("claude-usage", control_size(), self.usage_open)
             .gap(px(6.))
-            .when(roomy, |button| button.children(fraction.map(|f| meter(f, px(26.)).flex_none())))
+            .when(metered, |button| button.children(fraction.map(|f| meter(f, px(26.)).flex_none())))
             .child(div().flex_none().text_color(level_color(fraction.unwrap_or(0.), theme::muted())).child(text))
             .when(!self.usage_open, |button| button.explain(format!("Context: {line}")))
             .into_any_element();

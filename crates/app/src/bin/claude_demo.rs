@@ -36,6 +36,10 @@ mod collapse;
 #[path = "../claude_panel.rs"]
 #[allow(dead_code, unused_imports)]
 mod claude_panel;
+#[cfg(target_os = "macos")]
+#[path = "../dictation.rs"]
+#[allow(dead_code)]
+mod dictation;
 #[path = "../image_view.rs"]
 #[allow(dead_code)]
 mod image_view;
@@ -98,6 +102,10 @@ impl Demo {
                     format!("SessionsChanged active={active:?} {}", list.join(" "))
                 }
                 ClaudePanelEvent::AlwaysAllow { rules, .. } => format!("AlwaysAllow {rules:?}"),
+                #[cfg(target_os = "macos")]
+                ClaudePanelEvent::Microphone(name) => format!("Microphone {name:?}"),
+                #[cfg(target_os = "macos")]
+                ClaudePanelEvent::DictationSettings => "DictationSettings".into(),
                 ClaudePanelEvent::FilesTouched => "FilesTouched".to_string(),
                 ClaudePanelEvent::TurnFinished { session, session_title, provider, ok, stopped, seconds, attention, tasks_running } => {
                     format!(
@@ -184,6 +192,10 @@ impl Render for Demo {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = dictation::as_process(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     let dir = std::env::var_os("WS_DEMO_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())

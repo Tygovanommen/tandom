@@ -370,6 +370,9 @@ pub struct ClaudeSettings {
     /// The Claude model the user picked for a writing task; the others have their [`WritingTask::usual_model`].
     #[serde(deserialize_with = "lenient")]
     pub writing_models: BTreeMap<WritingTask, String>,
+    /// Settings → Dictation.
+    #[serde(deserialize_with = "lenient")]
+    pub dictation: crate::dictation::DictationSettings,
 }
 
 /// One MCP server configured from Settings. Passed to Claude via `--mcp-config` (a JSON string in
@@ -527,6 +530,7 @@ impl Default for ClaudeSettings {
             skills_off: Default::default(),
             allowed: BTreeMap::new(),
             writing_models: BTreeMap::new(),
+            dictation: Default::default(),
         }
     }
 }

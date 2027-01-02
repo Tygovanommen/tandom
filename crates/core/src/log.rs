@@ -199,7 +199,7 @@ fn os_version() -> Option<String> {
 /// version, the system, which tools were found, and the end of the log. It ends up in a public
 /// issue, so the home folder is shown as `~` (it holds the user name); the paths of the user's
 /// projects below it stay, and the first line asks to check them before posting.
-pub fn diagnostics() -> String {
+pub fn diagnostics(whisper: &str) -> String {
     // where each agent's CLI is and its version: the panel reads what it prints, and that
     // changes between versions
     let cli = |provider| crate::cli::describe(&crate::cli::installed(provider));
@@ -211,9 +211,10 @@ pub fn diagnostics() -> String {
     let last_crash = fs::read_to_string(dir().join(LAST_CRASH_FILE)).ok();
     let agents: String = crate::agent::Provider::ALL.into_iter().filter(|p| *p != crate::agent::Provider::DeepSeek).map(|p| format!("{} CLI: {}\n", p.name(), cli(p))).collect();
     let mut out = format!(
-        "(Check this for project or client names you do not want public before you post it.)\n\nTandom {}\nSystem: {}\nGit: {git_version}\n{agents}Log: {}\n",
+        "(Check this for project or client names you do not want public before you post it.)\n\nTandom {}\nSystem: {}\nGit: {git_version}\n{agents}Dictation: whisper.cpp {whisper}, speech model {}\nLog: {}\n",
         crate::update::CURRENT,
         platform(),
+        if crate::dictation::models().is_some() { "downloaded" } else { "not downloaded" },
         file().display(),
     );
     if let Some(crash) = last_crash {

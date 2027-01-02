@@ -149,7 +149,10 @@ impl Shell {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(theme::gap())
+                            .gap(theme::gap());
+                        #[cfg(target_os = "macos")]
+                        let right = right.children(self.render_talking(cx));
+                        let right = right
                             .children(self.render_background_tasks(cx))
                             .children(self.render_limits(cx))
                             .child(self.render_chats_button(cx));
@@ -172,6 +175,54 @@ impl Shell {
                         })
                     }),
             )
+    }
+
+    /// The microphone is on in a session that is not in view: a click goes there, Done ends it.
+    #[cfg(target_os = "macos")]
+    fn render_talking(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (dir, talking) = self.talking_elsewhere(cx)?;
+        let (panel, session) = (self.views.get(&dir)?.claude.clone(), talking.session);
+        let show = ui::clickable("title-talking")
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap(px(7.))
+            .cursor_pointer()
+            .aria_label(format!("The microphone is on in {}", talking.title))
+            .child(crate::claude_panel::red_dot())
+            .child(div().flex_none().font_family(theme::MONO_FONT).child(crate::claude_panel::clock(talking.seconds)))
+            .child(div().max_w(px(180.)).truncate().text_color(theme::text_soft()).child(talking.title))
+            .explain("The microphone is on here. Click to go there")
+            .on_click(cx.listener(move |this, _, window, cx| this.show_claude_session(&dir, session, window, cx)));
+        let done = ui::fade("title-talking-done", theme::text(), theme::text().opacity(0.88))
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(20.))
+            .px(px(8.))
+            .rounded(theme::radius_row())
+            .cursor_pointer()
+            .text_color(theme::input_bg())
+            .font_weight(FontWeight::MEDIUM)
+            .child("Done")
+            .explain("Stop and keep the text")
+            .on_click(move |_, _, cx| panel.update(cx, |panel, cx| panel.finish_dictation(cx)));
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .h(px(28.))
+                .pl(px(10.))
+                .pr(px(4.))
+                .rounded(theme::radius())
+                .border_1()
+                .border_color(theme::red())
+                .text_size(theme::font_small())
+                .child(show)
+                .child(done),
+        )
     }
 
     /// PhpStorm's VCS widget: the branch with the incoming (blue) and outgoing (green) arrows

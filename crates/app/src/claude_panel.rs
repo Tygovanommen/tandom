@@ -15,6 +15,9 @@
 mod agents;
 #[path = "claude_panel/complete.rs"]
 mod complete;
+#[cfg(target_os = "macos")]
+#[path = "claude_panel/dictate.rs"]
+mod dictate;
 #[path = "claude_panel/logic.rs"]
 pub(crate) mod logic;
 #[path = "claude_panel/motion.rs"]
@@ -83,6 +86,8 @@ use history::HistoryList;
 use logic::{HistoryRow, ToolKind, ToolLine, NEW_SESSION_TITLE};
 use tokens::*;
 use render::*;
+#[cfg(target_os = "macos")]
+pub(crate) use dictate::{clock, microphone_choices, progress_bar, red_dot, Talking};
 pub(crate) use transcript::line_counts;
 pub(crate) use render::{limit_rings, limit_rows, meter, provider_mark, provider_mark_path, CLAUDE_MARK};
 use session::*;
@@ -329,6 +334,9 @@ pub struct ClaudePanel {
     catalog_read: Option<Instant>,
     /// Undo or Redo is putting files back.
     restoring: bool,
+    /// Talking instead of typing.
+    #[cfg(target_os = "macos")]
+    dictate: dictate::Dictate,
 }
 
 impl EventEmitter<ClaudePanelEvent> for ClaudePanel {}
@@ -395,6 +403,8 @@ impl ClaudePanel {
             catalog: api::Catalog::default(),
             catalog_read: None,
             restoring: false,
+            #[cfg(target_os = "macos")]
+            dictate: Default::default(),
             ctx,
         };
         for info in panel.ctx.sessions.clone() {
@@ -652,7 +662,7 @@ impl ClaudePanel {
                 continue;
             };
             let key = session.key;
-            session.input.update(cx, |input, cx| input.set_value(draft.input.text, window, cx));
+            put_back(&session.input, draft.input.text, window, cx);
             session.attachments = attached(draft.input.attachments);
             for prompt in draft.queue {
                 let pending = attached(prompt.attachments);
@@ -1004,6 +1014,8 @@ impl ClaudePanel {
                 // the Send button lights up once there is text
                 InputEvent::Change => {
                     this.update_completion(key, window, cx);
+                    #[cfg(target_os = "macos")]
+                    this.dictation_typed(key, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -1501,6 +1513,10 @@ impl ClaudePanel {
         let Some(ix) = self.sessions.iter().position(|session| session.key == key) else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if self.enter_ends_dictation(key, cx) {
+            return;
+        }
         let text = self.sessions[ix].input.read(cx).value().trim().to_string();
         if text.is_empty() && self.sessions[ix].attachments.is_empty() {
             return;
@@ -1755,7 +1771,7 @@ impl ClaudePanel {
             // nothing was sent yet: the prompt goes back into the input
             let input_is_empty = session.input.read(cx).value().trim().is_empty() && session.attachments.is_empty();
             if let Some((text, pending)) = session.unsent.take().filter(|_| input_is_empty) {
-                session.input.update(cx, |input, cx| input.set_value(text, window, cx));
+                put_back(&session.input, text, window, cx);
                 session.attachments = pending;
                 if session.items.len() == session.turn_first_item + 1 {
                     session.items.pop();
@@ -1887,7 +1903,7 @@ impl ClaudePanel {
         };
         let input_is_empty = session.input.read(cx).value().trim().is_empty() && session.attachments.is_empty();
         if let Some((text, pending)) = session.unsent.take().filter(|_| input_is_empty) {
-            session.input.update(cx, |input, cx| input.set_value(text, window, cx));
+            put_back(&session.input, text, window, cx);
             session.attachments = pending;
             if matches!(session.items.last(), Some(Item::User { .. }))
                 && session.items.len() == session.turn_first_item + 1
@@ -2178,7 +2194,7 @@ impl ClaudePanel {
         let mut session = self.make_session(info, window, cx);
         session.attachments = attachments;
         if !draft.is_empty() {
-            session.input.update(cx, |input, cx| input.set_value(draft, window, cx));
+            put_back(&session.input, draft, window, cx);
         }
         self.sessions.push(session);
         self.select(self.sessions.len() - 1, window, cx);
@@ -2376,6 +2392,15 @@ enum Pick {
     Effort(Option<String>),
     /// Only the provider: its defaults from the settings.
     Defaults,
+}
+
+/// Puts a prompt (back) in an empty input; typing and dictating go on at its end.
+fn put_back(input: &Entity<TextareaState>, text: String, window: &mut Window, cx: &mut Context<ClaudePanel>) {
+    let end = text.len();
+    input.update(cx, |input, cx| {
+        input.set_value(text, window, cx);
+        input.set_selected_range(end..end, cx);
+    });
 }
 
 fn file_name(path: &Path) -> SharedString {

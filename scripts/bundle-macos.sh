@@ -38,6 +38,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <dict>
     <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
   </dict>
+  <!-- Without this text macOS ends Tandom when it asks for the microphone. -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>To write down what you say when you dictate a prompt. The sound stays on this Mac.</string>
   <!-- Tandom uses none of these itself. macOS asks in its name for what the agents and terminal
        commands it started do, such as a search through the whole home folder. -->
   <key>NSAppleMusicUsageDescription</key>

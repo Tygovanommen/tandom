@@ -64,7 +64,8 @@ def crates():
     tree = run("cargo", "tree", "--locked", "-p", "tandom", "-e", "normal", "--target", host, "--prefix", "none", "-f", "{p}")
     used = {tuple(line.split()[:2]) for line in tree.splitlines() if line.strip()}
     meta = json.loads(run("cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", host))
-    found = [p for p in meta["packages"] if p["source"] and (p["name"], "v" + p["version"]) in used]
+    vendor = os.path.join(ROOT, "vendor") + os.sep  # changed copies of crates, which have no source
+    found = [p for p in meta["packages"] if (p["source"] or p["manifest_path"].startswith(vendor)) and (p["name"], "v" + p["version"]) in used]
     return sorted(found, key=lambda p: (p["name"], p["version"]))
 
 

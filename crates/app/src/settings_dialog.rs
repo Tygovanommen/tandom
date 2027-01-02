@@ -104,11 +104,13 @@ enum Page {
     /// What Claude may do without asking (`permissions_page.rs`).
     Permissions,
     Integrations,
+    /// Talking instead of typing (`dictation_page.rs`); macOS only.
+    Dictation,
     Updates,
 }
 
 impl Page {
-    const ALL: [Page; 14] = [
+    const ALL: [Page; 15] = [
         Page::Appearance,
         Page::Workspaces,
         Page::GitAccounts,
@@ -122,6 +124,7 @@ impl Page {
         Page::Skills,
         Page::Permissions,
         Page::Integrations,
+        Page::Dictation,
         Page::Updates,
     ];
 
@@ -138,7 +141,7 @@ impl Page {
     /// one of them once it is installed; before that its words find Extensions.
     fn listed(query: &str, jira: bool) -> Vec<Page> {
         let found = |page: Page| query.is_empty() || page.matches(query) || (page == Page::Extensions && !jira && Page::Jira.matches(query));
-        Page::ALL.into_iter().filter(|&page| (page != Page::Jira || jira) && found(page)).collect()
+        Page::ALL.into_iter().filter(|&page| (page != Page::Jira || jira) && (page != Page::Dictation || cfg!(target_os = "macos")) && found(page)).collect()
     }
 
     /// The rows of the sidebar: every page, with subpages only under an unfolded one. A search
@@ -176,6 +179,7 @@ impl Page {
             Page::Skills => "Skills",
             Page::Permissions => "Permissions",
             Page::Integrations => "Integrations",
+            Page::Dictation => "Dictation",
             Page::Updates => "About",
         }
     }
@@ -196,6 +200,7 @@ impl Page {
             Page::Skills => "Ways of working that Claude follows when they fit. Call one yourself with / at the start of your message.".into(),
             Page::Permissions => "What Claude Code may do without asking, per workspace.".into(),
             Page::Integrations => "Tools every session can use.".into(),
+            Page::Dictation => "Talk instead of type, with the microphone button under your prompt.".into(),
             Page::Updates => "".into(),
         }
     }
@@ -210,6 +215,7 @@ impl Page {
             Page::Notifications => Some("icons/bell.svg"),
             Page::Extensions => Some(assets::ICON_PUZZLE),
             Page::Agents => Some(assets::ICON_SPARKLES),
+            Page::Dictation => Some(assets::ICON_MIC),
             Page::Updates => Some("icons/info.svg"),
             Page::Jira | Page::Instructions | Page::Helpers | Page::Skills | Page::Permissions | Page::Integrations => None,
         }
@@ -231,6 +237,7 @@ impl Page {
             Page::Skills => "settings-page-skills",
             Page::Permissions => "settings-page-permissions",
             Page::Integrations => "settings-page-integrations",
+            Page::Dictation => "settings-page-dictation",
             Page::Updates => "settings-page-updates",
         }
     }
@@ -338,6 +345,7 @@ impl Page {
             Page::Skills => &["SKILL.md", "Slash commands", "Way of working"],
             Page::Permissions => &["Always allow", "Allowed commands", "Rules", "Ask first"],
             Page::Integrations => &["MCP", "MCP servers", "plugins", "tools"],
+            Page::Dictation => &["Microphone", "Voice", "Speech", "Talk", "Whisper", "Languages", "Dutch", "English", "Names and terms", "Clean up", "Headset", "Webcam"],
             Page::Updates => &["Updates", "Check automatically", "Check now", "version", "GitHub", "Diagnostics", "log", "crash", "bug", "Report a problem", "issue", "Licences", "Third-party", "trademarks"],
         }
     }
@@ -433,6 +441,8 @@ pub struct SettingsDialog {
     helpers: Entity<HelpersPage>,
     skills: Entity<SkillsPage>,
     permissions: Entity<PermissionsPage>,
+    #[cfg(target_os = "macos")]
+    dictation: Entity<crate::dictation_page::DictationPage>,
     keys: Entity<KeysPage>,
     /// The sign-in to each of [`FORGES`].
     sign_ins: Vec<Entity<SignInView>>,
@@ -598,7 +608,15 @@ impl SettingsDialog {
         subscriptions.push(cx.subscribe(&permissions, |this: &mut Self, _, event: &PermissionsPageEvent, cx| match event {
             PermissionsPageEvent::Changed(allowed) => this.change_claude(|s| s.allowed = allowed.clone(), cx),
         }));
+        #[cfg(target_os = "macos")]
+        let dictation = cx.new(|cx| crate::dictation_page::DictationPage::new(claude.dictation.clone(), window, cx));
+        #[cfg(target_os = "macos")]
+        subscriptions.push(cx.subscribe(&dictation, |this: &mut Self, _, event: &crate::dictation_page::DictationPageEvent, cx| match event {
+            crate::dictation_page::DictationPageEvent::Changed(now) => this.change_claude(|s| s.dictation = tandom_core::dictation::DictationSettings { clean_up: s.dictation.clean_up, ..now.clone() }, cx),
+        }));
         // drawn by this view
+        #[cfg(target_os = "macos")]
+        subscriptions.push(cx.observe(&dictation, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&helpers, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&skills, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&permissions, |_, _, cx| cx.notify()));
@@ -651,6 +669,8 @@ impl SettingsDialog {
             helpers,
             skills,
             permissions,
+            #[cfg(target_os = "macos")]
+            dictation,
             keys,
             sign_ins,
             _subscriptions: subscriptions,
@@ -900,6 +920,11 @@ impl SettingsDialog {
         self.select(Page::Jira, cx);
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn show_dictation(&mut self, cx: &mut Context<Self>) {
+        self.select(Page::Dictation, cx);
+    }
+
     fn select(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
             self.scroll = ScrollHandle::new();
@@ -918,6 +943,8 @@ impl SettingsDialog {
         if page == Page::Skills {
             self.skills.update(cx, |skills, cx| skills.shown(cx));
         }
+        #[cfg(target_os = "macos")]
+        self.dictation.update(cx, |dictation, cx| if page == Page::Dictation { dictation.shown(cx) } else { dictation.hidden() });
         // the open page is always in sight
         if let Some(parent) = page.parent() {
             let unfolded = &mut cx.default_global::<Unfolded>().0;
@@ -1421,6 +1448,7 @@ impl SettingsDialog {
             }
             Page::Permissions => self.permissions.update(cx, |permissions, cx| permissions.view(cx)),
             Page::Integrations => self.render_integrations(cx),
+            Page::Dictation => self.render_dictation(cx),
             Page::Updates => self.render_updates(cx),
         };
         div().flex().flex_col().gap(px(24.)).children(cards).into_any_element()
@@ -2115,6 +2143,27 @@ impl SettingsDialog {
         cards
     }
 
+    #[cfg(not(target_os = "macos"))]
+    fn render_dictation(&self, _: &mut Context<Self>) -> Vec<Div> {
+        Vec::new()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_dictation(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let accent = theme::active_accent(cx).color();
+        let mut cards = self.dictation.update(cx, |dictation, cx| dictation.view(accent, cx));
+        let on = self.claude.dictation.clean_up;
+        let about = "Claude takes out the “uh”s and false starts and fixes misheard words when you stop. It gets the text, not your voice. One click shows what you said.";
+        let mut rows = vec![self.claude_switch("settings-dictation-clean-up", on, "Clean up the text", about, |s| s.dictation.clean_up = !s.dictation.clean_up, cx)];
+        if on {
+            rows.push(self.writing_model("settings-model-dictation", WritingTask::Dictation, "Model", "Haiku is not faster here, and misses more.", cx));
+        }
+        cards.push(card("When you stop", &self.query, accent, rows));
+        let (model, here) = self.dictation.update(cx, |dictation, cx| dictation.model_card(accent, cx));
+        cards.insert(if here { cards.len() } else { 0 }, model);
+        cards
+    }
+
     /// A row that picks the Claude model for one writing task.
     fn writing_model(&self, id: &'static str, task: WritingTask, title: &'static str, text: &'static str, cx: &mut Context<Self>) -> AnyElement {
         const MODELS: [(&str, &str); 3] = [("haiku", "Haiku"), ("sonnet", "Sonnet"), ("opus", "Opus")];
@@ -2554,6 +2603,7 @@ mod tests {
         assert_eq!(found("commit message"), vec![Page::Agents, Page::Instructions]);
         assert_eq!(found("skill"), vec![Page::Skills]);
         assert_eq!(found("always allow"), vec![Page::Permissions]);
+        assert_eq!(found("microphone"), if cfg!(target_os = "macos") { vec![Page::Dictation] } else { vec![] });
         assert_eq!(found("subagent"), vec![Page::Helpers]);
         assert_eq!(found("version"), vec![Page::Agents, Page::Updates]);
         assert!(found("nothing like this").is_empty());

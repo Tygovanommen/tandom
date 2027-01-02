@@ -31,6 +31,7 @@ pub mod codex;
 pub mod deepseek;
 pub mod copy;
 mod crash;
+pub mod dictation;
 pub mod diff;
 pub mod drafts;
 pub mod merge3;

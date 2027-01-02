@@ -10,6 +10,11 @@ use tandom_core::log;
 /// Where "Report a problem" goes.
 pub const ISSUES_URL: &str = "https://github.com/Tygovanommen/tandom/issues/new";
 
+#[cfg(target_os = "macos")]
+const WHISPER: &str = tandom_whisper::WHISPER_CPP;
+#[cfg(not(target_os = "macos"))]
+const WHISPER: &str = "not in this build";
+
 /// macOS writes its crash report a few seconds after the crash, which can be after the app was
 /// opened again: it is looked for once more after this long.
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(10);
@@ -44,7 +49,7 @@ pub fn report_last_crash(cx: &mut App) {
 
 /// Puts the diagnostics (version, system, tools, last crash, end of the log) on the clipboard.
 pub fn copy(cx: &mut App) {
-    let text = cx.background_spawn(async { log::diagnostics() });
+    let text = cx.background_spawn(async { log::diagnostics(WHISPER) });
     cx.spawn(async move |cx| {
         let text = text.await;
         cx.update(|cx| {

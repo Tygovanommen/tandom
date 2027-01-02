@@ -1,0 +1,10 @@
+# How whisper.cpp is built (crates/whisper).
+[env]
+# For every Mac with Apple silicon, not for the chip of the computer that builds it.
+GGML_NATIVE = "OFF"
+GGML_CPU_ARM_ARCH = "armv8.5-a+dotprod+fp16"
+# The functions as the package has them; making them again needs libclang.
+WHISPER_DONT_GENERATE_BINDINGS = "1"
+# The oldest macOS the app runs on, as in scripts/bundle-macos.sh. Without it the code in C is built for the macOS of this computer, and
+# calls things an older one does not have.
+MACOSX_DEPLOYMENT_TARGET = "12.0"

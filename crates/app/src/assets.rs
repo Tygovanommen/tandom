@@ -35,7 +35,7 @@ const STATUS_ICONS: &[(&str, &[u8])] =
     embed!("icons", ["status-working", "status-needs", "status-done", "status-failed", "status-idle"]);
 
 /// The mode switch in the title bar, the buttons of the message box and a page of Settings (Lucide, as below).
-const COMPOSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square", "message-square-question", "robot", "maximize-2", "minimize-2", "code", "paperclip", "shield", "keyboard"]);
+const COMPOSER_ICONS: &[(&str, &[u8])] = embed!("icons", ["message-square", "message-square-question", "robot", "maximize-2", "minimize-2", "code", "paperclip", "shield", "keyboard", "mic", "undo-2"]);
 
 /// Lucide icons of the git workflow that gpui-kit's default bundle (`default-icons.txt`) leaves
 /// out: its `Assets` only serves the listed ~100 icons, so these are copied into
@@ -250,6 +250,12 @@ pub const ICON_ENLARGE: &str = "icons/maximize-2.svg";
 pub const ICON_REDUCE: &str = "icons/minimize-2.svg";
 pub const ICON_CODE: &str = "icons/code.svg";
 pub const ICON_PAPERCLIP: &str = "icons/paperclip.svg";
+/// Lucide "mic": dictate.
+pub const ICON_MIC: &str = "icons/mic.svg";
+/// Lucide "undo-2": back to what was dictated.
+#[cfg(target_os = "macos")] // only dictation uses it
+#[cfg(target_os = "macos")]
+pub const ICON_UNDO: &str = "icons/undo-2.svg";
 pub const ICON_SHIELD: &str = "icons/shield.svg";
 pub const STATUS_WORKING: &str = "icons/status-working.svg";
 pub const STATUS_NEEDS: &str = "icons/status-needs.svg";

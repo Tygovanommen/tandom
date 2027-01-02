@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/app"]
+members = ["crates/core", "crates/app", "crates/whisper"]
 exclude = ["vendor"]
 
 # GPUI's macOS backend with one change: see vendor/README.md.

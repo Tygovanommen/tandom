@@ -274,7 +274,7 @@ impl DiffView {
     /// Shows the editable editors (side by side, when the file is on disk and there is no
     /// error).
     pub(super) fn is_editable(&self) -> bool {
-        self.edit.is_some() && self.mode == DiffMode::Split && self.message.is_none()
+        self.edit.is_some() && self.pictures.is_none() && self.mode == DiffMode::Split && self.message.is_none()
     }
 
     /// Puts the versions read by `reload` into the editors (makes them the first time).

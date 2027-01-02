@@ -1695,6 +1695,9 @@ impl EditorPane {
     /// Tabs of files that are gone close ([`Self::close_deleted`]).
     pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_deleted(window, cx);
+        for picture in self.views.iter().filter_map(|v| v.view.clone().downcast::<ImageView>().ok()).collect::<Vec<_>>() {
+            picture.update(cx, |picture, cx| picture.reload_if_stale(window, cx));
+        }
         let clean: Vec<(PathBuf, Option<FileStamp>, usize)> = self
             .tabs
             .iter()

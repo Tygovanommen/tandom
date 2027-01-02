@@ -2380,31 +2380,8 @@ fn fetch_favicon(href: &str) -> Option<Arc<Image>> {
         return None;
     }
     let bytes = data.to_vec();
-    let format = sniff_image_format(&bytes)?;
+    let format = crate::image_view::sniff_image_format(&bytes)?;
     Some(Arc::new(Image::from_bytes(format, bytes)))
-}
-
-/// The image format of `bytes` by their first bytes, as a server's content type for an icon
-/// is often wrong or missing.
-fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
-    let format = match bytes {
-        [0x89, b'P', b'N', b'G', ..] => ImageFormat::Png,
-        [0xFF, 0xD8, 0xFF, ..] => ImageFormat::Jpeg,
-        [b'G', b'I', b'F', b'8', ..] => ImageFormat::Gif,
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => ImageFormat::Webp,
-        [0, 0, 1, 0, ..] => ImageFormat::Ico,
-        [b'B', b'M', ..] => ImageFormat::Bmp,
-        _ => {
-            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
-            let head = head.trim_start_matches('\u{feff}').trim_start();
-            if (head.starts_with("<svg") || head.starts_with("<?xml") || head.starts_with("<!--")) && head.contains("<svg") {
-                ImageFormat::Svg
-            } else {
-                return None;
-            }
-        }
-    };
-    Some(format)
 }
 
 /// A destination in the user's Downloads folder for `filename`, de-duplicated like Finder

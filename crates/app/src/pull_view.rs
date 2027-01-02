@@ -24,10 +24,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tandom_core::api::{
     self, Forge, LineSide, NewLineComment, PickKind, PrState, PullAction, PullChanges, PullCheck, PullChecks, PullDetails, PullThread, ReviewerState,
+    Version,
 };
 
 use crate::access::Explained as _;
 use crate::claude_contract::Capture;
+use crate::diff_view::DiffSource;
 use crate::file_tree::RepoRoot;
 use crate::mermaid::with_diagrams;
 use crate::theme::px;
@@ -46,6 +48,8 @@ type MenuAction = Box<dyn Fn(&mut PullView, &mut Window, &mut Context<PullView>)
 pub enum PullViewEvent {
     OpenUrl(String),
     AddToClaude(Vec<Capture>),
+    /// "View" at a changed picture: both versions in a tab.
+    OpenDiff(DiffSource),
     /// Something was done with it: the chip in the title bar is out of date.
     Changed,
     /// "Merge…": the shell's dialog, which knows the ticket's other requests.
@@ -531,6 +535,20 @@ impl PullView {
             }
         });
         cx.notify();
+    }
+
+    /// Opens the versions of a changed picture: the diff here is of text.
+    fn show_picture(&mut self, path: String, old_path: Option<String>, cx: &mut Context<Self>) {
+        let Some(changes) = &self.changes else {
+            return;
+        };
+        cx.emit(PullViewEvent::OpenDiff(DiffSource {
+            repo: self.repo.clone(),
+            left: Version::Rev(changes.base.clone()),
+            right: Version::Rev(changes.head.clone()),
+            left_path: old_path.filter(|old| *old != path),
+            path,
+        }));
     }
 
     fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
@@ -1242,7 +1260,7 @@ impl PullView {
         });
 
         let mono = cx.theme().mono_font_family.clone();
-        let (draw, add) = (cx.weak_entity(), cx.weak_entity());
+        let (draw, add, show) = (cx.weak_entity(), cx.weak_entity(), cx.weak_entity());
         let diff = Diff::new(&self.diff)
             .hunk_separator(DiffHunkSeparator::Simple)
             .change_indicator(DiffChangeIndicator::Bars)
@@ -1265,6 +1283,14 @@ impl PullView {
                     .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(name.to_string()))
                     .child(div().flex_1().min_w_0().truncate().text_size(theme::font_small()).text_color(theme::muted()).child(old.unwrap_or_else(|| dir.to_string())))
                     .child(crate::claude_panel::line_counts(file.additions() as u32, file.deletions() as u32, &mono))
+                    .when(api::is_image(std::path::Path::new(path.as_ref())), |row| {
+                        let (show, path, old) = (show.clone(), path.to_string(), file.original_path().map(|old| old.to_string()));
+                        row.child(quiet_button(SharedString::from(format!("pull-picture-{path}")), "View picture").on_click(move |_, _, cx| {
+                            // the header folds the file
+                            cx.stop_propagation();
+                            show.update(cx, |this, cx| this.show_picture(path.clone(), old.clone(), cx)).ok();
+                        }))
+                    })
             })
             .render_annotation(move |annotation, _, cx| {
                 let content = draw.update(cx, |this, cx| match annotation.id() {

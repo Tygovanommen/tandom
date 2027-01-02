@@ -14,10 +14,14 @@
 //! unticked change stays out of the next commit (`hunk_choices.rs`). A click on a line selects
 //! its change (F7 steps through them); "Revert change" puts the selected one back as in HEAD,
 //! and in the read-only layout a double click on a line opens the file in the editor there.
+//!
+//! Pictures are shown as pictures (`pictures.rs`), an SVG also as text. A video or a PDF is not
+//! compared; a button opens it.
 
 mod editable;
+mod pictures;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::diff::{
@@ -186,6 +190,10 @@ pub struct DiffView {
     revert_error: Option<SharedString>,
     /// The editors of the editable layout, once the file was read.
     edit: Option<editable::EditPair>,
+    /// The versions of a picture, shown instead of text.
+    pictures: Option<pictures::Pictures>,
+    /// An SVG is shown as text, not as a picture.
+    as_text: bool,
     /// Versions `reload` read, for the editors at the next frame (they need the window).
     pending: Option<editable::Loaded>,
     /// Counts the reads, so a slow one does not replace what a later one found.
@@ -222,6 +230,8 @@ impl DiffView {
             stamp: None,
             revert_error: None,
             edit: None,
+            pictures: None,
+            as_text: false,
             pending: None,
             generation: 0,
             _choices: cx.observe_global::<hunk_choices::HunkChoices>(|_, cx| cx.notify()),
@@ -246,6 +256,7 @@ impl DiffView {
         }
         self.source = source;
         self.edit = None;
+        self.pictures = None;
         self.pending = None;
         self.patch.clear();
         self.changes.clear();
@@ -277,7 +288,7 @@ impl DiffView {
 
     /// Reads both versions again (after a save, a rollback, a pull).
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let source = self.source.clone();
+        let (source, as_text) = (self.source.clone(), self.as_text);
         self.generation += 1;
         let generation = self.generation;
         // Before git reads it: a write in between is seen by the next refresh.
@@ -285,7 +296,7 @@ impl DiffView {
         self.spin.start();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { load(&source) }).await;
+            let result = cx.background_spawn(async move { load(&source, as_text) }).await;
             this.update(cx, |this, cx| {
                 // Read again since, or another file is shown: that read has the last word.
                 if this.generation != generation {
@@ -296,19 +307,31 @@ impl DiffView {
                 match result {
                     Err(error) => {
                         this.message = Some(error.into());
+                        this.pictures = None;
                         this.patch.clear();
                         this.changes.clear();
                     }
-                    // the file is on disk: the editors show it (at the next frame)
-                    Ok((diff, Some(loaded))) => {
+                    Ok(Loaded::Pictures(loaded)) => {
                         this.message = None;
+                        this.right_missing = loaded.new.is_none();
+                        this.patch.clear();
+                        this.changes.clear();
+                        this.current = None;
+                        let before = this.pictures.take();
+                        this.pictures = Some(pictures::Pictures::new(loaded, &this.source, before, cx));
+                    }
+                    // the file is on disk: the editors show it (at the next frame)
+                    Ok(Loaded::Text(diff, Some(loaded))) => {
+                        this.message = None;
+                        this.pictures = None;
                         this.pending = Some(loaded);
                         if !this.edit.as_ref().is_some_and(|pair| pair.is_dirty()) {
                             this.set_diff(diff, cx);
                         }
                     }
-                    Ok((diff, None)) => {
+                    Ok(Loaded::Text(diff, None)) => {
                         this.edit = None;
+                        this.pictures = None;
                         this.show_diff(diff, cx);
                     }
                 }
@@ -392,6 +415,17 @@ impl DiffView {
         }
         self.state.update(cx, |state, cx| state.set_mode(mode, cx));
         cx.notify();
+    }
+
+    /// Shows an SVG as text or as a picture again.
+    fn toggle_text(&mut self, cx: &mut Context<Self>) {
+        // the picture is of the file on disk
+        self.save_edits(false, cx);
+        self.as_text = !self.as_text;
+        self.pictures = None;
+        self.message = None;
+        self.loading = true;
+        self.reload(cx);
     }
 
     fn toggle_fold(&mut self, cx: &mut Context<Self>) {
@@ -587,7 +621,10 @@ impl DiffView {
             0
         };
         let editable = self.is_editable();
-        let summary = if (self.loading && self.edit.is_none()) || self.message.is_some() {
+        let pictures = self.pictures.as_ref();
+        let summary = if let Some(pictures) = pictures {
+            pictures.summary().to_string()
+        } else if (self.loading && self.edit.is_none()) || self.message.is_some() {
             String::new()
         } else if let Some(ix) = self.current.filter(|ix| *ix < count) {
             format!("Change {} of {count} · +{} −{}", ix + 1, self.added, self.deleted)
@@ -596,7 +633,8 @@ impl DiffView {
         } else {
             format!("{} · +{} −{}", if count == 1 { "1 change".to_string() } else { format!("{count} changes") }, self.added, self.deleted)
         };
-        let summary = if count == 0 && self.edit.is_some() && self.message.is_none() { "No differences".to_string() } else { summary };
+        let summary = if count == 0 && self.edit.is_some() && pictures.is_none() && self.message.is_none() { "No differences".to_string() } else { summary };
+        let alone = pictures.is_some_and(|pictures| !pictures.has_both());
         let local = self.source.is_local();
         let exists_on_disk = self.source.right == Version::WorkTree && !self.right_missing;
         div()
@@ -618,12 +656,16 @@ impl DiffView {
                     .when(has_changes, |b| b.on_click(cx.listener(|this, _, window, cx| this.step(true, window, cx)))),
             )
             .child(div().w(px(1.)).h(px(16.)).mx(px(6.)).bg(theme::border_input()))
-            .child(tool("diff-split", assets::ICON_SPLIT, "Side-by-side viewer", split, false).on_click(cx.listener(|this, _, _, cx| this.set_mode(DiffMode::Split, cx))))
+            .child(tool("diff-split", assets::ICON_SPLIT, "Side-by-side viewer", split && !alone, alone)
+                .when(!alone, |b| b.on_click(cx.listener(|this, _, _, cx| this.set_mode(DiffMode::Split, cx)))))
             .child(
-                tool("diff-unified", assets::ICON_UNIFIED, "Unified viewer", !split, false)
-                    .on_click(cx.listener(|this, _, _, cx| this.set_mode(DiffMode::Unified, cx))),
+                tool("diff-unified", assets::ICON_UNIFIED, if pictures.is_some() { "One above the other" } else { "Unified viewer" }, !split && !alone, alone)
+                    .when(!alone, |b| b.on_click(cx.listener(|this, _, _, cx| this.set_mode(DiffMode::Unified, cx)))),
             )
-            .when(!editable, |bar| {
+            .when(pictures::has_text(&self.source.path), |bar| {
+                bar.child(tool("diff-as-text", assets::ICON_CODE, "Show as text", self.as_text, false).on_click(cx.listener(|this, _, _, cx| this.toggle_text(cx))))
+            })
+            .when(!editable && pictures.is_none(), |bar| {
                 bar.child(
                     tool("diff-fold", assets::ICON_FOLD, "Collapse unchanged fragments", self.folded, false)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_fold(cx))),
@@ -693,12 +735,24 @@ impl DiffView {
     }
 }
 
-/// Both versions of the file: the diff, and when the new side is the file on disk the texts for
-/// the editable layout.
-fn load(source: &DiffSource) -> Result<(FileDiff, Option<editable::Loaded>), String> {
+/// What `load` read.
+enum Loaded {
+    /// The diff, and when the new side is the file on disk the texts for the editable layout.
+    Text(FileDiff, Option<editable::Loaded>),
+    Pictures(pictures::Loaded),
+}
+
+/// Both versions of the file.
+fn load(source: &DiffSource, as_text: bool) -> Result<Loaded, String> {
+    if pictures::is_picture(source, as_text) {
+        return pictures::load(source).map(Loaded::Pictures);
+    }
+    if let Some(what) = media(&source.path) {
+        return Err(format!("{what} can not be compared here."));
+    }
     let dir = &source.repo.dir;
     if source.right != Version::WorkTree {
-        return api::git_file_diff_renamed(dir, source.old_path(), &source.path, &source.left, &source.right).map(|diff| (diff, None)).map_err(|e| e.message);
+        return api::git_file_diff_renamed(dir, source.old_path(), &source.path, &source.left, &source.right).map(|diff| Loaded::Text(diff, None)).map_err(|e| e.message);
     }
     let old = api::git_file_text(dir, source.old_path(), &source.left).map_err(|e| e.message)?;
     let new = api::git_file_text(dir, &source.path, &Version::WorkTree).map_err(|e| e.message)?;
@@ -708,7 +762,17 @@ fn load(source: &DiffSource) -> Result<(FileDiff, Option<editable::Loaded>), Str
     let diff = api::diff_versions(&source.path, old.as_deref(), new.as_deref());
     // The text of a link is where it points; saving would write that into the file there.
     let link = std::fs::symlink_metadata(source.abs_path()).is_ok_and(|meta| meta.is_symlink());
-    Ok((diff, new.filter(|_| !link).map(|new| editable::Loaded { old, new })))
+    Ok(Loaded::Text(diff, new.filter(|_| !link).map(|new| editable::Loaded { old, new })))
+}
+
+/// Files with a viewer of their own that have no diff.
+fn media(path: &str) -> Option<&'static str> {
+    let path = Path::new(path);
+    if api::is_video(path) {
+        Some("Videos")
+    } else {
+        path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")).then_some("PDFs")
+    }
 }
 
 /// The line on the new side that line `old_line` of the old side became (for a deleted line: the
@@ -782,18 +846,27 @@ fn tool_with(id: &'static str, icon: AnyElement, tip: &'static str, on: bool, di
 impl Render for DiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.apply_loaded(window, cx);
-        let no_differences = self.edit.is_some() && self.mode == DiffMode::Unified && self.changes.is_empty();
+        let no_differences = self.pictures.is_none() && self.edit.is_some() && self.mode == DiffMode::Unified && self.changes.is_empty();
         let message = self.message.clone().or_else(|| no_differences.then(|| "No differences: both versions are the same.".into()));
         let body = match &message {
             Some(message) => div()
                 .flex_1()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(px(12.))
                 .px(px(24.))
                 .text_color(theme::muted())
                 .child(message.clone())
+                // `stamp`: the file is on disk
+                .when(media(&self.source.path).is_some() && self.stamp.is_some(), |body| {
+                    body.child(ui::small_button("diff-open-media", "Open").on_click(cx.listener(|this, _, _, cx| {
+                        cx.emit(DiffViewEvent::OpenFile(this.source.abs_path(), None));
+                    })))
+                })
                 .into_any_element(),
+            None if self.pictures.is_some() => self.pictures.as_ref().map(|pictures| pictures.render(&self.source, self.mode)).unwrap_or_else(|| div().into_any_element()),
             None if self.is_editable() => self.render_editable(window, cx),
             None if self.loading => ui::loading_area("Reading…").into_any_element(),
             None => {
@@ -857,28 +930,71 @@ impl Render for DiffView {
                 }
             }))
             .child(self.render_toolbar(cx))
-            .when(self.message.is_none(), |view| view.child(self.render_sides()))
+            .when(self.message.is_none() && self.pictures.is_none(), |view| view.child(self.render_sides()))
             .child(body)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{load, DiffSource, RepoRoot};
+    use super::{load, pictures, DiffSource, Loaded, RepoRoot};
+
+    fn repo(name: &str) -> RepoRoot {
+        let dir = std::env::temp_dir().join(format!("tandom-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(tandom_core::git::run(&dir, &["init", "-q"]).ok());
+        RepoRoot { name: "r".into(), dir }
+    }
 
     /// Its text is where it points: saved from an editor, that would land in the file there.
     #[test]
     fn a_link_is_shown_but_not_edited() {
-        let dir = std::env::temp_dir().join(format!("tandom-link-diff-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(tandom_core::git::run(&dir, &["init", "-q"]).ok());
-        std::fs::write(dir.join("real.txt"), "precious\n").unwrap();
-        std::os::unix::fs::symlink("real.txt", dir.join("link.txt")).unwrap();
-        let open = |path: &str| load(&DiffSource::local(RepoRoot { name: "r".into(), dir: dir.clone() }, path.into())).unwrap();
+        let repo = repo("link-diff");
+        std::fs::write(repo.dir.join("real.txt"), "precious\n").unwrap();
+        std::os::unix::fs::symlink("real.txt", repo.dir.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("real.png", repo.dir.join("link.png")).unwrap();
+        let open = |path: &str| match load(&DiffSource::local(repo.clone(), path.into()), false).unwrap() {
+            Loaded::Text(diff, editable) => (diff, editable),
+            Loaded::Pictures(_) => panic!("{path} is not a picture"),
+        };
         assert!(open("real.txt").1.is_some());
         let (diff, editable) = open("link.txt");
         assert!(editable.is_none());
         assert!(diff.patch.contains("+real.txt"), "{}", diff.patch);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(open("link.png").0.patch.contains("+real.png"));
+        std::fs::remove_dir_all(&repo.dir).unwrap();
+    }
+
+    #[test]
+    fn pictures_are_read_as_bytes_and_an_svg_also_as_text() {
+        let repo = repo("picture-diff");
+        let write = |name: &str, bytes: &[u8]| std::fs::write(repo.dir.join(name), bytes).unwrap();
+        let git = |args: &[&str]| {
+            let args = [&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"], args].concat();
+            assert!(tandom_core::git::run(&repo.dir, &args).ok(), "{args:?}");
+        };
+        write("changed.png", b"\x89PNG\0old");
+        write("gone.PNG", b"\x89PNG\0gone");
+        write("icon.svg", b"<svg/>\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "one"]);
+        write("changed.png", b"\x89PNG\0new");
+        write("new.png", b"\x89PNG\0added");
+        write("demo.mp4", b"\0\0");
+        std::fs::remove_file(repo.dir.join("gone.PNG")).unwrap();
+
+        let source = |path: &str| DiffSource::local(repo.clone(), path.into());
+        let versions = |path: &str| match load(&source(path), false) {
+            Ok(Loaded::Pictures(pictures::Loaded { old, new })) => (old, new),
+            _ => panic!("{path} is a picture"),
+        };
+        assert_eq!(versions("changed.png"), (Some(b"\x89PNG\0old".to_vec()), Some(b"\x89PNG\0new".to_vec())));
+        assert_eq!(versions("new.png"), (None, Some(b"\x89PNG\0added".to_vec())));
+        assert_eq!(versions("gone.PNG"), (Some(b"\x89PNG\0gone".to_vec()), None));
+        assert!(versions("icon.svg").1.is_some());
+        assert!(matches!(load(&source("icon.svg"), true), Ok(Loaded::Text(_, Some(_)))));
+        assert!(load(&source("nowhere.png"), false).is_err());
+        assert!(load(&source("demo.mp4"), false).is_err_and(|e| e.starts_with("Videos")));
+        std::fs::remove_dir_all(&repo.dir).unwrap();
     }
 }

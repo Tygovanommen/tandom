@@ -6,10 +6,15 @@
 //! As in Preview: pinch, or Cmd (Ctrl) with the scroll wheel, zooms around the pointer; scrolling
 //! or dragging moves a zoomed picture around; a double click toggles between fitted and actual
 //! size at the clicked spot; Cmd+= / Cmd+- zoom and Cmd+0 fits.
+//!
+//! A diff shows the versions of a picture with this view too (`diff_view/pictures.rs`), from
+//! their bytes, as an old version is not a file on disk.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -35,8 +40,33 @@ const PADDING: f32 = 16.;
 /// The picture's element id. An `img` without one keeps no state, so a GIF stays on its first frame.
 const PICTURE_ID: &str = "image-picture";
 
+/// What a view shows: the zoom (`None`: fitted) and which point of the picture is in the middle,
+/// as a fraction of its size. Two versions of a picture follow each other with it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    zoom: Option<f32>,
+    center: Point<f32>,
+}
+
+impl Look {
+    /// Equal but for rounding.
+    fn is_near(&self, other: &Look) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.0001;
+        match (self.zoom, other.zoom) {
+            (None, None) => true,
+            (Some(a), Some(b)) => near(a, b) && near(self.center.x, other.center.x) && near(self.center.y, other.center.y),
+            _ => false,
+        }
+    }
+}
+
 pub struct ImageView {
+    /// The file shown; for a picture in memory (`data`) only its name counts.
     path: PathBuf,
+    /// The picture itself when it is not read from `path`.
+    data: Option<Arc<Image>>,
+    /// The file when it was last read.
+    stamp: Option<(SystemTime, u64)>,
     /// `None` while the file is being measured.
     info: Option<Result<ImageInfo, SharedString>>,
     /// `None`: fitted into the area (small pictures at their own size). Else a factor of the
@@ -54,18 +84,54 @@ pub struct ImageView {
 
 impl ImageView {
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let read = path.clone();
-        let load = cx.spawn_in(window, async move |this, cx| {
-            let info = cx.background_spawn(async move { api::image_info(&read) }).await;
+        let load = Self::measure(path.clone(), window, cx);
+        Self::with(path, None, None, load, cx)
+    }
+
+    fn measure(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            let info = cx.background_spawn(async move { api::image_info(&path) }).await;
             this.update(cx, |this, cx| {
                 this.info = Some(info.map_err(SharedString::from));
                 cx.notify();
             })
             .ok();
-        });
+        })
+    }
+
+    /// Shows the file as it is now when it changed on disk.
+    pub fn reload_if_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stamp = stamp_of(&self.path);
+        if self.data.is_some() || stamp.is_none() || stamp == self.stamp {
+            return;
+        }
+        self.stamp = stamp;
+        // the drawn picture is kept by its path
+        self.source().remove_asset(cx);
+        self._load = Self::measure(self.path.clone(), window, cx);
+        cx.notify();
+    }
+
+    /// A picture held in memory: a version of the file `path` from git.
+    pub fn of_bytes(path: PathBuf, bytes: Vec<u8>, cx: &mut Context<Self>) -> Self {
+        let info = api::image_info_from_bytes(&bytes);
+        let Some(format) = sniff_image_format(&bytes) else {
+            return Self::with(path, None, Some(Err("This image could not be shown".into())), Task::ready(()), cx);
+        };
+        let image = Arc::new(Image::from_bytes(format, bytes));
+        // drawn pictures stay in memory until they are let go
+        image.claim_asset(cx);
+        let drawn = image.clone();
+        cx.on_release(move |_, cx| drawn.release_asset(cx)).detach();
+        Self::with(path, Some(image), Some(Ok(info)), Task::ready(()), cx)
+    }
+
+    fn with(path: PathBuf, data: Option<Arc<Image>>, info: Option<Result<ImageInfo, SharedString>>, load: Task<()>, cx: &mut Context<Self>) -> Self {
         Self {
+            stamp: if data.is_none() { stamp_of(&path) } else { None },
             path,
-            info: None,
+            data,
+            info,
             zoom: None,
             center: Point::default(),
             area: Rc::default(),
@@ -77,6 +143,34 @@ impl ImageView {
 
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    /// What is drawn.
+    fn source(&self) -> ImageSource {
+        match &self.data {
+            Some(image) => image.clone().into(),
+            None => self.path.clone().into(),
+        }
+    }
+
+    /// See [`Look`]. `None` while the dimensions are unknown.
+    pub fn look(&self) -> Option<Look> {
+        let (w, h) = self.dimensions()?;
+        let center = self.shown_center();
+        Some(Look { zoom: self.zoom, center: point(center.x / w as f32, center.y / h as f32) })
+    }
+
+    /// Shows the same part at the same zoom as another view.
+    pub fn follow(&mut self, look: Look, cx: &mut Context<Self>) {
+        let (Some((w, h)), Some(own)) = (self.dimensions(), self.look()) else {
+            return;
+        };
+        if own.is_near(&look) {
+            return;
+        }
+        self.zoom = look.zoom;
+        self.center = point(look.center.x * w as f32, look.center.y * h as f32);
+        cx.notify();
     }
 
     fn dimensions(&self) -> Option<(usize, usize)> {
@@ -308,7 +402,8 @@ impl ImageView {
             }))
             .child(div().flex_1())
             .child(div().min_w_0().text_size(theme::font_small()).text_color(theme::muted()).truncate().child(access::text("image-summary", self.summary())))
-            .child(
+            // an old version is not a file another app can open
+            .when(self.data.is_none(), |bar| bar.child(
                 ui::clickable("image-open-external")
                     .flex()
                     .flex_none()
@@ -325,8 +420,14 @@ impl ImageView {
                     .child(ui::glyph(assets::ICON_EXTERNAL, px(12.), theme::text_soft()))
                     .child("Open in Default App")
                     .on_click(move |_, _, cx| cx.open_with_system(&open_path)),
-            )
+            ))
     }
+}
+
+/// When a file was last changed and how long it is.
+fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 /// Shows a picture in a dialog over the window. Escape, the close button or a click beside it
@@ -427,7 +528,7 @@ impl Render for ImageView {
                 let center = self.shown_center();
                 let left = f32::from(area.size.width) / 2. - center.x * zoom;
                 let top = f32::from(area.size.height) / 2. - center.y * zoom;
-                img(self.path.clone())
+                img(self.source())
                     .id(PICTURE_ID)
                     .absolute()
                     .left(raw_px(left))
@@ -444,7 +545,7 @@ impl Render for ImageView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(img(self.path.clone()).id(PICTURE_ID).size_full().object_fit(ObjectFit::ScaleDown).with_fallback(fallback))
+                .child(img(self.source()).id(PICTURE_ID).size_full().object_fit(ObjectFit::ScaleDown).with_fallback(fallback))
                 .into_any_element(),
         };
         let can_pan = self.can_pan();
@@ -492,6 +593,30 @@ impl Render for ImageView {
             .child(bar)
             .child(body)
     }
+}
+
+/// The image format of `bytes` by their first bytes, as a file's extension and a
+/// server's content type for an icon are often wrong or missing.
+pub fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    let format = match bytes {
+        [0x89, b'P', b'N', b'G', ..] => ImageFormat::Png,
+        [0xFF, 0xD8, 0xFF, ..] => ImageFormat::Jpeg,
+        [b'G', b'I', b'F', b'8', ..] => ImageFormat::Gif,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => ImageFormat::Webp,
+        [0, 0, 1, 0, ..] => ImageFormat::Ico,
+        [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => ImageFormat::Tiff,
+        [b'B', b'M', ..] => ImageFormat::Bmp,
+        _ => {
+            let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+            let head = head.trim_start_matches('\u{feff}').trim_start();
+            if (head.starts_with("<svg") || head.starts_with("<?xml") || head.starts_with("<!--")) && head.contains("<svg") {
+                ImageFormat::Svg
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(format)
 }
 
 /// "812 B", "24.5 kB", "3.2 MB" (powers of 1000, as Finder shows them).

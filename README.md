@@ -55,6 +55,7 @@ the page in the browser tab, and can add the results to your pull requests. Cmd+
 definition, or press ⌥F7 for its usages. ⌘E lists the files you had open last, in all repos. *Show Git Blame* in
 the editor's right-click menu tells who changed each line; click one to see its commit in the log. Drag files onto a folder in the file tree to move them, or drag them in
 from Finder to copy them. Pictures, PDFs and videos (mp4, m4v, mov, webm) open in a tab.
+A changed picture shows its old and new version next to each other.
 Mermaid diagrams are drawn in answers, Markdown previews and pull requests; click one to see it large.
 
 **Ship.** Open the pull requests for all repos in one go, on GitHub, GitLab or Bitbucket. Follow

@@ -443,6 +443,7 @@ impl Shell {
         };
         match event {
             PullViewEvent::OpenUrl(url) => self.open_link(&dir, url, window, cx),
+            PullViewEvent::OpenDiff(source) => self.open_diff(source.clone(), window, cx),
             PullViewEvent::AddToClaude(captures) => self.add_to_claude(&dir, captures.clone(), window, cx),
             PullViewEvent::Changed => {
                 let dirs = vec![view.read(cx).repo().dir.clone()];

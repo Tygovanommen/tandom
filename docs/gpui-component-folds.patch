@@ -1,0 +1,75 @@
+--- a/src/highlighter/input_adapter.rs
++++ b/src/highlighter/input_adapter.rs
+@@ -362,24 +362,38 @@
+     text: &Rope,
+     rows: RangeInclusive<usize>,
+ ) -> Vec<FoldRange> {
++    // Tandom: walks with the cursor instead of calling itself for every child. Nodes can be nested
++    // thousands deep, and the small stack of a background thread then overflowed.
+     fn collect(
+         node: tree_sitter::Node,
+         text: &Rope,
+         rows: &RangeInclusive<usize>,
+         ranges: &mut Vec<FoldRange>,
+     ) {
+-        let start = node.start_position().row;
+-        let end = node.end_position().row;
+-        // A node on one row has no child that spans two rows.
+-        if end == start || end + 1 < *rows.start() || start > *rows.end() {
+-            return;
+-        }
+-        if let Some(range) = fold_range_for_node(node, text) {
+-            ranges.push(range);
+-        }
+         let mut cursor = node.walk();
+-        for child in node.named_children(&mut cursor) {
+-            collect(child, text, rows, ranges);
++        loop {
++            let node = cursor.node();
++            let start = node.start_position().row;
++            let end = node.end_position().row;
++            // A node on one row has no child that spans two rows.
++            if node.is_named()
++                && end != start
++                && end + 1 >= *rows.start()
++                && start <= *rows.end()
++            {
++                if let Some(range) = fold_range_for_node(node, text) {
++                    ranges.push(range);
++                }
++                if cursor.goto_first_child() {
++                    continue;
++                }
++            }
++            // The cursor does not leave the node it started at.
++            while !cursor.goto_next_sibling() {
++                if !cursor.goto_parent() {
++                    return;
++                }
++            }
+         }
+     }
+ 
+@@ -570,6 +584,22 @@
+         );
+     }
+ 
++    // Tandom: the background threads of macOS have a stack of 512 KB.
++    #[test]
++    fn deeply_nested_nodes_do_not_overflow_a_small_stack() {
++        const DEPTH: usize = 20_000;
++        let source = "[\n".repeat(DEPTH) + "1\n" + &"]\n".repeat(DEPTH);
++        let spans = std::thread::Builder::new()
++            .stack_size(512 * 1024)
++            .spawn(move || fold_spans("json", &source))
++            .unwrap()
++            .join()
++            .unwrap();
++        assert_eq!(spans.len(), DEPTH);
++        assert_eq!(spans[0], (0, 2 * DEPTH));
++        assert_eq!(spans[DEPTH - 1], (DEPTH - 1, DEPTH + 1));
++    }
++
+     /// The fold ranges touching `row` of `source`, as `(start_line, end_line)`.
+     fn fold_spans_at(language: &str, source: &str, row: usize) -> Vec<(usize, usize)> {
+         let text = Rope::from(source);
